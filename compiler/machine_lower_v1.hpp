@@ -4,7 +4,7 @@
 #include "shared/state_machine_v1/typed.hpp"
 
 namespace oresforge {
-// The accepted path is straight-line, total and pure. All fields are scalar
+// The accepted path is total and pure. All fields are scalar
 // parameters. After ownership checking the only observable value is a slot.
 inline calls::Module lower_machine_v1(std::string_view source_text) {
   source::validate_utf8(source_text);
@@ -14,7 +14,12 @@ inline calls::Module lower_machine_v1(std::string_view source_text) {
     if (i) code += ",";
     code += "arg"+std::to_string(i)+":int";
   }
-  code += "):int{return arg"+std::to_string(ir.result_parameter)+";}";
+  code += "):int{return ";
+  if (ir.condition != atto::state_machine_v1::no_owner)
+    code += "arg"+std::to_string(ir.condition)+" eq 0 ? arg"+std::to_string(ir.result_parameter)
+          + " : arg"+std::to_string(ir.else_result);
+  else code += "arg"+std::to_string(ir.result_parameter);
+  code += ";}";
   auto module = calls::parse(code);
   calls::verify(module);
   return module;

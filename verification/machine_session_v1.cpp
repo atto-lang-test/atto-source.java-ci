@@ -1,6 +1,7 @@
 #include "runtime/MachineSessionV1.hpp"
 #include "compiler/source_input.hpp"
 #include <atomic>
+#include <filesystem>
 #include <iostream>
 #include <thread>
 using namespace oresforge::runtime;
@@ -15,6 +16,24 @@ int main(int argc,char** argv) {
   const std::array<std::int64_t,3> args{17,42,99};
   Mailbox box(11),foreign(11);
   const auto ref=box.ref();
+  const auto directory=std::filesystem::path(argv[1]).parent_path();
+  const auto named=read_regular_source((directory/"named.atto").string().c_str(),65536,"limit");
+  MachineSessionV1 order(box,ref,named,args);
+  const auto pay=order.issue();
+  require(!order.advance(ref,pay,"Paid"));
+  require(!order.result() && order.advance(ref,pay,"pay"));
+  require(!order.advance(ref,pay,"ship"));
+  require(order.advance(ref,order.issue(),"ship") && order.result()==42);
+  const auto branch=read_regular_source((directory/"branch.atto").string().c_str(),65536,"limit");
+  for (const auto decision : {0,1}) {
+    const std::array<std::int64_t,3> values{17,decision,99};
+    MachineSessionV1 path(box,ref,branch,values);
+    const auto step=path.issue();
+    require(!path.advance(ref,step,decision ? "pay" : "cancel"));
+    require(!path.result());
+    require(path.advance(ref,step,decision ? "cancel" : "pay"));
+    require(path.result()==(decision ? 99 : 17));
+  }
   for (int i=0; i<100; ++i) {
     MachineSessionV1 session(box,ref,source,args),other(box,ref,source,args);
     const auto grant=session.issue(),copy=grant;

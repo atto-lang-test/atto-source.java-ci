@@ -32,14 +32,20 @@ class MachineSessionV1 final {
   const std::shared_ptr<const Identity> identity = std::make_shared<Identity>();
   std::array<std::int64_t,4> arguments{};
   std::size_t revision = 0;
-  static Plan checked(std::string_view source_text) {
+  static Plan checked(std::string_view source_text,std::span<const std::int64_t> args) {
     source::validate_utf8(source_text);
-    return atto::state_machine_v1::ProgramParser(source_text).parse();
+    auto ir=atto::state_machine_v1::ProgramParser(source_text).parse();
+    if (args.size()!=ir.parameters.size()) throw std::invalid_argument("session arity");
+    if (ir.condition!=atto::state_machine_v1::no_owner && args[ir.condition]!=0) {
+      ir.owners=std::move(ir.else_owners);
+      ir.result_parameter=ir.else_result;
+    }
+    return ir;
   }
  public:
   MachineSessionV1(Mailbox& box,const ActorRef& authority,std::string_view source_text,
                    std::span<const std::int64_t> args)
-    : mailbox(box),owner(authority),plan(checked(source_text)) {
+    : mailbox(box),owner(authority),plan(checked(source_text,args)) {
     if (!box.authorizes(owner) || args.size()!=plan.parameters.size())
       throw std::invalid_argument("invalid session inputs");
     std::copy(args.begin(),args.end(),arguments.begin());
@@ -62,7 +68,7 @@ class MachineSessionV1 final {
     if (grant.identity!=identity || grant.revision!=revision || grant.ticket->revoked ||
         revision+1>=plan.owners.size()) return false;
     const auto& next=plan.owners[revision+1];
-    if (next.predecessor!=revision || plan.graph.states[next.state].name.text!=destination)
+    if (next.predecessor!=revision || next.operation.text!=destination)
       return false;
     // Slots and payloads are immutable. This index publishes the entire successor.
     ++revision;
