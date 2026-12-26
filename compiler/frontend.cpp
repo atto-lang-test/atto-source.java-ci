@@ -60,7 +60,53 @@ struct Function {
 class Parser {
  public:
   explicit Parser(std::string_view text,bool runtime_entry=false): source_(text),runtime_entry_(runtime_entry) { next(); }
+  // Closed scalar replacement: a fresh, nonescaping instance, no identity
+  // observation, no constructor effects and one checked public getter.
+  Program grouped_getter(bool value) {
+    expect(value ? "struct" : "class");
+    const auto owner = aggregate_identifier();
+    if (owner.empty() || owner.front()<'A' || owner.front()>'Z')
+      error("expected nominal owner");
+    std::string field;
+    if (value) {
+      expect("as"); expect("pub"); field = aggregate_identifier();
+      expect(":"); expect("int"); expect(";"); expect("end");
+    } else expect(";");
+    expect("impl");
+    if (identifier()!=owner) error("unbound impl owner");
+    expect("as"); expect("pub"); expect("mtd");
+    const auto method = aggregate_identifier();
+    if (method=="init" || method=="constructor" || method==field)
+      error("invalid getter name");
+    expect("("); expect(")"); expect(":"); expect("int"); expect("{"); expect("return");
+    std::int64_t scalar = 0;
+    if (value) { expect("self"); expect("."); expect(field); }
+    else scalar = aggregate_integer();
+    expect(";"); expect("}"); expect("end");
+    expect("pub"); expect("fnc"); expect("main"); expect("("); expect(")");
+    expect(":"); expect("int"); expect("{"); expect("val");
+    const auto local = aggregate_identifier();
+    expect("=");
+    if (value) {
+      expect(owner); expect("{"); expect(field); expect(":");
+      scalar = aggregate_integer(); expect("}");
+    } else { expect("new"); expect(owner); expect("("); expect(")"); }
+    expect(";"); expect("return"); expect(local); expect("."); expect(method);
+    expect("("); expect(")"); expect(";"); expect("}");
+    if (tok_.kind!=Kind::End) error("unexpected declaration after grouped getter");
+    const auto reduced = "pub fnc main(): int { return " + std::to_string(scalar) + "; }";
+    return Parser(reduced).parse();
+  }
   Program parse() {
+    if (!runtime_entry_ && tok_.text=="declare") {
+      next(true);
+      return grouped_getter(false);
+    }
+    if (!runtime_entry_ && tok_.text=="define") {
+      Parser probe(source_);
+      probe.next();
+      if (probe.tok_.text=="struct") return probe.grouped_getter(true);
+    }
     // A file-scoped namespace is declaration metadata only; this stage-0
     // bootstrap does not gain imports, packages or actor state by admitting it.
     bool has_namespace = false;
@@ -141,7 +187,7 @@ class Parser {
   [[noreturn]] void error(const char* s) const {
     throw std::runtime_error(std::string(s)+" at byte "+std::to_string(tok_.offset));
   }
-  void next() {
+  void next(bool class_header=false) {
     const auto previousToken = tok_.text;
     while (at_<source_.size()) {
       const auto c=static_cast<unsigned char>(source_[at_]);
@@ -292,7 +338,7 @@ class Parser {
         error("HTTP_ACTOR_BACKEND_UNSUPPORTED: Forge lacks source HTTP actor admission and physical-turn shutdown lowering");
       if ((tok_.text=="class" || tok_.text=="struct") && previousToken=="inverted")
         error("inverted struct/class requires one-level typed SoA and ownership lowering");
-      if (tok_.text=="class" || tok_.text=="actor" || tok_.text=="isoactor")
+      if ((!class_header && tok_.text=="class") || tok_.text=="actor" || tok_.text=="isoactor")
         error("class/actor methods require typed native lowering");
       if (tok_.text=="InvertedArray")
         error("inverted collection requires typed owned SoA columns and generation-checked row lowering");
