@@ -140,10 +140,18 @@ public final class OresEvalRootNode extends RootNode {
             // Do not traverse arbitrary cause chains or discard cleanup errors.
             SequenceIndexDenial denial = classifiedSequenceDenial(failure);
             if (denial == null) throw failure;
-            var guest = new SequenceIndexGuestException(denial.getMessage());
-            for (Throwable trace : denial.getSuppressed()) guest.addSuppressed(trace);
-            throw guest;
+            throw sequenceIndexGuestFailure(denial);
         }
+    }
+
+    // Throwable.addSuppressed is blocklisted for runtime compilation, so the
+    // trace copy must stay out of the partially evaluated root.
+    @TruffleBoundary
+    private static SequenceIndexGuestException sequenceIndexGuestFailure(
+            SequenceIndexDenial denial) {
+        var guest = new SequenceIndexGuestException(denial.getMessage());
+        for (Throwable trace : denial.getSuppressed()) guest.addSuppressed(trace);
+        return guest;
     }
 
     private static SequenceIndexDenial classifiedSequenceDenial(RuntimeException failure) {
