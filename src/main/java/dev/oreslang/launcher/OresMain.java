@@ -9,6 +9,7 @@ import dev.oreslang.compiler.TreeShaker;
 import dev.oreslang.ast.Ast;
 import dev.oreslang.config.OresProjectConfig;
 import dev.oreslang.parser.Parser;
+import dev.oreslang.nodes.AttoActorStateManifestV1;
 import dev.oreslang.runtime.ExecutionProfile;
 import dev.oreslang.runtime.NativeBuildMode;
 import dev.oreslang.runtime.CorePerf;
@@ -220,6 +221,8 @@ public final class OresMain {
         boolean requireFullGuestAot = false;
         boolean requireZeroGuestTracingGc = false;
         String reachabilityReportPath = null;
+        String actorStateManifestPath = null;
+        String upgradeFromPath = null;
         List<String> buildDefines = new ArrayList<>();
         Set<String> buildEntryPoints = new LinkedHashSet<>();
         String mode = NativeBuildMode.defaultExecutionMode();
@@ -261,6 +264,11 @@ public final class OresMain {
                     if (reachabilityReportPath.isEmpty()) {
                         throw new UsageException("--reachability-report requires a file path");
                     }
+                }
+                else if (arg.startsWith("--actor-state-manifest=")) {
+                    actorStateManifestPath = singlePath(actorStateManifestPath, arg);
+                } else if (arg.startsWith("--upgrade-from=")) {
+                    upgradeFromPath = singlePath(upgradeFromPath, arg);
                 }
                 else if (arg.equals("--no-prompt")) {
                     // Oreslang permissions never prompt. This Deno-compatible
@@ -344,6 +352,11 @@ public final class OresMain {
         // An invalid invocation is status 2 even when the source path is absent.
         if ((checkOnly && buildAnalysis) || (analyzeOnly && (checkOnly || buildAnalysis))) {
             throw new UsageException("--analyze, --check and --build-analysis are mutually exclusive");
+        }
+        // Any other mode would ignore the upgrade check and look like it had passed.
+        boolean actorUpgrade = actorStateManifestPath != null || upgradeFromPath != null;
+        if (actorUpgrade && (!checkOnly || strictStandaloneAtto)) {
+            throw new UsageException("--actor-state-manifest and --upgrade-from require --check");
         }
         if (reachabilityReportPath != null && !buildAnalysis) {
             throw new UsageException("--reachability-report requires --build-analysis");
@@ -505,6 +518,9 @@ public final class OresMain {
                         System.getenv(),
                         policy,
                         permissionCheckMode, strictStandaloneAtto);
+                if (actorUpgrade) {
+                    return checkActorUpgrade(path, directOresSource, upgradeFromPath, actorStateManifestPath);
+                }
             } catch (Exception error) {
                 System.err.println(formatCheckDiagnostic(path, error));
                 return 1;
@@ -550,6 +566,40 @@ public final class OresMain {
     // Share admission policy with the linked-unit loader, including imports.
     private static String readBoundedOresSource(Path path) throws IOException {
         return dev.oreslang.runtime.BoundedSourceReader.readUtf8(path);
+    }
+
+    private static String singlePath(String prior, String option) {
+        String value = option.substring(option.indexOf('=') + 1).trim();
+        if (prior != null || value.isEmpty()) {
+            throw new UsageException(option.substring(0, option.indexOf('=')) + " requires exactly one file path");
+        }
+        return value;
+    }
+
+    /** Refuse a non-derivable actor upgrade; write the new manifest only when it is admitted. */
+    private static int checkActorUpgrade(Path path, String source, String upgradeFrom, String manifest)
+            throws IOException {
+        if (source == null) throw new IllegalArgumentException("actor upgrade check requires .atto source");
+        var actors = dev.oreslang.nodes.OresEvalRootNode.actorUpgradeIdentities(
+                OresCompiler.parseAndTypeCheck(source), path.toString(),
+                dev.oreslang.runtime.AttoCheckedI64Profile.select(source));
+        if (actors.isEmpty()) throw new IllegalArgumentException("actor upgrade check requires an actor definition");
+        if (upgradeFrom != null) {
+            List<String> refusals = AttoActorStateManifestV1.refusals(
+                    AttoActorStateManifestV1.parse(Files.readString(Path.of(upgradeFrom))), actors);
+            for (String refusal : refusals) {
+                System.err.println(formatCheckDiagnostic(path, new IllegalArgumentException(refusal)));
+            }
+            if (!refusals.isEmpty()) return 1;
+        }
+        if (manifest != null) {
+            Path output = Path.of(manifest);
+            if (Files.exists(output) && Files.isSameFile(output, path)) {
+                throw new IllegalArgumentException("actor state manifest must not overwrite source input");
+            }
+            Files.writeString(output, AttoActorStateManifestV1.render(actors));
+        }
+        return 0;
     }
 
     private static final class UsageException extends IllegalArgumentException {
