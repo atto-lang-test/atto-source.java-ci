@@ -8,40 +8,40 @@ pub routine main(): void {
   val int highest = 9223372036854775807;
 
   if core.min_int(lowest, highest) != lowest; do
-    throw! Error("min rejects signed lower extreme");
+    throw! new Error("min rejects signed lower extreme");
   fi
   if core.min_int(highest, lowest) != lowest; do
-    throw! Error("min must be commutative on extremes");
+    throw! new Error("min must be commutative on extremes");
   fi
   if core.min_int(7, 7) != 7; do
-    throw! Error("min equal arguments");
+    throw! new Error("min equal arguments");
   fi
   if core.max_int(lowest, highest) != highest; do
-    throw! Error("max rejects signed upper extreme");
+    throw! new Error("max rejects signed upper extreme");
   fi
   if core.max_int(highest, lowest) != highest; do
-    throw! Error("max must be commutative on extremes");
+    throw! new Error("max must be commutative on extremes");
   fi
   if core.max_int(-7, -7) != -7; do
-    throw! Error("max equal arguments");
+    throw! new Error("max equal arguments");
   fi
   if core.clamp_int(lowest, -12, 13) != -12; do
-    throw! Error("clamp lower bound");
+    throw! new Error("clamp lower bound");
   fi
   if core.clamp_int(highest, -12, 13) != 13; do
-    throw! Error("clamp upper bound");
+    throw! new Error("clamp upper bound");
   fi
   if core.clamp_int(0, -12, 13) != 0; do
-    throw! Error("clamp value inside interval");
+    throw! new Error("clamp value inside interval");
   fi
   if core.clamp_int(10, 10, 10) != 10; do
-    throw! Error("clamp equal endpoints");
+    throw! new Error("clamp equal endpoints");
   fi
   if core.clamp_int(lowest, highest, lowest) != highest; do
-    throw! Error("clamp inverted endpoints must return lower");
+    throw! new Error("clamp inverted endpoints must return lower");
   fi
   if core.clamp_int(highest, lowest, highest) != highest; do
-    throw! Error("clamp upper extreme is inclusive");
+    throw! new Error("clamp upper extreme is inclusive");
   fi
   stdio.stdout.println("CORE-SMT-REFINEMENT-OK");
   return;

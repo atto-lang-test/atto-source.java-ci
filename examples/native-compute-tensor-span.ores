@@ -20,49 +20,49 @@ pub routine main(): void {
   val TensorSpan start_past_end = new TensorSpan(8, 9, 0, 1);
   val TensorSpan off_by_one = new TensorSpan(8, 0, 3, 4);
   if !valid_tensor_span(&full); do
-    throw! Error("full span wrongly rejected");
+    throw! new Error("full span wrongly rejected");
   fi
   if !valid_tensor_span(&stepped); do
-    throw! Error("strided span wrongly rejected");
+    throw! new Error("strided span wrongly rejected");
   fi
   if !valid_tensor_span(&empty); do
-    throw! Error("empty end span wrongly rejected");
+    throw! new Error("empty end span wrongly rejected");
   fi
   if !valid_tensor_span(&zero); do
-    throw! Error("zero length span wrongly rejected");
+    throw! new Error("zero length span wrongly rejected");
   fi
   if !valid_tensor_span(&max_last); do
-    throw! Error("max length boundary wrongly rejected");
+    throw! new Error("max length boundary wrongly rejected");
   fi
   if valid_tensor_span(&outside); do
-    throw! Error("out of bounds span accepted");
+    throw! new Error("out of bounds span accepted");
   fi
   if valid_tensor_span(&end_nonempty); do
-    throw! Error("nonempty end span accepted");
+    throw! new Error("nonempty end span accepted");
   fi
   if valid_tensor_span(&zero_stride); do
-    throw! Error("zero stride accepted");
+    throw! new Error("zero stride accepted");
   fi
   if valid_tensor_span(&neg_stride); do
-    throw! Error("negative stride accepted");
+    throw! new Error("negative stride accepted");
   fi
   if valid_tensor_span(&huge); do
-    throw! Error("overflowing strided span accepted");
+    throw! new Error("overflowing strided span accepted");
   fi
   if valid_tensor_span(&neg_capacity); do
-    throw! Error("negative backing length accepted");
+    throw! new Error("negative backing length accepted");
   fi
   if valid_tensor_span(&neg_start); do
-    throw! Error("negative start accepted");
+    throw! new Error("negative start accepted");
   fi
   if valid_tensor_span(&neg_count); do
-    throw! Error("negative count accepted");
+    throw! new Error("negative count accepted");
   fi
   if valid_tensor_span(&start_past_end); do
-    throw! Error("past-end empty span accepted");
+    throw! new Error("past-end empty span accepted");
   fi
   if valid_tensor_span(&off_by_one); do
-    throw! Error("last element off by one accepted");
+    throw! new Error("last element off by one accepted");
   fi
   stdio.stdout.println("COMPUTE-TENSOR-SPAN-OK");
   return;

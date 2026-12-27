@@ -3,44 +3,44 @@
 // No host Map, reflective constructor, or mutable reference is exposed.
 pub define class JsonValue as
   pub constructor() {
-    throw! Error("JsonValue is opaque");
+    throw! new Error("JsonValue is opaque");
   }
   pub get(string key): Option<JsonValue> {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return None;
   }
   pub at(int index): Option<JsonValue> {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return None;
   }
   pub as_string(): Option<string> {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return None;
   }
   pub as_int(): Option<int> {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return None;
   }
   pub as_bool(): Option<bool> {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return None;
   }
   pub is_null(): bool {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return false;
   }
 end
 
 pub define class Json as
   pub constructor() {
-    throw! Error("Json is a factory namespace");
+    throw! new Error("Json is a factory namespace");
   }
   pub static fnc parse(string source): JsonValue {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return new JsonValue();
   }
   pub static fnc stringify(borrow JsonValue value): string {
-    throw! Error("JSON guest lowering unavailable");
+    throw! new Error("JSON guest lowering unavailable");
     return "";
   }
 end
