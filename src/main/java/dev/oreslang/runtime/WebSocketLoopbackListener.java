@@ -18,6 +18,9 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.BiConsumer;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -34,6 +37,25 @@ final class WebSocketLoopbackListener implements AutoCloseable {
     private static final WebSocketHostRetirement HOST_RETIREMENT =
             WebSocketHostRetirement.shared();
 
+    /**
+     * One daemon retirement lane for ALL loopback listeners, never one thread
+     * per actor or connection. A listener owns at most 16 child sockets and
+     * contributes one cancellable periodic sweep. No work is dispatched onto
+     * actor/CONTROL carriers. Host I/O operations retain their own loans.
+     */
+    private static final ScheduledThreadPoolExecutor ACTOR_RETIREMENT =
+            new ScheduledThreadPoolExecutor(1, task -> {
+                Thread worker = new Thread(task, "ores-ws-actor-retirement");
+                worker.setDaemon(true);
+                return worker;
+            });
+
+    static {
+        ACTOR_RETIREMENT.setRemoveOnCancelPolicy(true);
+        ACTOR_RETIREMENT.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    }
+
+    private volatile ScheduledFuture<?> retirementSweep;
     private final AsyncNativeIo nativeIo;
     private final BiConsumer<String, String> requireNet;
     private final ServerSocket server;
@@ -51,6 +73,44 @@ final class WebSocketLoopbackListener implements AutoCloseable {
     private final Object lifecycleLock = new Object();
     private final java.util.Set<Connection> activeConnections =
             Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /**
+     * No actor callback may physically close a socket. The finite, host-only
+     * sweep inspects just this listener's existing registered children.
+     */
+    private void retireStoppedActorConnections() {
+        // Common case is no revoked claim: scan without heap allocation.
+        // Snapshot only stale children so no socket close occurs under lock.
+        List<Connection> candidates = null;
+        synchronized (lifecycleLock) {
+            if (closed.get()) return;
+            for (Connection connection : activeConnections) {
+                WebSocketActorClaim claim = connection.actorClaim;
+                if (connection.abortRequested.get()
+                        || (claim != null && claim.revoked())) {
+                    if (candidates == null) candidates = new ArrayList<>(2);
+                    candidates.add(connection);
+                }
+            }
+        }
+        if (candidates == null) return;
+        for (Connection connection : candidates) {
+            try {
+                connection.close();
+            } catch (RuntimeException ignored) {
+                // The connection's retirement CAS and finally block own
+                // logical cleanup, even when the OS reports close failure.
+                // Do not kill the periodic supervisor lane on one peer.
+            }
+        }
+    }
+
+    private void startActorRetirementSweep() {
+        ScheduledFuture<?> scheduled = ACTOR_RETIREMENT.scheduleWithFixedDelay(
+                this::retireStoppedActorConnections, 50, 50, TimeUnit.MILLISECONDS);
+        retirementSweep = scheduled;
+        if (closed.get()) scheduled.cancel(false);
+    }
 
     private WebSocketLoopbackListener(AsyncNativeIo nativeIo,
             BiConsumer<String, String> requireNet, ServerSocket server,
@@ -136,6 +196,14 @@ final class WebSocketLoopbackListener implements AutoCloseable {
                     }
                 }
                 throw registrationFailure;
+            }
+            // Schedule only after native-I/O has successfully registered the
+            // physical listener. Startup failure closes the logical owner.
+            try {
+                owned.startActorRetirementSweep();
+            } catch (RuntimeException schedulerFailure) {
+                owned.close();
+                throw schedulerFailure;
             }
             return owned;
         } catch (Exception failure) {
@@ -241,6 +309,8 @@ final class WebSocketLoopbackListener implements AutoCloseable {
             if (!closed.compareAndSet(false, true)) return;
             retiring = new ArrayList<>(activeConnections);
         }
+        ScheduledFuture<?> sweep = retirementSweep;
+        if (sweep != null) sweep.cancel(false);
         RuntimeException firstFailure = null;
         try {
             server.close(); // Wake the one pending accept.
@@ -275,6 +345,9 @@ final class WebSocketLoopbackListener implements AutoCloseable {
         private final AtomicBoolean writerActive = new AtomicBoolean();
         private final AtomicBoolean retired = new AtomicBoolean();
         private final AtomicBoolean abortRequested = new AtomicBoolean();
+        private final AtomicBoolean closureComplete = new AtomicBoolean();
+        // Set once by a host supervisor. No guest socket or actor-ref escape.
+        private volatile WebSocketActorClaim actorClaim;
         // Guarded by lifecycleLock. Never published directly to guest source.
         private WebSocketActorConnectionLease actorOwnership;
         // Max 16 explicit tickets. Each keeps its owner loan until actor-turn
@@ -289,6 +362,49 @@ final class WebSocketLoopbackListener implements AutoCloseable {
                         maxFrameBytes * 16, 4, this::requestActiveWriteAbort);
 
         private Connection(Socket socket) { this.socket = socket; }
+
+        /** Actor-safe, atomic logical retirement signal, no I/O locks. */
+        boolean isRetired() { return retired.get() || abortRequested.get(); }
+
+        /**
+         * Host-only gate for reusing an opaque handle slot. Socket.close()
+         * initiation is insufficient: both listener-permit cleanup and all
+         * native resource loans must have physically retired.
+         */
+        boolean isFullyRetired() {
+            if (ActorRuntime.inActorExecution() || ActorRuntime.isActorCarrierThread()) {
+                throw new SecurityException("physical retirement proof is host-only");
+            }
+            return closureComplete.get() && socket.isClosed()
+                    && !nativeIo.ownsResource(socket);
+        }
+
+        /**
+         * One-time supervisor transfer from an accepted host connection to a
+         * live actor incarnation. A second claim (including a rebind after
+         * actor termination) fails closed; the listener must close/reaccept.
+         */
+        WebSocketActorClaim claimActor(
+                ActorRuntime runtime, ActorRuntime.ActorRef<?> owner) {
+            if (ActorRuntime.inActorExecution() || ActorRuntime.isActorCarrierThread()) {
+                throw new SecurityException("WebSocket claim requires supervisor context");
+            }
+            synchronized (lifecycleLock) {
+                if (closed.get() || retired.get() || abortRequested.get()
+                        || actorClaim != null || actorOwnership != null
+                        || !activeConnections.contains(this)) {
+                    throw new RejectedExecutionException(
+                            "WebSocket connection retired or already claimed");
+                }
+                WebSocketActorClaim issued = WebSocketActorClaim.issue(runtime, owner);
+                if (issued.revoked()) {
+                    throw new RejectedExecutionException(
+                            "WebSocket actor incarnation already stopped");
+                }
+                actorClaim = issued;
+                return issued;
+            }
+        }
 
         /** Host diagnostics; outstanding tickets are still actor lease owners. */
         int pendingActorTicketCount() {
@@ -379,7 +495,7 @@ final class WebSocketLoopbackListener implements AutoCloseable {
                         || !activeConnections.contains(this)) {
                     throw new RejectedExecutionException("WebSocket connection retired");
                 }
-                if (actorOwnership != null) {
+                if (actorOwnership != null || actorClaim != null) {
                     throw new RejectedExecutionException("WebSocket connection already bound");
                 }
                 // Binding must begin from a physically quiescent and logically
@@ -414,7 +530,8 @@ final class WebSocketLoopbackListener implements AutoCloseable {
                 WebSocketActorConnectionLease.Handle handle,
                 UUID authenticatedTenant, ActorRuntime.ActorAddress authenticatedCaller) {
             synchronized (lifecycleLock) {
-                if (retired.get() || closed.get() || actorOwnership == null) {
+                if (retired.get() || abortRequested.get() || closed.get()
+                        || actorOwnership == null) {
                     throw new SecurityException("WebSocket actor connection unavailable");
                 }
                 return actorOwnership.acquire(
@@ -586,12 +703,18 @@ final class WebSocketLoopbackListener implements AutoCloseable {
         }
 
         private OresFuture<Void> sendUser(int opcode, byte[] payload) {
-            if (ActorRuntime.inActorExecution()) {
-                throw new SecurityException("WebSocket send belongs to host I/O");
+            WebSocketActorClaim claim = actorClaim;
+            if (claim == null) {
+                if (ActorRuntime.inActorExecution()) {
+                    throw new SecurityException("unclaimed WebSocket send is host I/O only");
+                }
+            } else {
+                // A claimed connection can only send during its owner's exact
+                // active actor turn; host and other actors lose USER authority.
+                claim.requireOwnerTurn();
             }
             requireNet.accept(endpoint, "websocket.send");
-            WebSocketOutboundGate.Write write;
-            synchronized (lifecycleLock) {
+            java.util.function.Supplier<WebSocketOutboundGate.Write> enqueue = () -> {
                 if (actorOwnership != null) {
                     throw new SecurityException("actor-owned WebSocket requires authenticated send");
                 }
@@ -599,7 +722,17 @@ final class WebSocketLoopbackListener implements AutoCloseable {
                         || protocol.state() != WebSocketSessionState.State.OPEN) {
                     throw new RejectedExecutionException("WebSocket is closing or retired");
                 }
-                write = outbound.enqueueUser(opcode, payload);
+                return outbound.enqueueUser(opcode, payload);
+            };
+            WebSocketOutboundGate.Write write;
+            if (claim != null) {
+                // The claim gate and revoke share one monitor. No USER enqueue
+                // can slip between checking this actor turn and revocation.
+                write = claim.admitOwnerTurn(enqueue);
+            } else {
+                synchronized (lifecycleLock) {
+                    write = enqueue.get();
+                }
             }
             wakeWriter();
             return write.receipt();
@@ -739,6 +872,8 @@ final class WebSocketLoopbackListener implements AutoCloseable {
          */
         private void requestActiveWriteAbort() {
             if (!abortRequested.compareAndSet(false, true)) return;
+            WebSocketActorClaim claim = actorClaim;
+            if (claim != null) claim.revoke();
             synchronized (lifecycleLock) {
                 if (actorOwnership != null) actorOwnership.revoke();
             }
@@ -1240,12 +1375,17 @@ final class WebSocketLoopbackListener implements AutoCloseable {
             // authorization. The socket close itself must happen OUTSIDE the
             // lifecycle lock: it can wake the selector/native I/O worker.
             OresFuture<Void> relayToCancel;
+            WebSocketActorClaim claimToRevoke;
             synchronized (lifecycleLock) {
                 if (!retired.compareAndSet(false, true)) return;
                 if (actorOwnership != null) actorOwnership.revoke();
+                claimToRevoke = actorClaim;
                 relayToCancel = pendingSourceOutputRelay;
                 pendingSourceOutputRelay = null;
             }
+            // Never revoke a claim while holding lifecycleLock: claim admission
+            // holds its monitor and closes serialize against sends.
+            if (claimToRevoke != null) claimToRevoke.revoke();
             // Cancel the actor-output read OUTSIDE lifecycleLock: Future
             // observers can synchronously reenter native/actor retirement.
             if (relayToCancel != null) relayToCancel.cancel(false);
@@ -1264,6 +1404,7 @@ final class WebSocketLoopbackListener implements AutoCloseable {
                         }
                         connections.release();
                         HOST_RETIREMENT.forget(this);
+                        closureComplete.set(true);
                     }
                 }
             }

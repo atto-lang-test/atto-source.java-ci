@@ -6228,6 +6228,25 @@ public final class ActorRuntime implements AutoCloseable {
         return cell != null && cell.ref == ref && !cell.stopped.get();
     }
 
+    /**
+     * Internal actor-connection capability fence: unlike isAlive(id), this
+     * requires the exact ActorRef incarnation still registered in this
+     * runtime. Old references may never authorize a new generation.
+     * No actor mutable state is exposed.
+     */
+    boolean isLiveIncarnation(ActorRef<?> ref) {
+        if (ref == null || !ref.ownedBy(this)) return false;
+        ActorCell<?> cell = actors.get(ref.id());
+        // DO NOT take cell.lifecycleLock here. Actor finalization settles
+        // done() callbacks while holding that lock, and a WebSocket claim's
+        // short admission monitor may be held by a concurrent sender.
+        // stopped is an atomic, irrevocable gate set before finalization.
+        // Inspecting finalized() here would invert the lock order and deadlock.
+        return cell != null && cell.ref == ref
+                && cell.ref.generation() == ref.generation()
+                && !cell.stopped.get();
+    }
+
     public void stop(ActorRef<?> ref) {
         requireCallerRuntimeAffinity("stop actors");
         Objects.requireNonNull(ref);

@@ -671,6 +671,113 @@ but current source-org jobs have not executed any test steps.
 Unbounded listener count and fully blocked worker pool still require
 separate operational admission/budget controls.
 
+## Additive host-claim and opaque-handle layer (draft, NOT_EXECUTED)
+
+The following additive slice layers `WebSocketActorClaim` and
+`WebSocketConnectionHandles` on top of the connection-lease and mailbox
+path above. Both host-only mechanisms coexist: lease-bound sends use the
+`WebSocketActorConnectionLease` handle, while claim-bound sends use the
+opaque `WebSocketConnectionHandles.Handle`.
+
+## Host-side actor-incarnation claim foundation (draft, NOT_EXECUTED)
+
+A package-private `WebSocketActorClaim` now binds one accepted connection to
+one exact live `ActorRuntime.ActorRef` incarnation. A supervisor/host must
+issue the claim; actor carriers cannot self-issue or rebind it. The actor
+runtime checks the **reference identity**, generation, runtime affinity,
+termination state, and the currently active actor mailbox turn. Holding an
+actor ID or a Java object reference on a non-actor thread is not authority.
+
+Once a physical connection is claimed, USER sends are accepted only from that
+actor's active turn; ordinary host sends and sends by another actor fail
+closed. The connection cannot be claimed again, even after actor termination.
+Transport `close()` atomically revokes the claim. Actor finalization also
+revokes it using a brief admission monitor without executing socket I/O or
+running Future completion callbacks on the actor carrier. A shared daemon
+host-retirement executor (one physical worker, one cancellable fixed-delay
+sweep per open listener) scans the listener's at-most-16 registered children
+and closes any connection whose claimed actor is stopped or revoked. Listener
+shutdown cancels its sweep and independently retires all children. This
+provides automatic physical cleanup for idle actors without per-connection
+threads, subject to host-worker scheduling and OS close completion.
+The claim's monitor also fences USER admission together with the bounded
+`WebSocketOutboundGate.enqueueUser`: a USER write is either admitted
+before revoke or rejected after revoke. Actor incarnation liveness
+reads only the immutable ActorRef identity and atomic stopped gate: it does
+not reenter the actor lifecycle monitor while the claim admission monitor is
+held. This avoids a lifecycle-lock inversion when an actor finalizes and
+settles done() callbacks under its own lock. Healthy retirement sweeps
+allocate no per-tick child snapshots; only stale claims are collected.
+Scoped NET authorization and the existing bounded asynchronous writer still
+apply.
+
+This is **not yet a safe end-to-end guest API**. There is no source-level
+`WebSocketServer`/`WebSocketConnection` builtin or guest-side resolver,
+async actor receive bridge, strict global outbound quota,
+or proven fairness under many concurrent listener sweeps. The host-only
+retirement sweep must still be exercised under stalled I/O and concurrent
+shutdown: it is not a kernel-level hard-real-time close guarantee. Already
+admitted or in-flight bytes can race with actor finalization, and successful
+Future settlement is not physical-loan retirement. A source-level API must
+also ensure no guest handle can bypass this ownership gate. No actor guest,
+Graal Native Image, or multi-backend execution is claimed by these authored
+host tests.
+
+`WebSocketActorClaimTest` now authors five actor-runtime checks (owner
+turn, foreign actor/runtime, stopped owner, self-claim denial, and admission
+after revoke). Listener tests require automatic idle actor-stop socket
+retirement, actor-failure idle cleanup, supervisor-close races, and the
+host-bound actor-turn TCP send. These still require an
+approved exact-head CI execution receipt before they are evidence.
+
+## Internal opaque connection handles (draft; NOT_EXECUTED)
+
+`WebSocketConnectionHandles` is a bounded host-only lookup table for a
+future closed-world Oreslang `WebSocketConnection` builtin. Its private
+`Handle` constructor carries table identity, a fixed slot, and a
+non-wrapping generation. A handle has no socket/NET/ActorRef getter,
+is not Serializable, and redacts its string representation. Possession
+does not grant authority: every send checks the exact running actor
+incarnation, scoped NET policy, existing outbound capacity, and the
+atomic send/revocation fence established in the actor-claim slice.
+
+A host supervisor may claim an authorized/accepted connection once, with
+a capacity of 1..16 slots per table. Reuse requires **completed** socket close, listener-permit cleanup,
+and native-I/O loan exit—not merely the early logical `retired` CAS,
+claim revocation, or completion of a Future. The host-only
+`Connection.isFullyRetired()` probe requires the cleanup flag, closed
+socket, and no remaining native-I/O resource ownership. Actor-turn
+lookup uses only an atomic logical retirement flag; it does not lock the
+native-I/O resource ledger. Reused slots advance their generation; old
+handles fail even if the slot number is the same. Table shutdown revokes all claims immediately but
+never closes OS sockets on an actor or CONTROL carrier; the shared
+host-owned listener retirement sweep performs that work. Failed table
+admission does **not** transfer accepted-socket ownership: the caller
+must close rejected host sockets to avoid idle-resource retention.
+
+A canceled **active** write can settle its Future on an actor carrier.
+Its callback now records an atomic abort request and revokes the actor
+claim, leaving physical closure to the shared host retirement worker.
+The serialized writer will not start a new frame while abort is pending.
+An already-started frame may still race with closure; this is not a
+hard-real-time cancellation guarantee.
+
+`WebSocketConnectionHandlesTest` authors real-loopback cases for a
+correct owning actor, cross-table and host impersonation, a saturated
+table, stale-handle rejection after physical retirement and slot reuse,
+actor-turn revocation, and table shutdown. The focused exact-head Maven
+workflow includes this test class. These are **authored tests**, not
+executed Java/Graal or source-level guest evidence.
+
+**Unimplemented:** no guest-level builtin dispatch, source type checker
+integration, compiler lowering, Oreslang-visible opaque handle registry,
+actor `receive_async` bridge, `Result` conversion, global
+per-application handle/memory quotas, or guest echo. Do not pass the Java
+Handle directly through guest interop or claim this is a functional
+Oreslang `WebSocketConnection` API. Source-visible handles must be
+unforgeable values resolved by the owning isolate's closed-world bridge,
+with no Java object/string deserialization authority.
+
 ## Not yet implemented
 
 - An executable Oreslang-source WebSocket listen/accept/claim/read/send API.
