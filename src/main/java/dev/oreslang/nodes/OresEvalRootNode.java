@@ -87,6 +87,7 @@ public final class OresEvalRootNode extends RootNode {
     private final long taskAdmissionEpoch;
     private final dev.oreslang.types.TypeChecker.BufferedStdioParkingProof bufferedStdioProof;
     private volatile Evaluator evaluator;
+    private final dev.oreslang.compiler.AttoCoverageV1 coverage;
 
     public OresEvalRootNode(OresLanguage language, Ast.Program program) {
         this(language, program, "<anonymous>");
@@ -122,6 +123,7 @@ public final class OresEvalRootNode extends RootNode {
         }
         this.codeUnitId = codeUnitId;
         this.checkedI64Arithmetic = checkedI64Arithmetic;
+        this.coverage = dev.oreslang.compiler.AttoCoverageV1.attachTo(program);
         this.taskAdmissionEpoch =
                 Ast.CheckedTaskCaptures.requireProgramEpoch(program);
     }
@@ -133,7 +135,7 @@ public final class OresEvalRootNode extends RootNode {
     public static Map<String, ActorRuntime.SourceUpgradeIdentity> actorUpgradeIdentities(
             Ast.Program program, String codeUnitId, boolean checkedI64Arithmetic) {
         Evaluator declarations = new Evaluator(program, null, codeUnitId,
-                Ast.CheckedTaskCaptures.requireProgramEpoch(program), checkedI64Arithmetic, null);
+                Ast.CheckedTaskCaptures.requireProgramEpoch(program), checkedI64Arithmetic, null, null);
         Map<String, ActorRuntime.SourceUpgradeIdentity> identities = new LinkedHashMap<>();
         for (Ast.ModuleDecl module : program.modules()) {
             for (Ast.Decl declaration : module.declarations()) {
@@ -264,7 +266,8 @@ public final class OresEvalRootNode extends RootNode {
                                 codeUnitId,
                                 taskAdmissionEpoch,
                                 checkedI64Arithmetic,
-                                bufferedStdioProof);
+                                bufferedStdioProof,
+                                coverage);
             }
             return current;
         }
@@ -417,6 +420,8 @@ public final class OresEvalRootNode extends RootNode {
         private final long taskAdmissionEpoch;
         private final boolean checkedI64Arithmetic;
         private final dev.oreslang.types.TypeChecker.BufferedStdioParkingProof bufferedStdioProof;
+        /** Coverage probes for this program, or null: one null check per statement when off. */
+        private final dev.oreslang.compiler.AttoCoverageV1 coverage;
         private final AtomicLong nextTaskLaunchId = new AtomicLong();
         // Actor carriers may enter the same evaluator concurrently. The
         // identity map only retains call nodes already owned by this program.
@@ -544,7 +549,9 @@ public final class OresEvalRootNode extends RootNode {
                 String codeUnitId,
                 long taskAdmissionEpoch,
                 boolean checkedI64Arithmetic,
-                dev.oreslang.types.TypeChecker.BufferedStdioParkingProof bufferedStdioProof) {
+                dev.oreslang.types.TypeChecker.BufferedStdioParkingProof bufferedStdioProof,
+                dev.oreslang.compiler.AttoCoverageV1 coverage) {
+            this.coverage = coverage;
             this.bufferedStdioProof = bufferedStdioProof;
             this.program = program;
             this.checkedI64Arithmetic = checkedI64Arithmetic;
@@ -3701,6 +3708,7 @@ public final class OresEvalRootNode extends RootNode {
                 List<Ast.Stmt> statements,
                 Env parent,
                 SourceFlowCont continuation) {
+            if (coverage != null) coverage.enterBody(statements);
             Env env = new Env(parent);
             ArrayDeque<RegisteredDefer> defers = new ArrayDeque<>();
             SourceCleanupFrame cleanup = task.registerSourceCleanup(
@@ -4015,6 +4023,7 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 ArrayDeque<RegisteredDefer> defers,
                 SourceFlowCont continuation) {
+            if (coverage != null) coverage.enterStatement(stmt);
             try {
                 if (stmt instanceof Ast.UsingBorrowStmt) {
                     throw new IllegalStateException(
@@ -4549,6 +4558,7 @@ public final class OresEvalRootNode extends RootNode {
                 int index,
                 SourceFlowCont continuation) {
             if (index >= conditional.branches().size()) {
+                if (coverage != null && conditional.elseBody().isEmpty()) coverage.enterElse(conditional);
                 runBlock(
                         task,
                         conditional.elseBody(),
@@ -5051,6 +5061,7 @@ public final class OresEvalRootNode extends RootNode {
                                             }
                                         });
                             } else {
+                                if (coverage != null) coverage.enterStatement(loop.update());
                                 evalSuspendableExpr(
                                         t,
                                         loop.update(),
@@ -8824,6 +8835,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private void executeBlock(List<Ast.Stmt> statements, Env parent, boolean inheritedTailBarrier) {
+            if (coverage != null) coverage.enterBody(statements);
             Env env = new Env(parent);
             ArrayDeque<RegisteredDefer> deferred = new ArrayDeque<>();
             boolean abnormalExit = false;
@@ -8879,6 +8891,7 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 ArrayDeque<RegisteredDefer> deferred,
                 boolean inheritedTailBarrier) {
+            if (coverage != null) coverage.enterStatement(stmt);
             // Defense in depth: source can reach this evaluator through host
             // adapters that do not run the normal TypeChecker on every call.
             // Never silently ignore an unlowered scoped resource statement.
@@ -9016,6 +9029,7 @@ public final class OresEvalRootNode extends RootNode {
                         return;
                     }
                 }
+                if (coverage != null && ifStmt.elseBody().isEmpty()) coverage.enterElse(ifStmt);
                 executeBlock(
                         ifStmt.elseBody(),
                         env,
@@ -9242,7 +9256,10 @@ public final class OresEvalRootNode extends RootNode {
                     } catch (BreakSignal ignored) {
                         break;
                     }
-                    if (loop.update() != null) eval(loop.update(), loopEnv);
+                    if (loop.update() != null) {
+                        if (coverage != null) coverage.enterStatement(loop.update());
+                        eval(loop.update(), loopEnv);
+                    }
                 }
                 return;
             }
