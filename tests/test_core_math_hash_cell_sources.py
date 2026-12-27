@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SHA1 = {
     "math": "1bf48b53e8222c189e01d9172a379888a736690d",
     "hash": "03e621e383e7e51abd43c7dc65b3a10b90ce448e",
-    "cell": "7a0b117c5a6775921e541dfa5aaf654ba2aea7f4"
+    "cell": "0a53733d981a7f9beaf7a3fbbe5a2cc27b1c07c6"
 }
 
 def step(s, b):
