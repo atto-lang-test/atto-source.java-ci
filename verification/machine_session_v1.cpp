@@ -34,6 +34,17 @@ int main(int argc,char** argv) {
     require(path.advance(ref,step,decision ? "cancel" : "pay"));
     require(path.result()==(decision ? 99 : 17));
   }
+  const auto recover=read_regular_source((directory/"recover.atto").string().c_str(),65536,"limit");
+  for (const auto receipt : {0,42,-1}) {
+    const std::array<std::int64_t,3> values{17,receipt,99};
+    MachineSessionV1 attempt(box,ref,recover,values);
+    const auto step=attempt.issue();
+    require(!attempt.advance(ref,step,receipt ? "cancel" : "pay"));
+    require(!attempt.result());
+    require(attempt.advance(ref,step,receipt ? "pay" : "cancel"));
+    require(attempt.result()==(receipt ? receipt : 17));
+    require(!attempt.advance(ref,step,receipt ? "pay" : "cancel"));
+  }
   for (int i=0; i<100; ++i) {
     MachineSessionV1 session(box,ref,source,args),other(box,ref,source,args);
     const auto grant=session.issue(),copy=grant;

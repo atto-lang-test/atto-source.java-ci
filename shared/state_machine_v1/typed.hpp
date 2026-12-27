@@ -38,6 +38,7 @@ class ProgramParser {
   std::map<std::string,std::size_t> states, arguments, bindings;
   std::map<std::pair<std::size_t,std::size_t>,std::string> edges;
   std::map<std::string,std::size_t> operations;
+  std::map<std::string,std::string> guards;
   std::size_t live = no_owner;
 
   void transfer_prefix() {
@@ -58,17 +59,20 @@ class ProgramParser {
     if (it->second != live) reject("MOVED",owner.offset);
     return live;
   }
-  void bind() {
-    const auto dest = p.identifier();
+  void bind(bool checked=false) {
+    if (ir.owners.size()>=256) reject("LIMIT",p.start);
+    const auto dest = checked ? Name{"",p.start} : p.identifier();
     if (arguments.contains(dest.text) || bindings.contains(dest.text))
       reject("DUPLICATE_BINDING",dest.offset);
-    p.expect("=");
+    if (!checked) p.expect("=");
     const auto machine = p.identifier();
     if (machine.text != ir.graph.name.text) reject("MACHINE",machine.offset);
     p.expect(".");
     const auto target = p.identifier();
     const bool named = operations.contains(target.text);
     if (!named && !states.contains(target.text)) reject("UNKNOWN_STATE",target.offset);
+    if (checked != guards.contains(target.text))
+      reject(checked ? "INFALLIBLE" : "UNHANDLED_FAILURE",target.offset);
     const auto id = named ? operations.at(target.text) : states.at(target.text);
     const auto& state = ir.graph.states[id];
     p.expect("(");
@@ -104,10 +108,14 @@ class ProgramParser {
       comma = true;
     }
     if (!p.take(")")) reject("PAYLOAD_ARITY",p.start);
-    p.expect(";");
+    if (checked) {
+      for (const auto& slot : next.payload)
+        if (slot.field.text==guards.at(target.text)) ir.condition=slot.parameter;
+      if (ir.condition==no_owner) reject("GUARD_FIELD",target.offset);
+    } else p.expect(";");
     // Only publish a successor after all checks. Old bindings stay as tombstones.
     live = ir.owners.size();
-    bindings.emplace(dest.text,live);
+    if (!checked) bindings.emplace(dest.text,live);
     ir.owners.push_back(std::move(next));
   }
 public:
@@ -130,6 +138,7 @@ public:
         if (!ir.types.contains(f.type.text)) reject("FIELD_TYPE",f.type.offset);
     }
     for (const auto& e : ir.graph.edges) {
+      if (!e.nonzero.text.empty()) guards.emplace(e.operation.text,e.nonzero.text);
       const auto to = states.at(e.to.text);
       edges.emplace(std::make_pair(states.at(e.from.text),to),e.operation.text);
       if (!e.operation.text.empty()) operations.emplace(e.operation.text,to);
@@ -161,7 +170,9 @@ public:
       p.expect("=");
     }
     const bool outer = !binding && return_marker();
-    if (p.take("if")) {
+    if (!binding && p.take("match")) {
+      transition_match();
+    } else if (p.take("if")) {
       const auto guard = p.identifier();
       if (!arguments.contains(guard.text) ||
           ir.parameter_types.at(arguments.at(guard.text)).text != "int")
@@ -205,9 +216,41 @@ public:
     return std::move(ir);
   }
 private:
+  void arm_binding(bool recovery) {
+    p.expect("on");
+    if (!p.take(recovery ? "Failure" : "Success")) reject("OUTCOME_ARM",p.start);
+    p.expect("(");
+    auto name=p.identifier();
+    if (bindings.contains(name.text) || arguments.contains(name.text))
+      reject("DUPLICATE_BINDING",name.offset);
+    if (recovery) { p.expect(","); p.expect("_"); }
+    p.expect(")"); p.expect("->"); p.expect("{");
+    ir.owners.at(live).binding=name;
+    bindings.emplace(name.text,live);
+    bindings_until_exit();
+    finish_path(Mode::Value);
+    p.expect("}");
+  }
+  void transition_match() {
+    if (live==no_owner) reject("UNKNOWN_OWNER",p.start);
+    // Stage a successor on a separate path. Never publish it to the failure arm.
+    auto success=*this;
+    success.bind(true);
+    success.p.expect("over");
+    success.arm_binding(false);
+    p=success.p;
+    // Transfer the original payload under a fresh name. Keep the source
+    // binding as a tombstone even though the state and revision are unchanged.
+    bindings.at(ir.owners.at(live).binding.text)=no_owner;
+    arm_binding(true);
+    p.expect("end"); p.expect(";");
+    // All scalar emitters select owners on zero and else_owners on nonzero.
+    ir.condition=success.ir.condition;
+    ir.else_result=success.ir.result_parameter;
+    ir.else_owners=std::move(success.ir.owners);
+  }
   void bindings_until_exit(bool allow_result=false) {
     while (!(allow_result && conditional_binding()) && p.take("const")) {
-      if (ir.owners.size() >= 256) reject("LIMIT",p.start);
       bind();
     }
   }

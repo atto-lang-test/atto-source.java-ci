@@ -68,7 +68,34 @@ positive.extend([
 def expected(row,slot):
     return slot(row) if callable(slot) else row[slot]
 
+recover = Path(__file__).with_name("recover.atto").read_text(encoding="utf-8")
+positive.extend([
+    (recover,lambda row: row[1] if row[1] else row[0]),
+    (recover.replace("cancelled.cart","cancelled.reason"),lambda row: row[1] if row[1] else row[2]),
+])
 def invalid_sources():
+    for old,new,code in [
+        ("take! original", "take! pending", "MOVED"),
+        ("paid.receipt", "pending.cart", "MOVED"),
+        ("take! original", "take! paid", "UNKNOWN_OWNER"),
+        ("paid.receipt", "original.cart", "UNKNOWN_OWNER"),
+        ("Failure(original, _)", "Failure(pending, _)", "DUPLICATE_BINDING"),
+        ("Success(paid)", "Success(pending)", "DUPLICATE_BINDING"),
+        ("where receipt", "where missing", "GUARD_FIELD"),
+        ("where receipt neq 0", "", "INFALLIBLE"),
+        ("on Failure", "on Success", "OUTCOME_ARM"),
+        ("take! pending", "rt take pending", "USE_TAKE_BANG"),
+        ("take! pending", "pending", "MISSING_TAKE"),
+        ("take! original", "original", "MISSING_TAKE"),
+        ("const cancelled = Order.cancel(take! original, reason);", "","UNRESOLVED_OWNER"),
+    ]:
+        require(old in recover,old)
+        bad=recover.replace(old,new,1)
+        if code=="UNRESOLVED_OWNER":
+            bad=bad.replace("cancelled.cart","original.cart")
+        yield bad,code
+    yield recover.split("return match")[0]+"const paid = Order.pay(take! pending, receipt); return paid.receipt; }", "UNHANDLED_FAILURE"
+
     for invalid,code in [
         (branch.replace("return done.reason", "done.reason"), "RETURN_REQUIRED"),
         (branch.replace("return done.receipt", "done.receipt"), "RETURN_REQUIRED"),
