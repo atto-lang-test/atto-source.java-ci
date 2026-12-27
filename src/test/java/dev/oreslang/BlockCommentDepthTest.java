@@ -33,7 +33,7 @@ final class BlockCommentDepthTest {
             assertEquals(hole, new Lexer(fence + hole + close).scan().getFirst().lexeme());
             String source = fence + "${" + rejected + "42}" + close;
             var error = assertThrows(IllegalArgumentException.class, () -> new Lexer(source).scan());
-            assertEquals("Oreslang lexer error at 1:1: Oreslang template error: block comment nesting exceeds 128",
+            assertEquals("Oreslang lexer error at 1:1: Oreslang template error: template block comment nesting limit exceeded (128)",
                     error.getMessage());
         }
     }

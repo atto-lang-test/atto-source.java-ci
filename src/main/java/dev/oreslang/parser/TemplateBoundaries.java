@@ -109,7 +109,7 @@ final class TemplateBoundaries {
         while (at < source.length()) {
             if (source.startsWith("/*", at)) {
                 if (++nesting > MAX_BLOCK_COMMENT_NESTING)
-                    throw syntax(BLOCK_COMMENT_OVERFLOW);
+                    throw syntax("template block comment nesting limit exceeded (" + MAX_BLOCK_COMMENT_NESTING + ")");
                 at += 2;
             } else if (source.startsWith("*/", at)) {
                 at += 2;
