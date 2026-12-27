@@ -1068,7 +1068,7 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalStateException("source actor state migration refused ("
                         + result.status() + "/" + result.status().code + "): " + result.detail());
             }
-            LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
+            Map<String, Object> fields = newActorStateFields(klass, actorContext);
             OresObject object = new OresObject(this, klass, fields);
             for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
                 if (result.carried().containsKey(field.name())) {
@@ -1115,8 +1115,11 @@ public final class OresEvalRootNode extends RootNode {
             }
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             requireSupportedActorExecutionPolicy(klass);
-            LinkedHashMap<String, Object> fields =
+            // Decode first: a bad checkpoint must not allocate actor state.
+            LinkedHashMap<String, Object> decoded =
                     SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot);
+            Map<String, Object> fields = newActorStateFields(klass, actorContext);
+            decoded.forEach(fields::put);
             return new SourceActorState(
                     actorContext.self().id(), actorTypeName, new OresObject(this, klass, fields));
         }
@@ -1128,6 +1131,26 @@ public final class OresEvalRootNode extends RootNode {
                         field.name(), checkpointScalarType(field.type())));
             }
             return List.copyOf(fields);
+        }
+
+        /** Fresh state storage for {@code klass}, every field uninitialized. */
+        private Map<String, Object> newActorStateFields(
+                Ast.ClassDecl klass, ActorRuntime.ActorContext<?> actorContext) {
+            List<String> names = new ArrayList<>();
+            List<dev.oreslang.runtime.AttoActorStateFields.Kind> kinds = new ArrayList<>();
+            boolean words = true;
+            for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+                names.add(field.name());
+                Ast.TypeRef type = field.type();
+                String name = type == null || !type.arguments().isEmpty() ? "" : type.name();
+                switch (name) {
+                    case "int" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.INT);
+                    case "bool", "boolean" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL);
+                    default -> words = false;
+                }
+            }
+            return dev.oreslang.runtime.AttoActorStateFields.create(
+                    actorContext, names, words ? kinds : null, UNINITIALIZED_FIELD);
         }
 
         private static String checkpointScalarType(Ast.TypeRef type) {
@@ -1186,10 +1209,7 @@ public final class OresEvalRootNode extends RootNode {
 
             List<Ast.FieldDecl> classFields =
                     effectiveFields(klass, classVisitSet());
-            LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-            for (Ast.FieldDecl field : classFields) {
-                fields.put(field.name(), UNINITIALIZED_FIELD);
-            }
+            Map<String, Object> fields = newActorStateFields(klass, actorContext);
             OresObject object = new OresObject(this, klass, fields);
 
             // Field initializers are actor-local state construction. They run
@@ -16338,6 +16358,10 @@ public final class OresEvalRootNode extends RootNode {
 
         @Override public boolean serialReceive() {
             return object.klass.actorConcurrency().serialReceive();
+        }
+
+        @Override public void releaseState() {
+            if (object.fields instanceof dev.oreslang.runtime.AttoActorStateFields words) words.close();
         }
     }
 
