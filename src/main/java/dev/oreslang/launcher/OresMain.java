@@ -518,7 +518,7 @@ public final class OresMain {
 
         if (checkOnly) {
             try {
-                LinkedProgramRunner.validate(
+                var build = LinkedProgramRunner.validate(
                         path,
                         System.getenv(),
                         policy,
