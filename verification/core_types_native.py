@@ -16,7 +16,7 @@ def main():
     require(bool(cc),"C linker missing")
     data=(Path(__file__).resolve().parent.parent/"core/types.atto").read_bytes()
     require(hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
-            =="d77382214d86fb55e0c9e5c77879d4565519467e","core/types source pin mismatch")
+            =="53ee03728830943a681e259cbad678a57bd6d84c","core/types source pin mismatch")
     source=data.decode("utf8")
     lo,hi=-(1<<63),(1<<63)-1
     constants={"int_value_bits":64,"bool_value_bits":1,"byte_value_bits":8,
