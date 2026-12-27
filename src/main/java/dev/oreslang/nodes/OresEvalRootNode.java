@@ -126,6 +126,25 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.CheckedTaskCaptures.requireProgramEpoch(program);
     }
 
+    /**
+     * Upgrade identities of every actor in a checked unit, computed by the code
+     * a live upgrade uses. Declarations are indexed; nothing is linked or run.
+     */
+    public static Map<String, ActorRuntime.SourceUpgradeIdentity> actorUpgradeIdentities(
+            Ast.Program program, String codeUnitId, boolean checkedI64Arithmetic) {
+        Evaluator declarations = new Evaluator(program, null, codeUnitId,
+                Ast.CheckedTaskCaptures.requireProgramEpoch(program), checkedI64Arithmetic, null);
+        Map<String, ActorRuntime.SourceUpgradeIdentity> identities = new LinkedHashMap<>();
+        for (Ast.ModuleDecl module : program.modules()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (declaration instanceof Ast.ClassDecl klass && klass.actorKind() != Ast.ActorKind.NONE) {
+                    identities.put(klass.name(), declarations.upgradeIdentity(klass.name()));
+                }
+            }
+        }
+        return identities;
+    }
+
     @Override public String getName() { return "ores-eval"; }
     @Override public boolean isInternal() { return true; }
 
