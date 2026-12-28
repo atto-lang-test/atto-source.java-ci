@@ -11,5 +11,7 @@ fi
 javac -version
 build_dir=$(mktemp -d)
 trap 'rm -rf "$build_dir"' EXIT
-javac --release 21 -sourcepath src/main/java -d "$build_dir" verification/CollectionSharingProbe.java
-java -cp "$build_dir" dev.oreslang.types.CollectionSharingProbe
+# Compile the standalone probe without resolving the full GraalVM module.
+ln -s "$PWD/src/main/java/dev" "$build_dir/dev"
+javac --release 21 -sourcepath "$build_dir" -d "$build_dir/classes" verification/CollectionSharingProbe.java
+java -cp "$build_dir/classes" dev.oreslang.types.CollectionSharingProbe

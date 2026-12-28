@@ -5087,7 +5087,12 @@ public final class TypeChecker {
                 }
                 case "<", "<=", ">", ">=" -> {
                     boolean sameNumeric = Types.isNumeric(left) && left.equals(right);
-                    if (!sameNumeric && !(isStringLike(left) && isStringLike(right))) {
+                    // The checked guest runtime compares these carriers exactly via
+                    // NumericValueOrdering. Keep strict and legacy admission unchanged.
+                    boolean exactMixed = checkedI64Arithmetic && !strictAttoEquality
+                            && ((left == Primitive.INT && right == Primitive.FLOAT)
+                                || (left == Primitive.FLOAT && right == Primitive.INT));
+                    if (!sameNumeric && !exactMixed && !(isStringLike(left) && isStringLike(right))) {
                         throw new IllegalArgumentException(
                                 "comparison requires the same numeric type or two strings; "
                                 + "use an explicit checked conversion");
@@ -5267,6 +5272,11 @@ public final class TypeChecker {
                     yield operand;
                 }
                 case "copy", "share" -> {
+                    // A readonly structural view may still alias a writable owner.
+                    if (runtime.operation().equals("share")
+                            && operand instanceof Record record && record.readOnly()) {
+                        throw new IllegalArgumentException("rt share cannot publish a readonly record view");
+                    }
                     if (containsUnprovenAtomicCell(operand, 0)) {
                         throw new IllegalArgumentException(
                                 "rt " + runtime.operation()

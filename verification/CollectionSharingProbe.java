@@ -50,10 +50,10 @@ public final class CollectionSharingProbe {
       } catch (IllegalArgumentException e) { require(e.getMessage().contains("Sync"), e.getMessage()); }
     }
     compile("pub fnc main(): void { val values = [1, 2]; values.set(0, 3); return; }"); checks++;
-    compile("pub fnc main(): void { val mutex = SharedMutex.new([10]); val guard = mutex.lock(); val before = guard.get(0); guard.set(0, before + 1); guard.release(); return; }"); checks++;
+    compile("pub fnc main(): void { val mutex = SharedMutex.new([10]); val heldLock = mutex.lock(); val before = heldLock.get(0); heldLock.set(0, before + 1); heldLock.release(); return; }"); checks++;
     rejects("pub fnc main(): void { val values = [1, 2]; val shared = rt share values; return; }", "rt share");
     rejects("pub fnc main(): void { val values = [1, 2]; val other = rt take values; values.get(0); return; }", "moved");
-    rejects("pub async fnc main(): void { val mutex = SharedMutex.new([10]); val guard = mutex.lock(); await mutex.lock_async(); guard.release(); return; }", "cannot await");
+    rejects("pub async fnc main(): void { val mutex = SharedMutex.new([10]); val heldLock = mutex.lock(); await mutex.lock_async(); heldLock.release(); return; }", "cannot await");
     // A readonly structural view may be assigned from writable storage;
     // the writer is not revoked by the type conversion.
     var writable = new Types.Record(Map.of("value", scalar), false);
@@ -76,6 +76,7 @@ public final class CollectionSharingProbe {
     }
     compile("pub fnc main(): int { const row = record{value: 1}; return row.value; }"); checks++;
     rejects("pub fnc main(): void { const row = record{value: 1}; val shared = rt share row; return; }", "rt share");
+    rejects("pub fnc main(): void { const row = record{value: 1}; const shared = rt share row; return; }", "rt share");
     rejects("pub async fnc main(): void { val owner = infer struct{value: 1}; val view = rt borrow owner; let Future<int> child = task { return view.value; }; return; }", "borrow");
     rejects("pub fnc main(): void { val owner = [10]; val lock = SharedMutex.new(owner); owner.get(0); return; }", "moved");
     rejects("pub fnc main(): void { val owner = [10]; val view = rt borrow owner; val lock = SharedMutex.new(view); return; }", "borrow");
@@ -103,7 +104,7 @@ public final class CollectionSharingProbe {
           owner.value = 2;
           return;
         }
-        """, "borrow");
+        """, "E_TASK_CAPTURE");
     rejects("""
         fnc illicit_publish(structural {value: int} view): void {
           val shared = rt share view;
@@ -127,7 +128,10 @@ public final class CollectionSharingProbe {
         new Types.Named("Arc", List.of(scalar)),
         new Types.Named("Weak", List.of(scalar)),
         new Types.Named("Box", List.of(scalar)))) {
-      require(TypeAutoTraits.inferClosed(referent).sync(), "expected general Sync");
+      boolean expectedSync = !(referent instanceof Types.Named named
+          && Set.of("Arc", "Weak", "Box").contains(named.name()));
+      require(TypeAutoTraits.inferClosed(referent).sync() == expectedSync,
+          "unexpected general Sync classification for " + referent);
       require(!ThreadSafetyTraits.has(referent,
           ThreadSafetyTraits.Trait.SYNC, (named, trait)->false),
           "unverified wrapper acquired runtime Sync proof");

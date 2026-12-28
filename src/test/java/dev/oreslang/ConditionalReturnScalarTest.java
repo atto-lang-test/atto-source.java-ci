@@ -21,12 +21,12 @@ final class ConditionalReturnScalarTest {
 
     @Test void signedMinimumSelectorsMatchOrdinaryDecimalLiterals() {
         for (String marker : new String[]{"^?=", "return?="}) {
-            for (String literal : new String[]{"-09223372036854775808", "-9_223_372_036_854_775_808",
-                    "-00_9_223_372_036_854_775_808"}) {
+            for (String literal : new String[]{"-9_223_372_036_854_775_808", "-9223372036854775808"}) {
                 assertEquals(Long.MIN_VALUE, run("pub fnc main(): int { " + marker + literal
                         + " -9223372036854775808; return 1; }"));
             }
-            for (String literal : new String[]{"09223372036854775808", "-09223372036854775809",
+            for (String literal : new String[]{"-09223372036854775808", "-00_9_223_372_036_854_775_808",
+                    "09223372036854775808", "-09223372036854775809",
                     "-0__9223372036854775808", "-09223372036854775808_"}) {
                 assertThrows(IllegalArgumentException.class, () -> Parser.parse(
                         "pub fnc main(): int { " + marker + literal + " 42; return 1; }"));

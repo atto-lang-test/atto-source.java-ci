@@ -183,10 +183,8 @@ fn inspect_with_root(source: &str, allowed_root: &str) -> Result<(), String> {
             // The compiler still owns the final syntax and type decision.
             let mut source_at = None;
             for (j, part) in statement.iter().enumerate() {
-                if part.name("from") {
-                    if source_at.replace(j).is_some() {
-                        return Err(format!("line {}: multiple import sources", t.line));
-                    }
+                if part.name("from") && source_at.replace(j).is_some() {
+                    return Err(format!("line {}: multiple import sources", t.line));
                 }
             }
             let at = source_at.ok_or_else(|| format!("line {}: import without from", t.line))?;

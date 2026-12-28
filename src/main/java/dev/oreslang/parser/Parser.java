@@ -5859,10 +5859,8 @@ public final class Parser {
     // Preserve the separator checks before stripping padding and grouping.
     private static boolean isMinI64Magnitude(String literal) {
         if (literal.startsWith("_") || literal.endsWith("_") || literal.contains("__")) return false;
-        String digits = literal.replace("_", "");
-        int first = 0;
-        while (first < digits.length() && digits.charAt(first) == '0') first++;
-        return digits.substring(first).equals("9223372036854775808");
+        // pending_spec_review (spec §16): reserve the exception for canonical MIN digits.
+        return literal.replace("_", "").equals("9223372036854775808");
     }
 
     private Object conditionalReturnSelector() {
