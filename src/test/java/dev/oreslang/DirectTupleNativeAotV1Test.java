@@ -76,7 +76,10 @@ final class DirectTupleNativeAotV1Test {
             // Its failure-only handler is distinct from allocation or guest
             // runtime dependencies; deny every other undefined symbol.
             assertTrue(external.lines().filter(l->!l.isBlank())
-                .allMatch(l->l.strip().equals("U __stack_chk_fail")),external);
+                .map(String::strip)
+                .allMatch(l->l.equals("U __stack_chk_fail")
+                    // arm64 reads the canary through a global symbol.
+                    ||l.equals("U __stack_chk_guard")),external);
             run(List.of("cc",opt,"-std=c11","-Wall","-Wextra","-Werror","-fno-builtin","host.c","guest.o","control.o",
                 "-Wl,--wrap=malloc","-Wl,--wrap=calloc","-Wl,--wrap=realloc","-Wl,--wrap=aligned_alloc","-Wl,--wrap=free","-o","guest"));
             run(List.of("./guest"));
