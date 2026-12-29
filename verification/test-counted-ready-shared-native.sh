@@ -9,8 +9,8 @@ trap 'rm -rf "$work"' EXIT
 test "$(git hash-object shared/oreslang/backend/CountedReadyGuest.hpp)" = 5f99e184ab71eb8eb3022d16bbcc04d1843ba335
 test "$(git hash-object shared/oreslang/runtime/NativeCountedI64Cursor.hpp)" = 3a1b3ff4cf235b721edf9dc64c1af411a94a74ee
 test "$(git hash-object shared/oreslang/runtime/NativeSelectArbiter.hpp)" = 2d85351e66e55aae19eb5e6a08a434643c2dc4e0
-# Requalify the current channel: batch write, move-empty notification batches,
-# weak self-capture lifetime repair and post-commit callback delivery (#1268). Keep the exact blob gate.
+# Pin the channel and future revisions that retire captured callbacks outside
+# endpoint locks. Channel notifications use immutable snapshot handles.
 actual_channel="$(git hash-object shared/oreslang/runtime/NativeSelectableI64Channel.hpp)"
 expected_channel=1e4ca98f20d9ff305e44c5a3cfab03695e867116
 if [ "$actual_channel" != "$expected_channel" ]; then
