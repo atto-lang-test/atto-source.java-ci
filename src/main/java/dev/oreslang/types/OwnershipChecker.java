@@ -999,7 +999,8 @@ public final class OwnershipChecker {
     private static boolean onlyReadsArray(Object node, String name, boolean inLambda) {
         if (node == null || node instanceof Number || node instanceof Boolean
                 || node instanceof Character || node instanceof Enum<?>) return true;
-        if (node instanceof String text) return !text.equals(name);
+        // The implicit `arguments` tuple is another path to every formal.
+        if (node instanceof String text) return !text.equals(name) && !text.equals("arguments");
         if (node instanceof java.util.Collection<?> items) {
             for (Object item : items) if (!onlyReadsArray(item, name, inLambda)) return false;
             return true;
@@ -1013,6 +1014,8 @@ public final class OwnershipChecker {
         }
         if (node instanceof Ast.AssignExpr assign && assign.target() instanceof Ast.MemberExpr target
                 && isName(target.receiver(), name)) return false;
+        // A field may share the formal's name (self.items inside a constructor).
+        if (node instanceof Ast.MemberExpr member) return onlyReadsArray(member.receiver(), name, inLambda);
         if (!(node instanceof Record record)) return false;
         boolean nested = inLambda || node instanceof Ast.LambdaExpr;
         for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
@@ -3039,8 +3042,16 @@ public final class OwnershipChecker {
         }
         if (expr instanceof Ast.NewExpr created) {
             List<Ast.TypeRef> argumentTypes = new ArrayList<>(created.arguments().size());
-            for (Ast.Expr arg : created.arguments()) {
-                ValueInfo info = checkExpr(arg, scope, true);
+            List<VarState> constructorLoans = new ArrayList<>();
+            try {
+            for (int i = 0; i < created.arguments().size(); i++) {
+                Ast.Expr arg = created.arguments().get(i);
+                VarState lender = constructorFieldLender(created, i, scope);
+                ValueInfo info = checkExpr(arg, scope, lender == null);
+                if (lender != null) {
+                    beginPersistentBorrow(lender, false);
+                    constructorLoans.add(ownershipRoot(lender));
+                }
                 if (containsMutexGuardType(info.type)) {
                     throw error(E_LIFETIME, "MutexGuard cannot be stored in a constructed object");
                 }
@@ -3049,6 +3060,9 @@ public final class OwnershipChecker {
                             + "without an explicit scoped lifetime");
                 }
                 argumentTypes.add(info.type);
+            }
+            } finally {
+                for (VarState root : constructorLoans) root.immutableBorrows--;
             }
             Ast.TypeRef constructedType = inferConstructedType(created, argumentTypes);
             if (containsBorrowType(constructedType)) {
@@ -5244,6 +5258,29 @@ public final class OwnershipChecker {
         return root != null && !isScopedMutexReceiver(root);
     }
 
+    /**
+     * The owner whose array field is lent to constructor argument {@code index},
+     * or null when that argument keeps the by-value rules. A field path is lent
+     * only when the constructor does nothing but read the Copy elements, so the
+     * new object cannot retain the caller's array. Named arrays still move.
+     */
+    private VarState constructorFieldLender(Ast.NewExpr created, int index, Scope scope) {
+        if (!(created.arguments().get(index) instanceof Ast.MemberExpr path)) return null;
+        Ast.ClassDecl klass = findClass(created.type().name());
+        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || klass.constructor() == null) return null;
+        List<Ast.Param> formals = klass.constructor().parameters();
+        if (formals.size() != created.arguments().size() || created.arguments().stream().anyMatch(a ->
+                a instanceof Ast.SpreadExpr || a instanceof Ast.NamedArgExpr)) return null;
+        Ast.Param formal = formals.get(index);
+        if (formal.consuming() || formal.mutable() || formal.structural() || formal.type() == null
+                || !isReadOnlyArrayFormal(formal.type(), formal.name(), klass.constructor().body())) return null;
+        for (Ast.Expr at = path; !(at instanceof Ast.NameExpr); at = ((Ast.MemberExpr) at).receiver()) {
+            if (!(at instanceof Ast.MemberExpr)) return null;
+        }
+        VarState root = readonlyInvocationRoot(path, scope);
+        return root == null || isScopedMutexReceiver(root) || isActorConfinedBorrow(root) ? null : root;
+    }
+
     // A structural/first-class read view freezes the named root for the
     // entire invocation, not merely for evaluating one argument expression.
     private VarState readonlyInvocationRoot(Ast.Expr expression, Scope scope) {
@@ -5772,6 +5809,13 @@ public final class OwnershipChecker {
                 && (root.kind == ValueKind.IMM_BORROW || root.kind == ValueKind.MUT_BORROW
                     || root.type.isBorrow()))) {
             throw error(E_BORROW, "cannot consume a non-Copy projection of a borrowed value as owned data");
+        }
+        // The implicit `arguments` tuple is owned, but its slots alias the
+        // parameters. Reading a slot must not turn a loan into an owned value.
+        if (root != null && root.aggregateSources.stream().anyMatch(source ->
+                source.kind == ValueKind.IMM_BORROW || source.kind == ValueKind.MUT_BORROW)) {
+            throw error(E_BORROW, "cannot consume a slot of '" + ((Ast.NameExpr) base).name()
+                    + "' as owned data while it contains a borrowed parameter");
         }
     }
 
