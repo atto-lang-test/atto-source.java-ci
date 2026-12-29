@@ -9112,6 +9112,27 @@ public final class ActorRuntime implements AutoCloseable {
         sendWithHotRoutePermit(ref, message, null);
     }
 
+    // Host calls have no actor kind. A private endpoint in either direction
+    // requires an independent snapshot, regardless of the receiver's ledger.
+    private static boolean needsPrivateCopy(ActorKind sender, ActorKind receiver) {
+        return isPrivateKind(sender) || isPrivateKind(receiver);
+    }
+
+    private Object prepareMailboxSnapshot(ActorCell<?> cell, Object message, boolean privateCopy) {
+        Object prepared = privateCopy ? isolateCopy(message) : freezeForTransport(message);
+        // Validate what will actually be delivered, including after backpressure.
+        validateMessageGraph(prepared);
+        if (cell.kind == ActorKind.UNTRUSTED) {
+            rejectUntrustedInboundCapabilities(prepared, new IdentityHashMap<>(), 0);
+        }
+        requireMutexTransport(cell, prepared, new IdentityHashMap<>(), 0);
+        requireOwnedActorRefs(prepared, new IdentityHashMap<>(), 0);
+        if (cell.kind == ActorKind.SHARED) {
+            requireOwnedSharedHandles(prepared, new IdentityHashMap<>(), 0);
+        }
+        return prepared;
+    }
+
     @SuppressWarnings("unchecked")
     private <M> void sendWithHotRoutePermit(
             ActorRef<M> ref, M message,
@@ -9136,6 +9157,7 @@ public final class ActorRuntime implements AutoCloseable {
                 throw new ActorMailboxFullException(ref.id());
             }
         }
+        final boolean privateCopy = needsPrivateCopy(currentActorKind(), cell.kind);
         boolean mailboxSlotTransferred = false;
         try {
         validateMessageGraph(message);
@@ -9150,7 +9172,11 @@ public final class ActorRuntime implements AutoCloseable {
             long actorRemaining = cell.actorChargeLedger.remaining();
             long allowed = Math.min(actorRemaining, runtimeRemaining);
             try {
-                estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                if (privateCopy) {
+                    estimatePrivateTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                } else {
+                    estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                }
             } catch (IllegalStateException tooLarge) {
                 throw new IllegalStateException(
                         "shared actor mailbox memory limit exceeded for " + ref.id() + ": " + tooLarge.getMessage(),
@@ -9177,18 +9203,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         if (closed.get()) throw new IllegalStateException("actor runtime is closed");
 
-        Object prepared = isPrivateKind(cell.kind) ? isolateCopy(message) : freezeForTransport(message);
-        // Only the detached snapshot is admitted; caller-owned source data
-        // can change while it is copied.
-        validateMessageGraph(prepared);
-        if (cell.kind == ActorKind.UNTRUSTED) {
-            rejectUntrustedInboundCapabilities(prepared, new IdentityHashMap<>(), 0);
-        }
-        requireMutexTransport(cell, prepared, new IdentityHashMap<>(), 0);
-        requireOwnedActorRefs(prepared, new IdentityHashMap<>(), 0);
-        if (cell.kind == ActorKind.SHARED) {
-            requireOwnedSharedHandles(prepared, new IdentityHashMap<>(), 0);
-        }
+        Object prepared = prepareMailboxSnapshot(cell, message, privateCopy);
         Runnable release;
         if (isPrivateKind(cell.kind)) {
             MemoryReservation reservation;
@@ -9336,6 +9351,7 @@ public final class ActorRuntime implements AutoCloseable {
             return OresFuture.failed(failure);
         }
 
+        final boolean privateCopy = needsPrivateCopy(currentActorKind(), cell.kind);
         // Snapshot ownership at call time. A producer must not mutate an object
         // graph after requesting an async send and thereby change what is
         // eventually admitted.
@@ -9353,8 +9369,11 @@ public final class ActorRuntime implements AutoCloseable {
                 long actorRemaining = cell.actorChargeLedger.remaining();
                 long allowed = Math.min(actorRemaining, runtimeRemaining);
                 try {
-                    estimateSharedTransportBytes(
-                            message, new IdentityHashMap<>(), 0, allowed);
+                    if (privateCopy) {
+                        estimatePrivateTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                    } else {
+                        estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                    }
                 } catch (IllegalStateException tooLarge) {
                     sendLoan.close();
                     return OresFuture.failed(new IllegalStateException(
@@ -9384,8 +9403,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         final Object prepared;
         try {
-            prepared = isPrivateKind(cell.kind)
-                    ? isolateCopy(message) : freezeForTransport(message);
+            prepared = prepareMailboxSnapshot(cell, message, privateCopy);
         } catch (Throwable failure) {
             sendLoan.close();
             return OresFuture.failed(failure);
