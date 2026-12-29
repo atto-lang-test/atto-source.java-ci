@@ -16,6 +16,149 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class NativeHttpTest {
+    @Test
+    @org.junit.jupiter.api.Timeout(20)
+    void dispatchLanesOverlapWithOneExclusiveAcceptOwner() throws Exception {
+        CountDownLatch entered = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        try (var actors = new ActorRuntime();
+             var http = new NativeHttp(actors);
+             var scheduler = new OresScheduler(2);
+             var client = HttpClient.newHttpClient()) {
+            var server = http.listen("127.0.0.1", 0, 4, 1024, 10_000);
+            var served = server.serveOn(scheduler, 2, exchange -> {
+                entered.countDown();
+                try {
+                    if (!release.await(8, TimeUnit.SECONDS))
+                        throw new IllegalStateException("dispatch lanes failed to overlap");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                return exchange.respond(200, "text/plain", exchange.target());
+            });
+            try {
+                assertThrows(IllegalStateException.class, server::accept);
+                assertThrows(IllegalStateException.class,
+                        () -> server.serveOn(scheduler, 1, exchange -> OresFuture.completed(null)));
+                var left = client.sendAsync(HttpRequest.newBuilder(
+                                URI.create("http://127.0.0.1:" + server.port() + "/left")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                var right = client.sendAsync(HttpRequest.newBuilder(
+                                URI.create("http://127.0.0.1:" + server.port() + "/right")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertTrue(entered.await(6, TimeUnit.SECONDS), "both lanes must enter before either finishes");
+                assertEquals(2, server.peakActive());
+                assertFalse(served.isDone());
+                release.countDown();
+                assertEquals("/left", left.get(5, TimeUnit.SECONDS).body());
+                assertEquals("/right", right.get(5, TimeUnit.SECONDS).body());
+                server.shutdown(1000).get(5, TimeUnit.SECONDS);
+                served.get(5, TimeUnit.SECONDS);
+                assertEquals(2, server.accepted());
+                assertEquals(2, server.completed());
+                assertEquals(0, server.active());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test void guestDispatchSharesAReadonlyConfigurationSnapshot() throws Exception {
+        run("""
+            pub define class Dispatcher as
+              val HttpServer server;
+              val Array<String> responses;
+              pub constructor(HttpServer server) {
+                self.server = server;
+                self.responses = arr["original"];
+              }
+              pub dispatch(self, take! HttpExchange mut request) -> void {
+                if request.target == "/stop" do
+                  request.respond(200, "text/plain", "stop");
+                  self.server.shutdown(1000);
+                  return;
+                fi
+                request.respond(200, "text/plain", self.responses.get(0));
+                return;
+              }
+              pub update(mut self) -> void { self.responses.set(0, "changed"); return; }
+              pub start(self) -> Future<void> { return self.server.serve(self, "dispatch", 2); }
+              pub port(self) -> int { return self.server.port; }
+              pub drain(self) -> Future<void> { return self.server.shutdown(1000); }
+            end
+            pub susp fnc main() -> void {
+              val server = http.listen("127.0.0.1", 0, 4, 1024, 5000);
+              let mut Dispatcher dispatcher = new Dispatcher(server);
+              val serving = dispatcher.start();
+              dispatcher.update();
+              stdio.println(dispatcher.port());
+              await serving;
+              await dispatcher.drain();
+              return;
+            }
+            """, port -> {
+                assertEquals("original", request(port, "GET", "/", "").body());
+                assertEquals("stop", request(port, "GET", "/stop", "").body());
+            });
+    }
+
+    @Test void guestServeRejectsUncheckedDispatcherMethods() {
+        String template = """
+            pub define class Dispatcher as
+              pub callback(%s) -> void { return; }
+            end
+            pub susp fnc main() -> void {
+              val server = http.listen("127.0.0.1", 0, 4, 1024, 5000);
+              val dispatcher = new Dispatcher();
+              await server.serve(dispatcher, "callback", 2);
+              return;
+            }
+            """;
+        for (String signature : List.of(
+                "mut self, take! HttpExchange request",
+                "self, HttpExchange request",
+                "self, borrow HttpExchange request")) {
+            Exception failure = assertThrows(Exception.class,
+                    () -> OresCompiler.parseAndTypeCheck(template.formatted(signature)));
+            assertTrue(failure.getMessage().contains("readonly self and take! HttpExchange"), failure.toString());
+        }
+        assertDoesNotThrow(() ->
+                OresCompiler.parseAndTypeCheck(template.formatted("self, take! HttpExchange request")));
+    }
+
+    @Test void acceptTimingSeparatesWaitingConsumerFromQueuedRequest() throws Exception {
+        String output = run("""
+            pub susp fnc main(): void {
+              val server = http.listen("127.0.0.1", 0, 2, 1024, 5000);
+              val waiting = server.accept();
+              stdio.println(server.port);
+              val first = await waiting;
+              val int resumed = process.monotonic_ns();
+              stdio.println(first.http_queued_ns eq first.accept_ready_ns);
+              stdio.println(resumed >= first.accept_ready_ns);
+              loop { if server.accepted eq 2; then break; fi }
+              val second = await server.accept();
+              stdio.println(second.accept_ready_ns > second.http_queued_ns);
+              stdio.println(second.http_queued_ns >= second.admitted_ns);
+              await first.respond(200, "text/plain", "ok");
+              await second.respond(200, "text/plain", "ok");
+              await server.shutdown(1000);
+              return;
+            }
+            """, port -> {
+                try (HttpClient client = HttpClient.newHttpClient()) {
+                    var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/"))
+                        .timeout(Duration.ofSeconds(8)).GET().build();
+                    var first = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                    var second = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                    assertEquals(200, first.get(10, TimeUnit.SECONDS).statusCode());
+                    assertEquals(200, second.get(10, TimeUnit.SECONDS).statusCode());
+                }
+            });
+        assertTrue(output.contains("true\ntrue\ntrue\ntrue\n"), output);
+    }
+
     @org.junit.jupiter.api.RepeatedTest(5)
     @org.junit.jupiter.api.Timeout(30)
     void pooledActorsReuseMailboxWithoutRetainingExchangeAdmission() throws Exception {
@@ -53,6 +196,9 @@ class NativeHttpTest {
                   stdio.println(handler.created);
                   stdio.println(handler.reused);
                   stdio.println(server.active);
+                  if server.pooled_created eq handler.created && server.pooled_reused eq handler.reused; then
+                    stdio.println("listener-pool-counts-match");
+                  fi
                   return;
                 }
                 """.formatted(kind), port -> {
@@ -65,6 +211,7 @@ class NativeHttpTest {
             assertFalse(output.contains("ACCEPTED"), output);
             assertEquals(7, output.split("stale-rejected", -1).length - 1, output);
             assertEquals(8, output.split("closed-rejected", -1).length - 1, output);
+            assertTrue(output.contains("listener-pool-counts-match"), output);
             // Supervisor counters may interleave with post-response diagnostics.
             var numbers = output.lines().filter(line -> line.matches("[0-9]+")).toList();
             assertEquals(4, numbers.size(), output); // port plus three counters
@@ -294,7 +441,7 @@ class NativeHttpTest {
               val server = http.listen("127.0.0.1", 0, 2, 1024, 5000);
               stdio.println(server.port);
               val worker = spawn Reused();
-              await worker.ready;
+              await worker.get_ready();
 
               // Keep both requests admitted before delivering either to
               // the shared actor. Response envelopes must not cross streams.
@@ -309,7 +456,7 @@ class NativeHttpTest {
               stdio.println(server.active);
 
               worker.send("stop");
-              await worker.done;
+              await worker.get_done();
               await server.shutdown(0);
               return;
             }
@@ -350,7 +497,7 @@ class NativeHttpTest {
               val server = http.listen("127.0.0.1", 0, 2, 1024, 5000);
               stdio.println(server.port);
               val worker = spawn Reused();
-              await worker.ready;
+              await worker.get_ready();
 
               val first = await server.accept();
               val firstDone = first.completion;
@@ -364,7 +511,7 @@ class NativeHttpTest {
               stdio.println(server.active);
 
               worker.send("stop");
-              await worker.done;
+              await worker.get_done();
               await server.shutdown(0);
               return;
             }
@@ -406,12 +553,12 @@ class NativeHttpTest {
               val server = http.listen("127.0.0.1", 0, 1, 1024, 10000);
               stdio.println(server.port);
               val worker = spawn Persistent();
-              await worker.ready;
+              await worker.get_ready();
               __STEPS__
               stdio.println("reused-20");
               stdio.println(server.active);
               worker.send("stop");
-              await worker.done;
+              await worker.get_done();
               await server.shutdown(0);
               return;
             }
@@ -532,6 +679,27 @@ class NativeHttpTest {
         assertTrue(output.contains("504"), output);
     }
 
+    @Test void movedHttpResponseDraftCannotBeReusedEvenInsideCatch() {
+        for (String kind : List.of("actor", "isoactor")) {
+            String program = """
+                define %s Hello as
+                  receive(ActorMail<String> mail): void {
+                    val request = http.claim(mail.value);
+                    val response = http.response(201, "text/plain", "first");
+                    await request.respond_response(response);
+                    try {
+                      await request.respond_response(response);
+                    } catch (failure) { return; }
+                    return;
+                  }
+                end
+                """.formatted(kind);
+            Exception failure = assertThrows(Exception.class,
+                    () -> OresCompiler.parseAndTypeCheck(program));
+            assertTrue(failure.getMessage().contains("moved value 'response'"), failure.getMessage());
+        }
+    }
+
     @Test void guestResponseDraftIsTypedAndTransferredToRealHttp11Exchange() throws Exception {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
@@ -540,8 +708,11 @@ class NativeHttpTest {
                     val request = http.claim(mail.value);
                     val response = http.response(201, "text/plain; charset=utf-8", "hello from Oreslang");
                     await request.respond_response(response);
+                    // A fresh owned draft can legally reach the runtime;
+                    // the already-completed exchange must still reject it.
+                    val duplicate = http.response(202, "text/plain", "wrong");
                     try {
-                      await request.respond_response(response);
+                      await request.respond_response(duplicate);
                       stdio.println("DUPLICATE RESPONSE ACCEPTED");
                     } catch (failure) {
                       stdio.println("duplicate-response-rejected");
@@ -554,9 +725,9 @@ class NativeHttpTest {
                   val server = http.listen("127.0.0.1", 0, 2, 1024, 5000);
                   stdio.println(server.port);
                   val request = await server.accept();
-                  val done = request.completion;
+                  val completion = request.completion;
                   http.handler("Hello").dispatch(rt mut borrow request);
-                  stdio.println(await done);
+                  stdio.println(await completion);
                   await server.shutdown(0);
                   return;
                 }
@@ -714,6 +885,23 @@ class NativeHttpTest {
         }
     }
 
+    @Test
+    @org.junit.jupiter.api.Timeout(15)
+    void failedClientCannotStrandGuestWaitingForAnotherRequest() {
+        var sentinel = new AssertionError("injected HTTP client failure before request");
+        var failure = assertThrows(AssertionError.class, () -> run("""
+            pub async routine main(): void {
+              val server = http.listen("127.0.0.1", 0, 1, 1024, 5000);
+              stdio.println(server.port);
+              val request = await server.accept();
+              await request.respond(200, "text/plain", "unexpected");
+              await server.shutdown(0);
+              return;
+            }
+            """, port -> { throw sentinel; }));
+        assertSame(sentinel, failure.getCause(), "preserve original client failure");
+    }
+
     @FunctionalInterface interface Client { void run(int port) throws Exception; }
     private static HttpResponse<String> request(int port, String method, String path, String body) throws Exception {
         try (HttpClient client = HttpClient.newHttpClient()) {
@@ -733,9 +921,26 @@ class NativeHttpTest {
         ByteArrayOutputStream output = new ByteArrayOutputStream() {
             @Override public synchronized void write(byte[] b, int off, int len) {
                 super.write(b, off, len);
+                noticeOutput();
+            }
+            @Override public synchronized void write(int value) {
+                super.write(value);
+                noticeOutput();
+            }
+            private void noticeOutput() {
                 String text = toString(StandardCharsets.UTF_8);
                 int end = text.indexOf('\n');
-                if (end >= 0 && !port.isDone()) port.complete(Integer.parseInt(text.substring(0, end).trim()));
+                if (end >= 0 && !port.isDone()) {
+                    try {
+                        int parsed = Integer.parseInt(text.substring(0, end).trim());
+                        if (parsed < 1 || parsed > 65535) {
+                            throw new IllegalArgumentException("invalid guest listener port: " + parsed);
+                        }
+                        port.complete(parsed);
+                    } catch (RuntimeException invalid) {
+                        port.completeExceptionally(invalid);
+                    }
+                }
                 // HTTP response completion can precede the actor's final
                 // post-response duplicate-rejection check. Keep the context
                 // alive until the diagnostic has actually been emitted, not
@@ -754,12 +959,34 @@ class NativeHttpTest {
         try (Context context = IsolatePolicy.developer().withCapabilities(IsolatePolicy.Capability.NETWORK)
                 .restrictedContextBuilder(ExecutionProfile.serverJit(), Set.of()).out(output).build();
              ExecutorService worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            // If the client fails before sending all expected requests, the
+            // guest may be suspended in accept() forever. Preserve the first
+            // client failure and request bounded interruption of guest eval.
+            var clientFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
             Future<?> clientWork = worker.submit(() -> {
-                try { client.run(port.get(10, TimeUnit.SECONDS)); }
-                catch (Exception failure) { throw new CompletionException(failure); }
+                try {
+                    client.run(port.get(10, TimeUnit.SECONDS));
+                } catch (Throwable failure) {
+                    clientFailure.set(failure);
+                    try {
+                        context.interrupt(Duration.ofSeconds(2));
+                    } catch (Exception interruptedGuest) {
+                        failure.addSuppressed(interruptedGuest);
+                    }
+                    throw new CompletionException(failure);
+                }
             });
             try {
-                context.eval(Source.newBuilder(OresLanguage.ID, program, "native-http-test.ores").build());
+                try {
+                    context.eval(Source.newBuilder(OresLanguage.ID, program, "native-http-test.ores").build());
+                } catch (Exception evalFailure) {
+                    Throwable original = clientFailure.get();
+                    if (original != null) {
+                        original.addSuppressed(evalFailure);
+                        throw new AssertionError("HTTP test client failed before guest completion", original);
+                    }
+                    throw evalFailure;
+                }
                 clientWork.get(10, TimeUnit.SECONDS);
                 // A bounded actor-output completion barrier closes the race
                 // between response transport completion and receive cleanup.
@@ -770,7 +997,12 @@ class NativeHttpTest {
                             .get(8, TimeUnit.SECONDS);
                     closeWhenQuiescent(context);
                 }
-            } finally { clientWork.cancel(true); }
+            } finally {
+                // Release a client still waiting for the listener if guest
+                // compilation or startup failed. Never report this as a pass.
+                port.completeExceptionally(new IllegalStateException("guest ended before listener publication"));
+                clientWork.cancel(true);
+            }
 
         }
         return output.toString(StandardCharsets.UTF_8);

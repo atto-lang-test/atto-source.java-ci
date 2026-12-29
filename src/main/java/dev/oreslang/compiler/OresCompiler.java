@@ -7,6 +7,7 @@ import dev.oreslang.runtime.IsolatePolicy;
 import dev.oreslang.types.TypeChecker;
 import dev.oreslang.types.OwnershipChecker;
 import dev.oreslang.types.BorrowMirAuditV1;
+import dev.oreslang.types.BorrowMirLoanReplayV3;
 
 /** Trusted compiler front-end API for build systems and isolate admission. */
 public final class OresCompiler {
@@ -22,8 +23,102 @@ public final class OresCompiler {
         return ProtectedScalarMirV1.lower(Parser.parse(source));
     }
 
+    /**
+     * Opt-in source-AST -> actor-owned scalar state MIR. Only the verified
+     * single-field/single-critical-method subset may construct the executor.
+     * This is NOT general critical lowering, a runnable guest main(), or AOT.
+     */
+    public static dev.oreslang.runtime.SealedActorScalarMirV1.Plan
+            compileSealedActorScalarI64(String source) {
+        return dev.oreslang.runtime.SealedActorScalarMirV1.lower(source);
+    }
+
+    /** Explicit experimental compiler profile, separate from general pointerless grammar.
+     * The promoted scalar program still enters the normal checked-i64 type/ownership pipeline.
+     * This API returns checked AST only, not a native executable or AOT receipt.
+     */
+    public static Ast.Program compileReusableScalarSlotV1(String source) {
+        return parseAndTypeCheckNumericProfile(ReusableScalarSlotV1.lower(source), true);
+    }
+
+    /**
+     * Opt-in initial fixed-local class loan profile. Elaborates the restricted
+     * parsed AST into explicit shared loan operations before normal type and
+     * ownership admission. Ordinary legacy parsing is unchanged.
+     * Single-unit, sequential scalar-field classes only; no AOT claim.
+     */
+    public static Ast.Program parseAndTypeCheckImplicitLocalLoansV1(String source) {
+        if (source == null || source.length() > 65536)
+            throw new IllegalArgumentException("E_LOCAL_LOAN_PROFILE: source budget");
+        return analyze(ImplicitLocalLoanProfileV1.elaborate(Parser.parse(source)));
+    }
+
     public static Ast.Program parseAndTypeCheck(String source) {
-        return analyze(Parser.parse(source));
+        Ast.Program parsed = Parser.parse(source);
+        // Imports of compiler-owned core/alloc/std units are typed against
+        // their checked interfaces even for a single source.
+        Ast.Program linked = parsed.imports().isEmpty() ? null
+                : dev.oreslang.runtime.LinkedProgramRunner.checkAgainstCompilerLibraries(source);
+        if (linked != null) return linked;
+        return parseAndTypeCheckNumericProfile(source,
+                dev.oreslang.runtime.AttoCheckedI64Profile.select(source));
+    }
+
+    /** Numeric profile is selected by the trusted source boundary, independently
+     * of the stricter source syntax/effect admission lane. */
+    public static Ast.Program parseAndTypeCheckNumericProfile(String source, boolean checkedI64) {
+        TypeChecker.TypeCheckResult checked = TypeChecker.checkTypesWithDiagnostics(
+                Parser.parse(source), false, dev.oreslang.types.AutomaticPrelude.Profile.HOSTED, checkedI64);
+        OwnershipChecker.check(checked.program(), checked.shortInferredAliases());
+        return checked.program();
+    }
+
+    /** Compile-time target profile for the automatic core/alloc prelude. */
+    public static Ast.Program parseAndTypeCheck(
+            String source, dev.oreslang.types.AutomaticPrelude.Profile preludeProfile) {
+        return analyze(Parser.parse(source), preludeProfile);
+    }
+
+    /**
+     * Opt-in AST and conservative ownership/effect check ONLY. This returns
+     * declaration metadata, never executable bytecode or runtime authority.
+     * parseAndTypeCheck continues rejecting singleton source.
+     */
+    public static java.util.List<Ast.SingletonDecl> checkSingletonDeclarationsOnly(String source) {
+        return SingletonCheckOnly.check(Parser.parseSingletonsCheckOnly(source));
+    }
+
+    /**
+     * Opt-in source compiler bridge for deeply immutable singleton literals.
+     * The checked code-unit identity must come from trusted module resolution.
+     * This does NOT enable ordinary guest singleton execution, mutable state,
+     * or implicit cross-isolate sharing. Normal parseAndTypeCheck stays closed.
+     */
+    public static SingletonSnapshotCompilerV1.Compiled compileSingletonSnapshotOnly(
+            String source, String checkedCodeUnitId) {
+        return SingletonSnapshotCompilerV1.compile(source, checkedCodeUnitId);
+    }
+
+    /**
+     * Inspect member-selection syntax only after normal type/ownership admission.
+     * No physical layout or performance conclusion is implied.
+     */
+    public static TypedLayoutAccessEvidence.Report inspectLayoutAccesses(String source) {
+        return TypedLayoutAccessEvidence.inspectSource(source);
+    }
+
+    /**
+     * Opt-in, conservative transitive effect admission on the actual
+     * parser/typechecker/ownership-checked AST. This narrow version checks
+     * only closed-world scalar callables; unsupported host APIs, imported
+     * libraries, classes and actor lifecycles fail closed.
+     *
+     * Successful static analysis is NOT a runtime permission, AOT guest
+     * build, deterministic scheduler proof or hard-real-time certification.
+     */
+    public static CompilerTypedEffectV1.Report analyzeEffectProfileV1(
+            String source, CompilerTypedEffectV1.Profile profile) {
+        return CompilerTypedEffectV1.analyzeChecked(parseAndTypeCheck(source), profile);
     }
 
     /**
@@ -74,6 +169,22 @@ public final class OresCompiler {
                 checked.program(), checked.shortInferredAliases());
     }
 
+    /** Direct parameter-return diagnostic observer; not a guest or drop certificate. */
+    public static BorrowMirAuditV1.Report analyzeAffineReturnMirV2(String source) {
+        TypeChecker.TypeCheckResult checked =
+                TypeChecker.checkTypesWithDiagnostics(Parser.parse(source));
+        return OwnershipChecker.checkWithAffineReturnAuditV2(
+                checked.program(), checked.shortInferredAliases());
+    }
+
+    /** Restricted lexical parameter-loan diagnostic observation. */
+    public static BorrowMirLoanReplayV3.Report analyzeParameterLoanMirV3(String source) {
+        TypeChecker.TypeCheckResult checked =
+                TypeChecker.checkTypesWithDiagnostics(Parser.parse(source));
+        return OwnershipChecker.checkWithParameterLoanAuditV3(
+                checked.program(), checked.shortInferredAliases());
+    }
+
     /**
      * Explicit AttoLang strict-v1 *front-end* admission for AOT build pipelines.
      * It emits a checked AST, not native code or a guest-AOT proof. The caller
@@ -106,6 +217,41 @@ public final class OresCompiler {
         return new IncrementalCompiler().compileStrictAtto(sources, importResolutions);
     }
 
+    /**
+     * Compile a restricted source-checked affine transfer/drop instruction
+     * plan. The result is compiler IR, not native code or runtime admission.
+     */
+    public static AffineDropPlanV1.Plan elaborateAffineDropsStrictAtto(String source) {
+        return AffineDropPlanV1.lowerChecked(parseAndTypeCheckStrictAtto(source));
+    }
+
+    /**
+     * Opt-in, checked-source ownership-token CFG audit for the restricted
+     * affine-drop profile. No physical placement or runtime certification.
+     */
+    public static AffineDropCfgAuditV1.Report auditAffineDropCfgStrictAtto(String source) {
+        return AffineDropCfgAuditV1.audit(elaborateAffineDropsStrictAtto(source));
+    }
+
+    /** Opt-in checked-source cyclic ownership audit; not a native allocation certificate. */
+    public static CheckedLoopLifetimeCfgV1.Report auditLoopLifetimeCfgStrictAtto(String source) {
+        return CheckedLoopLifetimeCfgV1.lowerChecked(parseAndTypeCheckStrictAtto(source));
+    }
+
+    /** Experimental checked source -> scalar defer lifetime CFG -> logical frame plan.
+     * No executable closure lowering or physical allocation claim. Unsupported
+     * source shapes fail closed instead of falling back to a heap closure.
+     */
+    public static ScalarDeferFrameAdmissionV1.Plan elaborateScalarDeferFrameV1(
+            String source, int stackBudget) {
+        if (source == null || source.length() > 65536)
+            throw new IllegalArgumentException("E_SCALAR_DEFER_FRAME_V1: source budget");
+        Ast.Program parsed = Parser.parse(source);
+        if (!parsed.imports().isEmpty())
+            throw new IllegalArgumentException("E_SCALAR_DEFER_FRAME_V1: imports unsupported");
+        return ScalarDeferFrameAdmissionV1.lowerChecked(analyze(parsed), stackBudget);
+    }
+
     /** Strict source-profile front end for closed-world build optimization. */
     public static TreeShaker.Result compileForBuildStrictAtto(
             String source, BuildOptions options) {
@@ -119,6 +265,15 @@ public final class OresCompiler {
         return checked.program();
     }
 
+    /** Runs type and ownership admission using the explicitly selected prelude profile. */
+    public static Ast.Program analyze(
+            Ast.Program program, dev.oreslang.types.AutomaticPrelude.Profile preludeProfile) {
+        TypeChecker.TypeCheckResult checked =
+                TypeChecker.checkTypesWithDiagnostics(program, preludeProfile);
+        OwnershipChecker.check(checked.program(), checked.shortInferredAliases());
+        return checked.program();
+    }
+
     /** Imported module contracts participate in type proofs, not runtime declarations. */
     public static Ast.Program analyze(
             Ast.Program program, java.util.Map<String, Ast.InterfaceDecl> importedContracts) {
@@ -127,6 +282,63 @@ public final class OresCompiler {
                         program, java.util.Map.of(), java.util.Map.of(), importedContracts);
         OwnershipChecker.check(checked.program(), checked.shortInferredAliases());
         return checked.program();
+    }
+
+    /**
+     * Minted only by OresCompiler after Oreslang type and ownership admission.
+     * Unlike AnalysisResult (a presentation value), this class has no public
+     * constructor and must not be decoded or synthesized from cache contents.
+     *
+     * Currently local-only: a cross-file admitted snapshot must instead be
+     * constructed by the future trusted SCC linker after linked resolution.
+     */
+    public static final class CheckedProgram {
+        private final Ast.Program program;
+        private final java.util.Map<String, TypeChecker.PublicNominalOrigin> nominalOrigins;
+        private final java.util.List<String> warnings;
+
+        private CheckedProgram(TypeChecker.CheckedPublicNominals verified) {
+            this.program = verified.program();
+            this.nominalOrigins = java.util.Map.copyOf(verified.resolvedNames());
+            this.warnings = java.util.List.copyOf(verified.warnings());
+        }
+
+        public Ast.Program program() { return program; }
+        public java.util.Map<String, TypeChecker.PublicNominalOrigin> nominalOrigins() {
+            return nominalOrigins;
+        }
+        public java.util.List<String> warnings() { return warnings; }
+    }
+
+    /** Local, no-import front-end admission with an unforgeable checked token. */
+    public static CheckedProgram admitLocal(Ast.Program program) {
+        return new CheckedProgram(TypeChecker.checkTypesAndSnapshotPublicNominals(program));
+    }
+
+    public static CheckedProgram parseAndAdmitLocal(String source) {
+        return admitLocal(Parser.parse(source));
+    }
+
+    /**
+     * Trusted source-text entry point for the restricted VerifiedScc v0
+     * semantic checker. Parsing is deliberately done inside the compiler,
+     * before immutable AST preflight, declaration staging and all-unit
+     * type/ownership verification. This does not perform runtime linking
+     * or grant permission to reuse native compiled objects.
+     */
+    public static VerifiedSccAdmission.VerifiedGraph parseAndVerifySccSources(
+            java.util.Map<String, String> sources,
+            java.util.Map<String, ExportInterfaceCodec.Header> environments,
+            java.util.Map<String, java.util.Map<String, String>> importOverrides) {
+        java.util.Objects.requireNonNull(sources, "source text map");
+        java.util.Map<String, String> frozen =
+                java.util.Map.copyOf(sources);
+        java.util.Map<String, Ast.Program> parsed = new java.util.LinkedHashMap<>();
+        for (java.util.Map.Entry<String, String> source : frozen.entrySet()) {
+            parsed.put(source.getKey(), Parser.parse(source.getValue()));
+        }
+        return VerifiedSccAdmission.verifyGraph(
+                parsed, environments, importOverrides);
     }
 
     /** Compiler diagnostics are returned explicitly instead of written to shared stderr. */
