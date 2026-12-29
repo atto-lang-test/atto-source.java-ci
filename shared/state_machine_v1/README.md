@@ -46,3 +46,22 @@ See recover.atto for the experimental guard and match syntax. A named edge can r
 The checker stages the successor separately. Success owns only the successor. Failure receives the original state and field slots under a new binding, with the original spelling permanently moved. Both arms must settle the owner before returning. Only the selected path executes. The local actor adapter chooses the valid path from immutable arguments before granting its next edge. A failed guard never grants payment and cancellation requires its own authorization.
 
 The example uses zero solely as a local validation failure. A nonzero integer provides no evidence of payment. The mechanism does not cover external calls, timeouts, unwinding, cancellation of a suspended operation, or resources with destructors.
+
+### Named linear results and scoped grants
+
+In result.atto, the guarded call consumes pending and binds a single result.
+The next statement must match it with `match take! attempt over`. The match
+can be the implicit callable tail or use return or caret. The compiler rejects
+aliases, early exits, use as an owner, and reuse of either consumed name.
+Both arms must settle their respective owners. The typed IR records the
+operation, optional binding, original index in owners and staged successor
+index in else_owners. A direct match still works. No result object is allocated
+in the scalar ABI. Storing results across suspension is outside this pilot.
+
+The Forge local controller now requires `issue("pay")` or another explicit
+operation. Grant issuance checks the immutable selected path and revision.
+After a zero receipt, asking for pay fails. The issuer must separately authorize
+cancel. The action is rechecked at publication and copies share revocation.
+Anonymous edges use the destination spelling. The model adds two guarded
+publication checks and three witnesses, including a graph-legal payment that
+the receipt guard excludes. This models one local step with a trusted issuer.
