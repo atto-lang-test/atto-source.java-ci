@@ -40,7 +40,7 @@ public:
         ReceiveLease(Permit p,std::uint64_t nonce):p_(std::move(p)),nonce_(nonce){}
     };
     explicit ActorSpawnQuotaGate(Charge limit):limit_(limit) {
-        for(auto x:limit) if(!x) deny("E_SPAWN_QUOTA");
+        for(auto x:limit) if(!x) deny("E_SPAWN_POLICY");
     }
     Permit reserve(Charge charge) {
         std::lock_guard lock(mutex_);
