@@ -23,6 +23,9 @@ final class BorrowedProjectionOwnedEscapeTest {
                 () -> OwnershipChecker.check(Parser.parse(TYPES + body)));
         assertTrue(failure.getMessage().contains("E_BORROW"), failure::getMessage);
     }
+    private static void accept(String body) {
+        assertDoesNotThrow(() -> OwnershipChecker.check(Parser.parse(TYPES + body)));
+    }
     @Test void borrowedFieldCannotBecomeOwnedReturn() {
         reject("fnc bad(borrow Parcel input): Leaf { return input.child; }");
     }
@@ -42,8 +45,38 @@ final class BorrowedProjectionOwnedEscapeTest {
                 + "fnc valid(borrow Wrapper input): int { return input.parcel.child.number; }")));
     }
     @Test void borrowedProjectionCannotEscapeThroughOwnedArgument() {
-        reject("fnc consume(Leaf value): int { return value.number; } "
+        reject("fnc consume(take! Leaf value): int { return value.number; } "
                 + "fnc bad(borrow Wrapper input): int { return consume(input.parcel.child); }");
+        reject("fnc consume(Leaf value): Leaf { return value; } "
+                + "fnc bad(borrow Wrapper input): Leaf { return consume(input.parcel.child); }");
+    }
+    /** implicit-argument-borrow-v1: an ordinary formal is a read loan, not a move. */
+    @Test void borrowedProjectionCanBeLentToAnOrdinaryArgument() {
+        accept("fnc peek(Leaf value): int { return value.number; } "
+                + "fnc valid(borrow Wrapper input): int { return peek(input.parcel.child); }");
+        accept("define class Numbers as pub val Array<int> values; end "
+                + "fnc same(Array<int> a, Array<int> b): bool { return a.size == b.size && a.get(0) == b.get(0); } "
+                + "fnc valid(borrow Numbers input): bool { return same(input.values, input.values); }");
+    }
+    @Test void arrayFormalThatKeepsItsArgumentIsNotALoan() {
+        reject("define class Numbers as pub val Array<int> values; end "
+                + "fnc keep(Array<int> a): Array<int> { return a; } "
+                + "fnc bad(borrow Numbers input): Array<int> { return keep(input.values); }");
+    }
+    @Test void lentProjectionBlocksMoveAndMutableBorrowOfItsRoot() {
+        reject("fnc both(Leaf a, take! Parcel b): int { return a.number; } "
+                + "fnc bad(): int { let p = new Parcel(); return both(p.child, take! p); }");
+        reject("fnc both(Leaf a, borrow mut Parcel b): int { return a.number; } "
+                + "fnc bad(): int { let mut p = new Parcel(); return both(p.child, rt mut borrow p); }");
+    }
+    @Test void overrideThatKeepsItsArgumentPreventsProjectedLoan() {
+        reject("define class Base as pub look(Leaf v): Leaf { return new Leaf(); } end "
+                + "define class Keeper extends Base as pub look(Leaf v): Leaf { return v; } end "
+                + "fnc bad(borrow Parcel input, Base b): Leaf { return b.look(input.child); }");
+        reject("define class Numbers as pub val Array<int> values; end "
+                + "define class Base as pub look(Array<int> v): Array<int> { return new Array<int>(); } end "
+                + "define class Keeper extends Base as pub look(Array<int> v): Array<int> { return v; } end "
+                + "fnc bad(borrow Numbers input, Base b): Array<int> { return b.look(input.values); }");
     }
     @Test void scalarSnapshotCanBeUsedToConstructFreshOwnedObject() {
         assertDoesNotThrow(() -> OwnershipChecker.check(Parser.parse(TYPES

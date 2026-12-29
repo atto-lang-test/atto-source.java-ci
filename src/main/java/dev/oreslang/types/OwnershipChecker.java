@@ -803,6 +803,8 @@ public final class OwnershipChecker {
     private Map<Ast.Param, Ast.Param> implicitBorrowByValue;
     private Set<Ast.Param> implicitBorrowAmbiguous;
     private Set<Ast.Param> implicitBorrowEffective;
+    /** Effective loans of methods that some subclass overrides with an owned formal. */
+    private Set<Ast.Param> implicitBorrowOwnedByOverride;
 
     private Ast.Param effectiveParam(Ast.Param param) {
         if (implicitBorrowParams == null) computeImplicitBorrowParams();
@@ -856,6 +858,7 @@ public final class OwnershipChecker {
                 }
             }
         }
+        restrictOverriddenBorrows();
         implicitBorrowByValue = new HashMap<>();
         implicitBorrowAmbiguous = new HashSet<>();
         implicitBorrowEffective = new HashSet<>(implicitBorrowParams.values());
@@ -864,6 +867,51 @@ public final class OwnershipChecker {
             Ast.Param prior = implicitBorrowByValue.putIfAbsent(declared, decision);
             if (prior != null && !prior.equals(decision)) implicitBorrowAmbiguous.add(declared);
         }
+    }
+
+    /**
+     * A call through a base class may run an override that keeps its argument.
+     * Such a method does not lend Array arguments or field paths.
+     */
+    private void restrictOverriddenBorrows() {
+        implicitBorrowOwnedByOverride = new HashSet<>();
+        List<Ast.Param> ownedArrays = new ArrayList<>();
+        for (Ast.ModuleDecl module : checkedProgram.modules()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (!(declaration instanceof Ast.ClassDecl derived)) continue;
+                for (Ast.ClassDecl base : ancestorsOf(derived)) {
+                    for (Ast.MethodDecl overridden : base.methods()) {
+                        for (Ast.MethodDecl override : derived.methods()) {
+                            if (!override.name().equals(overridden.name())
+                                    || override.parameters().size() != overridden.parameters().size()) continue;
+                            for (int i = 0; i < override.parameters().size(); i++) {
+                                Ast.Param formal = override.parameters().get(i);
+                                Ast.Param loan = implicitBorrowParams.get(overridden.parameters().get(i));
+                                if (loan == null || implicitBorrowParams.containsKey(formal)
+                                        || formal.type() != null && formal.type().isBorrow()) continue;
+                                implicitBorrowOwnedByOverride.add(loan);
+                                if (loan.type().borrowedTarget().name().equals("Array")) {
+                                    ownedArrays.add(overridden.parameters().get(i));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (Ast.Param param : ownedArrays) implicitBorrowParams.remove(param);
+    }
+
+    private Set<Ast.ClassDecl> ancestorsOf(Ast.ClassDecl derived) {
+        Set<Ast.ClassDecl> found = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        List<Ast.ClassDecl> pending = new ArrayList<>(List.of(derived));
+        while (!pending.isEmpty()) {
+            for (Ast.TypeRef parent : pending.removeLast().parents()) {
+                Ast.ClassDecl base = findClass(parent.name());
+                if (base != null && base != derived && found.add(base)) pending.add(base);
+            }
+        }
+        return found;
     }
 
     /** True when local {@code name} is passed directly to an owned formal of a known function. */
@@ -912,6 +960,13 @@ public final class OwnershipChecker {
         Ast.TypeRef type = param.type();
         if (param.consuming() || type == null || type.isBorrow() || param.structural()
                 || param.mutable()) return;
+        // An Array formal whose body only reads Copy elements is a shared loan.
+        // Every other Array formal keeps its declared ownership.
+        if (isReadOnlyArrayFormal(type, param.name(), body)) {
+            implicitBorrowParams.put(param,
+                    new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
+            return;
+        }
         if (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
                 || type.isTupleType() || type.inferArguments()) return;
         Ast.ClassDecl klass = findClass(type.name());
@@ -926,6 +981,48 @@ public final class OwnershipChecker {
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param,
                 new Ast.Param(Ast.TypeRef.borrowed(type, mutable), param.name(), false, false));
+    }
+
+    private boolean isReadOnlyArrayFormal(Ast.TypeRef type, String name, List<Ast.Stmt> body) {
+        return type.name().equals("Array") && type.arguments().size() == 1
+                && findClass("Array") == null
+                && isCopyType(type.arguments().getFirst())
+                && !containsSuspension(body)
+                && onlyReadsArray(body, name, false);
+    }
+
+    /**
+     * True when every mention of {@code name} is {@code name.size} or
+     * {@code name.get(...)} outside a lambda. This is an allow-list: a move,
+     * write, capture, alias or unrecognised node shape answers false.
+     */
+    private static boolean onlyReadsArray(Object node, String name, boolean inLambda) {
+        if (node == null || node instanceof Number || node instanceof Boolean
+                || node instanceof Character || node instanceof Enum<?>) return true;
+        if (node instanceof String text) return !text.equals(name);
+        if (node instanceof java.util.Collection<?> items) {
+            for (Object item : items) if (!onlyReadsArray(item, name, inLambda)) return false;
+            return true;
+        }
+        if (!inLambda && node instanceof Ast.MemberExpr member
+                && isName(member.receiver(), name) && member.member().equals("size")) return true;
+        if (!inLambda && node instanceof Ast.CallExpr call
+                && call.callee() instanceof Ast.MemberExpr member
+                && isName(member.receiver(), name) && member.member().equals("get")) {
+            return onlyReadsArray(call.arguments(), name, false);
+        }
+        if (node instanceof Ast.AssignExpr assign && assign.target() instanceof Ast.MemberExpr target
+                && isName(target.receiver(), name)) return false;
+        if (!(node instanceof Record record)) return false;
+        boolean nested = inLambda || node instanceof Ast.LambdaExpr;
+        for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+            try {
+                if (!onlyReadsArray(component.getAccessor().invoke(record), name, nested)) return false;
+            } catch (ReflectiveOperationException ignored) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean containsSuspension(Object node) {
@@ -5058,6 +5155,8 @@ public final class OwnershipChecker {
                 Ast.Param param = effectiveParam(params.get(parameterIndex));
                 boolean structuralRead = param.structural() && !param.type().isBorrow();
                 VarState loanOwner = structuralRead ? readonlyInvocationRoot(argument, scope)
+                        : isImplicitProjectedLoan(argument, param, scope)
+                                ? readonlyInvocationRoot(argument, scope)
                         : param.type().isBorrow() ? invocationLoanRoot(argument, scope) : null;
                 boolean mutable = param.type().isBorrow() && param.type().mutableBorrow();
                 if (loanOwner != null) {
@@ -5092,7 +5191,8 @@ public final class OwnershipChecker {
                             && named.kind != ValueKind.IMM_BORROW
                             && named.kind != ValueKind.MUT_BORROW
                             && named.type != null && !named.type.isBorrow();
-                    if (structuralRead || explicit || forwarded || implicitOwner) {
+                    boolean projected = isImplicitProjectedLoan(argument, param, scope);
+                    if (structuralRead || explicit || forwarded || implicitOwner || projected) {
                         beginPersistentBorrow(loanOwner, mutable);
                         activeLoans.add(new CallArgumentLoan(ownershipRoot(loanOwner), mutable));
                     }
@@ -5125,6 +5225,23 @@ public final class OwnershipChecker {
                 }
             }
         }
+    }
+
+    /**
+     * A field path passed to a shared implicitly borrowed formal lends the
+     * field (implicit-argument-borrow-v1). The loan is held on the path's named
+     * root for the whole call. Exclusive formals and mutex-protected roots keep
+     * the by-value rules.
+     */
+    private boolean isImplicitProjectedLoan(Ast.Expr argument, Ast.Param param, Scope scope) {
+        if (!(argument instanceof Ast.MemberExpr) || !param.type().isBorrow()
+                || param.type().mutableBorrow() || !isImplicitBorrowParam(param)
+                || implicitBorrowOwnedByOverride.contains(param)) return false;
+        for (Ast.Expr at = argument; !(at instanceof Ast.NameExpr); at = ((Ast.MemberExpr) at).receiver()) {
+            if (!(at instanceof Ast.MemberExpr)) return false;
+        }
+        VarState root = readonlyInvocationRoot(argument, scope);
+        return root != null && !isScopedMutexReceiver(root);
     }
 
     // A structural/first-class read view freezes the named root for the
@@ -5259,6 +5376,14 @@ public final class OwnershipChecker {
                 }
                 if (!mutable && state.kind != ValueKind.IMM_BORROW && state.kind != ValueKind.MUT_BORROW) {
                     throw error(E_BORROW, callable + " argument " + position + " requires borrowed value; pass rt borrow " + name.name());
+                }
+                return;
+            }
+            if (isImplicitProjectedLoan(arg, param, scope)) {
+                BorrowPlace place = borrowPlace(arg, scope);
+                validateBorrow(place.owner(), false);
+                if (isActorConfinedBorrow(place.owner())) {
+                    throw error(E_ACTOR_LOAN_ESCAPE, "actor self borrow cannot cross an ordinary callable boundary");
                 }
                 return;
             }
