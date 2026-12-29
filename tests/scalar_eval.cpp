@@ -67,8 +67,17 @@ int main() {
     assert(result.ok()&&result.value==42);
   }
   assert(evaluate_source("fnc main():int{val int y=40;const x as int=y+2;return x;}").value==42);
+  {
+    const std::string input="fnc main():int{val mut int x=42;return x;}";
+    const auto parsed=parse_source(input);
+    assert(parsed.ok() && parsed.redundant_mut_offsets.size()==1);
+    assert(parsed.redundant_mut_offsets.front()==input.find("mut"));
+    const auto result=evaluate_source(input);
+    assert(result.ok() && result.value==42);
+    assert(!parse_source("fnc main():int{val mut int x=42;x=1;return x;}").ok());
+  }
   for (const auto* invalid : {"const x as bool=42;", "const int x;",
-      "val mut int x=42;", "const int x=1;const x as int=42;",
+      "val mut mut int x=42;", "const int x=1;const x as int=42;",
       "const mut int x=1;x=42;", "int x=1;x=42;"}) {
     const auto input=std::string("fnc main():int{")+invalid+"return x;}";
     assert(!parse_source(input).ok());
