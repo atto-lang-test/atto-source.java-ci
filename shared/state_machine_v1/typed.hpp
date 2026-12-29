@@ -13,9 +13,10 @@ struct Owner {
   std::size_t predecessor; // index of previous owner, or no_owner for construction
 };
 inline constexpr std::size_t no_owner = static_cast<std::size_t>(-1);
-struct NonZeroGuardError {
-  Name binding;
-  std::size_t rejected_value;
+struct ErrorPayload {
+  Name type, variant;
+  Field field;
+  std::size_t parameter;
 };
 // A checked result owns one of the two mutually exclusive paths.
 // Indices refer to the last original owner and staged successor respectively.
@@ -23,6 +24,7 @@ struct TransitionResult {
   std::optional<Name> binding;
   std::size_t original, successor;
   Name operation;
+  ErrorPayload error;
 };
 struct TypedProgram {
   Machine graph;
@@ -33,7 +35,7 @@ struct TypedProgram {
   std::size_t result_parameter;
   std::size_t condition = no_owner, else_result = no_owner;
   std::vector<Owner> else_owners;
-  std::optional<NonZeroGuardError> failure;
+  std::optional<Name> failure;
   std::optional<TransitionResult> transition;
 };
 
@@ -53,6 +55,23 @@ class ProgramParser {
   std::map<std::pair<std::size_t,std::size_t>,std::string> edges;
   std::map<std::string,std::size_t> operations;
   std::map<std::string,std::string> guards;
+  std::map<std::string,std::map<std::string,Field>> errors;
+  std::map<std::string,Edge> failures;
+  void error_enum() {
+    const auto type=p.identifier();
+    if (type.text=="NonZeroGuardError" || ir.types.contains(type.text) ||
+        !errors.try_emplace(type.text).second) reject("DUPLICATE_TYPE",type.offset);
+    auto& variants=errors.at(type.text);
+    p.expect("as");
+    do {
+      auto tag=p.identifier();
+      p.expect("(");
+      Field field{p.identifier(),p.identifier()};
+      if (!ir.types.contains(field.type.text)) reject("ERROR_FIELD_TYPE",field.type.offset);
+      if (!variants.emplace(tag.text,field).second) reject("DUPLICATE_VARIANT",tag.offset);
+      p.expect(")"); p.expect(";");
+    } while (!p.take("end"));
+  }
   std::size_t live = no_owner;
 
   bool guarded_binding() const {
@@ -84,7 +103,7 @@ class ProgramParser {
     if (ir.owners.size()>=256) reject("LIMIT",p.start);
     const auto dest = checked ? Name{"",p.start} : p.identifier();
     if (arguments.contains(dest.text) || bindings.contains(dest.text) ||
-        (ir.failure && ir.failure->binding.text==dest.text))
+        (ir.failure && ir.failure->text==dest.text))
       reject("DUPLICATE_BINDING",dest.offset);
     if (!checked) p.expect("=");
     const auto machine = p.identifier();
@@ -124,10 +143,11 @@ class ProgramParser {
       if (comma && !p.take(",")) reject("PAYLOAD_ARITY",p.start);
       if (p.token == ")") reject("PAYLOAD_ARITY",p.start);
       const auto arg = p.identifier();
-      if (ir.failure && arg.text==ir.failure->binding.text) {
-        if (!p.take(".") || !p.take("rejected_value")) reject("ERROR_FIELD",arg.offset);
-        if (field.type.text!="int") reject("PAYLOAD_TYPE",arg.offset);
-        next.payload.push_back({field.name,ir.failure->rejected_value,false});
+      if (ir.failure && arg.text==ir.failure->text) {
+        const auto& payload=ir.transition->error;
+        if (!p.take(".") || !p.take(payload.field.name.text)) reject("ERROR_FIELD",arg.offset);
+        if (field.type.text!=payload.field.type.text) reject("PAYLOAD_TYPE",arg.offset);
+        next.payload.push_back({field.name,payload.parameter,false});
         comma=true;
         continue;
       }
@@ -153,13 +173,14 @@ public:
     while (p.token == "define") {
       const Parser saved = p;
       p.next();
+      if (p.take("enum")) { error_enum(); continue; }
       if (!p.take("distinct")) { p = saved; break; }
       const auto type = p.identifier();
-      if (!ir.types.insert(type.text).second) reject("DUPLICATE_TYPE",type.offset);
+      if (type.text=="NonZeroGuardError" || errors.contains(type.text) || !ir.types.insert(type.text).second) reject("DUPLICATE_TYPE",type.offset);
       p.expect("="); p.expect("int"); p.expect(";");
     }
     ir.graph = p.declaration();
-    if (ir.types.contains(ir.graph.name.text)) reject("DUPLICATE_TYPE",ir.graph.name.offset);
+    if (ir.graph.name.text=="NonZeroGuardError" || errors.contains(ir.graph.name.text) || ir.types.contains(ir.graph.name.text)) reject("DUPLICATE_TYPE",ir.graph.name.offset);
     validate(ir.graph);
     for (const auto& state : ir.graph.states) {
       states.emplace(state.name.text,states.size());
@@ -174,6 +195,16 @@ public:
         for (const auto& b : dst.fields)
           if (a.name.text==b.name.text && a.type.text!=b.type.text)
             reject("RETAIN_TYPE",b.name.offset);
+      if (!e.error_type.text.empty()) {
+        if (!errors.contains(e.error_type.text)) reject("ERROR_TYPE",e.error_type.offset);
+        const auto& variants=errors.at(e.error_type.text);
+        if (!variants.contains(e.variant.text)) reject("ERROR_VARIANT",e.variant.offset);
+        const auto& field=variants.at(e.variant.text);
+        for (const auto& f : src.fields)
+          if (f.name.text==e.source_field.text && f.type.text!=field.type.text)
+            reject("ERROR_PAYLOAD_TYPE",e.source_field.offset);
+        failures.emplace(e.operation.text,e);
+      }
       if (!e.nonzero.text.empty()) guards.emplace(e.operation.text,e.nonzero.text);
       const auto to = states.at(e.to.text);
       edges.emplace(std::make_pair(states.at(e.from.text),to),e.operation.text);
@@ -276,7 +307,7 @@ private:
         auto error=p.identifier();
         if (error.text==name.text || arguments.contains(error.text) || bindings.contains(error.text))
           reject("DUPLICATE_BINDING",error.offset);
-        ir.failure=NonZeroGuardError{error,ir.condition};
+        ir.failure=error;
       }
     }
     p.expect(")"); p.expect("->"); p.expect("{");
@@ -291,7 +322,19 @@ private:
     // Stage a successor on a separate path. Never publish it to the failure arm.
     auto success=*this;
     success.bind(true);
-    ir.transition=TransitionResult{result,live,success.live,success.ir.owners.back().operation};
+    const auto& op=success.ir.owners.back().operation;
+    ErrorPayload error{{"NonZeroGuardError",op.offset},{"",op.offset},
+                       {{"int",op.offset},{"rejected_value",op.offset}},success.ir.condition};
+    if (failures.contains(op.text)) {
+      const auto& edge=failures.at(op.text);
+      const auto& slots=ir.owners.at(live).payload;
+      const auto source=std::find_if(slots.begin(),slots.end(),[&](const auto& slot) {
+        return slot.field.text==edge.source_field.text;
+      });
+      if (source==slots.end()) reject("ERROR_SOURCE",edge.source_field.offset);
+      error={edge.error_type,edge.variant,errors.at(edge.error_type.text).at(edge.variant.text),source->parameter};
+    }
+    ir.transition=TransitionResult{result,live,success.live,op,error};
     if (result) {
       // No intervening statement may drop, copy or otherwise observe the result.
       success.p.expect(";");

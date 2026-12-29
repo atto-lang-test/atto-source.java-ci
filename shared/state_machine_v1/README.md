@@ -10,7 +10,7 @@ The input is one declaration. The subset accepts ASCII identifiers, simple unres
 
 The JSON schema discriminator is atto.machine.graph.v1. It carries the machine name, ordered states (name, offset, kind and fields), and ordered edges (from, to, offset of the source name). Fields record name, offset of the field name and unresolved type spelling. The result establishes graph well-formedness only. Never use it to mint a live owner, authorize a transition, assume a field type exists, or mark an ownership, effect, payload, capability or liveness obligation as proven.
 
-The checker exercises the proposed Order example, UTF-8 comment offsets, a forward self-loop, 16 diagnostic cases and all 512 directed graphs on a fixed three-state set. It uses transitive closure independently of the reference worklist. A pass qualifies only this analysis interface on the tested compiler revision.
+The checker exercises the proposed Order example, UTF-8 comment offsets, a forward self-loop, 19 diagnostic cases and all 512 directed graphs on a fixed three-state set. It uses transitive closure independently of the reference worklist. A pass qualifies only this analysis interface on the tested compiler revision.
 
 ## Executable scalar profile
 
@@ -41,7 +41,7 @@ The portable and solver commands above run in atto-common-source. Forge uses the
 
 ### Recoverable guarded transition pilot
 
-See recover.atto for the experimental guard and match syntax. A named edge can require one destination int field to satisfy `where receipt neq 0`. A guarded edge requires a direct match with Success and Failure arms in that order. Failure(original, _) discards the error. Failure(original, failure) binds a NonZeroGuardError in that arm alone. Its int field failure.rejected_value can supply a transition argument, as in typed_failure.atto. The error cannot act as an owner. The pilot does not yet expose a general TransitionResult type or user-defined error payload.
+See recover.atto for the experimental guard and match syntax. A named edge can require one destination int field to satisfy `where receipt neq 0`. A guarded edge requires an exhaustive match with Success and Failure arms in that order. Failure(original, _) discards the error. Failure(original, failure) binds a NonZeroGuardError in that arm alone. Its int field failure.rejected_value can supply a transition argument, as in typed_failure.atto. The error cannot act as an owner. See the extensions below for named results and custom errors.
 
 The checker stages the successor separately. Success owns only the successor. Failure receives the original state and field slots under a new binding, with the original spelling permanently moved. Both arms must settle the owner before returning. Only the selected path executes. The local actor adapter chooses the valid path from immutable arguments before granting its next edge. A failed guard never grants payment and cancellation requires its own authorization.
 
@@ -65,3 +65,24 @@ cancel. The action is rechecked at publication and copies share revocation.
 Anonymous edges use the destination spelling. The model adds two guarded
 publication checks and three witnesses, including a graph-legal payment that
 the receipt guard excludes. This models one local step with a trusted issuer.
+
+### User-defined scalar failure payloads
+
+The experimental error.atto fixture declares a local enum before the machine.
+Each variant carries one named int or previously declared distinct int field.
+The edge clause `where receipt neq 0 fails PaymentError.Declined(reason)`
+chooses one variant statically. On zero, copy reason from the original owner
+into Declined.code. The source name refers to a field of the predecessor,
+never a parameter or staged successor. Nominal types must agree even if main
+never calls the operation. The graph command records the unresolved type,
+variant and source. Only the typed pass resolves the enum declaration.
+
+The Failure arm may project failure.code as a transition argument or discard
+the error with _. Only the declared variant's field is available. The owner
+must still be settled exactly once. The result IR retains the error type,
+variant, field type, field name and source slot even if discarded. The scalar
+emitters need no additional runtime tag because the operation fixes the variant.
+Guards without a fails clause retain NonZeroGuardError.rejected_value.
+
+This pilot does not support dynamic variant selection, destructors, stored
+results, distributed outcomes or throwing arbitrary enum values.

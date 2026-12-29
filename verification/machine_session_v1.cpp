@@ -48,8 +48,22 @@ int main(int argc,char** argv) {
   require(ir.transition->operation.text=="pay" && ir.transition->original==0 && ir.transition->successor==1);
   require(ir.owners.at(ir.transition->original).binding.text=="original");
   require(ir.else_owners.at(ir.transition->successor).binding.text=="paid");
+  const auto custom=read_regular_source((directory/"error.atto").string().c_str(),65536,"limit");
+  const auto typed=atto::state_machine_v1::ProgramParser(custom).parse();
+  require(typed.transition && typed.failure && typed.failure->text=="failure");
+  const auto& error=typed.transition->error;
+  require(error.type.text=="PaymentError" && error.variant.text=="Declined");
+  require(error.field.type.text=="ReasonCode" && error.field.name.text=="code");
+  require(error.parameter==2 && typed.condition==1 && typed.else_result==0);
   for (const auto receipt : {0,42,-1}) {
     std::array<std::int64_t,3> values{17,receipt,99};
+    MachineSessionV1 payment(box,ref,custom,values);
+    denied([&]{(void)payment.issue(receipt ? "cancel" : "pay");});
+    const auto scope=payment.issue(receipt ? "pay" : "cancel");
+    require(!payment.advance(ref,scope,receipt ? "cancel" : "pay"));
+    require(!payment.result());
+    require(payment.advance(ref,scope,receipt ? "pay" : "cancel"));
+    require(payment.result()==(receipt ? 17 : 99));
     MachineSessionV1 linear(box,ref,result,values);
     denied([&]{(void)linear.issue(receipt ? "cancel" : "pay");});
     require(!linear.result());

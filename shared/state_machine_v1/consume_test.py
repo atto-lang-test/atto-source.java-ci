@@ -78,7 +78,41 @@ positive.append((typed_failure,1))
 result = Path(__file__).with_name("result.atto").read_text(encoding="utf-8")
 for source in (result, result.replace("return match","match"), result.replace("return match","^ match")):
     positive.append((source,lambda row: row[0] if row[1] else row[1]))
+custom = Path(__file__).with_name("error.atto").read_text(encoding="utf-8")
+direct = custom.replace("const attempt = Order.pay(take! pending, cart, receipt);\n    return match take! attempt", "return match Order.pay(take! pending, cart, receipt)")
+second = custom.replace("ReasonCode", "int").split("\n",1)[1].replace("Declined(reason)", "InvalidReceipt(reason)").replace("failure.code","failure.value")
+discard = custom.replace("original, failure)", "original, _)").replace("failure.code","reason")
+for source in (custom, direct, second, discard):
+    positive.append((source,lambda row: row[0] if row[1] else row[2]))
+
 def invalid_sources():
+    for old,new,code in [
+        ("where receipt neq 0 ", "", "ERROR_WITHOUT_GUARD"),
+        ("fails PaymentError.", "fails Other.", "ERROR_TYPE"),
+        ("fails PaymentError.", "fails ReasonCode.", "ERROR_TYPE"),
+        (".Declined(reason)", ".Unknown(reason)", "ERROR_VARIANT"),
+        (".Declined(reason)", ".InvalidReceipt(reason)", "ERROR_PAYLOAD_TYPE"),
+        (".Declined(reason)", ".Declined(confirmation)", "ERROR_SOURCE"),
+        (".Declined(reason)", ".Declined(receipt)", "ERROR_SOURCE"),
+        ("ReasonCode code", "Missing code", "ERROR_FIELD_TYPE"),
+        ("InvalidReceipt(int value)", "Declined(int value)", "DUPLICATE_VARIANT"),
+        ("enum PaymentError", "enum ReasonCode", "DUPLICATE_TYPE"),
+        ("enum PaymentError", "enum NonZeroGuardError", "DUPLICATE_TYPE"),
+        ("enum PaymentError", "enum Order", "DUPLICATE_TYPE"),
+        ("ReasonCode cause", "int cause", "PAYLOAD_TYPE"),
+        ("failure.code","failure.rejected_value","ERROR_FIELD"),
+        ("failure.code","failure.value","ERROR_FIELD"),
+        ("failure.code","failure","ERROR_FIELD"),
+        ("failure.code","failure.reason","ERROR_FIELD"),
+        ("original, failure)", "original, _)", "PAYLOAD_TYPE"),
+        ("paid.confirmation", "failure.code", "UNKNOWN_OWNER"),
+        ("take! original", "take! failure", "UNKNOWN_OWNER"),
+    ]:
+        require(old in custom,old)
+        yield custom.replace(old,new,1),code
+    unused = custom.replace("transition pay:", "terminal state Retry { int count; } transition retry: Pending -> Retry where count neq 0 fails PaymentError.InvalidReceipt(reason); transition pay:")
+    yield unused,"ERROR_PAYLOAD_TYPE"
+
     for old,new,code in [
         ("take! attempt", "attempt", "MISSING_TAKE"),
         ("take! attempt", "rt take attempt", "USE_TAKE_BANG"),
