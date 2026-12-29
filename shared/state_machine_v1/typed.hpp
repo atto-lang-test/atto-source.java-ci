@@ -17,6 +17,13 @@ struct NonZeroGuardError {
   Name binding;
   std::size_t rejected_value;
 };
+// A checked result owns one of the two mutually exclusive paths.
+// Indices refer to the last original owner and staged successor respectively.
+struct TransitionResult {
+  std::optional<Name> binding;
+  std::size_t original, successor;
+  Name operation;
+};
 struct TypedProgram {
   Machine graph;
   std::vector<Name> parameters, parameter_types;
@@ -27,6 +34,7 @@ struct TypedProgram {
   std::size_t condition = no_owner, else_result = no_owner;
   std::vector<Owner> else_owners;
   std::optional<NonZeroGuardError> failure;
+  std::optional<TransitionResult> transition;
 };
 
 class ProgramParser {
@@ -47,6 +55,13 @@ class ProgramParser {
   std::map<std::string,std::string> guards;
   std::size_t live = no_owner;
 
+  bool guarded_binding() const {
+    Parser look=p;
+    if (!look.take("const")) return false;
+    look.identifier();
+    return look.take("=") && look.take(ir.graph.name.text) &&
+           look.take(".") && guards.contains(std::string(look.token));
+  }
   void transfer_prefix() {
     if (p.token == "rt") reject("USE_TAKE_BANG",p.start);
     if (p.token != "take") reject("MISSING_TAKE",p.start);
@@ -181,6 +196,17 @@ public:
     if (!ir.types.contains(ir.result_type.text)) reject("RESULT_TYPE",ir.result_type.offset);
     p.expect("{");
     bindings_until_exit(true);
+    if (guarded_binding()) {
+      p.expect("const");
+      const auto result=p.identifier();
+      if (arguments.contains(result.text) || bindings.contains(result.text))
+        reject("DUPLICATE_BINDING",result.offset);
+      p.expect("=");
+      transition_match(result);
+      p.expect("}");
+      if (!p.token.empty()) reject("TRAILING",p.start);
+      return std::move(ir);
+    }
     const bool binding = conditional_binding();
     Name result{"",0};
     if (binding) {
@@ -260,11 +286,24 @@ private:
     finish_path(Mode::Value);
     p.expect("}");
   }
-  void transition_match() {
+  void transition_match(std::optional<Name> result=std::nullopt) {
     if (live==no_owner) reject("UNKNOWN_OWNER",p.start);
     // Stage a successor on a separate path. Never publish it to the failure arm.
     auto success=*this;
     success.bind(true);
+    ir.transition=TransitionResult{result,live,success.live,success.ir.owners.back().operation};
+    if (result) {
+      // No intervening statement may drop, copy or otherwise observe the result.
+      success.p.expect(";");
+      success.return_marker();
+      if (!success.p.take("match")) reject("UNHANDLED_FAILURE",success.p.start);
+      success.transfer_prefix();
+      const auto used=success.p.identifier();
+      if (used.text!=result->text) reject("RESULT_BINDING",used.offset);
+      // Reserve the consumed name in both arms, without minting another owner.
+      success.bindings.emplace(result->text,no_owner);
+      bindings.emplace(result->text,no_owner);
+    }
     success.p.expect("over");
     success.arm_binding(false);
     p=success.p;
@@ -279,7 +318,7 @@ private:
     ir.else_owners=std::move(success.ir.owners);
   }
   void bindings_until_exit(bool allow_result=false) {
-    while (!(allow_result && conditional_binding()) && p.take("const")) {
+    while (!(allow_result && (conditional_binding() || guarded_binding())) && p.take("const")) {
       bind();
     }
   }

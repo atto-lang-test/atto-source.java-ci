@@ -62,9 +62,13 @@ class MachineSessionV1 final {
   MachineSessionV1& operator=(const MachineSessionV1&) = delete;
 
   // A grant authorizes only this session's next edge at the current revision.
-  Grant issue() const {
+  Grant issue(std::string_view operation) const {
     auto lock=mailbox.lock_authorized(owner,owner);
     if (revision+1>=plan.owners.size()) throw std::logic_error("terminal state");
+    // The immutable plan and revision identify one operation. A rejected pay
+    // must never silently turn a payment authorization into a cancellation.
+    if (plan.owners[revision+1].operation.text!=operation)
+      throw std::invalid_argument("operation does not match next transition");
     return Grant(identity,revision);
   }
   void revoke(const Grant& grant) {

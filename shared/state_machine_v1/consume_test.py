@@ -75,7 +75,29 @@ positive.extend([
 ])
 typed_failure = Path(__file__).with_name("typed_failure.atto").read_text(encoding="utf-8")
 positive.append((typed_failure,1))
+result = Path(__file__).with_name("result.atto").read_text(encoding="utf-8")
+for source in (result, result.replace("return match","match"), result.replace("return match","^ match")):
+    positive.append((source,lambda row: row[0] if row[1] else row[1]))
 def invalid_sources():
+    for old,new,code in [
+        ("take! attempt", "attempt", "MISSING_TAKE"),
+        ("take! attempt", "rt take attempt", "USE_TAKE_BANG"),
+        ("take! attempt", "take! pending", "RESULT_BINDING"),
+        ("take! attempt", "take! other", "RESULT_BINDING"),
+        ("const attempt", "const pending", "DUPLICATE_BINDING"),
+        ("const attempt", "const receipt", "DUPLICATE_BINDING"),
+        ("return match", "const copy = attempt; return match", "UNHANDLED_FAILURE"),
+        ("paid.cart", "attempt.cart", "MOVED"),
+        ("paid.cart", "pending.cart", "MOVED"),
+        ("take! original", "take! attempt", "MOVED"),
+        ("take! original", "take! pending", "MOVED"),
+        ("original, failure", "original, attempt", "DUPLICATE_BINDING"),
+        ("Success(paid)", "Success(attempt)", "DUPLICATE_BINDING"),
+        ("Failure(original", "Failure(attempt", "DUPLICATE_BINDING"),
+    ]:
+        require(old in result,old)
+        yield result.replace(old,new,1),code
+
     yield named.replace("transition pay:", "terminal state Bad { ReceiptId cart; } transition reject: Pending -> Bad; transition pay:"), "RETAIN_TYPE"
     for old,new,code in [
         ("failure.rejected_value","failure","ERROR_FIELD"),
