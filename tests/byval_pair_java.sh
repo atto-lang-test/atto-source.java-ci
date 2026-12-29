@@ -56,7 +56,11 @@ public class Peer {
     }
 }
 JAVA
-javac -proc:none -sourcepath src/main/java -d "$tmp" "$tmp/Build.java"
+# Compile the lexer dependency closure on the class path. The full runtime
+# module descriptor requires Graal and database dependencies unrelated to it.
+mkdir "$tmp/src"
+ln -s "$PWD/src/main/java/dev" "$tmp/src/dev"
+javac -proc:none -sourcepath "$tmp/src" -d "$tmp" "$tmp/Build.java"
 java -cp "$tmp" Build tests/byval_pair_java.atto "$tmp/AttoPair.java"
 javac -proc:none -d "$tmp" "$tmp/AttoPair.java" "$tmp/Peer.java"
 javap -classpath "$tmp" -public -s AttoPair > "$tmp/descriptor"
