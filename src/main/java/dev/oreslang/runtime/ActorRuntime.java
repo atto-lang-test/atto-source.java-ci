@@ -10623,24 +10623,25 @@ public final class ActorRuntime implements AutoCloseable {
      * shared wrappers are unwrapped and copied into the private message graph.
      */
     private static Object isolateCopy(Object value) {
-        return isolateCopy(value, new IdentityHashMap<>(), 0);
+        return isolateCopy(value, new PrivateCopyState(), 0);
     }
 
-    private static Object isolateCopy(
-            Object value,
-            IdentityHashMap<Object, Boolean> visiting,
-            int depth) {
-        return isolateCopy(value, visiting, depth, new long[]{0L});
+    // Per delivery only. Count expanded paths even when reusing a completed
+    // immutable copy, so aliases cannot weaken the depth or node limits.
+    private record PrivateCopyEntry(Object copy, long nodes, int height) {}
+
+    private static final class PrivateCopyState {
+        final IdentityHashMap<Object, Boolean> active = new IdentityHashMap<>();
+        final IdentityHashMap<Object, PrivateCopyEntry> completed = new IdentityHashMap<>();
+        long visited;
+        int deepest;
     }
 
-    private static Object isolateCopy(
-            Object value,
-            IdentityHashMap<Object, Boolean> visiting,
-            int depth,
-            long[] budget) {
+    private static Object isolateCopy(Object value, PrivateCopyState state, int depth) {
         requireGraphDepth(depth);
-        requireGraphNodeCapacity(budget[0], 1L);
-        budget[0]++;
+        requireGraphNodeCapacity(state.visited, 1L);
+        state.visited++;
+        state.deepest = Math.max(state.deepest, depth);
         if (isScalar(value)) return value;
         if (value instanceof ActorRuntime.SyncCell<?>) {
             throw new IllegalArgumentException("private actors cannot receive shared SyncCell values");
@@ -10651,7 +10652,7 @@ public final class ActorRuntime implements AutoCloseable {
         if (value instanceof OresMutex.Local<?> || value instanceof OresMutex.Guard<?>) {
             throw new IllegalArgumentException("actor-local mutex state cannot cross actor boundaries");
         }
-        if (value instanceof Shared<?> shared) return isolateCopy(shared.value(), visiting, depth + 1, budget);
+        if (value instanceof Shared<?> shared) return isolateCopy(shared.value(), state, depth + 1);
         if (value instanceof ActorRuntime.ActorRef<?> ref) return ref;
         if (value instanceof ActorRuntime.ActorGroupJoinCapability) {
             throw new IllegalArgumentException(
@@ -10659,51 +10660,65 @@ public final class ActorRuntime implements AutoCloseable {
                             + "use a target-bound CONTROL invitation");
         }
 
-        if (visiting.put(value, Boolean.TRUE) != null) {
+        PrivateCopyEntry prior = state.completed.get(value);
+        if (prior != null) {
+            requireGraphDepth(depth + prior.height());
+            requireGraphNodeCapacity(state.visited, prior.nodes() - 1L);
+            state.visited += prior.nodes() - 1L;
+            state.deepest = Math.max(state.deepest, depth + prior.height());
+            return prior.copy();
+        }
+        if (state.active.put(value, Boolean.TRUE) != null) {
             throw new IllegalArgumentException("cyclic values cannot cross private actor boundaries");
         }
+        long start = state.visited;
+        int outerDepth = state.deepest;
+        state.deepest = depth;
         try {
+            Object result;
             if (value instanceof List<?> list) {
                 List<Object> copy = new ArrayList<>();
-                for (Object item : list) copy.add(isolateCopy(item, visiting, depth + 1, budget));
-                return Collections.unmodifiableList(copy);
-            }
-            if (value instanceof Set<?> set) {
+                for (Object item : list) copy.add(isolateCopy(item, state, depth + 1));
+                result = Collections.unmodifiableList(copy);
+            } else if (value instanceof Set<?> set) {
                 LinkedHashSet<Object> copy = new LinkedHashSet<>();
                 for (Object item : set) {
-                    Object detached = isolateCopy(item, visiting, depth + 1, budget);
+                    Object detached = isolateCopy(item, state, depth + 1);
                     if (!copy.add(detached)) {
                         throw new IllegalArgumentException(
                                 "duplicate logical Set element during private actor copy");
                     }
                 }
-                return Collections.unmodifiableSet(copy);
-            }
-            if (value instanceof Map<?, ?> map) {
+                result = Collections.unmodifiableSet(copy);
+            } else if (value instanceof Map<?, ?> map) {
                 Map<Object, Object> copy = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    Object detachedKey = isolateCopy(entry.getKey(), visiting, depth + 1, budget);
-                    Object detachedValue = isolateCopy(entry.getValue(), visiting, depth + 1, budget);
+                    Object detachedKey = isolateCopy(entry.getKey(), state, depth + 1);
+                    Object detachedValue = isolateCopy(entry.getValue(), state, depth + 1);
                     if (copy.containsKey(detachedKey)) {
                         throw new IllegalArgumentException(
                                 "duplicate logical Map key during private actor copy");
                     }
                     copy.put(detachedKey, detachedValue);
                 }
-                return Collections.unmodifiableMap(copy);
-            }
-            if (value.getClass().isArray()) {
+                result = Collections.unmodifiableMap(copy);
+            } else if (value.getClass().isArray()) {
                 int length = Array.getLength(value);
                 List<Object> copy = new ArrayList<>(length);
                 for (int i = 0; i < length; i++) {
-                    copy.add(isolateCopy(Array.get(value, i), visiting, depth + 1, budget));
+                    copy.add(isolateCopy(Array.get(value, i), state, depth + 1));
                 }
-                return Collections.unmodifiableList(copy);
+                result = Collections.unmodifiableList(copy);
+            } else {
+                throw new IllegalArgumentException("value of type " + value.getClass().getName()
+                        + " is not Sendable; mutable host objects cannot cross actor boundaries");
             }
-            throw new IllegalArgumentException("value of type " + value.getClass().getName()
-                    + " is not Sendable; mutable host objects cannot cross actor boundaries");
+            state.completed.put(value, new PrivateCopyEntry(
+                    result, state.visited - start + 1L, state.deepest - depth));
+            return result;
         } finally {
-            visiting.remove(value);
+            state.active.remove(value);
+            state.deepest = Math.max(outerDepth, state.deepest);
         }
     }
 
