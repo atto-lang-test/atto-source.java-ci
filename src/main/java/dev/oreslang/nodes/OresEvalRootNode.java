@@ -2659,7 +2659,11 @@ public final class OresEvalRootNode extends RootNode {
                     case THROW -> {
                         if (function != null && function.trapped() && function.async()) {
                             Throwable failure = flow.failure();
-                            if (dev.oreslang.runtime.AsyncTrapAdmission.accepts(
+                            // A failed checked cast is raised by the evaluator itself, with
+                            // no cause and suppression disabled, so it hides nothing.
+                            boolean failedCast = failure instanceof OresCastError
+                                    && !cancellationUnwinding && activeCleanup.isEmpty();
+                            if (failedCast || dev.oreslang.runtime.AsyncTrapAdmission.accepts(
                                     failure, cancellationUnwinding, activeCleanup.isEmpty())) {
                                 done(trapErr(failure));
                             } else {
