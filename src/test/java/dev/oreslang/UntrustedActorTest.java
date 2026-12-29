@@ -228,7 +228,7 @@ final class UntrustedActorTest {
     }
 
     @Test
-    void sourceUntrustedActorCannotInvokeActorRefSendAsIpc() {
+    void sourceUntrustedActorCannotAcquireIpcTargetBySpawning() {
         IllegalArgumentException denied = assertThrows(IllegalArgumentException.class,
                 () -> dev.oreslang.types.TypeChecker.check(Parser.parse("""
                         define actor Endpoint as
@@ -243,7 +243,7 @@ final class UntrustedActorTest {
                           }
                         end
                         """)));
-        assertTrue(denied.getMessage().contains("untrusted actors cannot send actor messages"),
+        assertTrue(denied.getMessage().contains("untrusted actors cannot spawn actors"),
                 denied.getMessage());
     }
 

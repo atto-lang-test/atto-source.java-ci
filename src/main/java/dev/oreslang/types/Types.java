@@ -1,17 +1,25 @@
 package dev.oreslang.types;
 
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public final class Types {
     private Types() { }
 
     public sealed interface Type permits Primitive, Named, SelfType, Borrow, ClassNamespace, Record, Function, ListType, Tuple, Union, Generic, StringLiteral, BoolLiteral, Not, Unknown { }
+
+    /** Distinguishes runtime records, internal structural contracts, and concrete structs. */
+    public enum AggregateKind { RECORD, CONTRACT, STRUCT }
+
+    private static boolean compatibleAggregateKinds(AggregateKind left, AggregateKind right) {
+        // Concrete structs are a distinct exact-shape value domain. RECORD and
+        // CONTRACT share structural row semantics; CONTRACT only carries
+        // compiler-internal method-signature metadata in addition to data fields.
+        return left == AggregateKind.STRUCT || right == AggregateKind.STRUCT
+                ? left == right
+                : true;
+    }
 
     public enum Primitive implements Type {
         INT, FLOAT, DECIMAL, COMPLEX, BOOL, STRING, VOID, NULL
@@ -45,32 +53,85 @@ public final class Types {
      * structural compatibility dimension: it prevents mutation from being
      * regained through aliases while preserving ordinary shape matching.
      */
-    public record Record(Map<String, Type> members, boolean readOnly) implements Type {
-        public Record { members = Map.copyOf(members); }
-        public Record(Map<String, Type> members) { this(members, false); }
+    public record Record(Map<String, Type> members, boolean readOnly, AggregateKind kind) implements Type {
+        public Record {
+            members = Map.copyOf(members);
+            kind = Objects.requireNonNull(kind, "aggregate kind");
+            if (kind == AggregateKind.STRUCT && readOnly) {
+                throw new IllegalArgumentException(
+                        "struct mutability is a binding/borrow capability, not a readonly structural type bit");
+            }
+        }
+        public Record(Map<String, Type> members) { this(members, false, AggregateKind.RECORD); }
+        public Record(Map<String, Type> members, boolean readOnly) {
+            this(members, readOnly, AggregateKind.RECORD);
+        }
+        public static Record struct(Map<String, Type> members) {
+            return new Record(members, false, AggregateKind.STRUCT);
+        }
+        public static Record contract(Map<String, Type> members) {
+            return new Record(members, false, AggregateKind.CONTRACT);
+        }
+    }
+
+    /** Compiler-internal resolved may-effects; source effect syntax is not admitted here. */
+    public record CheckedEffects(List<Type> throwsTypes, List<Type> raisesTypes,
+                                 List<Type> panicsTypes) {
+        public CheckedEffects {
+            throwsTypes = normalize(throwsTypes);
+            raisesTypes = normalize(raisesTypes);
+            panicsTypes = normalize(panicsTypes);
+        }
+
+        /** Effect clauses denote sets rather than declaration-order-sensitive lists. */
+        private static List<Type> normalize(List<Type> input) {
+            return List.copyOf(input).stream()
+                    .distinct()
+                    .sorted(java.util.Comparator.comparing(Type::toString))
+                    .toList();
+        }
+
+        public static CheckedEffects none() {
+            return new CheckedEffects(List.of(), List.of(), List.of());
+        }
+
+        public boolean isEmpty() {
+            return throwsTypes.isEmpty() && raisesTypes.isEmpty() && panicsTypes.isEmpty();
+        }
+
+        /** Exact-type category preservation; nominal Error subtyping is a separate gate. */
+        public boolean isSubsetOf(CheckedEffects allowance) {
+            return allowance.throwsTypes.containsAll(throwsTypes)
+                    && allowance.raisesTypes.containsAll(raisesTypes)
+                    && allowance.panicsTypes.containsAll(panicsTypes);
+        }
     }
 
     public record Function(
             List<Type> parameters,
             List<Boolean> mutableParameters,
             boolean async,
-            Type result) implements Type {
+            Type result,
+            CheckedEffects effects) implements Type {
         public Function {
             parameters = List.copyOf(parameters);
             mutableParameters = List.copyOf(mutableParameters);
+            Objects.requireNonNull(effects, "checked function effects");
             if (parameters.size() != mutableParameters.size()) {
                 throw new IllegalArgumentException(
                         "function parameter mutability metadata must match parameter arity");
             }
         }
 
-        /**
-         * Source-level Fnc<...> types and built-in callables have no mutable
-         * parameters and are synchronous unless a declaration explicitly says
-         * otherwise.
-         */
+        /** Existing producers emit pure function values until effect inference is connected. */
+        public Function(List<Type> parameters, List<Boolean> mutableParameters,
+                        boolean async, Type result) {
+            this(parameters, mutableParameters, async, result, CheckedEffects.none());
+        }
+
         public Function(List<Type> parameters, Type result) {
-            this(parameters, java.util.Collections.nCopies(parameters.size(), false), false, result);
+            this(parameters, java.util.Collections.nCopies(parameters.size(), false), false,
+                    result, CheckedEffects.none());
         }
     }
 
@@ -126,484 +187,179 @@ public final class Types {
      * ordinary dynamic compatibility treats them permissively. Structural
      * absence is not proof: a narrowed/widened record view may hide fields.
      */
-    private static final int MAX_RELATION_PROOF_STEPS = 100_000;
-
-    /** Identity-only pair key: structural record equality is itself recursive. */
-    private static final class TypePair {
-        private final Type left;
-        private final Type right;
-
-        private TypePair(Type left, Type right) {
-            this.left = left;
-            this.right = right;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof TypePair pair
-                    && left == pair.left && right == pair.right;
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * System.identityHashCode(left) + System.identityHashCode(right);
-        }
-    }
-
-    private static final class RelationProof {
-        private int remaining = MAX_RELATION_PROOF_STEPS;
-        private boolean exhausted;
-        private final Map<TypePair, Boolean> equal = new HashMap<>();
-        private final Map<TypePair, Boolean> assignable = new HashMap<>();
-        private final Map<TypePair, Boolean> disjoint = new HashMap<>();
-        private final IdentityHashMap<Type, Boolean> uncertain = new IdentityHashMap<>();
-
-        private boolean step() {
-            if (--remaining < 0) {
-                exhausted = true;
-                return false;
-            }
-            return true;
-        }
-    }
-
     public static boolean areProvablyDisjoint(Type first, Type second) {
-        Objects.requireNonNull(first);
-        Objects.requireNonNull(second);
-        if (!isStructurallyWellFormed(first) || !isStructurallyWellFormed(second)) {
-            return false;
-        }
-        return areProvablyDisjointChecked(first, second, new RelationProof());
-    }
-
-    private static boolean areProvablyDisjointChecked(
-            Type first, Type second, RelationProof proof) {
-        TypePair key = new TypePair(first, second);
-        Boolean cached = proof.disjoint.get(key);
-        if (cached != null) return cached;
-        if (!proof.step()) return false;
-
-        boolean result;
         if (first == Unknown.INSTANCE || second == Unknown.INSTANCE
-                || first instanceof Generic || second instanceof Generic) {
-            result = false;
-        } else if (sameTypeChecked(first, second, proof)) {
-            result = false;
-        } else if (proof.exhausted) {
-            result = false;
-        } else if (first instanceof Union union) {
-            result = true;
-            for (Type option : union.options()) {
-                if (!areProvablyDisjointChecked(option, second, proof)) {
-                    result = false;
-                    break;
-                }
-            }
-        } else if (second instanceof Union union) {
-            result = true;
-            for (Type option : union.options()) {
-                if (!areProvablyDisjointChecked(first, option, proof)) {
-                    result = false;
-                    break;
-                }
-            }
-        } else if (first instanceof Not not) {
-            result = isAssignableChecked(second, not.excluded(), proof)
-                    && !containsUncertainTypeChecked(second, proof);
-        } else if (second instanceof Not not) {
-            result = isAssignableChecked(first, not.excluded(), proof)
-                    && !containsUncertainTypeChecked(first, proof);
-        } else if (first instanceof BoolLiteral a && second instanceof BoolLiteral b) {
-            result = a.value() != b.value();
-        } else if (first instanceof BoolLiteral) {
-            result = second != Primitive.BOOL
-                    && second != Primitive.VOID && second != Primitive.NULL
-                    && !(second instanceof Not);
-        } else if (second instanceof BoolLiteral) {
-            result = areProvablyDisjointChecked(second, first, proof);
-        } else if (first instanceof StringLiteral a && second instanceof StringLiteral b) {
-            result = !Objects.equals(a.value(), b.value());
-        } else if (first instanceof StringLiteral) {
-            result = second != Primitive.STRING;
-        } else if (second instanceof StringLiteral) {
-            result = areProvablyDisjointChecked(second, first, proof);
-        } else if (first instanceof Primitive a && second instanceof Primitive b) {
+                || first instanceof Generic || second instanceof Generic) return false;
+        if (first.equals(second)) return false;
+        if (first instanceof Union union) {
+            return union.options().stream().allMatch(option -> areProvablyDisjoint(option, second));
+        }
+        if (second instanceof Union union) {
+            return union.options().stream().allMatch(option -> areProvablyDisjoint(first, option));
+        }
+        if (first instanceof Not not) {
+            return isAssignable(second, not.excluded()) && !containsUncertainType(second);
+        }
+        if (second instanceof Not not) {
+            return isAssignable(first, not.excluded()) && !containsUncertainType(first);
+        }
+        if (first instanceof BoolLiteral a && second instanceof BoolLiteral b) return a.value() != b.value();
+        if (first instanceof BoolLiteral) return second != Primitive.BOOL
+                && second != Primitive.VOID && second != Primitive.NULL
+                && !(second instanceof Not);
+        if (second instanceof BoolLiteral) return areProvablyDisjoint(second, first);
+        if (first instanceof StringLiteral && second instanceof StringLiteral) return !first.equals(second);
+        if (first instanceof StringLiteral) return second != Primitive.STRING;
+        if (second instanceof StringLiteral) return areProvablyDisjoint(second, first);
+        if (first instanceof Primitive a && second instanceof Primitive b) {
             // Numeric widening makes primitive numeric domains potentially overlap.
-            result = a != b && !(isNumeric(a) && isNumeric(b));
-        } else if (first instanceof Record a && second instanceof Record b) {
-            result = false;
+            return a != b && !(isNumeric(a) && isNumeric(b));
+        }
+        if (first instanceof Record a && second instanceof Record b) {
+            if (!compatibleAggregateKinds(a.kind(), b.kind())) return true;
+            // Only conflicting *known* fields prove disjointness. Missing keys do not.
             for (var entry : a.members().entrySet()) {
                 Type candidate = b.members().get(entry.getKey());
-                if (candidate != null
-                        && areProvablyDisjointChecked(entry.getValue(), candidate, proof)) {
-                    result = true;
-                    break;
-                }
+                if (candidate != null && areProvablyDisjoint(entry.getValue(), candidate)) return true;
             }
-        } else {
-            result = (first instanceof Record && second instanceof Primitive)
-                    || (second instanceof Record && first instanceof Primitive)
-                    || (first instanceof Named && second instanceof Primitive)
-                    || (second instanceof Named && first instanceof Primitive)
-                    || (first instanceof ListType && second instanceof Primitive)
-                    || (second instanceof ListType && first instanceof Primitive)
-                    || (first instanceof Tuple && second instanceof Primitive)
-                    || (second instanceof Tuple && first instanceof Primitive);
+            return false;
         }
-        if (proof.exhausted) result = false;
-        proof.disjoint.put(key, result);
-        return result;
+        if (first instanceof Record && second instanceof Primitive
+                || second instanceof Record && first instanceof Primitive) return true;
+        if (first instanceof Named && second instanceof Primitive
+                || second instanceof Named && first instanceof Primitive) return true;
+        if (first instanceof ListType && second instanceof Primitive
+                || second instanceof ListType && first instanceof Primitive) return true;
+        if (first instanceof Tuple && second instanceof Primitive
+                || second instanceof Tuple && first instanceof Primitive) return true;
+        return false; // Not knowing if types overlap is NOT proof of exclusion.
     }
 
-    private static boolean containsUncertainTypeChecked(Type type, RelationProof proof) {
-        Boolean cached = proof.uncertain.get(type);
-        if (cached != null) return cached;
-        if (!proof.step()) return true;
-
-        boolean result;
-        if (type == Unknown.INSTANCE || type instanceof Generic) {
-            result = true;
-        } else if (type instanceof Union union) {
-            result = false;
-            for (Type option : union.options()) {
-                if (containsUncertainTypeChecked(option, proof)) {
-                    result = true;
-                    break;
-                }
-            }
-        } else if (type instanceof Not not) {
-            result = containsUncertainTypeChecked(not.excluded(), proof);
-        } else if (type instanceof Named named) {
-            result = anyUncertain(named.arguments(), proof);
-        } else if (type instanceof Record record) {
-            result = anyUncertain(record.members().values(), proof);
-        } else if (type instanceof ListType list) {
-            result = containsUncertainTypeChecked(list.element(), proof);
-        } else if (type instanceof Tuple tuple) {
-            result = anyUncertain(tuple.elements(), proof);
-        } else if (type instanceof Function function) {
-            result = anyUncertain(function.parameters(), proof)
-                    || containsUncertainTypeChecked(function.result(), proof);
-        } else if (type instanceof Borrow borrow) {
-            result = containsUncertainTypeChecked(borrow.target(), proof);
-        } else if (type instanceof SelfType self) {
-            result = containsUncertainTypeChecked(self.bound(), proof);
-        } else {
-            result = false;
-        }
-        if (proof.exhausted) result = true;
-        proof.uncertain.put(type, result);
-        return result;
-    }
-
-    private static boolean anyUncertain(
-            Iterable<? extends Type> types, RelationProof proof) {
-        for (Type type : types) {
-            if (containsUncertainTypeChecked(type, proof)) return true;
-        }
+    // Shared package-internal proof query for both type relations.
+    static boolean containsUncertainType(Type type) {
+        if (type == Unknown.INSTANCE || type instanceof Generic) return true;
+        if (type instanceof Union union) return union.options().stream().anyMatch(Types::containsUncertainType);
+        if (type instanceof Not not) return containsUncertainType(not.excluded());
+        if (type instanceof Named named) return named.arguments().stream().anyMatch(Types::containsUncertainType);
+        if (type instanceof Record record) return record.members().values().stream().anyMatch(Types::containsUncertainType);
+        if (type instanceof ListType list) return containsUncertainType(list.element());
+        if (type instanceof Tuple tuple) return tuple.elements().stream().anyMatch(Types::containsUncertainType);
+        if (type instanceof Function function) return function.parameters().stream().anyMatch(Types::containsUncertainType)
+                || containsUncertainType(function.result())
+                || function.effects().throwsTypes().stream().anyMatch(Types::containsUncertainType)
+                || function.effects().raisesTypes().stream().anyMatch(Types::containsUncertainType)
+                || function.effects().panicsTypes().stream().anyMatch(Types::containsUncertainType);
+        if (type instanceof Borrow borrow) return containsUncertainType(borrow.target());
+        if (type instanceof SelfType self) return containsUncertainType(self.bound());
         return false;
     }
 
     public static boolean isAssignable(Type from, Type to) {
         Objects.requireNonNull(from);
         Objects.requireNonNull(to);
-        // Validate the entire structural type once before any permissive
-        // Unknown/generic/equality/negative-type shortcut can authorize it.
-        // The shared budget also turns pathologically deep or wide malformed
-        // compiler API input into a controlled fail-closed result.
-        if (!isStructurallyWellFormed(from) || !isStructurallyWellFormed(to)) {
-            return false;
-        }
-        return isAssignableChecked(from, to, new RelationProof());
-    }
-
-    private static boolean isAssignableChecked(
-            Type from, Type to, RelationProof proof) {
-        TypePair key = new TypePair(from, to);
-        Boolean cached = proof.assignable.get(key);
-        if (cached != null) return cached;
-        if (!proof.step()) return false;
-
-        boolean result;
         // Complements must be checked before permissive Unknown/Generic rules.
         // No compiler pass may turn uncertainty into a negative-type proof.
         if (to instanceof Not negative) {
-            result = from instanceof Not source
-                    ? sameTypeChecked(source.excluded(), negative.excluded(), proof)
-                    : areProvablyDisjointChecked(from, negative.excluded(), proof);
-        } else if (from instanceof Not) {
-            result = to == Unknown.INSTANCE;
-        } else if (from instanceof BoolLiteral && to == Primitive.BOOL) {
-            result = true;
-        } else if (from == Unknown.INSTANCE || to == Unknown.INSTANCE) {
-            result = true;
-        } else if (to instanceof Generic || from instanceof Generic) {
-            result = true;
-        } else if (sameTypeChecked(from, to, proof)) {
-            result = true;
-        } else if (proof.exhausted) {
-            result = false;
-        } else if (from instanceof SelfType source) {
+            if (from instanceof Not source) return source.excluded().equals(negative.excluded());
+            return areProvablyDisjoint(from, negative.excluded());
+        }
+        if (from instanceof Not) return to == Unknown.INSTANCE;
+        if (from instanceof BoolLiteral && to == Primitive.BOOL) return true;
+        // Unknown cannot prove a callable's checked effect contract; an
+        // effectful callable cannot discard its effects through Unknown.
+        if (from == Unknown.INSTANCE && to instanceof Function) return false;
+        if (to == Unknown.INSTANCE && from instanceof Function fn
+                && !fn.effects().isEmpty()) return false;
+        if (from == Unknown.INSTANCE || to == Unknown.INSTANCE) return true;
+        if (to instanceof Generic || from instanceof Generic) return true;
+        if (from.equals(to)) return true;
+        if (from instanceof SelfType source) {
             if (to instanceof SelfType target) {
-                result = isAssignableChecked(source.bound(), target.bound(), proof)
-                        && isAssignableChecked(target.bound(), source.bound(), proof);
-            } else {
-                result = isAssignableChecked(source.bound(), to, proof);
+                return isAssignable(source.bound(), target.bound())
+                        && isAssignable(target.bound(), source.bound());
             }
-        } else if (to instanceof SelfType) {
-            // A nominal base value cannot manufacture the receiver-polymorphic proof.
-            result = false;
-        } else if (from instanceof StringLiteral && to == Primitive.STRING) {
-            result = true;
-        } else if (from instanceof Union source) {
-            result = true;
-            for (Type option : source.options()) {
-                if (!isAssignableChecked(option, to, proof)) {
-                    result = false;
-                    break;
-                }
+            return isAssignable(source.bound(), to);
+        }
+        // A nominal base value cannot manufacture the receiver-polymorphic proof.
+        if (to instanceof SelfType) return false;
+        if (from instanceof StringLiteral && to == Primitive.STRING) return true;
+
+        if (from instanceof Union source) {
+            return source.options().stream().allMatch(option -> isAssignable(option, to));
+        }
+        if (to instanceof Union target) {
+            return target.options().stream().anyMatch(option -> isAssignable(from, option));
+        }
+
+        if (from instanceof Borrow source && to instanceof Borrow target) {
+            if (target.mutable() && !source.mutable()) return false;
+            return isAssignable(source.target(), target.target()) && isAssignable(target.target(), source.target());
+        }
+
+        if (from instanceof Named source && to instanceof Named target && source.name().equals(target.name())) {
+            if (source.arguments().size() != target.arguments().size()) return false;
+            for (int i = 0; i < source.arguments().size(); i++) {
+                Type a = source.arguments().get(i), b = target.arguments().get(i);
+                if (!isAssignable(a, b) || !isAssignable(b, a)) return false;
             }
-        } else if (to instanceof Union target) {
-            result = false;
-            for (Type option : target.options()) {
-                if (isAssignableChecked(from, option, proof)) {
-                    result = true;
-                    break;
-                }
-            }
-        } else if (from instanceof Borrow source && to instanceof Borrow target) {
-            result = !target.mutable() || source.mutable();
-            if (result) {
-                result = isAssignableChecked(source.target(), target.target(), proof)
-                        && isAssignableChecked(target.target(), source.target(), proof);
-            }
-        } else if (from instanceof Named source && to instanceof Named target
-                && Objects.equals(source.name(), target.name())) {
-            result = source.arguments().size() == target.arguments().size();
-            for (int i = 0; result && i < source.arguments().size(); i++) {
-                Type a = source.arguments().get(i);
-                Type b = target.arguments().get(i);
-                result = isAssignableChecked(a, b, proof)
-                        && isAssignableChecked(b, a, proof);
-            }
-        } else if (from instanceof Record source && to instanceof Record target) {
-            result = true;
+            return true;
+        }
+
+        if (from instanceof Record source && to instanceof Record target) {
+            if (!compatibleAggregateKinds(source.kind(), target.kind())) return false;
+            // Structs are closed concrete shapes: unlike records/contracts, they do not
+            // participate in row-width subtyping. A lexical infer<T> alias can
+            // therefore name the exact generated struct shape.
+            if (source.kind() == AggregateKind.STRUCT
+                    && source.members().size() != target.members().size()) return false;
+            // Readonly structural views may covariantly read fields, but
+            // writable destinations cannot widen even one member type:
+            // such an alias could later write a FLOAT/Unknown into an INT slot.
+            if (!target.readOnly() && source.readOnly()) return false;
             for (Map.Entry<String, Type> required : target.members().entrySet()) {
                 Type actual = source.members().get(required.getKey());
-                if (actual == null
-                        || !isAssignableChecked(actual, required.getValue(), proof)) {
-                    result = false;
-                    break;
+                if (actual == null) return false;
+                if (target.readOnly()) {
+                    // Unknown/Generic are inference holes, not evidence that
+                    // a concrete readable field exists under an alias.
+                    if (!actual.equals(required.getValue())
+                            && (containsUncertainType(actual)
+                                    || !isAssignable(actual, required.getValue()))) return false;
+                } else if (!actual.equals(required.getValue())) {
+                    return false;
                 }
             }
-        } else if (from instanceof ListType source && to instanceof ListType target) {
-            result = isAssignableChecked(source.element(), target.element(), proof)
-                    && isAssignableChecked(target.element(), source.element(), proof);
-        } else if (from instanceof Tuple source && to instanceof Tuple target) {
-            result = source.kind() == target.kind()
-                    && source.elements().size() == target.elements().size();
-            for (int i = 0; result && i < source.elements().size(); i++) {
-                result = isAssignableChecked(
-                        source.elements().get(i), target.elements().get(i), proof);
-            }
-        } else if (from instanceof Function source && to instanceof Function target) {
-            result = source.parameters().size() == target.parameters().size()
-                    && source.async() == target.async()
-                    && source.mutableParameters().equals(target.mutableParameters());
-            for (int i = 0; result && i < source.parameters().size(); i++) {
-                result = isAssignableChecked(
-                        target.parameters().get(i), source.parameters().get(i), proof);
-            }
-            if (result) {
-                result = isAssignableChecked(source.result(), target.result(), proof);
-            }
-        } else {
-            result = numericWidening(from, to);
+            return true;
         }
-        if (proof.exhausted) result = false;
-        proof.assignable.put(key, result);
-        return result;
-    }
 
-    private static boolean sameTypeChecked(Type left, Type right, RelationProof proof) {
-        if (left == right) return true;
-        TypePair key = new TypePair(left, right);
-        Boolean cached = proof.equal.get(key);
-        if (cached != null) return cached;
-        if (!proof.step()) return false;
-
-        boolean result = false;
-        if (left != null && right != null && left.getClass() == right.getClass()) {
-            if (left instanceof Primitive) {
-                result = false; // enum identity was handled above.
-            } else if (left instanceof Named a && right instanceof Named b) {
-                result = Objects.equals(a.name(), b.name())
-                        && sameTypeList(a.arguments(), b.arguments(), proof);
-            } else if (left instanceof SelfType a && right instanceof SelfType b) {
-                result = sameTypeChecked(a.bound(), b.bound(), proof);
-            } else if (left instanceof Borrow a && right instanceof Borrow b) {
-                result = a.mutable() == b.mutable()
-                        && sameTypeChecked(a.target(), b.target(), proof);
-            } else if (left instanceof ClassNamespace a && right instanceof ClassNamespace b) {
-                result = Objects.equals(a.className(), b.className());
-            } else if (left instanceof Record a && right instanceof Record b) {
-                result = a.readOnly() == b.readOnly()
-                        && a.members().size() == b.members().size();
-                for (Map.Entry<String, Type> entry : a.members().entrySet()) {
-                    Type candidate = b.members().get(entry.getKey());
-                    if (candidate == null
-                            || !sameTypeChecked(entry.getValue(), candidate, proof)) {
-                        result = false;
-                        break;
-                    }
-                }
-            } else if (left instanceof Function a && right instanceof Function b) {
-                result = a.async() == b.async()
-                        && a.mutableParameters().equals(b.mutableParameters())
-                        && sameTypeList(a.parameters(), b.parameters(), proof)
-                        && sameTypeChecked(a.result(), b.result(), proof);
-            } else if (left instanceof ListType a && right instanceof ListType b) {
-                result = sameTypeChecked(a.element(), b.element(), proof);
-            } else if (left instanceof Tuple a && right instanceof Tuple b) {
-                result = a.kind() == b.kind()
-                        && sameTypeList(a.elements(), b.elements(), proof);
-            } else if (left instanceof Union a && right instanceof Union b) {
-                result = sameTypeList(a.options(), b.options(), proof);
-            } else if (left instanceof Generic a && right instanceof Generic b) {
-                result = Objects.equals(a.name(), b.name());
-            } else if (left instanceof StringLiteral a && right instanceof StringLiteral b) {
-                result = Objects.equals(a.value(), b.value());
-            } else if (left instanceof BoolLiteral a && right instanceof BoolLiteral b) {
-                result = a.value() == b.value();
-            } else if (left instanceof Not a && right instanceof Not b) {
-                result = sameTypeChecked(a.excluded(), b.excluded(), proof);
-            } else if (left == Unknown.INSTANCE && right == Unknown.INSTANCE) {
-                result = true;
-            }
+        if (from instanceof ListType source && to instanceof ListType target) {
+            return isAssignable(source.element(), target.element()) && isAssignable(target.element(), source.element());
         }
-        if (proof.exhausted) result = false;
-        proof.equal.put(key, result);
-        return result;
-    }
 
-    private static boolean sameTypeList(
-            List<? extends Type> left, List<? extends Type> right, RelationProof proof) {
-        if (left.size() != right.size()) return false;
-        for (int i = 0; i < left.size(); i++) {
-            if (!sameTypeChecked(left.get(i), right.get(i), proof)) return false;
-        }
-        return true;
-    }
-
-    /**
-     * Validate direct compiler/embedding Type objects before they participate
-     * in compatibility, negative-type, Send/Sync, or actor-boundary proofs.
-     *
-     * <p>Parser-produced types already obey these invariants, but compiler
-     * transformations and embedding callers can instantiate the public record
-     * classes directly. This check is intentionally bounded and fail-closed.
-     */
-    public static boolean isStructurallyWellFormed(Type type) {
-        return !failsStructuralTypeValidation(
-                type, 0, new int[] {100_000},
-                Collections.newSetFromMap(new IdentityHashMap<>()),
-                new IdentityHashMap<>());
-    }
-
-    private static boolean failsStructuralTypeValidation(
-            Type type, int depth, int[] budget, Set<Type> visiting,
-            IdentityHashMap<Type, Map<Integer, Boolean>> memoizedFailures) {
-        if (type == null || depth > 256 || --budget[0] < 0) return true;
-        // Direct compiler/embedding objects are expected to be immutable, but
-        // fail closed if a malformed cyclic graph is supplied reflectively.
-        if (!visiting.add(type)) return true;
-        try {
-            // A node that is valid at a shallow depth is not automatically
-            // valid when reused deeper in the graph; include depth in the
-            // identity cache so MAX_TYPE_DEPTH cannot be bypassed.
-            Map<Integer, Boolean> byDepth = memoizedFailures.get(type);
-            if (byDepth != null && byDepth.containsKey(depth)) {
-                return byDepth.get(depth);
+        if (from instanceof Tuple source && to instanceof Tuple target) {
+            if (source.kind() != target.kind()) return false;
+            if (source.elements().size() != target.elements().size()) return false;
+            for (int i = 0; i < source.elements().size(); i++) {
+                if (!isAssignable(source.elements().get(i), target.elements().get(i))) return false;
             }
-
-            boolean failed = false;
-            if (type instanceof Named named) {
-                if (named.name() == null || named.name().isBlank()) {
-                    failed = true;
-                } else {
-                    for (Type argument : named.arguments()) {
-                        if (failsStructuralTypeValidation(
-                                argument, depth + 1, budget, visiting, memoizedFailures)) {
-                            failed = true;
-                            break;
-                        }
-                    }
-                }
-            } else if (type instanceof SelfType self) {
-                failed = failsStructuralTypeValidation(
-                        self.bound(), depth + 1, budget, visiting, memoizedFailures);
-            } else if (type instanceof Borrow borrow) {
-                failed = failsStructuralTypeValidation(
-                        borrow.target(), depth + 1, budget, visiting, memoizedFailures);
-            } else if (type instanceof ClassNamespace namespace) {
-                failed = namespace.className() == null || namespace.className().isBlank();
-            } else if (type instanceof Record record) {
-                for (Map.Entry<String, Type> member : record.members().entrySet()) {
-                    if (member.getKey() == null || member.getKey().isBlank()
-                            || failsStructuralTypeValidation(
-                                    member.getValue(), depth + 1, budget,
-                                    visiting, memoizedFailures)) {
-                        failed = true;
-                        break;
-                    }
-                }
-            } else if (type instanceof Function function) {
-                for (Type parameter : function.parameters()) {
-                    if (failsStructuralTypeValidation(
-                            parameter, depth + 1, budget, visiting, memoizedFailures)) {
-                        failed = true;
-                        break;
-                    }
-                }
-                if (!failed) {
-                    failed = failsStructuralTypeValidation(
-                            function.result(), depth + 1, budget,
-                            visiting, memoizedFailures);
-                }
-            } else if (type instanceof ListType list) {
-                failed = failsStructuralTypeValidation(
-                        list.element(), depth + 1, budget, visiting, memoizedFailures);
-            } else if (type instanceof Tuple tuple) {
-                for (Type element : tuple.elements()) {
-                    if (failsStructuralTypeValidation(
-                            element, depth + 1, budget, visiting, memoizedFailures)) {
-                        failed = true;
-                        break;
-                    }
-                }
-            } else if (type instanceof Union union) {
-                for (Type option : union.options()) {
-                    if (failsStructuralTypeValidation(
-                            option, depth + 1, budget, visiting, memoizedFailures)) {
-                        failed = true;
-                        break;
-                    }
-                }
-            } else if (type instanceof Generic generic) {
-                failed = generic.name() == null || generic.name().isBlank();
-            } else if (type instanceof StringLiteral literal) {
-                failed = literal.value() == null;
-            } else if (type instanceof Not not) {
-                failed = failsStructuralTypeValidation(
-                        not.excluded(), depth + 1, budget, visiting, memoizedFailures);
-            }
-
-            memoizedFailures.computeIfAbsent(type, ignored -> new HashMap<>())
-                    .put(depth, failed);
-            return failed;
-        } finally {
-            visiting.remove(type);
+            return true;
         }
+
+        if (from instanceof Function source && to instanceof Function target) {
+            if (source.parameters().size() != target.parameters().size()) return false;
+            if (source.async() != target.async()) return false;
+            if (!source.effects().isSubsetOf(target.effects())) return false;
+            // Parameter mutation authority is part of the callable contract.
+            // Keep it invariant: callers and implementations must agree exactly
+            // on which arguments may be mutated.
+            if (!source.mutableParameters().equals(target.mutableParameters())) return false;
+            for (int i = 0; i < source.parameters().size(); i++) {
+                if (!isAssignable(target.parameters().get(i), source.parameters().get(i))) return false;
+            }
+            return isAssignable(source.result(), target.result());
+        }
+
+        return numericWidening(from, to);
     }
 
     private static boolean numericWidening(Type from, Type to) {
@@ -625,178 +381,17 @@ public final class Types {
     }
 
     public static Type unionOf(List<Type> types) {
-        Objects.requireNonNull(types, "types");
-        java.util.ArrayList<Type> candidates = new java.util.ArrayList<>();
-        for (Type type : types) {
-            if (type == null || type == Unknown.INSTANCE) return Unknown.INSTANCE;
-            if (type instanceof Union union) candidates.addAll(union.options());
-            else candidates.add(type);
-        }
-        if (candidates.isEmpty()) return Unknown.INSTANCE;
-
-        // Do not call List.contains()/record equals on compiler type graphs:
-        // Java record equality recursively re-expands shared DAGs. Validate
-        // first, then deduplicate through the bounded identity-pair proof.
-        for (Type candidate : candidates) {
-            if (!isStructurallyWellFormed(candidate)) return Unknown.INSTANCE;
-        }
-        RelationProof equalityProof = new RelationProof();
         java.util.ArrayList<Type> flattened = new java.util.ArrayList<>();
-        outer:
-        for (Type candidate : candidates) {
-            for (Type existing : flattened) {
-                if (sameTypeChecked(existing, candidate, equalityProof)) continue outer;
-                if (equalityProof.exhausted) return Unknown.INSTANCE;
-            }
-            flattened.add(candidate);
+        for (Type type : types) {
+            if (type == Unknown.INSTANCE) return Unknown.INSTANCE;
+            if (type instanceof Union union) {
+                for (Type option : union.options()) if (!flattened.contains(option)) flattened.add(option);
+            } else if (!flattened.contains(type)) flattened.add(type);
         }
+        if (flattened.isEmpty()) return Unknown.INSTANCE;
         if (flattened.size() == 1) return flattened.getFirst();
-
-        // Object.toString() on records has the same DAG-expansion problem.
-        // Use an exact deterministic structural order with a bounded shared
-        // comparison cache. An exhausted proof yields Unknown rather than
-        // spending unbounded compiler CPU.
-        CanonicalOrder order = new CanonicalOrder();
-        try {
-            flattened.sort((left, right) -> compareCanonical(left, right, order));
-        } catch (CanonicalOrderBudgetExceeded exhausted) {
-            return Unknown.INSTANCE;
-        }
+        flattened.sort(java.util.Comparator.comparing(Object::toString));
         return new Union(flattened);
-    }
-
-    private static final class CanonicalOrder {
-        private int remaining = MAX_RELATION_PROOF_STEPS;
-        private final Map<TypePair, Integer> memo = new HashMap<>();
-
-        private void step() {
-            if (--remaining < 0) throw CanonicalOrderBudgetExceeded.INSTANCE;
-        }
-    }
-
-    private static final class CanonicalOrderBudgetExceeded extends RuntimeException {
-        private static final CanonicalOrderBudgetExceeded INSTANCE =
-                new CanonicalOrderBudgetExceeded();
-
-        private CanonicalOrderBudgetExceeded() {
-            super(null, null, false, false);
-        }
-    }
-
-    private static int compareCanonical(Type left, Type right, CanonicalOrder order) {
-        if (left == right) return 0;
-        TypePair key = new TypePair(left, right);
-        Integer cached = order.memo.get(key);
-        if (cached != null) return cached;
-        order.step();
-
-        int result = Integer.compare(typeRank(left), typeRank(right));
-        if (result == 0) {
-            if (left instanceof Primitive a && right instanceof Primitive b) {
-                result = Integer.compare(a.ordinal(), b.ordinal());
-            } else if (left instanceof Named a && right instanceof Named b) {
-                result = a.name().compareTo(b.name());
-                if (result == 0) result = compareCanonicalList(
-                        a.arguments(), b.arguments(), order);
-            } else if (left instanceof SelfType a && right instanceof SelfType b) {
-                result = compareCanonical(a.bound(), b.bound(), order);
-            } else if (left instanceof Borrow a && right instanceof Borrow b) {
-                result = Boolean.compare(a.mutable(), b.mutable());
-                if (result == 0) result = compareCanonical(a.target(), b.target(), order);
-            } else if (left instanceof ClassNamespace a && right instanceof ClassNamespace b) {
-                result = a.className().compareTo(b.className());
-            } else if (left instanceof Record a && right instanceof Record b) {
-                result = compareCanonicalRecord(a, b, order);
-                if (result == 0) result = Boolean.compare(a.readOnly(), b.readOnly());
-            } else if (left instanceof Function a && right instanceof Function b) {
-                result = compareCanonicalList(a.parameters(), b.parameters(), order);
-                if (result == 0) result = compareBooleanList(
-                        a.mutableParameters(), b.mutableParameters());
-                if (result == 0) result = Boolean.compare(a.async(), b.async());
-                if (result == 0) result = compareCanonical(a.result(), b.result(), order);
-            } else if (left instanceof ListType a && right instanceof ListType b) {
-                result = compareCanonical(a.element(), b.element(), order);
-            } else if (left instanceof Tuple a && right instanceof Tuple b) {
-                result = compareCanonicalList(a.elements(), b.elements(), order);
-                if (result == 0) result = Integer.compare(
-                        a.kind().ordinal(), b.kind().ordinal());
-            } else if (left instanceof Union a && right instanceof Union b) {
-                result = compareCanonicalList(a.options(), b.options(), order);
-            } else if (left instanceof Generic a && right instanceof Generic b) {
-                result = a.name().compareTo(b.name());
-            } else if (left instanceof StringLiteral a && right instanceof StringLiteral b) {
-                result = a.value().compareTo(b.value());
-            } else if (left instanceof BoolLiteral a && right instanceof BoolLiteral b) {
-                result = Boolean.compare(a.value(), b.value());
-            } else if (left instanceof Not a && right instanceof Not b) {
-                result = compareCanonical(a.excluded(), b.excluded(), order);
-            }
-        }
-        result = Integer.signum(result);
-        order.memo.put(key, result);
-        order.memo.put(new TypePair(right, left), -result);
-        return result;
-    }
-
-    private static int typeRank(Type type) {
-        if (type instanceof Primitive) return 0;
-        if (type instanceof BoolLiteral) return 1;
-        if (type instanceof StringLiteral) return 2;
-        if (type instanceof Named) return 3;
-        if (type instanceof Generic) return 4;
-        if (type instanceof ClassNamespace) return 5;
-        if (type instanceof Borrow) return 6;
-        if (type instanceof ListType) return 7;
-        if (type instanceof Tuple) return 8;
-        if (type instanceof Record) return 9;
-        if (type instanceof Function) return 10;
-        if (type instanceof SelfType) return 11;
-        if (type instanceof Not) return 12;
-        if (type instanceof Union) return 13;
-        return 14; // Unknown is returned before canonicalization.
-    }
-
-    private static int compareCanonicalList(
-            List<? extends Type> left, List<? extends Type> right, CanonicalOrder order) {
-        int size = Integer.compare(left.size(), right.size());
-        if (size != 0) return size;
-        for (int i = 0; i < left.size(); i++) {
-            int compared = compareCanonical(left.get(i), right.get(i), order);
-            if (compared != 0) return compared;
-        }
-        return 0;
-    }
-
-    private static int compareBooleanList(List<Boolean> left, List<Boolean> right) {
-        int size = Integer.compare(left.size(), right.size());
-        if (size != 0) return size;
-        for (int i = 0; i < left.size(); i++) {
-            int compared = Boolean.compare(left.get(i), right.get(i));
-            if (compared != 0) return compared;
-        }
-        return 0;
-    }
-
-    private static int compareCanonicalRecord(
-            Record left, Record right, CanonicalOrder order) {
-        java.util.ArrayList<String> leftKeys =
-                new java.util.ArrayList<>(left.members().keySet());
-        java.util.ArrayList<String> rightKeys =
-                new java.util.ArrayList<>(right.members().keySet());
-        leftKeys.sort(String::compareTo);
-        rightKeys.sort(String::compareTo);
-        int size = Integer.compare(leftKeys.size(), rightKeys.size());
-        if (size != 0) return size;
-        for (int i = 0; i < leftKeys.size(); i++) {
-            String leftKey = leftKeys.get(i);
-            String rightKey = rightKeys.get(i);
-            int compared = leftKey.compareTo(rightKey);
-            if (compared != 0) return compared;
-            compared = compareCanonical(
-                    left.members().get(leftKey), right.members().get(rightKey), order);
-            if (compared != 0) return compared;
-        }
-        return 0;
     }
 
     public static boolean isNumeric(Type type) {

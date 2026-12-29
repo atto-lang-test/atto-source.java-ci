@@ -42,13 +42,24 @@ public final class ThreadSafetyTraits {
     // Depth bounds stack usage; this separate budget prevents enormous flat
     // types or exponentially repeated DAG traversals from exhausting CPU.
     private static final int MAX_PROOF_STEPS = 100_000;
+    private static final int MAX_METADATA_NAME_CHARS = 1_024;
     private static final Set<String> UNPROVEN_CAPABILITIES = Set.of(
             "Mutex", "MutexGuard", "SharedMutex", "Future",
             "ActorRef", "ActorMail", "ActorOutput", "ActorOutputStream",
             "SelectCase", "SelectSet", "SelectResult",
             "Iterator", "AsyncIterator", "TcpConnection", "HttpExchange",
             "HttpServer", "HttpHandler", "ExecutionPermit",
-            "ReadLoan", "WriteLoan", "PartitionLoan");
+            "ReadLoan", "WriteLoan", "PartitionLoan",
+            // Guest lowering, allocation-domain and physical lifetime proofs
+            // for these shared/task capabilities are not yet established.
+            "Atomic", "AtomicRef", "AtomicBool", "AtomicInt", "AtomicLong",
+            "AtomicI8", "AtomicI16", "AtomicI32", "AtomicI64",
+            "AtomicU8", "AtomicU16", "AtomicU32", "AtomicU64",
+            "Box", "Arc", "Weak", "Rc", "RefCell", "Cell",
+            "RwLock", "RwLockReadGuard", "RwLockWriteGuard",
+            "Ref", "TRef", "EtsTable", "TableId",
+            "Task", "TaskHandle", "TaskScope", "TaskCancellation",
+            "ThreadBound", "NativeHandle", "Pointer", "RawPointer");
 
     public enum Trait { SEND, SYNC }
 
@@ -64,10 +75,111 @@ public final class ThreadSafetyTraits {
         Objects.requireNonNull(type, "type");
         Objects.requireNonNull(trait, "trait");
         Objects.requireNonNull(nominalProof, "nominalProof");
-        if (!Types.isStructurallyWellFormed(type)) return false;
+        if (!isStructurallyWellFormed(type)) return false;
         return has(type, trait, nominalProof,
                 Collections.newSetFromMap(new IdentityHashMap<>()),
                 new IdentityHashMap<>(), new int[] {MAX_PROOF_STEPS}, 0);
+    }
+
+    /**
+     * Local fail-closed metadata validation keeps this primitive independent
+     * from broader type-relation rewrites. Depth is part of the memo key so a
+     * shared DAG proven on a shallow path cannot hide an over-deep path.
+     */
+    static boolean isStructurallyWellFormed(Type type) {
+        if (type == null) return false;
+        return isStructurallyWellFormed(
+                type,
+                Collections.newSetFromMap(new IdentityHashMap<>()),
+                new IdentityHashMap<>(),
+                new int[] {MAX_PROOF_STEPS},
+                0);
+    }
+
+    private static boolean isStructurallyWellFormed(
+            Type type, Set<Type> visiting,
+            IdentityHashMap<Type, Map<Integer, Boolean>> proven,
+            int[] steps, int depth) {
+        if (type == null || depth > MAX_TYPE_DEPTH || --steps[0] < 0) return false;
+        if (!visiting.add(type)) return false;
+        try {
+            Map<Integer, Boolean> cached = proven.get(type);
+            if (cached != null && cached.containsKey(depth)) return cached.get(depth);
+            boolean valid;
+            if (type instanceof Primitive || type == Unknown.INSTANCE
+                    || type instanceof BoolLiteral) {
+                valid = true;
+            } else if (type instanceof StringLiteral literal) {
+                valid = literal.value() != null;
+            } else if (type instanceof Generic generic) {
+                valid = validName(generic.name());
+            } else if (type instanceof ClassNamespace namespace) {
+                valid = validName(namespace.className());
+            } else if (type instanceof SelfType self) {
+                valid = isStructurallyWellFormed(
+                        self.bound(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof Borrow borrow) {
+                valid = isStructurallyWellFormed(
+                        borrow.target(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof ListType list) {
+                valid = isStructurallyWellFormed(
+                        list.element(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof Tuple tuple) {
+                valid = tuple.kind() != null
+                        && allWellFormed(tuple.elements(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof Record record) {
+                valid = record.kind() != null;
+                if (valid) {
+                    for (var entry : record.members().entrySet()) {
+                        if (!validName(entry.getKey())
+                                || !isStructurallyWellFormed(
+                                        entry.getValue(), visiting, proven, steps, depth + 1)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            } else if (type instanceof Union union) {
+                valid = union.options().size() >= 2
+                        && allWellFormed(union.options(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof Function function) {
+                valid = function.parameters().size() == function.mutableParameters().size()
+                        && allWellFormed(
+                                function.parameters(), visiting, proven, steps, depth + 1)
+                        && isStructurallyWellFormed(
+                                function.result(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof Named named) {
+                valid = validName(named.name())
+                        && allWellFormed(
+                                named.arguments(), visiting, proven, steps, depth + 1);
+            } else if (type instanceof Types.Not not) {
+                valid = isStructurallyWellFormed(
+                        not.excluded(), visiting, proven, steps, depth + 1);
+            } else {
+                valid = false;
+            }
+            proven.computeIfAbsent(type, ignored -> new HashMap<>()).put(depth, valid);
+            return valid;
+        } finally {
+            visiting.remove(type);
+        }
+    }
+
+    private static boolean allWellFormed(
+            Iterable<? extends Type> types, Set<Type> visiting,
+            IdentityHashMap<Type, Map<Integer, Boolean>> proven,
+            int[] steps, int depth) {
+        if (types == null) return false;
+        for (Type member : types) {
+            if (!isStructurallyWellFormed(member, visiting, proven, steps, depth)) return false;
+        }
+        return true;
+    }
+
+    private static boolean validName(String value) {
+        return value != null
+                && value.length() <= MAX_METADATA_NAME_CHARS
+                && !value.isBlank();
     }
 
     private static boolean has(

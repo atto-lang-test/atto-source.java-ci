@@ -19,20 +19,20 @@ final class ActorTransportSendSyncParityTest {
                 end
 
                 define actor Router as
-                  receive(ActorMail<ActorRef<Endpoint>> mail): void { return; }
+                  receive(ActorMail<ActorRef<Router>> mail): void { return; }
                 end
 
-                actor fnc forward(ActorRef<Endpoint> target): void { return; }
+                actor fnc forward(ActorRef<Router> target): void { return; }
                 """)));
     }
 
     @Test
     void untrustedMailboxesRejectActorRefsIncludingNestedReferences() {
         for (String payload : new String[] {
-                "ActorRef<Endpoint>",
-                "Option<ActorRef<Endpoint>>",
-                "List<ActorRef<Endpoint>>",
-                "Result<int, ActorRef<Endpoint>>"
+                "ActorRef<Worker>",
+                "Option<ActorRef<Worker>>",
+                "List<ActorRef<Worker>>",
+                "Result<int, ActorRef<Worker>>"
         }) {
             String source = """
                     define actor Endpoint as
@@ -59,7 +59,7 @@ final class ActorTransportSendSyncParityTest {
                     end
 
                     define %s Router as
-                      receive(ActorMail<ActorRef<Endpoint>> mail): void { return; }
+                      receive(ActorMail<ActorRef<Router>> mail): void { return; }
                     end
                     """.formatted(actorKeyword);
             assertDoesNotThrow(() -> TypeChecker.check(Parser.parse(source)), actorKeyword);
@@ -131,6 +131,30 @@ final class ActorTransportSendSyncParityTest {
                 """)));
         assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
                 actor fnc invalid(UnknownOpaqueHost host): void { return; }
+                """)));
+    }
+
+    @Test
+    void taskSendDoesNotGrantActorTransport() throws Exception {
+        var constructor = TypeChecker.class.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        var checker = constructor.newInstance();
+        var validate = TypeChecker.class.getDeclaredMethod("validateAsyncBoundaryType",
+                dev.oreslang.types.Types.Type.class, boolean.class, String.class);
+        validate.setAccessible(true);
+        var channel = new dev.oreslang.types.Types.Named("Channel",
+                java.util.List.of(dev.oreslang.types.Types.Primitive.INT));
+        assertDoesNotThrow(() -> validate.invoke(checker, channel, false, "task"));
+        var ref = new dev.oreslang.types.Types.Named("ActorRef",
+                java.util.List.of(new dev.oreslang.types.Types.Named("Endpoint", java.util.List.of())));
+        for (var denied : java.util.List.of(ref,
+                new dev.oreslang.types.Types.Named("Channel", java.util.List.of(ref)))) {
+            var error = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> validate.invoke(checker, denied, false, "task"));
+            assertInstanceOf(IllegalArgumentException.class, error.getCause());
+        }
+        assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
+                actor fnc bad(Channel<int> handle): void { return; }
                 """)));
     }
 }

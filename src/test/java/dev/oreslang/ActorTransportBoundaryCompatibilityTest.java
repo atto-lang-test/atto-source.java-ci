@@ -20,7 +20,7 @@ final class ActorTransportBoundaryCompatibilityTest {
                   receive(ActorMail<int> mail): void { return; }
                 end
                 define actor Relay as
-                  receive(ActorMail<Option<ActorRef<Worker>>> mail): void {
+                  receive(ActorMail<Option<ActorRef<Relay>>> mail): void {
                     return;
                   }
                 end
@@ -28,7 +28,7 @@ final class ActorTransportBoundaryCompatibilityTest {
                 pub routine main(): void {
                   val worker = spawn Worker();
                   val relay = spawn Relay();
-                  relay.send(Some(worker));
+                  relay.send(Some(relay));
                   return;
                 }
                 """)));

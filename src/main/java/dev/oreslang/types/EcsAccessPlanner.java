@@ -26,10 +26,19 @@ public final class EcsAccessPlanner {
     public static final int MAX_SYSTEMS = 4096;
     public static final int MAX_ACCESSES_PER_SYSTEM = 4096;
     public static final long MAX_COMPARISONS = 16_000_000L;
+    public static final int MAX_SYSTEM_NAME_CHARS = 1_024;
 
     public enum Mode { READ, WRITE }
 
-    public record Access(Object allocationIdentity, long start, long end, Mode mode) {
+    public static final class AllocationIdentity {
+        private AllocationIdentity() { }
+    }
+
+    static AllocationIdentity newAllocationIdentity() {
+        return new AllocationIdentity();
+    }
+
+    public record Access(AllocationIdentity allocationIdentity, long start, long end, Mode mode) {
         public Access {
             Objects.requireNonNull(mode, "access mode");
             if (start < 0 || end <= start) {
@@ -40,8 +49,8 @@ public final class EcsAccessPlanner {
 
     public record SystemAccess(String name, List<Access> accesses) {
         public SystemAccess {
-            if (name == null || name.isBlank()) {
-                throw new IllegalArgumentException("ECS system needs a name");
+            if (name == null || name.length() > MAX_SYSTEM_NAME_CHARS || name.isBlank()) {
+                throw new IllegalArgumentException("ECS system needs a bounded nonblank name");
             }
             accesses = boundedSnapshot(
                     Objects.requireNonNull(accesses, "accesses"),
