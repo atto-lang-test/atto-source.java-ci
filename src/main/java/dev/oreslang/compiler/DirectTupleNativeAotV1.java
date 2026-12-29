@@ -283,6 +283,12 @@ public final class DirectTupleNativeAotV1 {
                     line("if (__builtin_sub_overflow(INT64_C(0), "+a+", &"+out+")) return 1;");
                     return scalar(INT,out);
                 }
+                if (e instanceof Ast.UnaryExpr u && "!".equals(u.operator())) {
+                    Value value=expr(u.operand(),depth+1); require(BOOL,value);
+                    String out=tmp();
+                    line(out+" = !"+value.leaves().getFirst()+";");
+                    return scalar(BOOL,out);
+                }
                 if (e instanceof Ast.BinaryExpr b) {
                     // Parser normalizes both historical and strict equality spellings.
                     String operator=switch(b.operator()) {
