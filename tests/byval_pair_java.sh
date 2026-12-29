@@ -31,7 +31,9 @@ public class Build {
                 ByvalPairSource.compile(bad);
                 throw new AssertionError("accepted invalid input: " + bad);
             } catch (IllegalArgumentException expected) {
-                if (!expected.getMessage().contains("E_BYVAL_")) throw expected;
+                String diagnostic = bad.contains("borrow!p") ?
+                        "E_BANG_KEYWORD_WHITESPACE" : "E_BYVAL_";
+                if (!expected.getMessage().contains(diagnostic)) throw expected;
             }
         }
         Files.writeString(Path.of(args[1]), code);
