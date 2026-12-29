@@ -41,6 +41,11 @@ def vectors(random_count=512):
 
 
 def generate(tmp, count=512):
+    emitter = tmp / 'emit'
+    subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', ROOT,
+                    ROOT/'verification/checked_wide_emit.cpp', '-o', emitter], check=True)
+    with (tmp/'wide_emitted.h').open('w') as header:
+        subprocess.run([emitter], stdout=header, check=True)
     rows = list(vectors(count))
     (tmp/'wide_vectors.h').write_text('static const uint32_t rows[][28] = {\n' +
         ''.join('{' + ','.join(map(str,v)) + '},\n' for v in rows) + '};\n')
