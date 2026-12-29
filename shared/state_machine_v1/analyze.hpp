@@ -19,7 +19,7 @@ struct State {
   bool initial, terminal;
   std::vector<Field> fields;
 };
-struct Edge { Name from, to, operation, nonzero; };
+struct Edge { Name from, to, operation, nonzero, error_type, variant, source_field; };
 struct Machine {
   Name name;
   std::vector<State> states;
@@ -100,7 +100,13 @@ public:
           nonzero = identifier();
           expect("neq"); expect("0");
         }
-        m.edges.push_back({from,to,operation,nonzero});
+        Name error{"",0}, variant{"",0}, field{"",0};
+        if (take("fails")) {
+          if (nonzero.text.empty()) reject("ERROR_WITHOUT_GUARD",start);
+          error=identifier(); expect("."); variant=identifier();
+          expect("("); field=identifier(); expect(")");
+        }
+        m.edges.push_back({from,to,operation,nonzero,error,variant,field});
         expect(";");
         continue;
       }
@@ -157,6 +163,12 @@ inline void validate(const Machine& m) {
       if (!found) reject("GUARD_FIELD",e.nonzero.offset);
     }
     const auto from = ids.at(e.from.text);
+    if (!e.error_type.text.empty()) {
+      bool found=false;
+      for (const auto& f : m.states[from].fields)
+        if (f.name.text==e.source_field.text) found=true;
+      if (!found) reject("ERROR_SOURCE",e.source_field.offset);
+    }
     if (m.states[from].terminal) reject("TERMINAL_EDGE",e.from.offset);
     if (!successors[from].insert(ids.at(e.to.text)).second)
       reject("DUPLICATE_EDGE",e.from.offset);
@@ -210,6 +222,9 @@ inline std::string analyze(std::string_view input) {
     out << '{';
     if (!e.operation.text.empty()) out << R"("operation":")" << e.operation.text << R"(",)";
     if (!e.nonzero.text.empty()) out << R"("nonzero":")" << e.nonzero.text << R"(",)";
+    if (!e.error_type.text.empty())
+      out << R"("failure":{"type":")" << e.error_type.text << R"(","variant":")"
+          << e.variant.text << R"(","source":")" << e.source_field.text << R"("},)";
     out << R"("from":")" << e.from.text << R"(","to":")" << e.to.text
         << R"(","offset":)" << e.from.offset << '}';
   }

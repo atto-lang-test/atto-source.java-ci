@@ -39,6 +39,13 @@ def check(binary, path):
     guarded_edges = run(binary, path, guarded)["edges"]
     require(guarded_edges[0]["nonzero"]=="receipt" and "nonzero" not in guarded_edges[1], guarded_edges)
     run(binary,path,guarded.replace("where receipt","where cart"),"GUARD_FIELD")
+    typed = Path(__file__).with_name("error.atto").read_text().split("fnc main",1)[0]
+    typed = typed[typed.index("define state_machine"):]
+    edges = run(binary,path,typed)["edges"]
+    require(edges[0]["failure"]=={"type":"PaymentError","variant":"Declined","source":"reason"}
+            and "failure" not in edges[1],edges)
+    run(binary,path,typed.replace("Declined(reason)","Declined(receipt)"),"ERROR_SOURCE")
+    run(binary,path,typed.replace("where receipt neq 0 ",""),"ERROR_WITHOUT_GUARD")
     graph = run(binary, path, order)
     require(graph["machine"] == "Order", graph)
     require([(s["name"], s["kind"], [(f["type"], f["name"]) for f in s["fields"]])
@@ -96,7 +103,7 @@ def check(binary, path):
         if not reason:
             require([(e["from"],e["to"]) for e in data["edges"]] == edges, data)
             accepted += 1
-    print(f"5 positive fixtures, 17 diagnostic cases, 512 graphs ({accepted} accepted)")
+    print(f"6 positive fixtures, 19 diagnostic cases, 512 graphs ({accepted} accepted)")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
