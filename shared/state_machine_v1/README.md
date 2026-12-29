@@ -10,7 +10,7 @@ The input is one declaration. The subset accepts ASCII identifiers, simple unres
 
 The JSON schema discriminator is atto.machine.graph.v1. It carries the machine name, ordered states (name, offset, kind and fields), and ordered edges (from, to, offset of the source name). Fields record name, offset of the field name and unresolved type spelling. The result establishes graph well-formedness only. Never use it to mint a live owner, authorize a transition, assume a field type exists, or mark an ownership, effect, payload, capability or liveness obligation as proven.
 
-The checker exercises the proposed Order example, UTF-8 comment offsets, a forward self-loop, 19 diagnostic cases and all 512 directed graphs on a fixed three-state set. It uses transitive closure independently of the reference worklist. A pass qualifies only this analysis interface on the tested compiler revision.
+The checker exercises the proposed Order example, UTF-8 comment offsets, a forward self-loop, 20 diagnostic cases and all 512 directed graphs on a fixed three-state set. It uses transitive closure independently of the reference worklist. A pass qualifies only this analysis interface on the tested compiler revision.
 
 ## Executable scalar profile
 
@@ -69,7 +69,7 @@ the receipt guard excludes. This models one local step with a trusted issuer.
 ### User-defined scalar failure payloads
 
 The experimental error.atto fixture declares a local enum before the machine.
-Each variant carries one named int or previously declared distinct int field.
+Each variant carries 1 to 64 named int or previously declared distinct int fields.
 The edge clause `where receipt neq 0 fails PaymentError.Declined(reason)`
 chooses one variant statically. On zero, copy reason from the original owner
 into Declined.code. The source name refers to a field of the predecessor,
@@ -86,3 +86,16 @@ Guards without a fails clause retain NonZeroGuardError.rejected_value.
 
 This pilot does not support dynamic variant selection, destructors, stored
 results, distributed outcomes or throwing arbitrary enum values.
+
+### Multiple error fields
+
+In multi_error.atto the edge selects Declined(reason, amount). The first
+source initializes code and the second initializes requested. Both refer to
+fields of Pending. Declaration order determines construction, while recovery
+projects fields by name in any order. Each projected field keeps its nominal
+type. This check runs even on unused edges. Repeated scalar sources are safe
+to copy. These rules do not authorize copying resources.
+
+The graph JSON keeps failure.source for one field and emits an ordered
+failure.sources array for multiple fields. The typed IR stores one slot per
+field. The same scalar projection lowering applies to each slot.
