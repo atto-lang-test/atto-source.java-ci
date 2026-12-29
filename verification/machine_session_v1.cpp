@@ -53,10 +53,23 @@ int main(int argc,char** argv) {
   require(typed.transition && typed.failure && typed.failure->text=="failure");
   const auto& error=typed.transition->error;
   require(error.type.text=="PaymentError" && error.variant.text=="Declined");
-  require(error.field.type.text=="ReasonCode" && error.field.name.text=="code");
-  require(error.parameter==2 && typed.condition==1 && typed.else_result==0);
+  require(error.slots.size()==1);
+  require(error.slots.at(0).field.type.text=="ReasonCode" && error.slots.at(0).field.name.text=="code");
+  require(error.slots.at(0).parameter==2 && typed.condition==1 && typed.else_result==0);
+  const auto multi=read_regular_source((directory/"multi_error.atto").string().c_str(),65536,"limit");
+  const auto parsed=atto::state_machine_v1::ProgramParser(multi).parse();
+  const auto& slots=parsed.transition.value().error.slots;
+  require(slots.size()==2 && slots[0].parameter==2 && slots[1].parameter==0);
+  require(slots[0].field.name.text=="code" && slots[1].field.name.text=="requested");
   for (const auto receipt : {0,42,-1}) {
     std::array<std::int64_t,3> values{17,receipt,99};
+    MachineSessionV1 declined(box,ref,multi,values);
+    const auto operation=receipt ? "pay" : "cancel";
+    auto grant=declined.issue(operation);
+    declined.revoke(grant);
+    require(!declined.advance(ref,grant,operation) && !declined.result());
+    require(declined.advance(ref,declined.issue(operation),operation));
+    require(declined.result()==(receipt ? receipt : 17));
     MachineSessionV1 payment(box,ref,custom,values);
     denied([&]{(void)payment.issue(receipt ? "cancel" : "pay");});
     const auto scope=payment.issue(receipt ? "pay" : "cancel");

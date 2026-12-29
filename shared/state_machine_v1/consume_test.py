@@ -85,7 +85,33 @@ discard = custom.replace("original, failure)", "original, _)").replace("failure.
 for source in (custom, direct, second, discard):
     positive.append((source,lambda row: row[0] if row[1] else row[2]))
 
+multi = Path(__file__).with_name("multi_error.atto").read_text(encoding="utf-8")
+code_result = multi.replace("):int {", "):ReasonCode {").replace("paid.receipt","paid.reason").replace("cancelled.denied","cancelled.cause")
+swapped = multi.replace("ReasonCode code, int requested","int requested, ReasonCode code").replace("Declined(reason, amount)", "Declined(amount, reason)")
+same = multi.replace("ReasonCode", "int").split("\n",1)[1]
+for sample in (multi,swapped,same):
+    positive.append((sample,lambda row: row[1] if row[1] else row[0]))
+positive.append((code_result,2))
+positive.append((same.replace("Declined(reason, amount)", "Declined(amount, reason)"),lambda row: row[1] if row[1] else row[2]))
 def invalid_sources():
+    for old,new,code in [
+        ("Declined(reason, amount)", "Declined(amount, reason)", "ERROR_PAYLOAD_TYPE"),
+        ("Declined(reason, amount)", "Declined(reason, reason)", "ERROR_PAYLOAD_TYPE"),
+        ("Declined(reason, amount)", "Declined(reason)", "ERROR_ARITY"),
+        ("Declined(reason, amount)", "Declined(reason, amount, reason)", "ERROR_ARITY"),
+        ("Declined(reason, amount)", "Declined(reason, receipt)", "ERROR_SOURCE"),
+        ("int requested", "int code", "DUPLICATE_FIELD"),
+        ("int requested", "Money requested", "ERROR_FIELD_TYPE"),
+        ("failure.requested", "failure.amount", "ERROR_FIELD"),
+        ("failure.code", "failure.requested", "PAYLOAD_TYPE"),
+        ("failure.requested", "failure.code", "PAYLOAD_TYPE"),
+        ("failure.code", "original.reason", "PAYLOAD_TYPE"),
+        ("failure.code", "paid.reason", "PAYLOAD_TYPE"),
+    ]:
+        require(old in multi,old)
+        yield multi.replace(old,new,1),code
+    yield multi.replace("transition pay:", "terminal state Retry { int count; } transition retry: Pending -> Retry where count neq 0 fails PaymentError.Declined(reason); transition pay:"), "ERROR_ARITY"
+
     for old,new,code in [
         ("where receipt neq 0 ", "", "ERROR_WITHOUT_GUARD"),
         ("fails PaymentError.", "fails Other.", "ERROR_TYPE"),

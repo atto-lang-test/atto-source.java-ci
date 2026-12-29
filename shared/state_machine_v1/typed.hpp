@@ -13,10 +13,10 @@ struct Owner {
   std::size_t predecessor; // index of previous owner, or no_owner for construction
 };
 inline constexpr std::size_t no_owner = static_cast<std::size_t>(-1);
+struct ErrorSlot { Field field; std::size_t parameter; };
 struct ErrorPayload {
   Name type, variant;
-  Field field;
-  std::size_t parameter;
+  std::vector<ErrorSlot> slots;
 };
 // A checked result owns one of the two mutually exclusive paths.
 // Indices refer to the last original owner and staged successor respectively.
@@ -55,7 +55,7 @@ class ProgramParser {
   std::map<std::pair<std::size_t,std::size_t>,std::string> edges;
   std::map<std::string,std::size_t> operations;
   std::map<std::string,std::string> guards;
-  std::map<std::string,std::map<std::string,Field>> errors;
+  std::map<std::string,std::map<std::string,std::vector<Field>>> errors;
   std::map<std::string,Edge> failures;
   void error_enum() {
     const auto type=p.identifier();
@@ -66,9 +66,16 @@ class ProgramParser {
     do {
       auto tag=p.identifier();
       p.expect("(");
-      Field field{p.identifier(),p.identifier()};
-      if (!ir.types.contains(field.type.text)) reject("ERROR_FIELD_TYPE",field.type.offset);
-      if (!variants.emplace(tag.text,field).second) reject("DUPLICATE_VARIANT",tag.offset);
+      if (!variants.try_emplace(tag.text).second) reject("DUPLICATE_VARIANT",tag.offset);
+      auto& fields=variants.at(tag.text);
+      std::set<std::string> names;
+      do {
+        if (fields.size()>=64) reject("LIMIT",p.start);
+        Field field{p.identifier(),p.identifier()};
+        if (!ir.types.contains(field.type.text)) reject("ERROR_FIELD_TYPE",field.type.offset);
+        if (!names.insert(field.name.text).second) reject("DUPLICATE_FIELD",field.name.offset);
+        fields.push_back(field);
+      } while (p.take(","));
       p.expect(")"); p.expect(";");
     } while (!p.take("end"));
   }
@@ -144,10 +151,15 @@ class ProgramParser {
       if (p.token == ")") reject("PAYLOAD_ARITY",p.start);
       const auto arg = p.identifier();
       if (ir.failure && arg.text==ir.failure->text) {
-        const auto& payload=ir.transition->error;
-        if (!p.take(".") || !p.take(payload.field.name.text)) reject("ERROR_FIELD",arg.offset);
-        if (field.type.text!=payload.field.type.text) reject("PAYLOAD_TYPE",arg.offset);
-        next.payload.push_back({field.name,payload.parameter,false});
+        if (!p.take(".")) reject("ERROR_FIELD",arg.offset);
+        const auto& slots=ir.transition->error.slots;
+        const auto it=std::find_if(slots.begin(),slots.end(),[&](const ErrorSlot& slot) {
+          return slot.field.name.text==p.token;
+        });
+        if (it==slots.end()) reject("ERROR_FIELD",p.start);
+        p.next();
+        if (field.type.text!=it->field.type.text) reject("PAYLOAD_TYPE",arg.offset);
+        next.payload.push_back({field.name,it->parameter,false});
         comma=true;
         continue;
       }
@@ -199,10 +211,12 @@ public:
         if (!errors.contains(e.error_type.text)) reject("ERROR_TYPE",e.error_type.offset);
         const auto& variants=errors.at(e.error_type.text);
         if (!variants.contains(e.variant.text)) reject("ERROR_VARIANT",e.variant.offset);
-        const auto& field=variants.at(e.variant.text);
-        for (const auto& f : src.fields)
-          if (f.name.text==e.source_field.text && f.type.text!=field.type.text)
-            reject("ERROR_PAYLOAD_TYPE",e.source_field.offset);
+        const auto& fields=variants.at(e.variant.text);
+        if (fields.size()!=e.sources.size()) reject("ERROR_ARITY",e.variant.offset);
+        for (std::size_t i=0;i<fields.size();++i)
+          for (const auto& f : src.fields)
+            if (f.name.text==e.sources[i].text && f.type.text!=fields[i].type.text)
+              reject("ERROR_PAYLOAD_TYPE",e.sources[i].offset);
         failures.emplace(e.operation.text,e);
       }
       if (!e.nonzero.text.empty()) guards.emplace(e.operation.text,e.nonzero.text);
@@ -323,16 +337,23 @@ private:
     auto success=*this;
     success.bind(true);
     const auto& op=success.ir.owners.back().operation;
-    ErrorPayload error{{"NonZeroGuardError",op.offset},{"",op.offset},
-                       {{"int",op.offset},{"rejected_value",op.offset}},success.ir.condition};
+    ErrorPayload error{{"NonZeroGuardError",op.offset},{"",op.offset},{}};
     if (failures.contains(op.text)) {
       const auto& edge=failures.at(op.text);
       const auto& slots=ir.owners.at(live).payload;
-      const auto source=std::find_if(slots.begin(),slots.end(),[&](const auto& slot) {
-        return slot.field.text==edge.source_field.text;
-      });
-      if (source==slots.end()) reject("ERROR_SOURCE",edge.source_field.offset);
-      error={edge.error_type,edge.variant,errors.at(edge.error_type.text).at(edge.variant.text),source->parameter};
+      const auto& fields=errors.at(edge.error_type.text).at(edge.variant.text);
+      error.type=edge.error_type;
+      error.variant=edge.variant;
+      for (std::size_t i=0;i<fields.size();++i) {
+        const auto& name=edge.sources.at(i);
+        const auto source=std::find_if(slots.begin(),slots.end(),[&](const auto& slot) {
+          return slot.field.text==name.text;
+        });
+        if (source==slots.end()) reject("ERROR_SOURCE",name.offset);
+        error.slots.push_back({fields[i],source->parameter});
+      }
+    } else {
+      error.slots.push_back({{{"int",op.offset},{"rejected_value",op.offset}},success.ir.condition});
     }
     ir.transition=TransitionResult{result,live,success.live,op,error};
     if (result) {
