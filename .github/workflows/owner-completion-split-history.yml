@@ -2,8 +2,9 @@ name: JVM owner completion split history qualification
 on:
   pull_request:
     paths:
-      - 'src/main/java/dev/oreslang/runtime/OwnerCompletionPump.java'
-      - 'verification/java/dev/oreslang/runtime/OwnerCompletionPumpHistoryHostTest.java'
+      - 'verification/java/dev/oreslang/runtime/ScalarOwnerCompletionPump.java'
+      - 'verification/java/dev/oreslang/runtime/ScalarOwnerCompletionPumpHistoryHostTest.java'
+      - 'verification/java/dev/oreslang/runtime/ScalarOwnerCompletionPumpHostTest.java'
       - '.github/workflows/owner-completion-split-history.yml'
 permissions:
   contents: read
@@ -24,6 +25,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           javac -version
           mkdir -p /tmp/atto-history-classes
-          javac -Xlint:all -Werror -d /tmp/atto-history-classes src/main/java/dev/oreslang/runtime/OwnerCompletionPump.java verification/java/dev/oreslang/runtime/OwnerCompletionPumpHistoryHostTest.java
-          timeout 45 java -cp /tmp/atto-history-classes dev.oreslang.runtime.OwnerCompletionPumpHistoryHostTest
-          timeout 45 java -Xint -cp /tmp/atto-history-classes dev.oreslang.runtime.OwnerCompletionPumpHistoryHostTest
+          javac -Xlint:all -Werror -d /tmp/atto-history-classes verification/java/dev/oreslang/runtime/ScalarOwnerCompletionPump.java verification/java/dev/oreslang/runtime/ScalarOwnerCompletionPumpHistoryHostTest.java verification/java/dev/oreslang/runtime/ScalarOwnerCompletionPumpHostTest.java
+          timeout 45 java -cp /tmp/atto-history-classes dev.oreslang.runtime.ScalarOwnerCompletionPumpHostTest
+          timeout 45 java -cp /tmp/atto-history-classes dev.oreslang.runtime.ScalarOwnerCompletionPumpHistoryHostTest
+          timeout 45 java -Xint -cp /tmp/atto-history-classes dev.oreslang.runtime.ScalarOwnerCompletionPumpHistoryHostTest
