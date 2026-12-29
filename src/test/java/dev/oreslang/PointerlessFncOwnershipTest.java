@@ -110,13 +110,13 @@ final class PointerlessFncOwnershipTest {
     }
 
     @Test
-    void rtCopyAndRtShareAreSafeForCopyValues() throws Exception {
+    void explicitScalarCopiesAreIndependent() throws Exception {
         String output = run("""
                 pub routine main(): void {
                   val int source = 7;
                   val int copied = rt copy source;
-                  val int shared = rt share source;
-                  stdio.stdout.write(copied + shared);
+                  val int second = copy! source;
+                  stdio.stdout.write(copied + second);
                   return;
                 }
                 """);
@@ -256,7 +256,7 @@ final class PointerlessFncOwnershipTest {
                 define class Box as
                   pub let String value = "start";
                 end
-                fnc inspect(structural Box v): String { return v.value; }
+                fnc inspect(structural Box v): String { return copy! v.value; }
                 fnc pair(structural Box a, structural Box b): void { return; }
                 fnc ok(): void {
                   let mut Box box = new Box();
@@ -455,7 +455,7 @@ final class PointerlessFncOwnershipTest {
                 define class Container as
                   pub let Inner inner = new Inner();
                 end
-                fnc inspect(structural Inner view): String { return view.value; }
+                fnc inspect(structural Inner view): String { return copy! view.value; }
                 fnc consume(Container value): void { return; }
                 fnc ok(): void {
                   let mut Container container = new Container();
@@ -540,7 +540,7 @@ final class PointerlessFncOwnershipTest {
                   pub let String value = "start";
                 end
                 fnc inspect(structural Box v): String {
-                  return v.value;
+                  return copy! v.value;
                 }
                 pub routine main(): void {
                   let mut Box box = new Box();
