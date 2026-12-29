@@ -4,6 +4,8 @@ on:
     paths:
       - 'include/atto/checked_wide.h'
       - 'codegen/checked_wide.hpp'
+      - 'compiler/checked_wide_source.hpp'
+      - 'compiler/main.cpp'
       - 'verification/checked_wide*'
       - '.github/workflows/checked-wide.yml'
   workflow_dispatch:
@@ -24,4 +26,12 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/wide"
           "$RUNNER_TEMP/wide/bin/pip" install ziglang==0.17.1 unicorn==2.1.4 pyelftools==0.33
+          "$RUNNER_TEMP/wide/bin/python" verification/checked_wide_cross.py
+      - name: Execute source through the Forge wide compiler command
+        run: |
+          set -euo pipefail
+          cmake -S . -B "$RUNNER_TEMP/forge" -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/forge" --target oresforge -j1
+          export ATTO_WIDE_COMPILER="$RUNNER_TEMP/forge/oresforge"
+          python3 verification/checked_wide.py
           "$RUNNER_TEMP/wide/bin/python" verification/checked_wide_cross.py

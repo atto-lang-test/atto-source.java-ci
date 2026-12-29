@@ -2,6 +2,7 @@
 #include "compiler/typed_recovery_native_v1.hpp"
 #include "compiler/frontend.hpp"
 #include "compiler/checked_i32_native.hpp"
+#include "compiler/checked_wide_source.hpp"
 #include "compiler/readonly_native.hpp"
 #include "compiler/sequence_native.hpp"
 #include "compiler/growing_array_native.hpp"
@@ -113,6 +114,14 @@ int main(int argc,char** argv) {
     argv = optimization.positional.data();
     const bool alloc_asm = argc == 4 && std::string(argv[1]) == "emit-alloc-asm";
     oresforge::cli::enforce_optimization_support(optimization, alloc_asm);
+    if(argc >= 2 && std::string_view(argv[1]) == "emit-checked-wide-c-v1") {
+      if (argc != 3) throw std::runtime_error("E_CHECKED_WIDE_SOURCE: expected one source path");
+      const auto source = read_regular_source(argv[2],4096,"E_CHECKED_WIDE_SOURCE: source too large");
+      const auto code = oresforge::wide::Source(source).compile();
+      std::cout << code;
+      std::cout.flush();
+      return 0;
+    }
     if(argc==4 && (std::string_view(argv[1])=="emit-checked-i32-asm-v1" ||
                    std::string_view(argv[1])=="emit-static-checked-i32-asm-v1")) {
       if(oresforge::parse_arch(argv[2])!=oresforge::Arch::X86_64)
