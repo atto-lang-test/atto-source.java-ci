@@ -1,3 +1,4 @@
+#include "compiler/native_dependency_v1.hpp"
 #include "compiler/ClosedMetadataScalarV1.hpp"
 #include "compiler/typed_recovery_native_v1.hpp"
 #include "compiler/frontend.hpp"
@@ -34,6 +35,8 @@ std::string read_file(const char* path) {
 }
 }
 int main(int argc,char** argv) {
+  if(argc>1 && std::string_view(argv[1])=="--native-dep-v1")
+    return oresforge::native_dependency_v1::run(argc,argv);
   if(argc>1 && std::string_view(argv[1])=="machine-graph-v1")
     return oresforge::machine_graph_cli(argc,argv);
   if (argc>1 && std::string_view(argv[1])=="--permission-check=runtime") {
