@@ -4456,7 +4456,7 @@ public final class Parser {
         String name = consumeTypeDeclarationName("expected denoted type name");
         List<String> generics = parseGenericParameters();
         consume(EQUAL, "expected '=' in type denotation");
-        Ast.TypeRef target = parseTypeRef();
+        Ast.TypeRef target = parseAliasTarget();
         // Never route through the legacy alias parser's attachment or optional
         // terminator rules. This construct creates only a transparent type slot.
         consume(SEMICOLON, "type denotation must end with ';'");
@@ -4479,7 +4479,7 @@ public final class Parser {
             consume(EQUAL, "expected '=' in type alias");
         }
         boolean directStruct = check(STRUCT) && checkNext(LBRACE);
-        Ast.TypeRef target = parseTypeRef();
+        Ast.TypeRef target = parseAliasTarget();
         if (directStruct && isContextualIdentifier("with") &&
                 (checkNext(LBRACE) || (current + 1 < tokens.size()
                     && List.of("constructor", "mtd", "pub", "private").contains(tokens.get(current + 1).lexeme())))) {
@@ -5254,6 +5254,18 @@ public final class Parser {
 
     private Ast.TypeRef parseTypeRef() {
         return finishTypeRef(parsePostfixTypeAtom());
+    }
+
+    /**
+     * Right-hand side of a type alias. Integer singleton arms (`5 | 6 | 7`) are
+     * types only here: elsewhere a number after a type position is an expression.
+     */
+    private Ast.TypeRef parseAliasTarget() {
+        List<Ast.TypeRef> options = new ArrayList<>();
+        do {
+            options.add(match(INT) ? Ast.TypeRef.intLiteral(previous().lexeme()) : parsePostfixTypeAtom());
+        } while (match(PIPE));
+        return options.size() == 1 ? options.getFirst() : Ast.TypeRef.union(options);
     }
 
     private Ast.TypeRef finishTypeRef(Ast.TypeRef first) {

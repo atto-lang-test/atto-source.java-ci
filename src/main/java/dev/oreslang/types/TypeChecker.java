@@ -54,6 +54,20 @@ public final class TypeChecker {
             "Channel", "Future", "Fnc", "Function",
             "HttpClientResponse", "HttpClientBody");
 
+    // Host-supplied nominal types that no source declaration or prelude entry
+    // introduces, but which an alias may legitimately name.
+    private static final Set<String> RUNTIME_NOMINAL_TYPES = Set.of(
+            "Object", "Any", "Unknown", "Task", "Newable", "TypeInfo", "DynamicStruct",
+            "Ref", "WeakRef", "OrderedMap", "ArithmeticOverflowError", "DivisionByZeroError", "OptionUnwrapError",
+            "ActorRef", "ActorGroup", "ActorStream", "Topic", "Subscription", "StreamOperator",
+            "AtomicCompareExchange", "MutexGuard", "TryWriteResult",
+            "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
+            "Generator", "AsyncGenerator", "AsyncIterator", "IteratorResult",
+            "File", "BinaryFile", "ChildProcess", "ExitStatus", "ProcessOutput", "ProcessError",
+            "HttpServer", "HttpExchange", "HttpHandler", "HttpResponse", "HttpResponseDraft",
+            "TcpConnection", "UdpSocket", "UdpPacket",
+            "NioConnection", "NioListener", "NioReader", "NioWriter");
+
     // These nominal names carry VM-supplied mailbox identity or authority.
     // A user class/alias must not make the type checker treat its fields as
     // trusted ActorMail/ActorOutput metadata or its instances as ActorRef.
@@ -1374,6 +1388,7 @@ public final class TypeChecker {
                     else if (decl instanceof Ast.InterfaceDecl iface) checkInterface(iface);
                     else if (decl instanceof Ast.TypeAliasDecl alias) {
                         Set<String> aliasGenerics = uniqueGenerics(alias.genericParameters(), "type alias " + alias.name());
+                        requireDeclaredAliasNames(alias, alias.target(), aliasGenerics);
                         resolve(alias.target(), aliasGenerics, null);
                     } else if (decl instanceof Ast.EnumDecl enumeration) {
                         for (Ast.EnumCase variant : enumeration.cases()) {
@@ -15535,6 +15550,35 @@ public final class TypeChecker {
         return resolved;
     }
 
+    /**
+     * An alias must name types that exist. General resolve() keeps an unknown
+     * name as an open nominal, which would let a misspelled alias pass unused.
+     */
+    private void requireDeclaredAliasNames(Ast.TypeAliasDecl alias, Ast.TypeRef ref, Set<String> generics) {
+        // Both name a value binding, which resolve() looks up itself.
+        if (ref.isTypeQuery() || ref.name().equals("ReturnOf")) return;
+        String name = ref.name();
+        if (!name.startsWith("$") && !name.equals("self") && !name.equals("_")
+                && !generics.contains(name) && !knownTypeName(name)) {
+            throw new IllegalArgumentException("type alias '" + alias.name()
+                    + "' references an unresolved type '" + name + "'");
+        }
+        for (Ast.TypeRef argument : ref.arguments()) requireDeclaredAliasNames(alias, argument, generics);
+    }
+
+    private boolean knownTypeName(String name) {
+        if (GENERIC_DEFAULT_BUILTINS.contains(name) || RUNTIME_NOMINAL_TYPES.contains(name)
+                || CoreTypeRegistry.lookup(name).isPresent()
+                || importedNames.contains(name) || hiddenLinkedAliasNames.contains(name)
+                || nominalEnums != null && nominalEnums.enums().containsKey(name)
+                || findClass(name) != null || findInterface(name) != null || findTypeAlias(name) != null) {
+            return true;
+        }
+        int dot = name.indexOf('.');
+        // The import linker, not this unit, owns the members of an imported namespace.
+        return dot > 0 && importedNames.contains(name.substring(0, dot));
+    }
+
     /** Fail closed on forward references, self references and unsound top defaults. */
     private void validateFunctionGenericDefaults(Ast.FunctionDecl fn) {
         Set<String> declared = Set.copyOf(fn.genericParameters());
@@ -16529,6 +16573,11 @@ public final class TypeChecker {
         if (ref.isComplement()) return Types.notOf(resolve(ref.complementedType(), generics, self, allowNullMarker));
         if (ref.isBoolLiteral()) return new Types.BoolLiteral(ref.boolLiteralValue());
         if (ref.isStringLiteral()) return new StringLiteral(ref.stringLiteralValue());
+        if (ref.isIntLiteral()) {
+            // Never widen to int: that would admit values outside the union.
+            throw new IllegalArgumentException("E_UNSUPPORTED: integer literal type '"
+                    + ref.name().substring("$int$".length()) + "' has no checked value rule yet");
+        }
         if (ref.name().equals("$infer$")) return Unknown.INSTANCE;
         if (ref.name().equals("self")) {
             if (self == null) {
