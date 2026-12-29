@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'include/atto/checked_wide.h'
+      - 'codegen/checked_wide.hpp'
       - 'verification/checked_wide*'
       - '.github/workflows/checked-wide.yml'
   workflow_dispatch:
