@@ -201,6 +201,12 @@ public final class OresMain {
         if (args.length > 0 && args[0].equals("build")) {
             return DeviceBuildCommand.run(args);
         }
+        // Advisory compiler-source inspection never executes guest code and
+        // cannot be combined with runtime/capability/isolate flags. Keeping
+        // this in a closed, early argument branch prevents build profiles
+        // from accidentally treating an AST warning scan as safety proof.
+        if (java.util.Arrays.asList(args).contains("--static-safety"))
+            return runStaticSafety(args);
         if (args.length == 1 && args[0].equals("--build-info")) {
             System.out.println(buildInfoJson());
             return 0;
@@ -589,6 +595,42 @@ public final class OresMain {
         return lower.endsWith(".ores") || lower.endsWith(".atto");
     }
 
+    /**
+     * Advisory AST safety diagnostics. Only accepted forms:
+     * --static-safety source.ores
+     * --static-safety --fail-on=warning source.ores
+     * --static-safety --fail-on=never source.ores
+     *
+     * Source must first pass normal type and ownership checks. JSON output
+     * never represents a verified temporal/security/termination certificate.
+     */
+    private static int runStaticSafety(String[] args) throws IOException {
+        if (args.length < 2 || args.length > 3 || !args[0].equals("--static-safety"))
+            throw new UsageException("--static-safety accepts only [--fail-on=never|warning] source.ores");
+        boolean failOnWarning = false;
+        String filename;
+        if (args.length == 2) {
+            filename = args[1];
+        } else {
+            if (args[1].equals("--fail-on=warning")) failOnWarning = true;
+            else if (!args[1].equals("--fail-on=never"))
+                throw new UsageException("invalid --static-safety failure policy");
+            filename = args[2];
+        }
+        if (filename.startsWith("--") || !filename.endsWith(".ores"))
+            throw new UsageException("--static-safety requires exactly one .ores source file");
+        final Path path;
+        try {
+            path = Path.of(filename);
+        } catch (java.nio.file.InvalidPathException invalid) {
+            throw new UsageException("invalid static-safety source path: " + invalid.getMessage());
+        }
+        if (!Files.isRegularFile(path)) throw new UsageException("not a source file: " + path);
+        var findings = OresCompiler.analyzeStaticSafety(readBoundedOresSource(path));
+        System.out.println(dev.oreslang.compiler.StaticSafetyReport.render(findings));
+        return failOnWarning && !findings.isEmpty() ? 1 : 0;
+    }
+
     // Share admission policy with the linked-unit loader, including imports.
     private static String readBoundedOresSource(Path path) throws IOException {
         return dev.oreslang.runtime.BoundedSourceReader.readUtf8(path);
@@ -726,6 +768,9 @@ public final class OresMain {
                         + "[--platform=server|windows|macos|linux|android|ios] "
                         + "[--allow=CAP,...] [--allow-host-class=java.util.ArrayList ...] [--allow-host-method=java.lang.Long#sum(long,long)] "
                         + "[file.atto|file.ores|file.java]");
+        System.err.println(
+                "       oreslang-compiler --static-safety [--fail-on=never|warning] file.ores "
+                + "(advisory JSON, not a security or termination certificate)");
     }
 
     static List<String> formatSyntaxWarnings(Path path, String source) {
