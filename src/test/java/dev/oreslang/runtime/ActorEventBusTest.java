@@ -376,12 +376,12 @@ final class ActorEventBusTest {
 
             ActorRuntime.ActorRef<Object> privateActor =
                     runtime.spawnPrivate(factoryContext -> (message, context) -> {
-                        group.events().subscribe("bounds");
+                        context.actorGroup((ActorRuntime.ActorGroupId) message).events().subscribe("bounds");
                     });
 
             assertThrows(IllegalArgumentException.class, () -> privateActor.send(capability));
             group.join(privateActor, capability);
-            privateActor.send("subscribe");
+            privateActor.send(group.id());
 
             assertTrue(privateActor.awaitTermination(2, TimeUnit.SECONDS));
             Throwable failure = privateActor.failure().orElseThrow();

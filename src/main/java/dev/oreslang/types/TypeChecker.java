@@ -10810,20 +10810,11 @@ public final class TypeChecker {
             throw new IllegalArgumentException(where + " contains malformed type metadata");
         }
         if (returnPosition && type == Primitive.VOID) return;
-        // A typed channel handle is an Ores-owned synchronized transport, not
-        // an actor/mailbox capability. Async tasks may receive the handle when
-        // its payload is concrete, owned and task-safe. Actor boundaries retain
-        // their stricter rule and continue to reject Channel<T> entirely.
-        if (type instanceof Named named && "Channel".equals(named.name())
-                && named.arguments().size() == 1
-                && isSendSafe(named.arguments().getFirst(), new LinkedHashSet<>(), Map.of())
-                && isThreadSend(named.arguments().getFirst())
-                && isThreadSend(type)) {
-            return;
-        }
+        // A task stays in its execution domain. Use the canonical task
+        // auto-traits here (including Channel payloads and RwLock), not
+        // the separate, more restrictive native thread admission query.
         if (type == Primitive.VOID
-                || !isSendSafe(type, new LinkedHashSet<>(), Map.of())
-                || !isThreadSend(type)) {
+                || !isSendSafe(type, new LinkedHashSet<>(), Map.of())) {
             throw new IllegalArgumentException(
                     where + " must be concrete owned task-safe data; borrows, futures, mutexes, functions, actor values, host capabilities, and unresolved generics cannot cross an async task boundary");
         }
@@ -11282,6 +11273,15 @@ public final class TypeChecker {
                 return new AutoTraitRules.Capabilities(false, false, false);
             }
             return inferBoundaryAutoTraits(bound, seen, genericBindings);
+        }
+
+        // Mailbox authority is separate from value-level Send. Check every
+        // recursive edge, including a Channel or an aggregate field.
+        if (type instanceof Named envelope && switch (envelope.name()) {
+            case "ActorRef", "ActorMail", "ActorOutput", "ActorOutputStream" -> true;
+            default -> false;
+        }) {
+            return new AutoTraitRules.Capabilities(false, false, false);
         }
 
         // Privileged native UDP handles are never task/actor Send just
