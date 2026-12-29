@@ -121,22 +121,36 @@ jobs:
           mvn -v
           test "$(command -v mvn)" = "$RUNNER_TEMP/apache-maven-3.9.11/bin/mvn"
           mvn -B -ntp clean test -Dtest=ConditionalReturnScalarTest -DfailIfNoTests=true
-          python3 - "$RUNNER_TEMP/classpath.txt" <<'PY'
-          import os, pathlib, sys, xml.etree.ElementTree as ET
-          suite = ET.parse("target/surefire-reports/TEST-dev.oreslang.ConditionalReturnScalarTest.xml").getroot()
-          if int(suite.attrib["tests"]) <= int(suite.attrib["skipped"]):
-              raise SystemExit("no executed Surefire tests")
-          cp = suite.find("./properties/property[@name='java.class.path']").attrib["value"]
-          # Surefire may append an empty element. Never add the working directory.
-          paths = [pathlib.Path(p) for p in cp.split(os.pathsep) if p]
-          if not all(p.is_absolute() and p.exists() for p in paths):
-              raise SystemExit("invalid runtime classpath")
-          for name in ["truffle-api-25.3.4.1.jar", "polyglot-25.3.4.1.jar"]:
-              if not any(p.name == name for p in paths):
-                  raise SystemExit("missing " + name)
-              print(name)
-          pathlib.Path(sys.argv[1]).write_text(os.pathsep.join(map(str, paths)))
-          PY
+          npm install --prefix "$RUNNER_TEMP/xml" --ignore-scripts --no-save --no-audit --no-fund sax@1.4.1
+          NODE_PATH="$RUNNER_TEMP/xml/node_modules" node - "$RUNNER_TEMP/classpath.txt" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const parser = require('sax').parser(true);
+          const stack = [];
+          let cp;
+          parser.onopentag = ({ name, attributes }) => {
+            stack.push(name);
+            if (stack.length === 1) {
+              const { tests, skipped } = attributes;
+              if (!/^\d+$/.test(tests) || !/^\d+$/.test(skipped) || Number(tests) <= Number(skipped))
+                throw Error('no executed Surefire tests');
+            }
+            if (stack.length === 3 && stack[1] === 'properties' && name === 'property' &&
+                attributes.name === 'java.class.path' && cp === undefined)
+              cp = attributes.value;
+          };
+          parser.onclosetag = () => stack.pop();
+          parser.write(fs.readFileSync('target/surefire-reports/TEST-dev.oreslang.ConditionalReturnScalarTest.xml', 'utf8')).close();
+          // Drop empty entries so the working directory never enters the classpath.
+          const paths = cp.split(path.delimiter).filter(Boolean);
+          if (!paths.every(p => path.isAbsolute(p) && fs.existsSync(p)))
+            throw Error('invalid runtime classpath');
+          for (const jar of ['truffle-api-25.3.4.1.jar', 'polyglot-25.3.4.1.jar']) {
+            if (!paths.some(p => path.basename(p) === jar)) throw Error('missing ' + jar);
+            console.log(jar);
+          }
+          fs.writeFileSync(process.argv[2], paths.join(path.delimiter));
+          NODE
       - name: Build locked debug JIT in a fresh target directory
         working-directory: inputs/jit
         run: |
@@ -164,37 +178,48 @@ jobs:
           RESULT: ${{ steps.differential.outputs.exit_code }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os, pathlib
-          e = os.environ
-          directory = pathlib.Path(e["RUNNER_TEMP"])
-          report = json.loads((directory/"evidence.json").read_text())
-          cases = json.loads(pathlib.Path("inputs/conformance/fixtures/numeric-guest-v1/manifest.json").read_text())["cases"]
-          rows = report["records"]
-          if len(cases) != 11 or len(rows) != 11:
-              raise SystemExit("incomplete corpus")
-          pins = dict(java=e["JAVA_SHA"], cranelift=e["JIT_SHA"], fixtures=e["FIXTURE_SHA"], parity_base=e["PARITY_SHA"])
-          context = {k: e["GITHUB_"+k] for k in ("REPOSITORY","RUN_ID","RUN_ATTEMPT","SHA","WORKFLOW_SHA","JOB","EVENT_NAME")}
-          context.update(host_commit=e["HOST_SHA"], runner_patch_sha256=e["PATCH_SHA"], pins=pins, runner_exit=int(e["RESULT"]), observation=rows[0]["run_id"])
-          (directory/"run.json").write_text(json.dumps(context, indent=2))
-          print(json.dumps(context))
-          print("| Fixture | Java | Cranelift | Parity | Steps |")
-          print("|---|---|---|---|---|")
-          ok = True
-          for i, (case, row) in enumerate(zip(cases, rows)):
-              if (row["test_id"],row["blob"],row["expected"]) != (case["id"],case["blob"],case["expected"]):
-                  raise SystemExit("fixture identity mismatch")
-              if any(row["revisions"][k]["commit"] != v for k,v in pins.items()):
-                  raise SystemExit("revision mismatch")
-              c = row["conformance"]
-              print(f'| {case["id"]} | {c["java"]} | {c["cranelift"]} | {row["parity"]} | {row["executed_steps"]} |')
-              ok &= row["executed_steps"] == [2*i+1,2*i+2] and row["parity"] == "MATCH"
-              for backend in ("java","cranelift"):
-                  obs = row[backend]
-                  ok &= c[backend] == "PASS" and obs["outcome"] == case["expected"] and not obs["error"] and not obs["signal"]
-          if not ok or e["RESULT"] != "3":
-              raise SystemExit("numeric differential incomplete or discrepant")
-          PY
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { isDeepStrictEqual: equal } = require('node:util');
+          const e = process.env;
+          const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+          const { records } = read(path.join(e.RUNNER_TEMP, 'evidence.json'));
+          const { cases } = read('inputs/conformance/fixtures/numeric-guest-v1/manifest.json');
+          if (!Array.isArray(cases) || !Array.isArray(records) || cases.length !== 11 || records.length !== 11)
+            throw Error('incomplete corpus');
+          const pins = { java: e.JAVA_SHA, cranelift: e.JIT_SHA, fixtures: e.FIXTURE_SHA, parity_base: e.PARITY_SHA };
+          const context = {};
+          for (const key of ['REPOSITORY', 'RUN_ID', 'RUN_ATTEMPT', 'SHA', 'WORKFLOW_SHA', 'JOB', 'EVENT_NAME'])
+            context[key] = e['GITHUB_' + key];
+          Object.assign(context, { host_commit: e.HOST_SHA, runner_patch_sha256: e.PATCH_SHA,
+            pins, runner_exit: Number(e.RESULT), observation: records[0].run_id });
+          if (Object.values(context).includes(undefined) || Object.values(pins).includes(undefined) ||
+              !/^-?\d+$/.test(e.RESULT)) throw Error('missing run metadata');
+          fs.writeFileSync(path.join(e.RUNNER_TEMP, 'run.json'), JSON.stringify(context, null, 2));
+          console.log(JSON.stringify(context));
+          console.log('| Fixture | Java | Cranelift | Parity | Steps |');
+          console.log('|---|---|---|---|---|');
+          let ok = true;
+          for (const [i, fixture] of cases.entries()) {
+            const row = records[i];
+            if (row.test_id !== fixture.id || row.blob !== fixture.blob || !equal(row.expected, fixture.expected))
+              throw Error('fixture identity mismatch');
+            for (const [key, sha] of Object.entries(pins))
+              if (row.revisions[key].commit !== sha) throw Error('revision mismatch');
+            const { conformance: c, parity, executed_steps: steps } = row;
+            const display = Array.isArray(steps) ? '[' + steps.join(', ') + ']' : JSON.stringify(steps);
+            console.log('| %s | %s | %s | %s | %s |', fixture.id, c.java, c.cranelift, parity, display);
+            if (!equal(steps, [2*i+1, 2*i+2]) || parity !== 'MATCH') ok = false;
+            for (const backend of ['java', 'cranelift']) {
+              const obs = row[backend];
+              if (c[backend] !== 'PASS' || !equal(obs.outcome, fixture.expected) ||
+                  !Object.hasOwn(obs, 'error') || !Object.hasOwn(obs, 'signal') || obs.error || obs.signal)
+                ok = false;
+            }
+          }
+          if (!ok || e.RESULT !== '3') throw Error('numeric differential incomplete or discrepant');
+          NODE
       - name: Preserve evidence even on discrepancies
         if: always() && steps.differential.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
