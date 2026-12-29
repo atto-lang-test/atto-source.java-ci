@@ -7545,7 +7545,8 @@ public final class Parser {
                 throw error(peek(), "infer<T> requires a struct {...}, record {...}, or tuple (...) literal");
             }
         } else {
-            initializer = parseDirectIntrinsicTupleInitializer(type);
+            initializer = !transfer && startsStdComp(BANG)
+                    ? checkedCompRequired() : parseDirectIntrinsicTupleInitializer(type);
         }
         if (functionShorthand && !(initializer instanceof Ast.LambdaExpr)) {
             throw error(previous(), "'const fnc' requires a lambda initializer");
@@ -11911,7 +11912,60 @@ public final class Parser {
         return new Ast.TupleExpr(List.copyOf(elements));
     }
 
+    // Only the exact qualified head followed by FOR introduces clauses.
+    // Ordinary calls, including calls taking a zero-argument lambda, stay ordinary.
+    private boolean startsStdComp(Token.Type delimiter) {
+        if (current + 4 >= tokens.size() || !isContextualIdentifier("std") || !checkNext(DOT))
+            return false;
+        Token name = tokens.get(current + 2);
+        Token open = tokens.get(current + 3);
+        return name.type() == IDENT
+                && (name.lexeme().equals("comp") || name.lexeme().equals("comprehension"))
+                && open.type() == delimiter && (delimiter != BANG || adjacent(name, open))
+                && tokens.get(current + 4).type() == FOR;
+    }
+
+    sealed interface CompClause permits CompFor, CompWhen {}
+    record CompFor(String binder, Ast.Expr source) implements CompClause {}
+    record CompWhen(Ast.Expr guard) implements CompClause {}
+    record CompSyntax(List<CompClause> clauses, Ast.Expr projection) {
+        CompSyntax { clauses = List.copyOf(clauses); }
+    }
+
+    CompSyntax parseStdComp() {
+        boolean bare = startsStdComp(BANG);
+        if (!bare && !startsStdComp(LPAREN)) throw error(peek(), "expected std.comp with leading for");
+        current += 4;
+        List<CompClause> clauses = new ArrayList<>();
+        do {
+            if (match(FOR)) {
+                Token binder = consume(IDENT, "expected comprehension binding");
+                if (!matchContextualIdentifier("in")) throw error(peek(), "expected 'in' after binding");
+                clauses.add(new CompFor(binder.lexeme(), parseExpression()));
+            } else if (matchWhenKeyword()) {
+                clauses.add(new CompWhen(parseExpression()));
+            } else {
+                throw error(peek(), "expected 'for', 'when' or '->' in comprehension");
+            }
+            consume(COMMA, "expected ',' after comprehension clause");
+        } while (!match(ARROW));
+        Ast.Expr projection = parseExpression();
+        if (bare) {
+            if (!check(SEMICOLON)) throw error(peek(), "expected ';' after std.comp! projection");
+        } else {
+            consume(RPAREN, "expected ')' after comprehension projection");
+        }
+        return new CompSyntax(clauses, projection);
+    }
+
+    private Ast.Expr checkedCompRequired() {
+        Token start = peek();
+        parseStdComp();
+        throw error(start, "E_STD_COMP_LOWERING: checked AOT comprehension lowering is unavailable");
+    }
+
     private Ast.Expr parsePrimary() {
+        if (startsStdComp(LPAREN)) return checkedCompRequired();
         Ast.TypeRef leadingResult = tryLeadingLambdaResult();
         if (leadingResult != null) return parsePipeLambda(false, false, leadingResult);
         if (check(LT) && !checkAdjacentPair(LT)) {

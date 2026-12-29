@@ -17,6 +17,30 @@ public final class ListComprehensionParserV1Test {
     }
 
     public static void main(String[] args) {
+        String pending = "E_STD_COMP_LOWERING";
+        String body = "for x in numbers, when x > 3, -> x * x";
+        var baseline = new Parser(new Lexer("std.comp(" + body + ")").scan()).parseStdComp();
+        if (baseline.clauses().size() != 2 || !(baseline.clauses().getFirst() instanceof Parser.CompFor)
+                || !(baseline.clauses().getLast() instanceof Parser.CompWhen)
+                || !(baseline.projection() instanceof dev.oreslang.ast.Ast.BinaryExpr))
+            throw new AssertionError(baseline);
+        for (String name : new String[]{"std.comp", "std.comprehension"}) {
+            for (String expr : new String[]{name + "(" + body + ")", name + "!\n " + body}) {
+                check(expr, pending);
+                var syntax = new Parser(new Lexer(expr + ";").scan()).parseStdComp();
+                if (!baseline.equals(syntax)) throw new AssertionError(expr);
+            }
+            check(name + "(1, -> 2)", null);
+            check(name + "(for x in f(1, 2), when ok(x, 2), for y in [x, 3], -> y)", pending);
+            check(name + "(for x in xs, -> if x > 3 then x else 0 fi)", pending);
+            check(name + "(for x of xs, -> x)", "expected 'in'");
+            check(name + "(for x in xs when x > 3, -> x)", "expected ','");
+            check(name + "(for x in xs, => x)", "expected 'for'");
+            check(name + "(for x in xs, -> x, -> y)", "expected ')'");
+            check(name + "! for x in xs, -> x, 2", "expected ';'");
+        }
+        check("other.comp(1, -> 2)", null);
+        check("comp(1, 2)", null);
         check("[]", null);
         check("[1, 2]", null);
         check("[if 1 eq 1 then 5 else 2 fi]", null);
