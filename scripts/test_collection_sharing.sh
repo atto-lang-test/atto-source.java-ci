@@ -11,7 +11,9 @@ fi
 javac -version
 build_dir=$(mktemp -d)
 trap 'rm -rf "$build_dir"' EXIT
-# Compile the standalone probe without resolving the full GraalVM module.
-ln -s "$PWD/src/main/java/dev" "$build_dir/dev"
-javac --release 21 -sourcepath "$build_dir" -d "$build_dir/classes" verification/CollectionSharingProbe.java
+# Expose only the packages: a module-info.java on the source path would make this
+# dependency-free probe resolve every module the full build needs.
+mkdir "$build_dir/src" "$build_dir/classes"
+ln -s "$PWD/src/main/java/dev" "$build_dir/src/dev"
+javac --release 21 -sourcepath "$build_dir/src" -d "$build_dir/classes" verification/CollectionSharingProbe.java
 java -cp "$build_dir/classes" dev.oreslang.types.CollectionSharingProbe

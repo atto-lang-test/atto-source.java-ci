@@ -27,8 +27,8 @@ jobs:
       PARITY_SHA: 24f73edcdbc3a0ff455f8a6416d72a05a30bb6ed
       HOST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PATCH_SHA: 8029542d0b388479d93ad7a7ea51aa8bbe00eb06fe695241ce1fe7eaa2000b09
-      JAVA_SHA: 2759ab817b6abf3ddba51b14ac57dd5d3c81e8e0
-      JIT_SHA: 0d53fdcb2fb17b41074ece04c6740ea26e9fadc0
+      JAVA_SHA: e8667238db3b466cf54d6a965e4d30c0ddee938e
+      JIT_SHA: 1262332558370a8b005d93a5890192979475a68f
       FIXTURE_SHA: 1aa44560c2b2c7f7c962e0ba9bfabe991450af8c
       RUSTUP_TOOLCHAIN: '1.99.1'
     steps:
