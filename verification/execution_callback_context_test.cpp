@@ -1,5 +1,11 @@
+// This validation executable relies on always-on assertions.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "runtime/execution_callback_context.hpp"
 
+#include "runtime/ordered_host_callback.hpp"
+#include <memory>
 #include <atomic>
 #include <cassert>
 #include <stdexcept>
@@ -185,5 +191,66 @@ int main() {
     assert(!capture_execution_callback_context(
         active, static_cast<CallbackBoundary>(99), invalid));
 
+    // Two aliases share a single budget. Start the threads before the write
+    // so its visibility must come through the release/acquire publication.
+    for (int round = 0; round < 64; ++round) {
+        int value = 0;
+        std::atomic<int> entries{0}, drops{0};
+        auto drop = [&](int*) noexcept { ++drops; };
+        ores::runtime::OrderedHostCallback cb(outer,
+            [&, token = std::unique_ptr<int, decltype(drop)>(&value, drop)] {
+                assert(*token == 42);
+                assert(current_execution_callback_context()->execution == outer.execution);
+                ++entries;
+            });
+        auto invoke = cb.dispatch_handle();
+        assert(!invoke());
+        std::atomic<bool> go{false};
+        auto race = [&, invoke] {
+            while (!go.load(std::memory_order_relaxed)) std::this_thread::yield();
+            while (!invoke() && !cb.released()) std::this_thread::yield();
+            assert(current_execution_callback_context() == nullptr);
+        };
+        std::thread a(race), b(race);
+        value = 42;
+        assert(cb.publish_success());
+        go.store(true, std::memory_order_relaxed);
+        if (round % 2) cb.retire();
+        a.join();
+        b.join();
+        assert(entries <= 1 && (round % 2 || entries == 1));
+        assert(cb.released() && drops == 1 && !invoke() && !cb.publish_success());
+    }
+    {
+        std::atomic<bool> entered{false}, resume{false};
+        ores::runtime::OrderedHostCallback cb(outer, [&] {
+            entered.store(true);
+            while (!resume.load()) std::this_thread::yield();
+            throw std::runtime_error("after mutation");
+        });
+        auto invoke = cb.dispatch_handle();
+        assert(cb.publish_success());
+        std::thread worker([&] {
+            try { (void)invoke(); assert(false); } catch (const std::runtime_error&) {}
+            assert(current_execution_callback_context() == nullptr);
+        });
+        while (!entered.load()) std::this_thread::yield();
+        cb.retire();
+        assert(!cb.released() && !invoke());
+        resume.store(true);
+        worker.join();
+        assert(cb.released() && !invoke());
+    }
+    {
+        ores::runtime::OrderedHostCallback cb(outer, [] { assert(false); });
+        cb.retire();
+        cb.retire();
+        assert(cb.released() && !cb.publish_success() && !cb.dispatch_handle()());
+    }
+    try {
+        void (*null_body)() = nullptr;
+        ores::runtime::OrderedHostCallback invalid_callback(outer, null_body);
+        assert(false);
+    } catch (const std::invalid_argument&) {}
     return 0;
 }
