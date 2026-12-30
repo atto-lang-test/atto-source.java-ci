@@ -41,6 +41,18 @@ public final class OresCompiler {
         return parseAndTypeCheckNumericProfile(ReusableScalarSlotV1.lower(source), true);
     }
 
+    /**
+     * Opt-in initial fixed-local class loan profile. Elaborates the restricted
+     * parsed AST into explicit shared loan operations before normal type and
+     * ownership admission. Ordinary legacy parsing is unchanged.
+     * Single-unit, sequential scalar-field classes only; no AOT claim.
+     */
+    public static Ast.Program parseAndTypeCheckImplicitLocalLoansV1(String source) {
+        if (source == null || source.length() > 65536)
+            throw new IllegalArgumentException("E_LOCAL_LOAN_PROFILE: source budget");
+        return analyze(ImplicitLocalLoanProfileV1.elaborate(Parser.parse(source)));
+    }
+
     public static Ast.Program parseAndTypeCheck(String source) {
         Ast.Program parsed = Parser.parse(source);
         // Imports of compiler-owned core/alloc/std units are typed against
@@ -213,6 +225,33 @@ public final class OresCompiler {
         return AffineDropPlanV1.lowerChecked(parseAndTypeCheckStrictAtto(source));
     }
 
+    /**
+     * Opt-in, checked-source ownership-token CFG audit for the restricted
+     * affine-drop profile. No physical placement or runtime certification.
+     */
+    public static AffineDropCfgAuditV1.Report auditAffineDropCfgStrictAtto(String source) {
+        return AffineDropCfgAuditV1.audit(elaborateAffineDropsStrictAtto(source));
+    }
+
+    /** Opt-in checked-source cyclic ownership audit; not a native allocation certificate. */
+    public static CheckedLoopLifetimeCfgV1.Report auditLoopLifetimeCfgStrictAtto(String source) {
+        return CheckedLoopLifetimeCfgV1.lowerChecked(parseAndTypeCheckStrictAtto(source));
+    }
+
+    /** Experimental checked source -> scalar defer lifetime CFG -> logical frame plan.
+     * No executable closure lowering or physical allocation claim. Unsupported
+     * source shapes fail closed instead of falling back to a heap closure.
+     */
+    public static ScalarDeferFrameAdmissionV1.Plan elaborateScalarDeferFrameV1(
+            String source, int stackBudget) {
+        if (source == null || source.length() > 65536)
+            throw new IllegalArgumentException("E_SCALAR_DEFER_FRAME_V1: source budget");
+        Ast.Program parsed = Parser.parse(source);
+        if (!parsed.imports().isEmpty())
+            throw new IllegalArgumentException("E_SCALAR_DEFER_FRAME_V1: imports unsupported");
+        return ScalarDeferFrameAdmissionV1.lowerChecked(analyze(parsed), stackBudget);
+    }
+
     /** Strict source-profile front end for closed-world build optimization. */
     public static TreeShaker.Result compileForBuildStrictAtto(
             String source, BuildOptions options) {
@@ -318,6 +357,30 @@ public final class OresCompiler {
         java.util.List<String> warnings = new java.util.ArrayList<>(checked.warnings());
         warnings.addAll(owned.warnings());
         return new AnalysisResult(checked.program(), warnings);
+    }
+
+    /**
+     * Experimental AST-backed termination, recursive-work and host-effect warnings.
+     * Performs the same type/ownership admission as other compiler entry points.
+     * Findings are potential warnings, not proofs of safety or exhaustive coverage.
+     */
+    public static java.util.List<StaticSafetyAnalyzer.Finding> analyzeStaticSafety(String source) {
+        return StaticSafetyAnalyzer.analyze(parseAndTypeCheck(source));
+    }
+
+    /** Analysis variant for clients that already have an admitted typed program. */
+    public static java.util.List<StaticSafetyAnalyzer.Finding> analyzeStaticSafety(Ast.Program program) {
+        return StaticSafetyAnalyzer.analyze(analyze(program));
+    }
+
+    /**
+     * Experimental source-derived callback parameter may-effect summaries.
+     * Direct invocation and escapes are observations, not timing certification;
+     * unknown indirect dispatch, FFI and hot reload remain unverified.
+     */
+    public static java.util.Map<CallbackParameterEffects.Callable,
+            CallbackParameterEffects.Summary> analyzeCallbackEffects(String source) {
+        return CallbackParameterEffects.infer(parseAndTypeCheck(source));
     }
 
     /**
