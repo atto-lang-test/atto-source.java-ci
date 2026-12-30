@@ -30,6 +30,21 @@ int main(int argc,char** argv) {
   require(!order.result() && order.advance(ref,pay,"pay"));
   require(!order.advance(ref,pay,"ship"));
   require(order.advance(ref,order.issue("ship"),"ship") && order.result()==42);
+  const auto nested=read_regular_source((directory/"nested.atto").string().c_str(),65536,"limit");
+  const auto tree=atto::state_machine_v1::ProgramParser(nested).parse();
+  require(tree.decisions.size()==5 && tree.decisions.back().condition==1);
+  for (const auto receipt : {0,17}) for (const auto decision : {0,7}) {
+    std::array<std::int64_t,3> values{receipt,decision,99};
+    MachineSessionV1 path(box,ref,nested,values);
+    values.fill(0);
+    const std::string_view expected=!decision ? "pay" : (!receipt ? "defer_order" : "cancel");
+    for (auto op:{"pay","defer_order","cancel"})
+      if (expected!=op) denied([&]{ (void)path.issue(op); });
+    const auto grant=path.issue(expected);
+    require(path.advance(ref,grant,expected));
+    require(!path.advance(ref,grant,expected));
+    require(path.result()==(!decision ? receipt : (!receipt ? decision : 99)));
+  }
   const auto branch=read_regular_source((directory/"branch.atto").string().c_str(),65536,"limit");
   for (const auto decision : {0,1}) {
     const std::array<std::int64_t,3> values{17,decision,99};

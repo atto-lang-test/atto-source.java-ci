@@ -111,7 +111,40 @@ for source in (settle, straight, settle.replace("return settle","^ settle"), set
     positive.append((source,lambda row: row[1] if row[1] else row[0]))
 nominal=settle.replace("):int {", "):ReasonCode {").replace("paid.receipt","paid.reason").replace("cancelled.denied","cancelled.cause")
 positive.append((nominal,2))
+nested=Path(__file__).with_name("nested.atto").read_text(encoding="utf-8")
+imperative=nested.replace("return if","if").replace("eq 0 then","eq 0 do").replace("done.receipt;", "return done.receipt;").replace("done.reason;", "^ done.reason;").replace("done.cart;", "return done.cart;")
+for sample in (nested,imperative,nested.replace("if receipt","return if receipt")):
+    positive.append((sample,lambda r:r[0] if not r[1] else (r[1] if not r[0] else r[2])))
+joined=nested.replace("return if","const choice = if").replace("done.cart;", "^ done.cart;").replace("    fi\n}", "    fi; return receipt;\n}")
+positive.append((joined,lambda r:r[1] if r[1] and not r[0] else r[0]))
+guarded=recover.replace("return match","return if reason eq 0 then const done = Order.cancel(take! pending, reason); done.reason; else match").replace("end;\n}","end; fi\n}")
+positive.append((guarded,lambda r:0 if not r[2] else (r[1] if r[1] else r[0])))
+def tree(depth):
+    if not depth:
+        return "const done = Order.pay(take! pending, receipt); done.receipt;"
+    arm=tree(depth-1)
+    return "if decision eq 0 then "+arm+" else "+arm+" fi"
+def wide(depth):
+    return nested.split("return if")[0]+"return "+tree(depth)+" }"
+positive.append((wide(6),0))
+def deep(depth):
+    arm=tree(0)
+    for _ in range(depth):
+        arm="if decision eq 0 then "+arm+" else "+tree(0)+" fi"
+    return nested.split("return if")[0]+"return "+arm+" }"
+positive.append((deep(8),0))
 def invalid_sources():
+    yield wide(7),"LIMIT"
+    yield deep(9),"LIMIT"
+    yield imperative.replace("^ done.reason;", "done.reason;"),"RETURN_REQUIRED"
+    yield nested.replace("if receipt", "if missing"),"GUARD_TYPE"
+    yield nested.replace("done.cart;", "pending.cart;"),"MOVED"
+    yield nested.replace("done.reason;", "done.cart;"),"FIELD_ACCESS"
+    yield nested.replace("const done = Order.defer_order(take! pending);", "").replace("done.cart;","pending.cart;"),"UNRESOLVED_OWNER"
+    yield nested.replace("take! pending, reason","take! done, reason"),"UNKNOWN_OWNER"
+    yield nested.replace("if receipt","if decision").replace("done.cart;", "pending.cart;"),"MOVED"
+    yield guarded.replace("take! original","take! pending"),"MOVED"
+
     for old,new,code in [
         ("take! outcome:", "outcome:", "MISSING_TAKE"),
         ("take! outcome over", "outcome over", "MISSING_TAKE"),
@@ -325,7 +358,7 @@ def invalid_sources():
         require(old in named,old)
         yield named.replace(old,new,1),code
 
-inputs = [(17,42,99),(-9,0,1),(2**63-1,-2**63,-100)]
+inputs = [(0,7,33),(2,8,0),(17,42,99),(-9,0,1),(2**63-1,-2**63,-100)]
 def require(ok,reason):
     if not ok:
         raise RuntimeError(reason)
