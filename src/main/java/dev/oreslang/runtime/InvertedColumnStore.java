@@ -71,6 +71,24 @@ public final class InvertedColumnStore implements AutoCloseable {
         public long generation() { return generation; }
     }
 
+    /**
+     * A store-issued physical-layout guard. Unlike a row Handle this has no
+     * per-row identity, and cannot authorize raw pointers or unguarded loans.
+     */
+    public static final class LayoutGuard {
+        private final Object authority;
+        private final long owner;
+        private final long epoch;
+
+        private LayoutGuard(Object authority, long owner, long epoch) {
+            this.authority = authority;
+            this.owner = owner;
+            this.epoch = epoch;
+        }
+
+        public long epoch() { return epoch; }
+    }
+
     private static final AtomicLong NEXT_OWNER = new AtomicLong(1);
     private static long nextOwner() {
         while (true) {
@@ -102,6 +120,9 @@ public final class InvertedColumnStore implements AutoCloseable {
     private final int[] readers;
     private final boolean[] writers;
     private boolean closed;
+    // Physical stability epoch; unlike row generation it changes on every
+    // structural mutation. Do not wrap and accidentally revive stale guards.
+    private long layoutEpoch = 1;
     // Synchronized is reentrant: block nested access while compiler plans
     // are evaluating a detached row snapshot prior to atomic commit.
     private boolean transforming;
@@ -149,6 +170,21 @@ public final class InvertedColumnStore implements AutoCloseable {
         }
     }
 
+    private void invalidateLayout() {
+        if (layoutEpoch == Long.MAX_VALUE) {
+            throw new IllegalStateException("inverted layout epoch exhausted");
+        }
+        layoutEpoch++;
+    }
+
+    private void requireLayoutGuard(LayoutGuard guard) {
+        open();
+        if (guard == null || guard.authority != capability || guard.owner != owner
+                || guard.epoch != layoutEpoch) {
+            throw new IllegalStateException("stale or foreign inverted layout guard");
+        }
+    }
+
     private int column(int index) {
         if (index < 0 || index >= kinds.length) {
             throw new IndexOutOfBoundsException("invalid inverted column index");
@@ -187,6 +223,36 @@ public final class InvertedColumnStore implements AutoCloseable {
         return new Handle(capability, owner, slot, generations[slot]);
     }
 
+    /** Captures physical layout validity, not the data values or code epoch. */
+    public synchronized LayoutGuard captureLayoutGuard() {
+        open();
+        return new LayoutGuard(capability, owner, layoutEpoch);
+    }
+
+    /** The guard, bounds, loan status and read are checked under one lock. */
+    public synchronized Object readIndexGuarded(LayoutGuard guard, int row, int field) {
+        requireLayoutGuard(guard);
+        if (row < 0 || row >= length) {
+            throw new IndexOutOfBoundsException("inverted guarded row out of bounds");
+        }
+        int i = column(field);
+        if (writers[i]) throw new IllegalStateException("mutably borrowed column");
+        return load(i, row);
+    }
+
+    /** Guard failure happens before any guest-observable column write. */
+    public synchronized void writeIndexGuarded(
+            LayoutGuard guard, int row, int field, Object value) {
+        requireLayoutGuard(guard);
+        if (row < 0 || row >= length) {
+            throw new IndexOutOfBoundsException("inverted guarded row out of bounds");
+        }
+        int i = column(field);
+        validateValue(specs[i], value);
+        if (readers[i] != 0 || writers[i]) throw new IllegalStateException("borrowed column");
+        store(i, row, value);
+    }
+
     public synchronized int capacity() {
         open();
         return capacity;
@@ -200,6 +266,10 @@ public final class InvertedColumnStore implements AutoCloseable {
         unborrowed();
         if (required < 0) throw new IllegalArgumentException("negative capacity");
         if (required <= capacity) return;
+        // Failures during allocation may not publish new columns, but a
+        // conservative pre-effect invalidation also covers future allocators
+        // with partially changed internal capacities.
+        invalidateLayout();
         byte[][] newColumns = new byte[kinds.length][];
         ByteBuffer[] newBuffers = new ByteBuffer[kinds.length];
         for (int i = 0; i < kinds.length; i++) {
@@ -253,6 +323,22 @@ public final class InvertedColumnStore implements AutoCloseable {
         if (!valid) throw new IllegalArgumentException("invalid value for column " + spec.kind());
     }
 
+    // The caller owns the Object[] and any RECORD byte[] payloads. Capture
+    // references first, then validate and copy records before any publication.
+    // Concurrent caller mutation can affect which snapshot is captured, but
+    // cannot substitute an unvalidated type or mutate committed backing bytes.
+    private Object[] checkedSnapshot(Object[] values) {
+        if (values == null || values.length != kinds.length)
+            throw new IllegalArgumentException("row width must equal inverted column count");
+        Object[] captured = values.clone();
+        for (int i = 0; i < captured.length; i++) {
+            Object value = captured[i];
+            validateValue(specs[i], value);
+            if (specs[i].kind() == Kind.RECORD) captured[i] = ((byte[]) value).clone();
+        }
+        return captured;
+    }
+
     private int resolve(Handle handle) {
         open();
         if (handle == null || handle.authority != capability
@@ -298,11 +384,9 @@ public final class InvertedColumnStore implements AutoCloseable {
     public synchronized Handle push(Object... values) {
         open();
         unborrowed();
-        if (values == null || values.length != kinds.length) {
-            throw new IllegalArgumentException("row width must equal inverted column count");
-        }
-        for (int i = 0; i < kinds.length; i++) validateValue(specs[i], values[i]);
+        Object[] captured = checkedSnapshot(values);
         if (length == Integer.MAX_VALUE) throw new IllegalStateException("row capacity exhausted");
+        invalidateLayout();
         // A retired generation-MAX slot is not reusable. Slot metadata can
         // therefore fill up even when live row count is below row capacity.
         if (length == capacity || (freeCount == 0 && slotCount == capacity)) {
@@ -312,7 +396,7 @@ public final class InvertedColumnStore implements AutoCloseable {
         int row = length;
         int slot = freeCount != 0 ? reusable[--freeCount] : slotCount++;
         if (generations[slot] == 0) generations[slot] = 1;
-        for (int i = 0; i < kinds.length; i++) store(i, row, values[i]);
+        for (int i = 0; i < kinds.length; i++) store(i, row, captured[i]);
         rowSlots[row] = slot;
         slotRows[slot] = row;
         live[slot] = true;
@@ -324,6 +408,7 @@ public final class InvertedColumnStore implements AutoCloseable {
     public synchronized void eraseSwap(Handle handle) {
         int row = resolve(handle);
         unborrowed();
+        invalidateLayout();
         int last = length - 1;
         if (row != last) {
             for (int i = 0; i < kinds.length; i++) {
@@ -380,12 +465,9 @@ public final class InvertedColumnStore implements AutoCloseable {
 
     public synchronized void updateRow(Handle handle, Object... values) {
         int row = resolve(handle);
-        if (values == null || values.length != kinds.length) {
-            throw new IllegalArgumentException("row width mismatch");
-        }
         unborrowed();
-        for (int i = 0; i < kinds.length; i++) validateValue(specs[i], values[i]);
-        for (int i = 0; i < kinds.length; i++) store(i, row, values[i]);
+        Object[] captured = checkedSnapshot(values);
+        for (int i = 0; i < kinds.length; i++) store(i, row, captured[i]);
     }
 
     /**
@@ -424,8 +506,8 @@ public final class InvertedColumnStore implements AutoCloseable {
         if (updated == null || updated.length != kinds.length) {
             throw new IllegalStateException("invalid compiler row transform result");
         }
-        for (int i = 0; i < kinds.length; i++) validateValue(specs[i], updated[i]);
-        for (int i = 0; i < kinds.length; i++) store(i, row, updated[i]);
+        Object[] captured = checkedSnapshot(updated);
+        for (int i = 0; i < kinds.length; i++) store(i, row, captured[i]);
     }
 
     public synchronized ColumnLoan borrowRead(int field) {
@@ -514,6 +596,20 @@ public final class InvertedColumnStore implements AutoCloseable {
             columns[i] = new byte[0];
             buffers[i] = ByteBuffer.wrap(columns[i]).order(ByteOrder.LITTLE_ENDIAN);
         }
-        length = capacity = 0;
+        // Even though closed=true revokes all handles, stale row mappings
+        // and generations still reside in the metadata arrays. Scrub them
+        // before dropping references. Outstanding ColumnLoan.close() must
+        // keep its reader/writer accounting, so do not clear loan counters.
+        Arrays.fill(rowSlots, 0);
+        Arrays.fill(slotRows, 0);
+        Arrays.fill(generations, 0L);
+        Arrays.fill(live, false);
+        Arrays.fill(reusable, 0);
+        rowSlots = new int[0];
+        slotRows = new int[0];
+        generations = new long[0];
+        live = new boolean[0];
+        reusable = new int[0];
+        length = capacity = slotCount = freeCount = 0;
     }
 }

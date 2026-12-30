@@ -35,6 +35,13 @@ final class NativeTestingFrameworkTest {
     }
 
     @Test
+    void nativeSeededFuzzHelperRunsThroughGuestLanguage() throws Exception {
+        String output = run(Path.of("examples/native-fuzz-testing.ores"));
+        assertTrue(output.contains(
+                "ORES_TEST|SUMMARY|total=2|passed=2|failed=0|skipped=0|filtered=0"));
+    }
+
+    @Test
     void nativeMachineReceiptHasUniqueCasesAndTerminalSummary() throws Exception {
         // Actual pure-Oreslang guest runs through the Java compiler/runtime.
         // A synchronous PASS must not be followed by delayed case events.
@@ -53,6 +60,70 @@ final class NativeTestingFrameworkTest {
                 && !parts[2].isBlank()));
         assertEquals(4L, cases.stream().map(parts -> parts[2]).distinct().count(),
                 "a completed test case may not emit another machine event");
+    }
+
+    @Test
+    void linkedNamedCallbackReturnsDeclaredOutcome(@org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        // Keep this fixture independent of suite iteration, filters, RNG and receipts:
+        // a named first-class callback calls an imported producer, then the
+        // provider consumes the callback result through its declared Fnc type.
+        java.nio.file.Files.writeString(directory.resolve("callback-library.ores"), """
+                define module callback_library as
+                  pub define class Outcome as
+                    pub val bool passed;
+                  end
+                  pub fnc produce(): Outcome { return new Outcome(true); }
+                  pub fnc check(() => Outcome callback): bool {
+                    val Outcome outcome = callback();
+                    return outcome.passed;
+                  }
+                end
+                """);
+        Path direct = directory.resolve("direct.ores");
+        java.nio.file.Files.writeString(direct, """
+                import class Outcome from './callback-library';
+                import fnc produce from './callback-library';
+                pub routine main(): void {
+                  val Outcome outcome = produce();
+                  if outcome.passed; do
+                    stdio.stdout.write("DIRECT_OK");
+                  fi
+                  return;
+                }
+                """);
+        assertEquals("DIRECT_OK", run(direct));
+        Path indirect = directory.resolve("indirect.ores");
+        java.nio.file.Files.writeString(indirect, """
+                import class Outcome from './callback-library';
+                import fnc produce, check from './callback-library';
+                fnc named_callback(): Outcome { return produce(); }
+                pub routine main(): void {
+                  if check(named_callback); do
+                    stdio.stdout.write("CALLBACK_OK");
+                  fi
+                  return;
+                }
+                """);
+        assertEquals("CALLBACK_OK", run(indirect));
+    }
+
+    @Test
+    void qualifiedRecursiveModuleResultIsNotAnInternalFuture(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        Path entry = directory.resolve("qualified-recursive.atto");
+        java.nio.file.Files.writeString(entry, """
+                define module math as
+                  pub fnc factorial(int n): int {
+                    return n eq 0 ? 1 : n * factorial(n - 1);
+                  }
+                end
+                pub routine main(): void {
+                  val int value = math.factorial(5);
+                  stdio.stdout.write(value);
+                  return;
+                }
+                """);
+        assertEquals("120", run(entry));
     }
 
     private static String run(Path entry) throws Exception {

@@ -48,7 +48,8 @@ final class ParserAnnotationRetentionGateTest {
         for (String annotation : new String[] {
                 "@derive(Eq)", "@repr(c)", "@align(64)", "@cfg(test)",
                 "@inline(always)", "@GenerateBuilder", "@GenerateSchema",
-                "@ActorMessage", "@RequiresState(read)", "@expand(aot)"
+                "@ActorMessage", "@RequiresState(read)", "@expand(aot)",
+                "@CallerRole(Admin)", "@CallableBy(Admin)", "@DefaultArgVals(value=1)"
         }) {
             String source = annotation + "\n" + "define module demo as end";
             IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
@@ -90,6 +91,26 @@ final class ParserAnnotationRetentionGateTest {
                     () -> Parser.parse(directive + " fnc main(): int { return 1; }"), directive);
             assertTrue(error.getMessage().contains("guest-AOT lowering"), error.getMessage());
         }
+    }
+
+    @Test
+    void effectsAnnotationCannotBeRetainedAsInertMetadata() {
+        for (String source : new String[] {
+                "@Effects(Suspends) fnc main(): int { return 1; }",
+                "@Effects(Throws, Raises, Suspends, Locks) fnc main(): int { return 1; }",
+                "@Effects() fnc main(): int { return 1; }",
+                "@Effects(Suspends) susp fnc main(): int { return 1; }",
+                "@Effects(Throws) define module demo as end",
+                "define class Example as @Effects(Locks) pub f(): int { return 1; } end",
+                "define class Example as @Effects(Locks) id: int; end"
+        }) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> Parser.parse(source), source);
+            assertTrue(error.getMessage().contains("@Effects")
+                    && error.getMessage().contains("guest-AOT lowering"), error.getMessage());
+        }
+        assertDoesNotThrow(() -> Parser.parse("@BuildMetadata define module demo as end"));
+        assertDoesNotThrow(() -> Parser.parse("susp fnc f(): int { return 1; }"));
     }
 
     @Test
