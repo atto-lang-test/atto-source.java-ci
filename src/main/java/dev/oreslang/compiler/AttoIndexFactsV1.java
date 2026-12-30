@@ -17,8 +17,8 @@ import java.util.*;
  * unit header is emitted, with {@code outcome: rejected}.
  *
  * <p>Scope: top-level {@code fnc} bodies whose parameters are scalar.
- * Statements: bindings, assignment, return, expression statements and
- * if/elif/else. Expressions: names, literals, unary/binary operators, direct
+ * Statements: bindings, assignment, return, expression statements,
+ * if/elif/else, while, for, loop, break and continue. Expressions: names, literals, unary/binary operators, direct
  * calls and {@code stdio.*} builtins. Anything else is NOT guessed. The
  * function is reported {@code coverage: partial} with a gap, and facts
  * inside the unsupported construct are omitted.
@@ -121,6 +121,9 @@ public final class AttoIndexFactsV1 {
         }
     }
 
+    private AttoIndexDependencyEvidenceV1 dependencyEvidence;
+    /** Non-null only while planning coverage probes from this same walk. */
+    private AttoCoverageV1 coverage;
     private final Map<String, String> functionKeys = new HashMap<>();   // name -> qname/arity (no overloads)
     private final Map<String, List<Ast.Param>> functionParams = new HashMap<>();
     private final Map<String, String> functionReturns = new HashMap<>();
@@ -146,6 +149,19 @@ public final class AttoIndexFactsV1 {
     }
 
     public static Emission emitResult(String source, String unit, String compilerVersion) {
+        return emitResult(source,unit,compilerVersion,null);
+    }
+
+    /** Declared direct-call projection from the checked Java traversal; not completeness. */
+    public static String emitDependencyEvidence(String source, String unit, String compilerVersion) {
+        var evidence = new AttoIndexDependencyEvidenceV1();
+        var emission = emitResult(source,unit,compilerVersion,evidence);
+        if (!emission.accepted()) throw new IllegalArgumentException("E_INDEX_DEPENDENCY_EVIDENCE: rejected source");
+        return evidence.bundle(unit,source,emission.facts());
+    }
+
+    private static Emission emitResult(String source, String unit, String compilerVersion,
+                                       AttoIndexDependencyEvidenceV1 evidence) {
         if (!validUnitPath(unit)) throw new IllegalArgumentException("E_INDEX_UNIT_ID: expected canonical workspace-relative unit path");
         if (!exactUtf8Text(source)) throw new IllegalArgumentException("E_INDEX_SOURCE_ID: malformed UTF-16 source");
         if (!exactUtf8Text(compilerVersion) || compilerVersion.isBlank()
@@ -165,15 +181,38 @@ public final class AttoIndexFactsV1 {
                 : "{\"code\":\"E_JAVA_CHECK\",\"message\":" + esc(rejected.length() > 300 ? rejected.substring(0, 300) : rejected) + ",\"line\":0,\"col\":0}")
             .append(",\"precision\":\"none\",\"lines\":").append(lines).append("}\n");
         if (p == null) return new Emission(out.toString(), false);
-        new AttoIndexFactsV1().program(p, out);
+        var producer = new AttoIndexFactsV1();
+        producer.dependencyEvidence = evidence;
+        producer.program(p, out);
         return new Emission(out.toString(), true);
+    }
+
+    /** Visit every site in key order for {@code coverage}, which refuses what this walk does not descend into. */
+    static void walk(Ast.Program program, AttoCoverageV1 coverage) {
+        if (program.modules().size() != 1 || !program.imports().isEmpty())
+            throw AttoCoverageV1.unsupported("more than one module, or imports");
+        var producer = new AttoIndexFactsV1();
+        producer.coverage = coverage;
+        producer.program(program, new StringBuilder());
+    }
+
+    /** The walk skips the inside of {@code what}: a gap for the index, a refusal for coverage. */
+    private void skipped(Fn fn, String gap) {
+        if (coverage != null) throw AttoCoverageV1.unsupported(gap + " in " + fn.id);
+        fn.gaps.add(gap);
     }
 
     private void program(Ast.Program p, StringBuilder out) {
         List<Ast.FunctionDecl> fns = new ArrayList<>();
+        if (dependencyEvidence != null && p.modules().size() != 1) dependencyEvidence.unsupported();
         for (Ast.ModuleDecl m : p.modules())
-            for (Ast.Decl d : m.declarations())
+            for (Ast.Decl d : m.declarations()) {
                 if (d instanceof Ast.FunctionDecl f && f.kind() == Ast.CallableKind.FNC && f.actorKind() == Ast.ActorKind.NONE) fns.add(f);
+                else {
+                    if (coverage != null) throw AttoCoverageV1.unsupported("declaration " + d.getClass().getSimpleName());
+                    if (dependencyEvidence != null) dependencyEvidence.unsupported();
+                }
+            }
         Map<String, Integer> seen = new HashMap<>();
         Map<String, Integer> signatureCounts = new HashMap<>();
         for (Ast.FunctionDecl f : fns) {
@@ -202,7 +241,7 @@ public final class AttoIndexFactsV1 {
         if (collision) fn.gaps.add("overload identity is build-local; cross-backend resolution is unqualified");
         fn.scopes.push(new HashMap<>());
         if (f.async() || f.suspends() || f.generator() || !f.genericParameters().isEmpty())
-            fn.gaps.add("async, suspending, generator or generic callable");
+            skipped(fn, "async, suspending, generator or generic callable");
         for (int i = 0; i < f.parameters().size(); i++) {
             Ast.Param a = f.parameters().get(i);
             if (!scalar(a.type())) fn.gaps.add("non-scalar parameter");
@@ -211,7 +250,11 @@ public final class AttoIndexFactsV1 {
         if (f.returnType() != null && !scalar(f.returnType()) && !"void".equals(typeName(f.returnType())))
             fn.gaps.add("non-scalar return type");
         fn.scopes.push(new HashMap<>());
+        if (coverage != null) coverage.function(key, f.body());
         stmts(fn, f.body());
+        if (dependencyEvidence != null)
+            dependencyEvidence.declare(key,fn.gaps.isEmpty() && !f.suspends()
+                && Set.of("int","bool","void").contains(typeName(f.returnType())));
         out.append("{\"kind\":\"function\",\"id\":").append(esc(fn.id)).append(",\"qname\":").append(esc(f.name()))
             .append(",\"arity\":").append(f.parameters().size()).append(",\"owner\":\"top\",\"ret\":")
             .append(esc(typeName(f.returnType()))).append(",\"suspends\":").append(f.suspends())
@@ -231,15 +274,16 @@ public final class AttoIndexFactsV1 {
         fn.scopes.pop();
     }
 
-    private void site(Fn fn) {
+    private void site(Fn fn, Object node) {
         String key = fn.id + "/site/" + fn.sites.size();
+        if (coverage != null) coverage.statement(key, node);
         fn.sites.add("{\"kind\":\"site\",\"id\":" + esc(key) + ",\"fn\":" + esc(fn.id)
             + ",\"line\":0,\"col\":0,\"guard\":" + fn.guard() + "}");
     }
 
     private void stmt(Fn fn, Ast.Stmt s) {
         if (s instanceof Ast.BlockStmt b) { scoped(fn, b.body()); return; }
-        site(fn);
+        site(fn, s);
         switch (s) {
             case Ast.BindingStmt b -> {
                 List<String> reads = reads(fn, b.initializer());
@@ -259,15 +303,7 @@ public final class AttoIndexFactsV1 {
                     assignFlows(fn, fn.id + "#return", r.value(), reads, callee);
                 }
             }
-            case Ast.ExprStmt e when e.expression() instanceof Ast.AssignExpr a && a.target() instanceof Ast.NameExpr n -> {
-                String key = fn.lookup(n.name());
-                List<String> reads = reads(fn, a.value());
-                String callee = expr(fn, a.value());
-                if (key == null) { fn.gaps.add("assignment to a non-local"); return; }
-                fn.ref(key, true);
-                assignFlows(fn, key, a.value(), reads, callee);
-            }
-            case Ast.ExprStmt e -> expr(fn, e.expression());
+            case Ast.ExprStmt e -> exprStmt(fn, e.expression());
             case Ast.IfStmt i -> {
                 List<String> prior = new ArrayList<>();
                 for (int arm = 0; arm < i.branches().size(); arm++) {
@@ -276,17 +312,51 @@ public final class AttoIndexFactsV1 {
                     expr(fn, br.condition());
                     String g = pushGuard(fn, arm == 0 ? "if" : "elif", arm, condReads, prior);
                     scoped(fn, br.body());
+                    if (coverage != null) coverage.arm(g, br.body());
                     fn.guardStack.pop();
                     prior.add(g);
                 }
                 if (!i.elseBody().isEmpty()) {
-                    pushGuard(fn, "else", i.branches().size(), List.of(), prior);
+                    String g = pushGuard(fn, "else", i.branches().size(), List.of(), prior);
                     scoped(fn, i.elseBody());
+                    if (coverage != null) coverage.arm(g, i.elseBody());
                     fn.guardStack.pop();
-                }
+                } else if (coverage != null) coverage.implicitElse(i);
             }
-            default -> fn.gaps.add("statement " + s.getClass().getSimpleName() + " is not indexed");
+            case Ast.ForStmt loop -> {
+                // `while c` and `for (; c; )` have the same AST.
+                boolean conditionOnly = loop.initializer() == null && loop.update() == null;
+                if (conditionOnly) fn.gaps.add("while and for (; c; ) are not distinguished");
+                fn.scopes.push(new HashMap<>());
+                if (loop.initializer() != null) stmt(fn, loop.initializer());
+                if (loop.condition() != null) {
+                    List<String> condReads = reads(fn, loop.condition());
+                    expr(fn, loop.condition());
+                    pushGuard(fn, conditionOnly ? "while" : "for", 0, condReads, List.of());
+                }
+                scoped(fn, loop.body());
+                if (loop.condition() != null) fn.guardStack.pop();
+                if (loop.update() != null) {
+                    site(fn, loop.update());
+                    exprStmt(fn, loop.update());
+                }
+                fn.scopes.pop();
+            }
+            case Ast.LoopStmt loop -> scoped(fn, loop.body());
+            case Ast.BreakStmt ignored -> { }
+            case Ast.ContinueStmt ignored -> { }
+            default -> skipped(fn, "statement " + s.getClass().getSimpleName() + " is not indexed");
         }
+    }
+
+    private void exprStmt(Fn fn, Ast.Expr e) {
+        if (!(e instanceof Ast.AssignExpr a && a.target() instanceof Ast.NameExpr n)) { expr(fn, e); return; }
+        String key = fn.lookup(n.name());
+        List<String> reads = reads(fn, a.value());
+        String callee = expr(fn, a.value());
+        if (key == null) { fn.gaps.add("assignment to a non-local"); return; }
+        fn.ref(key, true);
+        assignFlows(fn, key, a.value(), reads, callee);
     }
 
     private String pushGuard(Fn fn, String form, int arm, List<String> reads, List<String> negates) {
@@ -351,7 +421,7 @@ public final class AttoIndexFactsV1 {
             case Ast.BinaryExpr b -> { expr(fn, b.left()); expr(fn, b.right()); return null; }
             case Ast.UnaryExpr u -> { expr(fn, u.operand()); return null; }
             case Ast.CallExpr c -> { return call(fn, c); }
-            default -> { fn.gaps.add("expression " + e.getClass().getSimpleName() + " is not indexed"); return null; }
+            default -> { skipped(fn, "expression " + e.getClass().getSimpleName() + " is not indexed"); return null; }
         }
     }
 
@@ -365,7 +435,7 @@ public final class AttoIndexFactsV1 {
         String callee;
         String kind = "call";
         if (c.origin() != Ast.CallOrigin.DIRECT || c.typeArgumentsPresent()) {
-            fn.gaps.add("non-direct or generic call");
+            skipped(fn, "non-direct or generic call");
             return null;
         }
         if (c.callee() instanceof Ast.NameExpr n && directLocalCall(fn, c, n)) {
@@ -374,7 +444,7 @@ public final class AttoIndexFactsV1 {
             callee = "builtin:stdio." + m.member();
             kind = "builtin";
         } else {
-            fn.gaps.add("unresolved call");
+            skipped(fn, "unresolved call");
             return null;
         }
         StringJoiner args = new StringJoiner(",", "[", "]");
@@ -387,6 +457,7 @@ public final class AttoIndexFactsV1 {
         }
         fn.calls.add("{\"kind\":\"call\",\"fn\":" + esc(fn.id) + ",\"callee\":" + esc(callee) + ",\"call_kind\":" + esc(kind)
             + ",\"certainty\":\"EXACT\",\"line\":0,\"col\":0,\"guard\":" + fn.guard() + ",\"args\":" + args + "}");
+        if (dependencyEvidence != null) dependencyEvidence.call(fn.id,callee,kind.equals("call"));
         for (int i = 0; i < argReads.size(); i++) {
             String rel = c.arguments().get(i) instanceof Ast.NameExpr ? "PASSED_AS" : "PASSED_DERIVED";
             for (String r : argReads.get(i)) fn.flow(callee + "#param" + i, r, rel);

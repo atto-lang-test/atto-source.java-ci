@@ -97,7 +97,7 @@ class AttoIndexFactsV1Test {
         String out = AttoIndexFactsV1.emit("fnc f(int n): int {\n  var i = 0;\n  while i < n { i = i + 1; }\n  return i;\n}\n", "src/w.atto", "test");
         if (out.contains("\"outcome\":\"accepted\"")) {
             assertTrue(out.contains("\"coverage\":\"partial\""), out);
-            assertTrue(out.contains("is not indexed"), out);
+            assertTrue(out.contains("are not distinguished"), out);
         }
     }
 
@@ -150,6 +150,34 @@ class AttoIndexFactsV1Test {
         }
     }
     @Test
+    void portableNestedStatementIdentityAndGuardOrder() {
+        String source = "fnc clamp(int lo, int hi, int v): int {\n  if v < lo {\n    return lo;\n  } elif v > hi {\n    if hi < 0 {\n      return 0;\n    }\n    return hi;\n  } else {\n    val inside = v;\n    return inside;\n  }\n}\n\nfnc main(): int {\n  val a = clamp(0, 10, 42);\n  return a;\n}\n";
+        String output = AttoIndexFactsV1.emit(source, "src/nested.atto", "portable-site-test");
+        assertTrue(output.lines().findFirst().orElseThrow().contains("\"source_sha256\":\"f9d145a590d15f56d4eb2fa150c3958b097a414b0453c99388b4671db4204d62\""), output);
+        assertTrue(output.contains("\"outcome\":\"accepted\""), output);
+        assertEquals(output, AttoIndexFactsV1.emit(source, "src/nested.atto", "portable-site-test"));
+        var actual = output.lines().filter(line -> line.startsWith("{\"kind\":\"site\"")).toList();
+        String[][] expected = {
+            {"clamp/3/site/0", "null"},
+            {"clamp/3/site/1", "\"clamp/3/g0\""},
+            {"clamp/3/site/2", "\"clamp/3/g1\""},
+            {"clamp/3/site/3", "\"clamp/3/g2\""},
+            {"clamp/3/site/4", "\"clamp/3/g1\""},
+            {"clamp/3/site/5", "\"clamp/3/g3\""},
+            {"clamp/3/site/6", "\"clamp/3/g3\""},
+            {"main/0/site/0", "null"},
+            {"main/0/site/1", "null"}
+        };
+        assertEquals(expected.length, actual.size(), output);
+        for (int i=0; i<expected.length; i++) {
+            String key=expected[i][0], guard=expected[i][1];
+            assertTrue(actual.get(i).contains("\"id\":\"" + key + "\""), actual.get(i));
+            assertTrue(actual.get(i).contains("\"guard\":" + guard + "}"), actual.get(i));
+            assertTrue(actual.get(i).contains("\"line\":0,\"col\":0"), "no fabricated source location");
+        }
+    }
+
+    @Test
     void canonicalUnitIdentityAdmission() {
         for (String bad : java.util.List.of("", "/main.atto", "./main.atto", "a/../main.atto",
                 "a//main.atto", "a\\main.atto", "a:b.atto", "a\u0085.atto")) {
@@ -194,4 +222,22 @@ class AttoIndexFactsV1Test {
         String header = AttoIndexFactsV1.emit(source, "src/main.atto", "test").split("\n")[0];
         assertTrue(header.contains("\"lines\":1}"), header);
     }
+    @Test
+    void dependencyEvidenceBindsCheckedFactsAndRejectsUnsupportedGraph() {
+        String code = "fnc helper(int x): int { return x + 1; } fnc main(): int { return helper(41); }";
+        String unit = "src/日本.atto";
+        String facts = AttoIndexFactsV1.emit(code,unit,"test");
+        String bundle = AttoIndexFactsV1.emitDependencyEvidence(code,unit,"test");
+        assertTrue(bundle.contains("\"schema\":\"atto-index-dependency-evidence-v1\""),bundle);
+        assertTrue(bundle.contains("\"declarations\":[\"helper/1\",\"main/0\"]"),bundle);
+        assertTrue(bundle.contains("\"direct_calls\":[[\"main/0\",\"helper/1\"]]"),bundle);
+        assertTrue(bundle.contains("\"dependency_complete\":false"),bundle);
+        try {
+            String digest=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(facts.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            assertTrue(bundle.contains("\"facts_sha256\":\""+digest+"\""),bundle);
+        } catch (java.security.NoSuchAlgorithmException e) { throw new AssertionError(e); }
+        assertThrows(IllegalArgumentException.class,()->AttoIndexFactsV1.emitDependencyEvidence(
+            "fnc main(): int { return missing_name; }",unit,"test"));
+    }
+
 }
