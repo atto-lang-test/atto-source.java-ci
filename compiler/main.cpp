@@ -310,6 +310,19 @@ int main(int argc,char** argv) {
       std::cout<<oresforge::calls::emit_asm(program,oresforge::parse_arch(argv[2]));
       return std::cout.flush() ? 0 : 2;
     }
+    // Separate host ABI: callers must request an exact nonzero i64 arity.
+    // The emitted symbol encodes that arity and never aliases oresforge_entry.
+    if (argc==5 && std::string(argv[1])=="emit-call-asm-args") {
+      const auto arch=oresforge::parse_arch(argv[2]);
+      const std::string_view text(argv[4]);
+      if(text.size()!=1 || text[0]<'1' || text[0]>'4')
+        throw std::runtime_error("explicit callable entry arity must be 1..4");
+      const auto arity=static_cast<std::size_t>(text[0]-'0');
+      auto program=oresforge::calls::parse_direct(read_file(argv[3]),arity);
+      std::cout<<oresforge::calls::emit_direct_asm(program,arch,arity);
+      std::cout.flush();
+      return 0;
+    }
     if (argc==4 && std::string(argv[1])=="emit-call-asm") {
       const auto arch=oresforge::parse_arch(argv[2]);
       auto program=oresforge::calls::parse(read_file(argv[3]));
@@ -380,7 +393,7 @@ int main(int argc,char** argv) {
       std::cout.flush();
       return 0;
     }
-    std::cerr<<"usage: oresforge check <file.atto|file.ores> | run|ir <file.atto|file.ores> | emit-asm <arch> <file.atto|file.ores> | run-runtime <file.atto|file.ores> [i64-args...] | ir-runtime <file.atto|file.ores> | emit-runtime-asm <arch> <file.atto|file.ores> | run-calls|run-result-calls|run-option-calls|run-effect-calls <file.atto|file.ores> [i64-args...] | emit-readonly-asm <arch> <file.atto> | emit-growing-array-asm-v1 x86_64 <file.atto> | emit-sequence-asm x86_64 <file.atto> | emit-sequence-heap32-asm-v1 x86_64 <file.atto> | emit-call-asm x86_64 <file.atto|file.ores> | emit-stack-guarded-call-asm-v1 x86_64 <file.atto|file.ores> | ir-alloc <file.atto|file.ores> | emit-alloc-asm x86_64 <file.atto|file.ores> | run-machine-v1 <file.atto> <i64>... | emit-machine-asm-v1 x86_64 <file.atto> | machine-graph-v1 <file.atto> | actor-ir <file.atto> | run-actor-main <file.atto> | run-actor <file.atto> <i64-message>...\n";
+    std::cerr<<"usage: oresforge check <file.atto|file.ores> | run|ir <file.atto|file.ores> | emit-asm <arch> <file.atto|file.ores> | run-runtime <file.atto|file.ores> [i64-args...] | ir-runtime <file.atto|file.ores> | emit-runtime-asm <arch> <file.atto|file.ores> | run-calls|run-result-calls|run-option-calls|run-effect-calls <file.atto|file.ores> [i64-args...] | emit-readonly-asm <arch> <file.atto> | emit-growing-array-asm-v1 x86_64 <file.atto> | emit-sequence-asm x86_64 <file.atto> | emit-sequence-heap32-asm-v1 x86_64 <file.atto> | emit-call-asm-args x86_64 <file.atto> <1..4> | emit-call-asm x86_64 <file.atto|file.ores> | emit-stack-guarded-call-asm-v1 x86_64 <file.atto|file.ores> | ir-alloc <file.atto|file.ores> | emit-alloc-asm x86_64 <file.atto|file.ores> | run-machine-v1 <file.atto> <i64>... | emit-machine-asm-v1 x86_64 <file.atto> | machine-graph-v1 <file.atto> | actor-ir <file.atto> | run-actor-main <file.atto> | run-actor <file.atto> <i64-message>...\n";
     return 2;
   } catch (const std::exception& e) {
     std::cerr<<"oresforge: "<<e.what()<<'\n';

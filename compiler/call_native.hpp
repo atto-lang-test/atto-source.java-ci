@@ -89,6 +89,10 @@ struct Module {
   int entry = -1;
 };
 Module parse(std::string_view source);
+// Closed integer AOT profile with an explicit entry ABI and per-invocation fuel.
+void verify_direct(const Module&,std::size_t arity=0);
+Module parse_direct(std::string_view,std::size_t arity=0);
+std::string emit_direct_asm(const Module&,Arch,std::size_t arity=0);
 // Experimental compact ordered scalar tree; not selected by ordinary CLI/actor paths.
 Module parse_compact_scalar_chains(std::string_view source);
 Module parse_index_root(std::string_view source);

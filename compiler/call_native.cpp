@@ -2097,6 +2097,7 @@ const char* argument_reg(std::size_t i) {
 struct Native {
   const Module& program;
   bool partitioned=false;
+  bool direct_fuel=false;
   explicit Native(const Module& module,bool split=false) : program(module),partitioned(split) {}
   std::string symbol(std::size_t index) const {
     if(!partitioned)return ".Lores_fn_"+std::to_string(index);
@@ -2170,6 +2171,7 @@ struct Native {
   void emit_node(const Function& fn,int index,int selector_slot=-1,
                  const std::vector<int>* callees=nullptr) {
     const auto& n=fn.nodes.at(static_cast<std::size_t>(index));
+    if(direct_fuel)out<<"  testq %r12, %r12\n  je .Lores_budget\n  decq %r12\n";
     if(n.kind==Kind::Constant||n.kind==Kind::Boolean) {
       out<<"  movabsq $"<<n.value<<", %rax\n";
     } else if(n.kind==Kind::Parameter||n.kind==Kind::BoolParameter) {
@@ -3032,6 +3034,67 @@ std::string emit_asm(const Module& m,Arch arch) {
     throw std::runtime_error("native callable backend currently supports x86_64 only");
   verify(m);
   return Native{m}.build();
+}
+void verify_direct(const Module& m,std::size_t arity) {
+  const auto valid=[](std::string_view name) {
+    const auto alpha=[](char c){return c=='_'||(c>='a'&&c<='z')||(c>='A'&&c<='Z');};
+    if(name.empty()||!alpha(name.front()))return false;
+    for(char c:name)if(!alpha(c)&&!digit(c))return false;
+    for(auto word:{"bool","init","fnc","define","pub","int","return","if","then","else",
+                   "http","serial","true","false"})if(name==word)return false;
+    return true;
+  };
+  if(arity>kEntryArgs||m.functions.size()>kMaxFunctions)
+    throw std::runtime_error("direct profile budget exceeded");
+  for(const auto& fn:m.functions){
+    if(fn.parameters.size()>kEntryArgs||fn.nodes.size()>kMaxNodesPerFunction)
+      throw std::runtime_error("direct function budget exceeded");
+    if(!valid(fn.name))throw std::runtime_error("duplicate or invalid function");
+    std::set<std::string> params;
+    for(const auto& p:fn.parameters)if(!valid(p)||!params.insert(p).second)
+      throw std::runtime_error("invalid or duplicate callable parameter");
+    if(fn.returns_bool||fn.returns_scalar_result||fn.returns_scalar_option||
+       std::any_of(fn.boolean_parameters.begin(),fn.boolean_parameters.end(),[](bool b){return b;}))
+      throw std::runtime_error("direct profile requires integer functions");
+    for(const auto& n:fn.nodes){
+      switch(n.kind){
+        case Kind::Constant:case Kind::Parameter:break;
+        case Kind::Add:case Kind::Sub:case Kind::Mul:case Kind::Less:case Kind::LessEqual:
+        case Kind::Greater:case Kind::GreaterEqual:case Kind::Equal:case Kind::NotEqual:
+        case Kind::If:case Kind::Call:
+          if(n.value!=0)throw std::runtime_error("unexpected callable numeric payload");
+          break;
+        default:throw std::runtime_error("unsupported direct profile node");
+      }
+      if(!n.trailing_immediates.empty()||!n.actual_labels.empty()||!n.formal_sources.empty())
+        throw std::runtime_error("direct profile requires positional calls");
+    }
+  }
+  verify(m);
+  if(m.functions.at(static_cast<std::size_t>(m.entry)).parameters.size()!=arity)
+    throw std::runtime_error(arity?"callable entry arity mismatch":"callable entry must have zero parameters");
+}
+Module parse_direct(std::string_view source,std::size_t arity) {
+  auto m=parse(source);
+  verify_direct(m,arity);
+  return m;
+}
+std::string emit_direct_asm(const Module& m,Arch arch,std::size_t arity) {
+  if(arch!=Arch::X86_64)throw std::runtime_error("direct profile requires x86_64");
+  verify_direct(m,arity);
+  Native native{m};
+  native.direct_fuel=true;
+  const std::string entry=arity?"oresforge_entry_i64_"+std::to_string(arity):"oresforge_entry";
+  // Save the host's callee-saved register and align the stack. Private
+  // functions share the counter. r8 tracks depth and r9 carries errors.
+  native.out<<".text\n.globl "<<entry<<"\n.type "<<entry<<", @function\n"<<entry
+            <<":\n  pushq %r12\n  movq $"<<kMaxEvalSteps<<", %r12\n  xorl %r8d, %r8d\n"
+            <<"  call "<<native.symbol(static_cast<std::size_t>(m.entry))
+            <<"\n  popq %r12\n  testq %r9, %r9\n  jne .Lores_legacy_fault\n  ret\n"
+            <<".size "<<entry<<", .-"<<entry<<"\n.Lores_budget:\n  ud2\n";
+  for(std::size_t i=0;i<m.functions.size();++i)native.emit_function(i);
+  native.emit_tail();
+  return native.out.str();
 }
 static std::string qualified_provider_name(std::string_view package,
     std::string_view version,std::string_view ns,std::string_view decl,Arch arch,bool portable=false) {
