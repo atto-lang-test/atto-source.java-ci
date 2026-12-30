@@ -1143,7 +1143,7 @@ public final class Parser {
                     continue;
                 }
                 if (isCanonicalIsolatedActorHead()) {
-                    rootDeclarations.add(parseCanonicalStatelessIsolatedActor(modifiers, annotations));
+                    rootDeclarations.add(parseCanonicalIsolatedActor(modifiers, annotations));
                     continue;
                 }
                 rejectUnloweredRuntimeEntityDeclaration();
@@ -2093,7 +2093,7 @@ public final class Parser {
                 return enumeration;
             }
             if (isCanonicalIsolatedActorHead()) {
-                return parseCanonicalStatelessIsolatedActor(modifiers, annotations);
+                return parseCanonicalIsolatedActor(modifiers, annotations);
             }
             rejectUnloweredRuntimeEntityDeclaration();
             ActorPrefix actorPrefix = parseActorPrefix();
@@ -3070,10 +3070,9 @@ public final class Parser {
         return isContextualIdentifier("isolated") && checkNext(ACTOR);
     }
 
-    /** Admit the stateless source profile through the private actor arena and
-     * execution-domain path. Owned or inherited state still requires the
-     * separate sealed state-loan lowering before canonical admission. */
-    private Ast.Decl parseCanonicalStatelessIsolatedActor(
+    /** Admit private source actors with stateless or compiler-sealed state.
+     * Ordinary/inherited fields remain gated in the canonical isolated profile. */
+    private Ast.Decl parseCanonicalIsolatedActor(
             Modifiers modifiers, List<Ast.Annotation> annotations) {
         Token head = advance();
         consume(ACTOR, "expected actor after isolated");
@@ -3086,10 +3085,10 @@ public final class Parser {
         if (!(declaration instanceof Ast.ClassDecl actor)
                 || !actor.genericParameters().isEmpty() || !actor.parents().isEmpty()
                 || !actor.interfaces().isEmpty() || !actor.fields().isEmpty()
-                || !actor.sealedStateFields().isEmpty() || actor.constructor() != null
+                || actor.constructor() != null
                 || actor.methods().stream().noneMatch(method -> method.name().equals("receive"))) {
             throw error(head, "define isolated actor requires compiler-owned arena isolation and sealed "
-                    + "state-loan lowering; only the stateless receive profile is currently enabled");
+                    + "state-loan lowering; only stateless or sealed-state receive profiles are enabled");
         }
         return recordVisibility(actor, modifiers);
     }
@@ -3514,8 +3513,8 @@ public final class Parser {
                     else throw error(peek(), "sealed actor state requires private 'let' or 'val' fields");
                     Ast.TypeRef type = parseTypeRef();
                     if (type.inferArguments() || !type.arguments().isEmpty()
-                            || (!type.name().equals("int") && !type.name().equals("bool")))
-                        throw error(previous(), "sealed actor state v1 requires scalar int/bool fields");
+                            || (!type.name().equals("int") && !type.name().equals("bool") && !type.name().equals("String") && !type.name().equals("string")))
+                        throw error(previous(), "sealed actor state v1 requires scalar int/bool/String fields");
                     String fieldName = consume(IDENT, "expected sealed actor state field name").lexeme();
                     if (sealedStateFields.stream().anyMatch(x -> x.name().equals(fieldName)))
                         throw error(previous(), "duplicate sealed actor state field '" + fieldName + "'");
@@ -3530,7 +3529,8 @@ public final class Parser {
                     // the exact supported scalar representation at admission.
                     Object initialValue = literal.value();
                     if ((type.name().equals("int") && !(initialValue instanceof Long))
-                            || (type.name().equals("bool") && !(initialValue instanceof Boolean)))
+                            || (type.name().equals("bool") && !(initialValue instanceof Boolean))
+                            || ((type.name().equals("String") || type.name().equals("string")) && !(initialValue instanceof String)))
                         throw error(previous(), "sealed actor state initializer type must match "
                                 + type.name());
                     // The initializer is one literal, so the next 'let', 'val' or '}'
@@ -4329,6 +4329,20 @@ public final class Parser {
                 ? parseReturnType(annotations)
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
+        if (matchContextualIdentifier("using")) {
+            annotations = new ArrayList<>(annotations);
+            java.util.Set<String> modes = new java.util.HashSet<>();
+            do {
+                if (!matchContextualIdentifier("state")) throw error(peek(), "expected state.read or state.write");
+                consume(DOT, "expected '.' after state");
+                String mode = consumeMemberName();
+                if (!java.util.Set.of("read", "write").contains(mode) || !modes.add(mode))
+                    throw error(previous(), "invalid or duplicate state capability");
+                annotations.add(new Ast.Annotation(mode.equals("read")
+                        ? dev.oreslang.runtime.SealedScalarState.READ_AUTHORITY
+                        : dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY, List.of()));
+            } while (match(COMMA));
+        }
         // An abstract class may declare required slots as `name(args): Type;`.
         // Such signatures are abstract, but remain private unless explicitly pub.
         // Their identity is still name + arity only.
@@ -11888,6 +11902,16 @@ public final class Parser {
     // factory denial, prelude product lowering or direct-call provenance.
     private Ast.Expr parseOrdinaryCall(Ast.Expr callee, Token.Type terminator, Token callSite) {
         rejectUnsupportedActorFactory(callee);
+        if (callee instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
+                && owner.name().equals("self") && member.member().equals("handle_state")
+                && matchContextualIdentifier("critical")) {
+            consume(MINUS, "state guard requires critical-read or critical-write");
+            String mode = consumeMemberName();
+            if (!mode.equals("read") && !mode.equals("write")) throw error(previous(), "invalid critical state mode");
+            Ast.LambdaExpr lambda = parsePipeLambda(false);
+            return new Ast.RuntimeCallExpr(mode.equals("read") ? dev.oreslang.runtime.SealedScalarState.READ
+                    : dev.oreslang.runtime.SealedScalarState.WRITE, List.of(lambda));
+        }
         if (callee instanceof Ast.NameExpr sleeperName && (sleeperName.name().equals("sleeper")
                 && !declaredRootCallable("sleeper") || isStdImport(sleeperName.name(), "std.time.sleep"))) {
             return new Ast.CallExpr(new Ast.MemberExpr(new Ast.NameExpr("process"), "sleep_async"),

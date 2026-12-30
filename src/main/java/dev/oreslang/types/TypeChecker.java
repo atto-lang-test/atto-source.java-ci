@@ -432,12 +432,7 @@ public final class TypeChecker {
             for (Ast.Decl declaration : module.declarations()) {
                 if (declaration instanceof Ast.ClassDecl actor) {
                     rejectForgedActorStateIntrinsic(actor);
-                    if (!actor.sealedStateFields().isEmpty()) {
-                        throw new IllegalArgumentException(
-                                "ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: actor '"
-                                        + actor.name() + "' requires compiler-sealed state ownership "
-                                        + "and handle_state lowering; not yet enabled");
-                    }
+                    dev.oreslang.runtime.SealedScalarState.validateActor(actor);
                 }
             }
         }
@@ -879,10 +874,7 @@ public final class TypeChecker {
         rejectUnloweredCheckedEffects(program);
         for (Ast.ClassDecl linked : linkedClasses.values()) {
             rejectForgedActorStateIntrinsic(linked);
-            if (!linked.sealedStateFields().isEmpty())
-                throw new IllegalArgumentException(
-                        "ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: linked actor '"
-                                + linked.name() + "' cannot export unlowered state");
+            dev.oreslang.runtime.SealedScalarState.validateActor(linked);
             rejectUnloweredCheckedClassEffects(linked);
         }
         for (Ast.InterfaceDecl linked : linkedContracts.values()) {
@@ -2399,11 +2391,7 @@ public final class TypeChecker {
         // State metadata must NEVER be typechecked as ordinary actor fields.
         // Only a compiler-issued, turn/incarnation-bound physical state region
         // and verified non-suspending critical loan may lower these fields.
-        if (!klass.sealedStateFields().isEmpty())
-            throw new IllegalArgumentException(
-                    "ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: actor '"
-                    + klass.name() + "' requires compiler-sealed state ownership "
-                    + "and handle_state lowering; not yet enabled");
+        dev.oreslang.runtime.SealedScalarState.validateActor(klass);
         Ast.ActorMessageContract protocol = klass.actorMessageContract();
         if (protocol.receives() != null) {
             if (protocol.receives().name().equals("never"))
@@ -4827,6 +4815,8 @@ public final class TypeChecker {
             // example a java: host member) stays opaque, as imports::name does.
             if (importedFunctions.containsKey(name.name())
                     && !linkedImportCallables.contains(name.name())) return Unknown.INSTANCE;
+            if (name.name().equals("sleep")) return new Function(List.of(Primitive.INT),
+                    new Named("Future", List.of(Primitive.VOID)));
             throw new UnresolvedValueDiagnostic(name.name());
         }
         if (expr instanceof Ast.AssignExpr assignment) {
@@ -5312,6 +5302,18 @@ public final class TypeChecker {
                     "spread expressions are only valid as arguments to a variadic callable");
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
+                String result = dev.oreslang.runtime.SealedScalarState.resultType(currentInstanceMethodOwner, runtime, name -> {
+                    Env.Binding binding = env.lookup(name);
+                    if (binding == null) return null;
+                    Type type = binding.type();
+                    if (type == Primitive.INT) return "int";
+                    if (type == Primitive.BOOL || type instanceof Types.BoolLiteral) return "bool";
+                    if (type == Primitive.STRING || type instanceof Types.StringLiteral) return "String";
+                    return null;
+                });
+                return resolve(Ast.TypeRef.simple(result), generics, self);
+            }
             if (runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT)) {
                 var args = runtime.arguments();
                 if (args.size() != 3 || !(args.get(1) instanceof Ast.LiteralExpr low)
