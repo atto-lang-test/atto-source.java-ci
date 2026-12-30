@@ -2933,7 +2933,7 @@ public final class OwnershipChecker {
                 }
                 throw error(E_INIT, "constructor cannot apply runtime operation to partially initialized self");
             }
-            if (runtime.operation().equals("fail")) {
+            if (runtime.operation().equals("fail") || runtime.operation().equals("$actor_graceful_stop")) {
                 checkExpr(argument, scope, false);
                 return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
             }

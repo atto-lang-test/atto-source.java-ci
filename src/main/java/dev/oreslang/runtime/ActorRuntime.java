@@ -9148,6 +9148,10 @@ public final class ActorRuntime implements AutoCloseable {
                     "ActorRef belongs to a different ActorRuntime");
         }
         requireActorLifecycleAuthority(ref, "gracefulStop");
+        ActorCell<?> caller = currentActor.get();
+        if (caller != null && caller.kind == ActorKind.UNTRUSTED && !caller.ref.id().equals(ref.id())) {
+            throw new SecurityException("untrusted actors cannot stop other actors");
+        }
         ActorCell<?> cell = actors.get(ref.id());
         if (cell == null) return ref.done();
         final OresFuture<Void> barrier;

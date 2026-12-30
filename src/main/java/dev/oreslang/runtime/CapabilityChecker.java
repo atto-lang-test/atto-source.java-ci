@@ -493,6 +493,16 @@ public final class CapabilityChecker {
                 for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);
                 return;
             }
+            if (runtime.operation().equals("$actor_graceful_stop")) {
+                // Only the compiler emits this operation. The runtime checks
+                // the caller's lifecycle authority over the exact incarnation.
+                if (runtime.arguments().size() != 1
+                        || !(runtime.arguments().getFirst() instanceof Ast.NameExpr)
+                        || isZeroAuthorityAdversarial(policy))
+                    throw new SecurityException("unauthorized named actor stop");
+                checkExpr(runtime.arguments().getFirst(), policy);
+                return;
+            }
             // Compiler-generated strict caught-binding rethrow. The independent
             // TypeChecker admits this internal operation only in its exact catch AST.
             // It grants no host authority and may consume only a lexical name.

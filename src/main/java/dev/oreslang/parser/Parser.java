@@ -6487,8 +6487,14 @@ public final class Parser {
         if (check(STOP) && (checkNext(IDENT) || checkNext(SELF) || checkNext(BANG))) {
             Token operator = advance();
             consumeActorOperatorBang(operator, "E_STOP_BANG_BOUNDARY");
-            throw error(operator, "E_STOP_BACKEND_UNSUPPORTED: actor stop/stop! require "
-                    + "checked graceful shutdown, lifecycle ownership and supervisor lowering");
+            if (check(SELF)) {
+                throw error(operator, "E_STOP_BACKEND_UNSUPPORTED: self shutdown requires an actor turn");
+            }
+            Token target = consume(IDENT, "stop requires a named ActorRef");
+            consume(SEMICOLON, "stop requires a terminating ';'");
+            // Preserve the distinction from the immediate .stop() host operation.
+            return new Ast.ExprStmt(new Ast.RuntimeCallExpr("$actor_graceful_stop",
+                    List.of(new Ast.NameExpr(target.lexeme()))));
         }
         // Contextual fallible-value scope: this is not an exception catch.
         // Keep local identifiers named maybe legal outside the two admitted forms.

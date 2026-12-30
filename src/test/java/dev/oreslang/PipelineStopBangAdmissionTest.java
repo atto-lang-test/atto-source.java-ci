@@ -4,9 +4,7 @@ import dev.oreslang.parser.Parser;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Source parser admission only: Java has no checked continuous graph or
- * standalone graceful-stop runtime yet. A bang alias must never become
- * scalar fallback, force-stop, or a silently accepted actor operation. */
+/** Keep named graceful shutdown distinct from continuous graph operators. */
 final class PipelineStopBangAdmissionTest {
 
     private static IllegalArgumentException rejected(String body) {
@@ -46,11 +44,12 @@ final class PipelineStopBangAdmissionTest {
         }
     }
 
-    @Test void gracefulStopAndStopBangRemainEquallyUnsupported() {
+    @Test void gracefulStopAndStopBangRequireRealActorRefs() {
         for (String source : new String[] { "stop worker;", "stop! worker;" }) {
-            IllegalArgumentException failure = rejected(source);
-            assertTrue(failure.getMessage().contains("E_STOP_BACKEND_UNSUPPORTED"),
-                    () -> source + ": " + failure.getMessage());
+            var program = Parser.parse("pub fnc main(): int { val worker = 42; " + source + " return 0; }");
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> dev.oreslang.types.TypeChecker.check(program));
+            assertTrue(failure.getMessage().contains("E_STOP_TARGET"), failure::getMessage);
         }
         for (String source : new String[] { "stop!worker;", "stop!self;", "stop!! worker;", "stop!/* boundary */self;" }) {
             IllegalArgumentException failure = rejected(source);

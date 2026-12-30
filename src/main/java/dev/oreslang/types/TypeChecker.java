@@ -5640,6 +5640,14 @@ public final class TypeChecker {
                         "rt " + runtime.operation() + " expects exactly one argument");
             }
             Type operand = typeOf(runtime.arguments().getFirst(), env, generics, self);
+            if (runtime.operation().equals("$actor_graceful_stop")) {
+                if (!(runtime.arguments().getFirst() instanceof Ast.NameExpr)
+                        || !(deref(operand) instanceof Named ref) || !ref.name().equals("ActorRef")) {
+                    throw new IllegalArgumentException("E_STOP_TARGET: stop requires a named ActorRef");
+                }
+                actorClassForRef(ref);
+                return Primitive.VOID;
+            }
             if (runtime.operation().equals("fail")) {
                 requireAssignable(operand, Primitive.STRING, "rt fail message");
                 return Primitive.VOID;

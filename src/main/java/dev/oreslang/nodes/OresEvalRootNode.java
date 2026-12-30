@@ -11503,6 +11503,14 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     throw new IllegalStateException(message);
                 }
+                case "$actor_graceful_stop" -> {
+                    if (!(value instanceof ActorRuntime.ActorRef<?> ref))
+                        throw new IllegalStateException("E_STOP_TARGET: stop requires an ActorRef");
+                    // Seal admission now. get_done() observes physical quiescence
+                    // and any teardown failure through the same lifecycle receipt.
+                    context.actors().gracefulStop(ref);
+                    yield null;
+                }
                 // Borrow/take alter compiler ownership state, not the JVM handle.
                 case "borrow", "take" -> value;
                 case "copy!!" -> {
