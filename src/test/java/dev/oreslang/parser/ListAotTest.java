@@ -17,7 +17,8 @@ public final class ListAotTest {
     public static void main(String[] args) throws Exception {
         Path cases = Path.of(args[0]);
         for (var entry : Map.of("LC11", "E_LIST_GUARD", "LC12", "E_LIST_ITERABLE",
-                "LC13", "E_LIST_PROJECTION", "LC14", "E_LIST_COMPREHENSION_MIXED").entrySet()) {
+                "LC13", "E_LIST_PROJECTION", "LC14", "E_LIST_COMPREHENSION_MIXED",
+                "LC15", "E_LIST_USE_AFTER_MOVE").entrySet()) {
             Path src = cases.resolve(entry.getKey() + ".atto");
             Path out = Path.of(args[1], entry.getKey());
             try {
@@ -37,6 +38,17 @@ public final class ListAotTest {
         reject(prefix + "for x in xs, ".repeat(17) + "-> x" + suffix, "E_LIST_WORK");
         reject(prefix + "for x in xs, -> x; val int leak = x" + suffix, "E_LIST_SCOPE");
         reject(prefix + "for x in xs, -> x; val List<int> alias = r" + suffix, "E_LIST_DESTINATION");
+        reject(prefix + "for x in take! xs, for y in xs, -> y" + suffix, "E_LIST_USE_AFTER_MOVE");
+        reject(prefix + "for x in take! xs, when xs eq xs, -> x" + suffix, "E_LIST_USE_AFTER_MOVE");
+        reject(prefix + "for xs in take! xs, -> xs; val next = list! for y in borrow! xs, -> y" + suffix, "E_LIST_USE_AFTER_MOVE");
+        reject(prefix + "for x in take! xs, -> x; val next = list! for y in take! xs, -> y" + suffix, "E_LIST_USE_AFTER_MOVE");
+        reject(prefix + "for x in xs, -> x; val List<int> empty = []; val a = list! for y in take! empty, -> y; val b = list! for z in empty, -> z" + suffix, "E_LIST_USE_AFTER_MOVE");
+        reject(prefix + "for x in xs, when false, for y in take! xs, -> y" + suffix, "E_LIST_MOVE_CONTEXT");
+        reject(prefix + "for x in std.comprehension(for y in take! xs, -> y), -> x" + suffix, "E_LIST_MOVE_CONTEXT");
+        reject(prefix + "for x in take! [1, 2], -> x" + suffix, "E_LIST_OWNER");
+        reject(prefix + "for x in borrow! xs, for y in borrow! x, -> y" + suffix, "E_LIST_ITERABLE");
+        reject(prefix + "for x in borrow! xs, -> borrow! x" + suffix, "E_LIST_BORROW_ESCAPE");
+        reject(prefix + "for x in xs, -> borrow! xs" + suffix, "E_LIST_BORROW_ESCAPE");
         String longHead = "pub fnc main(): int { val List<int> xs = [1, 2]; val List<int> r = ";
         String body = "for x in xs, when x > 1, -> x * 2";
         var ast = Parser.parseListProgram(prefix + body + suffix);
@@ -77,7 +89,7 @@ public final class ListAotTest {
         try (var paths = Files.list(cases)) {
             for (Path path : paths.sorted().toList()) {
                 String file = path.getFileName().toString();
-                if (!file.endsWith(".atto") || file.matches("LC1[1-4]\\.atto")) continue;
+                if (!file.endsWith(".atto") || file.matches("LC1[1-5]\\.atto")) continue;
                 ListAot.main(new String[]{path.toString(), Path.of(args[1], file.replace(".atto", "")).toString()});
             }
         }

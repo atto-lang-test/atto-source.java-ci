@@ -12,7 +12,7 @@ import java.util.*;
 public final class ListAot {
     private ListAot() {}
     record Output(String javaSource, String llvm) {}
-    private enum Kind { INT, BOOL, LIST, BOOL_LIST }
+    private enum Kind { INT, BOOL, LIST, BOOL_LIST, MOVED }
     // Bounds describe the element range even when a filter excludes all items.
     private record Value(Kind kind, String id, long lo, long hi, int capacity) {}
     private final Map<String, Value> scope = new HashMap<>();
@@ -41,15 +41,18 @@ public final class ListAot {
     }
     private static Value bool(String id) { return new Value(Kind.BOOL, id, 0, 1, 0); }
 
-    private Value expr(Ast.Expr e) {
+    private Value expr(Ast.Expr e) { return expr(e, false); }
+
+    private Value expr(Ast.Expr e, boolean directInitializer) {
         if (e instanceof Ast.ComprehensionExpr c) {
             require(c.form() == Ast.ComprehensionForm.LIST_BANG || !scope.containsKey("std"), "E_LIST_STD_SHADOW");
             require(++comprehensions <= 32, "E_LIST_COUNT");
-            return comprehension(c.body());
+            return comprehension(c.body(), directInitializer);
         }
         if (e instanceof Ast.NameExpr n) {
             Value v = scope.get(n.name());
             require(v != null, "E_LIST_SCOPE");
+            require(v.kind != Kind.MOVED, "E_LIST_USE_AFTER_MOVE");
             return v;
         }
         String id = fresh();
@@ -135,14 +138,32 @@ public final class ListAot {
         ir.append("  store i64 ").append(next).append(", ptr ").append(ref(a)).append("n\n");
     }
 
-    private Value comprehension(Ast.CompBody body) {
+    // No aliases or mutation are admitted. A shared read lasts for the loop.
+    // A move transfers the existing storage to that loop, including for [].
+    private Value generatorSource(Ast.Expr source, boolean once) {
+        if (!(source instanceof Ast.RuntimeCallExpr call)
+                || !(call.operation().equals("take") || call.operation().equals("borrow")))
+            return expr(source);
+        if (call.arguments().size() != 1 || !(call.arguments().getFirst() instanceof Ast.NameExpr name))
+            throw new IllegalArgumentException("E_LIST_OWNER");
+        Value owner = expr(name);
+        require(owner.kind == Kind.LIST || owner.kind == Kind.BOOL_LIST, "E_LIST_ITERABLE");
+        if (call.operation().equals("take")) {
+            require(once, "E_LIST_MOVE_CONTEXT");
+            // The normal binder push/pop restores this marker after shadowing.
+            scope.put(name.name(), new Value(Kind.MOVED, owner.id, 0, 0, 0));
+        }
+        return owner;
+    }
+
+    private Value comprehension(Ast.CompBody body, boolean directInitializer) {
         require(body.qualifiers().size() <= 32, "E_LIST_DEPTH");
         int j = java.length(), ll = ir.length();
         String dest = fresh();
         // One append per surviving binding tuple. Compute a static upper
         // bound using each generator's maximum length, including dependent
         // sources. Guards never increase the bound. Hoist the allocation.
-        Value result = clauses(body, 0, 1, dest);
+        Value result = clauses(body, 0, 1, dest, directInitializer);
         String jbody = java.substring(j), llbody = ir.substring(ll);
         java.setLength(j);
         ir.setLength(ll);
@@ -152,11 +173,13 @@ public final class ListAot {
         return result;
     }
 
-    private Value clauses(Ast.CompBody body, int depth, int bound, String dest) {
+    private Value clauses(Ast.CompBody body, int depth, int bound, String dest, boolean once) {
         if (depth == body.qualifiers().size()) {
             Ast.Expr projection = body.projection().value();
             int saved = activationBound;
             activationBound = Math.multiplyExact(saved, bound);
+            if (projection instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow"))
+                throw new IllegalArgumentException("E_LIST_BORROW_ESCAPE");
             if (projection instanceof Ast.LiteralExpr lit && lit.value() instanceof String)
                 throw new IllegalArgumentException("E_LIST_PROJECTION");
             Value item = expr(projection);
@@ -175,7 +198,7 @@ public final class ListAot {
             require(test.kind == Kind.BOOL, "E_LIST_GUARD");
             emit("if (" + test.id + ") {", "br i1 " + ref(test) + ", label %" + enter + ", label %" + exit);
             label(enter);
-            Value out = clauses(body, depth + 1, bound, dest);
+            Value out = clauses(body, depth + 1, bound, dest, false);
             jump(exit);
             label(exit);
             java.append("    }\n");
@@ -184,7 +207,7 @@ public final class ListAot {
         Ast.CompFor gen = (Ast.CompFor) body.qualifiers().get(depth);
         int saved = activationBound;
         activationBound = Math.multiplyExact(saved, bound);
-        Value source = expr(gen.source());
+        Value source = generatorSource(gen.source(), once);
         activationBound = saved;
         require(source.kind == Kind.LIST || source.kind == Kind.BOOL_LIST, "E_LIST_ITERABLE");
         long visits = (long) bound * source.capacity;
@@ -205,7 +228,7 @@ public final class ListAot {
         emit((flags ? "boolean " : "long ") + name + " = " + source.id + "[" + idx + "]" + (flags ? " != 0;" : ";"),
                 "%" + name + " = " + (flags ? "icmp ne i64 " + op(load) + ", 0" : load));
         Value old = scope.put(gen.binder(), flags ? bool(name) : checkedInt(name, source.lo, source.hi));
-        Value result = clauses(body, depth + 1, (int) visits, dest);
+        Value result = clauses(body, depth + 1, (int) visits, dest, false);
         if (old == null) scope.remove(gen.binder()); else scope.put(gen.binder(), old);
         String next = op("add i64 " + i + ", 1");
         emit("}", "store i64 " + next + ", ptr %" + idx);
@@ -249,7 +272,7 @@ public final class ListAot {
             if (!(statements.get(i) instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.VAL
                     || b.inferredTypeName() != null || scope.containsKey(b.name()) || b.name().equals("std"))
                 throw new IllegalArgumentException("E_LIST_BINDING");
-            Value v = expr(b.initializer());
+            Value v = expr(b.initializer(), true);
             boolean boolDest = flags.equals(b.declaredType());
             if (boolDest && b.initializer() instanceof Ast.ListExpr lit && lit.elements().isEmpty())
                 v = new Value(Kind.BOOL_LIST, v.id, 0, 1, 0);

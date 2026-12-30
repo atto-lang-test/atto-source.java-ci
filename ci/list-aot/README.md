@@ -77,3 +77,23 @@ Run `bash ci/list-aot/test-cli-llvm.sh "$CLASSPATH"` with the complete
 launcher classpath and the LLVM tool variables above to test the real
 OresMain routing. The narrower Native Image workflow invokes the same
 ListBuildCommand handler directly without the full launcher dependencies.
+
+## Generator ownership in the bounded profile
+
+```atto
+val flags = list! for x in borrow! xs, -> x > 1;
+val result = list! for x in take! xs, for b in borrow! flags, when b, -> x * 2;
+```
+
+A shared generator reads a named list without consuming it. A consuming
+generator transfers the named list's storage once, before testing its
+length. It must be the first generator of a direct local comprehension
+initializer. Nested and subsequent generators cannot move a list, even
+under a false guard. Later reads of the moved binding fail, including
+after a binder of the same name leaves scope. Direct borrow projections
+are rejected. Element values remain scalar integers and Booleans.
+
+These rules rely on the absence of alias creation, mutation, arbitrary
+calls and suspension in this profile. They do not implement a general
+borrow checker or cleanup for destructible elements. The ownership
+fixture corresponds to LC28. LC15 changes only the final read.

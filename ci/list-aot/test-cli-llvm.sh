@@ -10,7 +10,7 @@ trap 'rm -rf "$out"' EXIT
 build() {
     java -cp "$classes" dev.oreslang.launcher.OresMain build "$@"
 }
-for test in pairs flags filter nested shadow inferred reversed; do
+for test in pairs flags filter nested shadow inferred ownership moved_empty reversed; do
     build "ci/list-aot/cases/$test.atto" "$out/$test"
     actual=0
     env -i "$out/$test" || actual=$?
@@ -19,7 +19,7 @@ for test in pairs flags filter nested shadow inferred reversed; do
     echo "$test returned $actual"
     test "$actual" -eq "$expected"
 done
-for test in LC11 LC12 LC13 LC14; do
+for test in LC11 LC12 LC13 LC14 LC15; do
     if build "ci/list-aot/cases/$test.atto" "$out/bad"; then exit 1; fi
     test ! -e "$out/bad"
 done

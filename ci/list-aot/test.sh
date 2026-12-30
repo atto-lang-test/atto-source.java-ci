@@ -23,6 +23,8 @@ expect_rejection() {
 }
 expect_rejection ci/list-aot/cases/LC11.atto "$dir/invalid" E_LIST_GUARD
 test ! -e "$dir/invalid"
+expect_rejection ci/list-aot/cases/LC15.atto "$dir/invalid" E_LIST_USE_AFTER_MOVE
+test ! -e "$dir/invalid"
 ln -s "$PWD/ci/list-aot/cases/pairs.atto" "$dir/link.atto"
 expect_rejection "$dir/link.atto" "$dir/invalid" non-symlink
 printf 'keep' >"$dir/existing"
@@ -34,7 +36,7 @@ check_exit() {
     echo "$case_id $1 returned $actual, expected $expected"
     test "$actual" -eq "$expected"
 }
-for case_id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs shadow nested inferred reversed; do
+for case_id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs shadow nested inferred ownership moved_empty reversed; do
     expected=42
     if [[ $case_id == reversed ]]; then expected=1; fi
     guest="$dir/$case_id"
