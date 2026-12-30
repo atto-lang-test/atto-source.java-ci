@@ -30,6 +30,25 @@ int main(int argc,char** argv) {
   require(!order.result() && order.advance(ref,pay,"pay"));
   require(!order.advance(ref,pay,"ship"));
   require(order.advance(ref,order.issue("ship"),"ship") && order.result()==42);
+  const auto join=read_regular_source((directory/"join.atto").string().c_str(),65536,"limit");
+  const auto joined=atto::state_machine_v1::ProgramParser(join).parse();
+  require(joined.join && joined.join->inputs.size()==2 && joined.join->binding.text=="paid");
+  for (const auto decision : {0,1}) {
+    const std::array<std::int64_t,3> values{17,decision,99};
+    MachineSessionV1 path(box,ref,join,values);
+    const auto op=decision ? "pay_cash" : "pay_card";
+    const auto other=decision ? "pay_card" : "pay_cash";
+    denied([&]{ (void)path.issue(other); });
+    denied([&]{ (void)path.issue("ship"); });
+    const auto grant=path.issue(op);
+    require(!path.advance(ref,grant,other));
+    require(path.advance(ref,grant,op) && !path.result());
+    require(!path.advance(ref,grant,"ship"));
+    const auto shipment=path.issue("ship");
+    require(path.advance(ref,shipment,"ship"));
+    require(!path.advance(ref,shipment,"ship"));
+    require(path.result()==(decision ? 99 : 17));
+  }
   const auto nested=read_regular_source((directory/"nested.atto").string().c_str(),65536,"limit");
   const auto tree=atto::state_machine_v1::ProgramParser(nested).parse();
   require(tree.decisions.size()==5 && tree.decisions.back().condition==1);

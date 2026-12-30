@@ -133,7 +133,38 @@ def deep(depth):
         arm="if decision eq 0 then "+arm+" else "+tree(0)+" fi"
     return nested.split("return if")[0]+"return "+arm+" }"
 positive.append((deep(8),0))
+join=Path(__file__).with_name("join.atto").read_text(encoding="utf-8")
+card="Order.pay_card(take! pending, card);"
+cash="Order.pay_cash(take! pending, cash);"
+local=join.replace(card,"const tmp = "+card+" take! tmp;")
+longer=join.replace("    state Paid", "    state Held { int cart; } state Paid").replace(
+    "pay_card: Pending", "hold: Pending -> Held; transition pay_card: Held").replace(
+    card,"const tmp = Order.hold(take! pending); Order.pay_card(take! tmp, card);")
+early="const tmp = "+card+" const sent = Order.ship(take! tmp); return sent.cart;"
+for sample in (join,local,longer,join.replace(cash,"if cash eq 0 then "+card+" else "+cash+" fi;")):
+    positive.append((sample,lambda r:r[0] if not r[1] else r[2]) if "if cash" not in sample else
+                    (sample,lambda r:r[0] if not r[1] or not r[2] else r[2]))
+positive.append((join.replace("shipped.receipt","shipped.cart"),1))
+for marker in ("return","^"):
+    positive.append((join.replace(card,early.replace("return",marker)),lambda r:r[2] if r[1] else r[1]))
+positive.append((join.replace(card,"take! pending;").replace(cash,"take! pending;").replace(
+    "const shipped", "const real = Order.pay_card(take! paid, card); const shipped").replace(
+    "ship(take! paid)", "ship(take! real)"),0))
 def invalid_sources():
+    yield join.replace(card,"take! pending;"),"JOIN_STATE"
+    yield join.replace(cash,"take! pending;"),"JOIN_STATE"
+    yield join.replace(card,early.replace("return ","")),"JOIN_KIND"
+    yield join.replace("take! paid","take! pending"),"MOVED"
+    yield local.replace("take! tmp","take! pending"),"MOVED"
+    yield local.replace("take! paid","take! tmp"),"UNKNOWN_OWNER"
+    yield local.replace("take! tmp","rt take tmp"),"USE_TAKE_BANG"
+    yield join.replace("take! paid","paid"),"MISSING_TAKE"
+    yield join.replace("Order.pay_cash","Order.Paid"),"WRONG_OPERATION"
+    yield join.replace("shipped.receipt","paid.receipt"),"MOVED"
+    yield join.replace("const shipped = Order.ship(take! paid);","").replace(
+        "shipped.receipt","paid.receipt"),"UNRESOLVED_OWNER"
+    yield longer.replace("Order.pay_card(take! tmp","Order.pay_cash(take! tmp"),"WRONG_OPERATION"
+    yield join.replace("const paid","const pending"),"DUPLICATE_BINDING"
     yield wide(7),"LIMIT"
     yield deep(9),"LIMIT"
     yield imperative.replace("^ done.reason;", "done.reason;"),"RETURN_REQUIRED"

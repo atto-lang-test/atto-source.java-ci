@@ -10,7 +10,7 @@ The input is one declaration. The subset accepts ASCII identifiers, simple unres
 
 The JSON schema discriminator is atto.machine.graph.v1. It carries the machine name, ordered states (name, offset, kind and fields), and ordered edges (from, to, offset of the source name). Fields record name, offset of the field name and unresolved type spelling. The result establishes graph well-formedness only. Never use it to mint a live owner, authorize a transition, assume a field type exists, or mark an ownership, effect, payload, capability or liveness obligation as proven.
 
-The checker exercises the proposed Order example, UTF-8 comment offsets, a forward self-loop, 20 diagnostic cases and all 512 directed graphs on a fixed three-state set. It uses transitive closure independently of the reference worklist. A pass qualifies only this analysis interface on the tested compiler revision.
+The checker exercises the proposed Order example, UTF-8 comment offsets, a forward self-loop, 24 diagnostic cases and all 512 directed graphs on a fixed three-state set. It uses transitive closure independently of the reference worklist. A pass qualifies only this analysis interface on the tested compiler revision.
 
 ## Executable scalar profile
 
@@ -35,7 +35,7 @@ The executable pilot accepts local declarations such as `define distinct Receipt
 
 See named.atto for `transition pay: Pending -> Paid;`. An operation name must be unique and distinct from all state names. Once named, an edge requires that exact operation. Calling the destination constructor directly fails. Anonymous edges retain their prior spelling.
 
-The branch.atto fixture exercises statement mode with `if decision eq 0 do ... else ... fi`. Each arm must explicitly exit via return or caret in this terminal profile. The value_branch.atto fixture uses `return if decision eq 0 then ... else ... fi` with implicit field values. The callable tail may omit the outer return. Redundant return and caret markers are accepted. A binding initializer may be followed by returning its result or a compatible parameter. An explicit arm exit bypasses that continuation. Nested conditionals are supported. Arbitrary continuation expressions are outside the pilot. Each branch starts with an independent copy of the compiler's ownership facts. Both branches must finish with a valid terminal owner and matching return type. A local actor session selects the path at construction using the immutable arguments. A denied request leaves the revision unchanged. The same unrevoked grant can retry the expected operation. This covers local denial only. No external payment is attempted.
+The branch.atto fixture exercises statement mode with `if decision eq 0 do ... else ... fi`. Each arm must explicitly exit via return or caret in this terminal profile. The value_branch.atto fixture uses `return if decision eq 0 then ... else ... fi` with implicit field values. The callable tail may omit the outer return. Redundant return and caret markers are accepted. A binding initializer may be followed by returning its result or a compatible parameter. An explicit arm exit bypasses that continuation. Nested conditionals are supported. Arbitrary continuation expressions are outside the pilot. Each branch starts with an independent copy of the compiler's ownership facts. For scalar branches each path must finish with a valid terminal owner and matching return type. A local actor session selects the path at construction using the immutable arguments. A denied request leaves the revision unchanged. The same unrevoked grant can retry the expected operation. This covers local denial only. No external payment is attempted.
 
 The portable and solver commands above run in atto-common-source. Forge uses the shared compiler headers and guest corpus and adds the local mailbox session tests.
 
@@ -169,5 +169,23 @@ an unselected path never grants its operations. Pure scalar emitters may use
 select instructions because projections have no side effects.
 
 The pilot admits up to eight nested if levels and 127 decision entries including
-leaves. It still requires terminal outcomes and does not merge live owners
-after a conditional or support loops.
+leaves. Loops remain outside this profile.
+
+### Joining live owners
+
+In join.atto, pay_card and pay_cash both consume pending and produce Paid.
+The shared ship operation takes paid once and retains the chosen receipt
+by field name. Distinct named infallible operations can share endpoints.
+An anonymous or guarded edge still needs an exclusive endpoint pair.
+
+A conditional initializer may yield a transition directly or transfer an
+existing owner with `take! tmp;`. All continuing paths must yield the same
+state. An explicit scalar return or caret exits the function and bypasses
+the join. Arm locals do not escape. The old owner stays consumed even
+when both arms only rename it.
+
+OwnerJoin records the destination binding, state and incoming leaf/owner
+indices. The checker specializes one straight-line continuation per incoming
+path, bounded by 256 owners per path. Every path must still settle at a
+terminal projection. This subset has one live owner and one join per main.
+It does not merge arbitrary graphs or guarded transition results.
