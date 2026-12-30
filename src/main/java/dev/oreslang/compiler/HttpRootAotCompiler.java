@@ -3,6 +3,10 @@ package dev.oreslang.compiler;
 import dev.oreslang.ast.Ast;
 import dev.oreslang.imports.ImportRules;
 import dev.oreslang.runtime.LinkedProgramRunner;
+import dev.oreslang.compiler.StaticNominalAotCompiler.Kind;
+import dev.oreslang.compiler.StaticNominalAotCompiler.Type;
+import dev.oreslang.compiler.StaticNominalAotCompiler.ValueMode;
+import static dev.oreslang.compiler.StaticNominalAotCompiler.*;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -38,31 +42,11 @@ public final class HttpRootAotCompiler {
         return generated;
     }
 
-    private enum Kind {
-        INT("long", false), BOOL("boolean", false), TEXT("String", false), VOID("void", false),
-        SERVER("NativeHttp.Server", true), HANDLER("NativeHttp.Handler", true),
-        EXCHANGE("NativeHttp.Exchange", true), FUTURE("OresFuture<Object>", true);
-        final String javaType;
-        final boolean affine;
-        Kind(String javaType, boolean affine) { this.javaType = javaType; this.affine = affine; }
-    }
-
-    private record Type(Kind kind, Kind payload) {
-        String javaType() { return kind.javaType; }
-    }
-    private static final Type INT = new Type(Kind.INT, null);
-    private static final Type BOOL = new Type(Kind.BOOL, null);
-    private static final Type TEXT = new Type(Kind.TEXT, null);
-    private static final Type VOID = new Type(Kind.VOID, null);
-    private static final Type SERVER = new Type(Kind.SERVER, null);
-    private static final Type HANDLER = new Type(Kind.HANDLER, null);
-    private static final Type EXCHANGE = new Type(Kind.EXCHANGE, null);
-    private static Type future(Kind payload) { return new Type(Kind.FUTURE, payload); }
-    private record Value(Type type, String code) { }
-    private record Local(String name, Type type, boolean rebind) {
-        String read() { return type.kind.affine ? name + ".get()" : name; }
+    private record Value(Type type, String code, ValueMode mode) { }
+    private record Local(String name, Type type, boolean rebind, boolean writable) {
+        String read() { return type.reference() ? name + ".get()" : name; }
         String assign(String expression) {
-            return name + " = " + (type.kind.affine ? "new Slot<>(" + expression + ")" : expression) + ";";
+            return name + " = " + (type.reference() ? "new Slot<>(" + expression + ")" : expression) + ";";
         }
     }
     private record Loop(int head, int leave) { }
@@ -74,6 +58,7 @@ public final class HttpRootAotCompiler {
     private final Map<String, Actor> actors = new LinkedHashMap<>();
     private final Map<Integer, String> labels = new LinkedHashMap<>();
     private final List<Local> fields = new ArrayList<>();
+    private StaticNominalAotCompiler.RootLink link;
     private int nextLabel;
 
     private HttpRootAotCompiler(LinkedProgramRunner.StaticSourceGraph graph, String unit) {
@@ -91,29 +76,35 @@ public final class HttpRootAotCompiler {
                 .map(declaration -> (Ast.FunctionDecl)declaration).toList();
         if (roots.size() != 1) throw unsupported("expected one public main");
         Ast.FunctionDecl main = roots.getFirst();
+        Ast.ModuleDecl owner = checked.program().modules().stream()
+                .filter(module -> module.declarations().stream().anyMatch(declaration -> declaration == main))
+                .findFirst().orElseThrow();
+        link = new StaticNominalAotCompiler.RootLink(graph,
+                new StaticNominalAotCompiler.Module(unit, owner), main, this::demandActor);
         if (main.kind() != Ast.CallableKind.FNC || !main.suspends() || main.async() || main.generator()
                 || main.structural() || main.nonLexical() || main.trapped()
                 || main.actorKind() != Ast.ActorKind.NONE || main.namedLifetimes() != null
                 || !main.parameters().isEmpty() || !main.genericParameters().isEmpty()
                 || !main.annotations().isEmpty() || !main.effects().isEmpty())
             throw unsupported("expected an ordinary checked susp fnc main without arguments");
-        Type result = sourceType(main.returnType());
+        Type result = link.type(main.returnType());
         if (result != VOID && result != INT) throw unsupported("main returns void or int");
 
         int missingReturn = label("throw new IllegalStateException(\"compiled root fell through\");");
         int entry = block(main.body(), 0, new LinkedHashMap<>(), missingReturn, null, result, 0);
         StringBuilder declarations = new StringBuilder(), cleanup = new StringBuilder();
         for (Local local : fields) {
-            declarations.append("        private ").append(local.type.kind.affine
-                            ? "Slot<" + local.type.javaType() + ">" : local.type.javaType())
+            declarations.append("        private ").append(local.type.reference()
+                            ? "Slot<" + link.javaType(local.type) + ">" : link.javaType(local.type))
                     .append(' ').append(local.name).append(";\n");
-            if (local.type.kind.affine || local.type == TEXT)
+            if (local.type.reference() || local.type == TEXT)
                 cleanup.append("            ").append(local.name).append(" = null;\n");
         }
         StringBuilder cases = new StringBuilder();
         new java.util.TreeMap<>(labels).forEach((id, code) ->
                 cases.append("                case ").append(id).append(" -> {\n                    ")
                         .append(code).append("\n                }\n"));
+        String nominalMembers = link.members();
         List<String> descriptors = new ArrayList<>();
         Map<String, String> sources = new LinkedHashMap<>();
         for (Actor actor : actors.values()) {
@@ -127,6 +118,7 @@ public final class HttpRootAotCompiler {
         String template = """
                 package %s;
                 import java.util.List;
+                import java.util.ArrayList;
                 import java.util.Objects;
                 import dev.oreslang.runtime.*;
                 public final class %s {
@@ -134,13 +126,7 @@ public final class HttpRootAotCompiler {
                     public static void main(String[] args) throws Exception {
                         System.exit(CompiledHttpGuest.run(args, List.of(%s), Root::new));
                     }
-                    private static final class Slot<T> {
-                        private T value;
-                        Slot(T value) { this.value = Objects.requireNonNull(value); }
-                        T get() { if (value == null) throw new IllegalStateException("moved root owner"); return value; }
-                        T take() { T moved = get(); value = null; return moved; }
-                    }
-                    private static final class Root implements OresScheduler.CleanupAwareTask<Integer> {
+                %s                    private static final class Root implements OresScheduler.CleanupAwareTask<Integer> {
                         private final CompiledHttpGuest host;
                         private int pc = %d;
                         private boolean started, waiting;
@@ -176,11 +162,11 @@ public final class HttpRootAotCompiler {
         Map<String, String> digests = new LinkedHashMap<>();
         graph.build().units().forEach((id, compiled) -> digests.put(id, compiled.sourceDigest()));
         String digest = NamespaceArtifactIdentity.sourceDigest(template + new java.util.TreeMap<>(digests)
-                + declarations + cleanup + cases + descriptors);
+                + declarations + cleanup + cases + descriptors + nominalMembers);
         String name = "HttpRoot_" + digest;
         String binaryName = PACKAGE + "." + name;
         addSource(sources, binaryName, template.formatted(PACKAGE, name, name,
-                String.join(", ", descriptors), entry, declarations, cleanup, cases));
+                String.join(", ", descriptors), nominalMembers, entry, declarations, cleanup, cases));
         return new Generated(binaryName, sources, digests, labels.size(), actors.size());
     }
 
@@ -219,16 +205,17 @@ public final class HttpRootAotCompiler {
             boolean awaits = init instanceof Ast.AwaitExpr;
             if (init instanceof Ast.AwaitExpr awaited && awaited.coreAdapter())
                 throw unsupported("unsupported core await adapter");
+            Type declared = binding.declaredType() == null ? null : link.type(binding.declaredType());
             Value initializer = awaits ? awaitValue(((Ast.AwaitExpr)init).expression(), scope)
-                    : expression(init, scope, 0);
+                    : expression(init, scope, 0, declared);
             Type type = awaits ? awaitedType(initializer) : initializer.type;
-            if (!awaits && type.kind.affine && (init instanceof Ast.NameExpr
-                    || init instanceof Ast.RuntimeCallExpr op && !op.operation().equals("take")))
+            if (!awaits && type.reference() && initializer.mode != ValueMode.OWNER)
                 throw unsupported("root affine binding requires an actual owner transfer");
-            if (type == VOID || binding.declaredType() != null && !sourceType(binding.declaredType()).equals(type))
+            if (type == VOID || declared != null && !declared.equals(type))
                 throw unsupported("root binding type mismatch " + binding.name());
             if (fields.size() == MAX_LOCALS) throw unsupported("root local budget exceeded");
-            Local local = new Local("v" + fields.size(), type, binding.kind() == Ast.BindingKind.LET);
+            Local local = new Local("v" + fields.size(), type, binding.kind() == Ast.BindingKind.LET,
+                    binding.mutableReferent() || binding.kind() == Ast.BindingKind.VAL);
             fields.add(local);
             Map<String, Local> nextScope = new LinkedHashMap<>(scope);
             nextScope.put(binding.name(), local);
@@ -240,7 +227,7 @@ public final class HttpRootAotCompiler {
             return id;
         }
         if (stmt instanceof Ast.ReturnStmt ret) {
-            Value value = ret.value() == null ? new Value(VOID, "") : expression(ret.value(), scope, 0);
+            Value value = ret.value() == null ? new Value(VOID, "", ValueMode.COPY) : expression(ret.value(), scope, 0, result);
             require(result, value.type);
             String exit = result == VOID ? "0" : "Math.toIntExact(" + value.code + ")";
             labels.put(id, "int exit = " + exit + "; retireLocals(); pc = -1; return OresScheduler.done(exit);");
@@ -273,7 +260,7 @@ public final class HttpRootAotCompiler {
                     new Loop(id, leave), result, depth + 1);
             StringBuilder clear = new StringBuilder();
             for (Local local : fields.subList(fieldStart, fields.size())) {
-                if (local.type.kind.affine || local.type == TEXT) clear.append(local.name).append(" = null; ");
+                if (local.type.reference() || local.type == TEXT) clear.append(local.name).append(" = null; ");
             }
             labels.put(id, clear + jump(bodyHead));
             labels.put(leave, clear + jump(next));
@@ -296,11 +283,11 @@ public final class HttpRootAotCompiler {
             labels.put(id, park(next, wait.code));
         } else if (expr instanceof Ast.AssignExpr assignment && assignment.target() instanceof Ast.NameExpr name) {
             Local local = local(scope, name.name());
-            if (!local.rebind || local.type.kind.affine) throw unsupported("unsupported root rebinding");
+            if (!local.rebind || local.type.reference()) throw unsupported("unsupported root rebinding");
             Ast.Expr value = assignment.value();
             if (value instanceof Ast.RuntimeCallExpr transfer && transfer.operation().equals("$binding_transfer")
                     && transfer.arguments().size() == 1) value = transfer.arguments().getFirst();
-            Value replacement = expression(value, scope, 0); require(local.type, replacement.type);
+            Value replacement = expression(value, scope, 0, local.type); require(local.type, replacement.type);
             labels.put(id, local.assign(replacement.code) + " " + jump(next));
         } else {
             Value value = expression(expr, scope, 0);
@@ -308,8 +295,9 @@ public final class HttpRootAotCompiler {
                 require(VOID, awaitedType(value));
                 labels.put(id, park(next, value.code));
             } else {
-                require(VOID, value.type);
-                labels.put(id, value.code + "; " + jump(next));
+                if (value.type == VOID) labels.put(id, value.code + "; " + jump(next));
+                else if (!value.type.reference()) labels.put(id, "var discarded = " + value.code + "; " + jump(next));
+                else throw unsupported("discarded root owner requires explicit retirement");
             }
         }
         return id;
@@ -333,19 +321,17 @@ public final class HttpRootAotCompiler {
     private Value awaitValue(Ast.Expr expr, Map<String, Local> scope) {
         if (expr instanceof Ast.NameExpr name) {
             Local local = local(scope, name.name());
-            if (local.type.kind != Kind.FUTURE) throw unsupported("await requires a typed root future");
-            return new Value(local.type, local.name + ".take()");
+            if (local.type.kind() != Kind.FUTURE) throw unsupported("await requires a typed root future");
+            return new Value(local.type, local.name + ".take()", ValueMode.OWNER);
         }
         return expression(expr, scope, 0);
     }
 
     private static Type awaitedType(Value value) {
-        if (value.type.kind != Kind.FUTURE) throw unsupported("await requires a typed root future");
-        return switch (value.type.payload) {
-            case EXCHANGE -> EXCHANGE;
-            case VOID -> VOID;
-            default -> throw unsupported("unsupported root await payload");
-        };
+        if (value.type.kind() != Kind.FUTURE) throw unsupported("await requires a typed root future");
+        Type result = value.type.element();
+        if (result != EXCHANGE && result != VOID) throw unsupported("unsupported root await payload");
+        return result;
     }
     private static String resumedValue(Type type) {
         if (type != EXCHANGE) throw unsupported("unsupported resumed binding");
@@ -358,191 +344,49 @@ public final class HttpRootAotCompiler {
     }
 
     private Value expression(Ast.Expr expr, Map<String, Local> scope, int depth) {
-        if (depth > MAX_DEPTH) throw unsupported("root expression nesting budget exceeded");
-        if (expr instanceof Ast.NameExpr name) {
-            Local local = local(scope, name.name());
-            return new Value(local.type, local.read());
-        }
-        if (expr instanceof Ast.LiteralExpr literal) {
-            if (literal.value() instanceof Long n) return new Value(INT, n + "L");
-            if (literal.value() instanceof Boolean b) return new Value(BOOL, b.toString());
-            if (literal.value() instanceof String s) return new Value(TEXT, quote(s));
-        }
-        if (expr instanceof Ast.RuntimeCallExpr op && op.arguments().size() == 1) {
-            if (op.operation().equals("borrow")) return expression(op.arguments().getFirst(), scope, depth + 1);
-            if (op.operation().equals("take") && op.arguments().getFirst() instanceof Ast.NameExpr name) {
-                Local local = local(scope, name.name());
-                if (!local.type.kind.affine) throw unsupported("root take requires an affine owner");
-                return new Value(local.type, local.name + ".take()");
-            }
-        }
-        if (expr instanceof Ast.UnaryExpr unary) {
-            Value value = expression(unary.operand(), scope, depth + 1);
-            return switch (unary.operator()) {
-                case "!" -> { require(BOOL, value.type); yield new Value(BOOL, "!(" + value.code + ")"); }
-                case "-" -> { require(INT, value.type); yield new Value(INT, "Math.negateExact(" + value.code + ")"); }
-                default -> throw unsupported("root unary operator");
-            };
-        }
-        if (expr instanceof Ast.BinaryExpr binary) {
-            Value left = expression(binary.left(), scope, depth + 1), right = expression(binary.right(), scope, depth + 1);
-            require(left.type, right.type); String l = left.code, r = right.code;
-            return switch (binary.operator()) {
-                case "eq", "neq" -> {
-                    if (left.type != TEXT && left.type != INT && left.type != BOOL) throw unsupported("root equality domain");
-                    String eq = left.type == TEXT ? "Objects.equals(" + l + ", " + r + ")" : "(" + l + " == " + r + ")";
-                    yield new Value(BOOL, binary.operator().equals("neq") ? "!(" + eq + ")" : eq);
-                }
-                case "+" -> {
-                    if (left.type == TEXT) yield new Value(TEXT, "(" + l + " + " + r + ")");
-                    require(INT, left.type); yield new Value(INT, "Math.addExact(" + l + ", " + r + ")");
-                }
-                case "-", "*", "/" -> {
-                    require(INT, left.type);
-                    String operator = switch (binary.operator()) {
-                        case "-" -> "subtractExact"; case "*" -> "multiplyExact"; default -> "divideExact";
-                    };
-                    yield new Value(INT, "Math." + operator + "(" + l + ", " + r + ")");
-                }
-                case "<", "<=", ">", ">=" -> { require(INT, left.type); yield new Value(BOOL, "(" + l + " " + binary.operator() + " " + r + ")"); }
-                case "&&", "||" -> { require(BOOL, left.type); yield new Value(BOOL, "(" + l + " " + binary.operator() + " " + r + ")"); }
-                default -> throw unsupported("unsupported root binary operator");
-            };
-        }
-        if (expr instanceof Ast.MemberExpr member) {
-            Value receiver = expression(member.receiver(), scope, depth + 1);
-            return property(receiver, member.member());
-        }
-        if (expr instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
-                && call.origin() == Ast.CallOrigin.DIRECT && call.callee() instanceof Ast.MemberExpr member) {
-            if (member.receiver() instanceof Ast.NameExpr owner && !scope.containsKey(owner.name())) {
-                if (owner.name().equals("http")) {
-                    if (member.member().equals("handler") && call.arguments().size() == 1
-                            && call.arguments().getFirst() instanceof Ast.LiteralExpr literal
-                            && literal.value() instanceof String name) {
-                        demandActor(name);
-                        return new Value(HANDLER, "host.handler(" + quote(name) + ")");
-                    }
-                    if (member.member().equals("listen")) {
-                        List<Value> args = arguments(call, scope, depth, TEXT, INT, INT, INT, INT);
-                        return new Value(SERVER, "host.listen(" + join(args) + ")");
-                    }
-                    throw unsupported("unsupported root http operation");
-                }
-                if (owner.name().equals("stdio") && member.member().equals("println")
-                        && call.arguments().size() == 1) {
-                    Value value = expression(call.arguments().getFirst(), scope, depth + 1);
-                    if (value.type != TEXT && value.type != INT && value.type != BOOL)
-                        throw unsupported("root stdout accepts a scalar");
-                    return new Value(future(Kind.VOID), "host.line(String.valueOf(" + value.code + "))");
-                }
-            }
-            Value receiver = expression(member.receiver(), scope, depth + 1);
-            return method(receiver, member.member(), call, scope, depth);
-        }
-        throw unsupported("unsupported root expression " + expr.getClass().getSimpleName());
+        return expression(expr, scope, depth, null);
     }
 
-    private Value property(Value receiver, String name) {
-        String code = "(" + receiver.code + ").";
-        if (receiver.type == SERVER) return switch (name) {
-            case "port", "accepted", "completed", "rejected", "active" -> new Value(INT, "(long)" + code + name + "()");
-            default -> throw unsupported("unsupported server property " + name);
-        };
-        if (receiver.type == HANDLER) return switch (name) {
-            case "created", "reused" -> new Value(INT, code + name + "()");
-            case "isolated" -> new Value(BOOL, code + "isolated()");
-            default -> throw unsupported("unsupported handler property " + name);
-        };
-        if (receiver.type == EXCHANGE) return switch (name) {
-            case "method", "target" -> new Value(TEXT, code + name + "()");
-            case "path_size" -> new Value(INT, "(long)" + code + "pathSize()");
-            case "can_respond" -> new Value(BOOL, code + "canRespond()");
-            default -> throw unsupported("unsupported exchange property " + name);
-        };
-        throw unsupported("unsupported root receiver property");
+    private Value expression(Ast.Expr expr, Map<String, Local> scope, int depth, Type expected) {
+        Map<String, StaticNominalAotCompiler.Local> linked = new LinkedHashMap<>();
+        scope.forEach((name, local) -> linked.put(name, new StaticNominalAotCompiler.Local(
+                local.type, local.name, local.type.reference(), local.writable, local.rebind)));
+        StaticNominalAotCompiler.Value value = link.expression(expr, linked, expected);
+        return new Value(value.type(), value.code(), value.mode());
     }
 
-    private Value method(Value receiver, String name, Ast.CallExpr call, Map<String, Local> scope, int depth) {
-        String code = "(" + receiver.code + ").";
-        if (receiver.type == SERVER) return switch (name) {
-            case "accept" -> {
-                arguments(call, scope, depth);
-                yield new Value(future(Kind.EXCHANGE), code + "accept()");
+    private String demandActor(StaticNominalAotCompiler.Module caller, String name) {
+        StaticNominalAotCompiler.Module owner = caller;
+        String simple = name;
+        boolean external = false;
+        if (name.contains(".")) {
+            int dot = name.indexOf('.');
+            String prefix = name.substring(0, dot);
+            simple = name.substring(dot + 1);
+            if (!prefix.equals(caller.ast().name())) {
+                var imported = StaticJavaAotSupport.importedModule(graph, caller.unit(), caller.ast(), prefix);
+                if (imported == null) throw unsupported("unavailable source actor module " + prefix);
+                owner = new StaticNominalAotCompiler.Module(imported.unit(), imported.module());
+                external = true;
             }
-            case "shutdown" -> {
-                List<Value> args = arguments(call, scope, depth, INT);
-                yield new Value(future(Kind.VOID), code + "shutdown(" + integer(args.getFirst()) + ")");
-            }
-            default -> throw unsupported("unsupported server method " + name);
-        };
-        if (receiver.type == HANDLER) return switch (name) {
-            case "pooled" -> {
-                List<Value> args = arguments(call, scope, depth, INT);
-                yield new Value(HANDLER, code + "pooled(" + integer(args.getFirst()) + ")");
-            }
-            case "dispatch" -> {
-                List<Value> args = arguments(call, scope, depth, EXCHANGE);
-                yield new Value(VOID, code + "dispatch(" + join(args) + ")");
-            }
-            default -> throw unsupported("unsupported handler method " + name);
-        };
-        if (receiver.type == EXCHANGE) return switch (name) {
-            case "respond" -> {
-                List<Value> args = arguments(call, scope, depth, INT, TEXT, TEXT);
-                yield new Value(future(Kind.VOID), code + "respond(" + integer(args.get(0))
-                        + ", " + args.get(1).code + ", " + args.get(2).code + ")");
-            }
-            case "header" -> {
-                List<Value> args = arguments(call, scope, depth, TEXT);
-                yield new Value(TEXT, code + "header(" + join(args) + ")");
-            }
-            case "set_header" -> {
-                List<Value> args = arguments(call, scope, depth, TEXT, TEXT);
-                yield new Value(VOID, code + "setHeader(" + join(args) + ")");
-            }
-            default -> throw unsupported("unsupported exchange method " + name);
-        };
-        throw unsupported("unsupported root receiver method");
-    }
-
-    private List<Value> arguments(Ast.CallExpr call, Map<String, Local> scope, int depth, Type... expected) {
-        if (call.arguments().size() != expected.length) throw unsupported("root call arity mismatch");
-        List<Value> values = new ArrayList<>();
-        for (int index = 0; index < expected.length; index++) {
-            Value value = expression(call.arguments().get(index), scope, depth + 1);
-            require(expected[index], value.type); values.add(value);
         }
-        return values;
-    }
-
-    private void demandActor(String name) {
-        if (actors.containsKey(name)) return;
-        var program = graph.build().units().get(unit).program();
-        List<Ast.ClassDecl> candidates = program.modules().stream()
-                .flatMap(module -> module.declarations().stream())
-                .filter(declaration -> declaration instanceof Ast.ClassDecl c && c.name().equals(name)
-                        && c.actorKind() != Ast.ActorKind.NONE)
+        final String actorName = simple;
+        final boolean importedActor = external;
+        List<Ast.ClassDecl> candidates = owner.ast().declarations().stream()
+                .filter(declaration -> declaration instanceof Ast.ClassDecl c && c.name().equals(actorName)
+                        && c.actorKind() != Ast.ActorKind.NONE
+                        && (!importedActor || c.visibility() == Ast.Visibility.PUBLIC))
                 .map(declaration -> (Ast.ClassDecl)declaration).toList();
         if (candidates.size() != 1) throw unsupported("unknown or ambiguous source actor " + name);
         Ast.ClassDecl actor = candidates.getFirst();
-        var generated = HttpReceiveAotCompiler.generateLinked(graph, unit, actor.name());
-        actors.put(name, new Actor(name, actor.name(), actor.actorKind(), generated));
+        String key = NamespaceArtifactIdentity.sourceDigest(owner.unit() + "|" + owner.ast().name() + "|" + actor.name());
+        if (!actors.containsKey(key)) {
+            var generated = HttpReceiveAotCompiler.generateLinked(graph, owner.unit(), actor.name());
+            actors.put(key, new Actor(key, actor.name(), actor.actorKind(), generated));
+        }
+        return key;
     }
 
-    private static Type sourceType(Ast.TypeRef ref) {
-        if (ref == null || ref.isBorrow() || ref.inferArguments()) throw unsupported("unresolved root source type");
-        if (ref.name().equals("Future") && ref.arguments().size() == 1)
-            return future(sourceType(ref.arguments().getFirst()).kind);
-        if (!ref.arguments().isEmpty()) throw unsupported("unsupported root generic type");
-        return switch (ref.name()) {
-            case "int" -> INT; case "bool" -> BOOL; case "String", "string" -> TEXT;
-            case "void" -> VOID; case "HttpServer" -> SERVER; case "HttpHandler" -> HANDLER; case "HttpExchange" -> EXCHANGE;
-            default -> throw unsupported("unsupported root type " + ref.name());
-        };
-    }
-    private static String integer(Value value) { require(INT, value.type); return "Math.toIntExact(" + value.code + ")"; }
-    private static String join(List<Value> values) { return String.join(", ", values.stream().map(Value::code).toList()); }
     private static String quote(String text) { return StaticJavaAotSupport.quote(text); }
     private static void require(Type expected, Type actual) {
         if (!expected.equals(actual)) throw unsupported("expected " + expected + ", got " + actual);

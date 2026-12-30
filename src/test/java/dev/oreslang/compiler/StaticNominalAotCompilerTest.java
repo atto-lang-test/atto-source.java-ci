@@ -253,6 +253,30 @@ final class StaticNominalAotCompilerTest {
     }
 
     @Test
+    void actualInterfaceDispatchUsesGeneratedConcreteImplementation() throws Exception {
+        Path entry = Files.writeString(root.resolve("interface.atto"), """
+                define interface Policy as allowed(int value): bool; end
+                define class Threshold implements Policy as
+                  pub val int threshold;
+                  pub allowed(int value): bool { return value >= self.threshold; }
+                end
+                fnc check(Policy policy, int value): bool { return policy.allowed(value); }
+                pub fnc main(): int {
+                  val first = new Threshold(20);
+                  val second = new Threshold(50);
+                  if check(first, 42) && !check(second, 42) do return 42; fi
+                  return 1;
+                }
+                """);
+        Path output = root.resolve("interface-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(42L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+        }
+        assertTrue(generated.javaSource().contains("implements I"));
+    }
+
+    @Test
     void rejectsUnsupportedReachableOperationWithoutArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("option.atto"), """
                 pub fnc main(): int {
