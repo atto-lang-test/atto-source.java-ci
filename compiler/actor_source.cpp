@@ -46,7 +46,7 @@ class Parser final {
             ++next_byte_;
         } else if (c == ':' && next_byte_ < source_.size() && source_[next_byte_] == ':') {
             ++next_byte_;
-        } else if (std::string_view(":(),;=+-{}|.").find(static_cast<char>(c)) == std::string_view::npos) {
+        } else if (std::string_view(":(),;=+-{}|.<>").find(static_cast<char>(c)) == std::string_view::npos) {
             fail("unsupported actor syntax");
         }
         token_ = source_.substr(token_at_, next_byte_ - token_at_);
@@ -100,6 +100,81 @@ public:
         if (source.empty() || source.size() > kMaxSourceBytes)
             throw std::runtime_error("actor source: invalid bounded source length");
         advance();
+    }
+    // A closed main owns one or two single-use actor references. No spelling
+    // from guest source is interpolated into C++.
+    struct Lifecycle {
+        std::int64_t increment, input;
+        bool serial, siblings;
+    };
+    Lifecycle supervised() {
+        auto name = [&]() {
+            auto n = ident();
+            if (n == "_" || n == "workers" || n == "serial" || n == "spawn" ||
+                n == "with" || n == "under" || n == "val" || n == "stdio" || n == "supervisor")
+                fail("reserved binding");
+            return n;
+        };
+        expect("define");
+        const bool serial = token_ == "serial";
+        if (serial) advance();
+        expect("actor"); const auto actor = name(); expect("as");
+        expect("receive"); expect("("); expect("ActorMail"); expect("<"); expect("int"); expect(">");
+        const auto mail = name();
+        expect(")"); expect(":"); expect("void"); expect("{");
+        expect("self"); expect("."); expect("send"); expect("("); expect(mail); expect(".");
+        expect("value"); expect("+"); const auto increment = literal(); expect(")"); expect(";");
+        expect("self"); expect("."); expect("end"); expect("("); expect(")"); expect(";");
+        expect("return"); expect(";"); expect("}"); expect("end");
+        expect("pub"); expect("async"); expect("routine"); expect("main");
+        expect("("); expect(")"); expect(":"); expect("void"); expect("{");
+        auto spawn = [&]() {
+            expect("val"); const auto child = name(); expect("="); expect("spawn"); expect(actor);
+            expect("("); expect(")");
+            if (token_ == "under") {
+                advance(); expect("workers");
+            } else if (token_ == "with") {
+                advance(); expect("{"); expect("supervisor"); expect("="); expect("workers");
+                expect(";"); expect("}");
+            } else fail("E_SUPERVISOR_REQUIRED");
+            expect(";"); expect("await"); expect(child); expect("."); expect("get_ready");
+            expect("("); expect(")"); expect(";");
+            return child;
+        };
+        const auto first = spawn();
+        const bool siblings = token_ == "val";
+        const auto second = siblings ? spawn() : std::string{};
+        if (first == second) fail("E_REPLY_BINDING");
+        auto send = [&](const std::string& child) {
+            expect(child); expect("."); expect("send"); expect("(");
+        };
+        std::string reply;
+        auto receive = [&](const std::string& child) {
+            expect(")"); expect(";"); expect("val");
+            const auto result = name();
+            if (result == first || result == second || result == reply) fail("E_REPLY_BINDING");
+            expect("="); expect("("); expect("await"); expect(child); expect("."); expect("outputs");
+            expect("."); expect("next"); expect("("); expect(")"); expect(")"); expect(".");
+            expect("value"); expect("."); expect("unwrap"); expect("("); expect(")"); expect(";");
+            reply = result;
+        };
+        auto read_reply = [&]() {
+            if (token_ != reply) fail("E_REPLY_BINDING");
+            advance(); expect("."); expect("value");
+        };
+        send(first); const auto input = literal(); receive(first);
+        if (siblings) { send(second); read_reply(); receive(second); }
+        expect("stdio"); expect("."); expect("stdout"); expect("."); expect("write");
+        expect("("); read_reply(); expect(")"); expect(";");
+        auto done = [&](const std::string& child) {
+            expect("await"); expect(child); expect("."); expect("get_done");
+            expect("("); expect(")"); expect(";");
+        };
+        done(first);
+        if (siblings) done(second);
+        expect("return"); expect(";"); expect("}");
+        if (!token_.empty()) fail("trailing supervised source");
+        return {increment, input, serial, siblings};
     }
     enum class Scope { legacy, read, write };
     struct Plan {std::int64_t initial; bool subtract; Scope scope;};
@@ -170,10 +245,7 @@ public:
 };
 } // namespace
 
-std::string emit_cxx(std::string_view source) {
-    // Verify the entire input before emitting any C++ or executable symbol.
-    // Unsupported AttoLang constructs never silently compile as host code.
-    const auto plan = Parser(source).parse();
+static std::string emit_plan(Parser::Plan plan) {
     std::ostringstream output;
     output << "// Forge stage-0 verified .atto scalar actor; NOT general actor support.\n"
               "#include \"runtime/arena/ActorOwnedI64Heap.h\"\n"
@@ -264,5 +336,24 @@ std::string emit_cxx(std::string_view source) {
               "    throw;\n"
               "  }\n}\n";
     return output.str();
+}
+
+std::string emit_cxx(std::string_view source) {
+    return emit_plan(Parser(source).parse());
+}
+
+std::string emit_supervised_cxx(std::string_view source) {
+    const auto plan = Parser(source).supervised();
+    // Each child receives once. A private protected field initialized to
+    // the addend makes the existing checked stage-0 turn exactly mail + k.
+    auto cpp = emit_plan({plan.increment, false, Parser::Scope::write});
+    cpp += "#include \"runtime/supervised_scalar.hpp\"\nint main() { return "
+           "oresforge::runtime::run_supervised_scalar(oresforge_actor_init, "
+           "oresforge_actor_handle, ";
+    cpp += plan.input == std::numeric_limits<std::int64_t>::min()
+        ? "std::numeric_limits<std::int64_t>::min()" : std::to_string(plan.input);
+    cpp += plan.serial ? ", true" : ", false";
+    cpp += plan.siblings ? ", 2); }\n" : ", 1); }\n";
+    return cpp;
 }
 } // namespace oresforge::actor_source
