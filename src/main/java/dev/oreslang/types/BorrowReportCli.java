@@ -22,6 +22,7 @@ public final class BorrowReportCli {
         if (args.length == 1 && args[0].equals("--help")) {
             out.println("Usage: BorrowReportCli --emit-borrow-report <source.atto>... --out <report.jsonl>"
                     + " [--compiler-git-sha SHA]");
+            out.println("Each source must be standalone. This command does not link imports.");
             return 0;
         }
         if (args.length < 4 || !args[0].equals("--emit-borrow-report")) {
@@ -49,6 +50,9 @@ public final class BorrowReportCli {
                     return 2;
                 }
                 report.append(BorrowReportV1.report(new String(bytes, StandardCharsets.UTF_8), source, sha));
+            } catch (BorrowReportV1.UnlinkedSource e) {
+                err.println(source + ": " + e.getMessage());
+                return 2;
             } catch (IOException e) {
                 err.println("Cannot read " + source + ": " + e.getMessage());
                 return 2;

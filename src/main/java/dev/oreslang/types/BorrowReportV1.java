@@ -49,7 +49,18 @@ public final class BorrowReportV1 {
 
     private BorrowReportV1() { }
 
-    /** Report lines for one source file (each line ends in '\n'). */
+    /** No L3 local verdict exists until the compiler has linked the imports. */
+    static final class UnlinkedSource extends IllegalArgumentException {
+        UnlinkedSource() {
+            super("standalone borrow reports require an import-free source unit. "
+                    + "Use the linked compiler to check applications with imports.");
+        }
+    }
+
+    /**
+     * Reports one standalone source unit.
+     * @throws UnlinkedSource if the input needs import metadata
+     */
     public static String report(String source, String sourcePath, String compilerGitSha) {
         String sha = sha256(source);
         Ast.Program program;
@@ -59,6 +70,9 @@ public final class BorrowReportV1 {
         } catch (RuntimeException e) {
             return moduleReject("E_SYNTAX", e, sourcePath, compilerGitSha);
         }
+        // Never infer parameter ownership from a call with missing linked metadata.
+        // The L3 local verdict must describe a real compiler decision.
+        if (!program.imports().isEmpty()) throw new UnlinkedSource();
         try {
             typed = TypeChecker.checkTypesWithDiagnostics(program);
         } catch (RuntimeException e) {
