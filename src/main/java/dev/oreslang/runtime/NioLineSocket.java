@@ -19,6 +19,9 @@ public final class NioLineSocket {
     private final String endpoint;
     private final String selected;
     private final AsynchronousSocketChannel channel;
+    // Keep one revoker for the channel, including gaps between operations.
+    // Only the individual completion handlers can settle physical TCP loans.
+    private final OresFuture<Void> lifetime = new OresFuture<>(this::retireFromActor);
     private final AtomicBoolean reading = new AtomicBoolean();
     private final AtomicBoolean writing = new AtomicBoolean();
     // Only the current reader owns the unread tail, including across completions.
@@ -42,6 +45,7 @@ public final class NioLineSocket {
         }
         try {
             context.nativeIo().register(socket.channel);
+            context.actors().ownCurrentActorFuture(socket.lifetime);
             return socket.startConnect(address);
         } catch (Exception failure) {
             socket.revoke();
@@ -209,8 +213,21 @@ public final class NioLineSocket {
         catch (IOException ignored) { /* A still-open channel stays registered for shutdown. */ }
     }
 
+    private void retireFromActor() {
+        try { closeChannel(); }
+        catch (IOException failure) {
+            // A failed actor-owned revoker must quarantine retirement.
+            throw new IllegalStateException("actor TCP close failed", failure);
+        }
+    }
+
     private void closeChannel() throws IOException {
         try { channel.close(); }
-        finally { if (!channel.isOpen()) context.nativeIo().unregister(channel); }
+        finally {
+            if (!channel.isOpen()) {
+                context.nativeIo().unregister(channel);
+                lifetime.completeFromRuntime(null);
+            }
+        }
     }
 }

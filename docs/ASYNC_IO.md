@@ -61,6 +61,13 @@ when finished. Shutdown also closes outstanding channels. A canceled Future
 cannot free a physical loan before the completion callback and terminal
 notifications drain.
 
+For connections opened by an actor, the runtime owns a cancellation hook
+for the entire channel lifetime. Stopping that actor revokes the channel
+even between operations or after a Task has detached from a pending read.
+The hook also keeps an open connection visible to upgrade quiescence checks.
+Explicit close releases it. A failed revoker prevents clean retirement.
+Connections opened outside an actor retain context ownership.
+
 ## Remaining JVM gaps
 
 The legacy filesystem and HTTP client implementations still use synchronous
@@ -87,6 +94,28 @@ The worker exhaustion regression holds 40 reads open and requires the 41st
 connection to send a marker before any replies are released. It checks each
 guest result. `NioLineSocketTest` also covers cancellation, shutdown, split
 CRLF, UTF-8, buffered lines, concurrent read refusal and authorization.
+
+`ActorIoPressureTest` uses one shared carrier. Forty Atto actors start real
+TCP reads and fill their four-slot mailboxes. The loopback peers remain
+silent until all of these checks pass.
+
+* 2,048 independent guest counters reply once each over 32 batches.
+  Each batch also crashes a supervised guest and validates the first
+  result from its replacement.
+* A blocked reader is cancelled through its full mailbox. Its peer sees
+  EOF and its outstanding native operation count reaches zero. The new
+  reader connects and receives only its own message.
+* The next worker crash exhausts the restart budget. The replacement
+  reader's peer sees EOF and an independent counter advances again.
+
+The host then sends distinct replies in reverse order to the other 39
+readers. Each must route correctly and retire. Finally, a guest ends with
+an idle connected socket and its peer must see EOF. The test failed on the
+original stalled read. Binding only pending operations still left the idle
+connection open. Run with `mvn -Dores.runtime.carriers=native -Dtest=ActorIoPressureTest test`.
+The reported batch interval starts at the crash trigger and includes 64
+neighbor replies and replacement validation. It is a diagnostic, with
+no latency pass threshold.
 
 Run `mvn -Dtest=AsyncNativeIoTest,NioLineSocketTest,NativeIoPinnedTcpAuthorizationTest test`
 with JDK 25.
