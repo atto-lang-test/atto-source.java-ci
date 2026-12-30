@@ -18,7 +18,9 @@ public final class ByvalPairSource {
     private final List<Token> tokens;
     private int position;
     private record Signature(int scalars, int loans) {}
-    private final Map<String, Signature> completed = new HashMap<>();
+    private final Map<String, Signature> signatures = new HashMap<>();
+    private final Map<String, Set<String>> dependencies = new HashMap<>();
+    private Set<String> calls;
     private int operands;
     private final Set<String> bindings = new HashSet<>();
     private String root;
@@ -197,10 +199,28 @@ public final class ByvalPairSource {
                         return sum;
                     }
                 """);
+        int start = position;
+        functions(null);
+        position = start;
+        functions(out);
+        // Remove leaves until every export is accounted for, including unused ones.
+        Set<String> resolved = new HashSet<>();
+        while (resolved.size() < signatures.size()) {
+            int before = resolved.size();
+            dependencies.forEach((fn, targets) -> {
+                if (resolved.containsAll(targets)) resolved.add(fn);
+            });
+            if (before == resolved.size()) throw error("CALLEE");
+        }
+        return out.append("}\n").toString();
+    }
+
+    // A null output collects signatures using the same grammar as emission.
+    private void functions(StringBuilder out) {
         do {
             need(FNC);
             String fn = name();
-            if (completed.containsKey(fn) || completed.size() >= 32) throw error("SYMBOL");
+            if (out == null && (signatures.containsKey(fn) || signatures.size() >= 32)) throw error("SYMBOL");
             need(LPAREN);
             bindings.clear();
             Map<String, String> scalars = new HashMap<>();
@@ -228,6 +248,16 @@ public final class ByvalPairSource {
             if (!take(COLON)) need(ARROW);
             requireWord("u64");
             need(LBRACE);
+            if (out == null) {
+                signatures.put(fn, new Signature(scalars.size(), scalarOnly ? 0 : next == null ? 1 : 2));
+                while (!take(RBRACE)) {
+                    if (token().type() == EOF || token().type() == LBRACE) throw error("BODY");
+                    position++;
+                }
+                continue;
+            }
+            calls = new HashSet<>();
+            dependencies.put(fn, calls);
             String update = scalarOnly ? "" : assignment(parameter, next, rebind, scalars);
             need(RETURN);
             operands = 0;
@@ -236,12 +266,10 @@ public final class ByvalPairSource {
                 expression = "checkedAdd(" + expression + "," + product(parameter, next, scalars) + ")";
             need(SEMICOLON);
             need(RBRACE);
-            completed.put(fn, new Signature(scalars.size(), scalarOnly ? 0 : next == null ? 1 : 2));
             out.append("    public static long atto_pair_").append(fn)
                     .append(signature).append(") { ").append(update)
                     .append("return ").append(expression).append("; }\n");
         } while (token().type() != EOF);
-        return out.append("}\n").toString();
     }
 
     private void borrow() {
@@ -267,8 +295,9 @@ public final class ByvalPairSource {
         if (++operands > 64) throw error("EXPRESSION_LIMIT");
         String source = name();
         if (take(LPAREN)) {
-            Signature target = completed.get(source);
+            Signature target = signatures.get(source);
             if (bindings.contains(source) || target == null) throw error("CALLEE");
+            calls.add(source);
             List<String> args = new ArrayList<>();
             for (int i = 0; i < target.scalars(); i++) {
                 if (i != 0) need(COMMA);
