@@ -84,7 +84,19 @@ final class ActorInitTest {
                   return;
                 }
                 """;
-        assertEquals("42", run(program));
+        for (var parent : new String[]{"actor", "isoactor"}) {
+            for (var child : new String[]{"actor", "isoactor"}) {
+                String variant = program.replace("define actor Parent", "define " + parent + " Parent")
+                        .replace("define actor Worker", "define " + child + " Worker");
+                if (parent.equals("isoactor") && child.equals("actor")) {
+                    // An init block cannot grant SHARED_MEMORY to an isolated parent.
+                    var denied = assertThrows(org.graalvm.polyglot.PolyglotException.class, () -> run(variant));
+                    assertTrue(denied.getMessage().contains("SecurityException"), denied::getMessage);
+                } else {
+                    assertEquals("42", run(variant), parent + " -> " + child);
+                }
+            }
+        }
     }
 
     private static void reject(String from, String to, String diagnostic) throws Exception {
