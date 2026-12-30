@@ -1663,7 +1663,18 @@ public final class ActorRuntime implements AutoCloseable {
         }
         ActorCell<?> cell = actors.get(ref.id());
         if (cell == null) throw terminated(ref);
+        return actorDiagnostics(cell);
+    }
 
+    // Trusted host trace identity permits a payload-free snapshot only.
+    Optional<ActorDiagnostics> actorDiagnosticsForTrace(ActorId actorId) {
+        requireSupervisorContext("inspect actor diagnostics");
+        return Optional.ofNullable(actors.get(Objects.requireNonNull(actorId, "actorId")))
+                .map(this::actorDiagnostics);
+    }
+
+    private ActorDiagnostics actorDiagnostics(ActorCell<?> cell) {
+        ActorRef<?> ref = cell.ref;
         synchronized (cell.lifecycleLock) {
             int queuedUser;
             int queuedContinuations;
