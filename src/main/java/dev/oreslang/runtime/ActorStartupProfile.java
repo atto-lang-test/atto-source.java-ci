@@ -7,6 +7,24 @@ import java.util.List;
 public final class ActorStartupProfile {
     private ActorStartupProfile() { }
 
+    static boolean requireExplicitSupervisor(String setting) {
+        if (setting == null || "0".equals(setting)) return false;
+        if ("1".equals(setting)) return true;
+        throw new IllegalArgumentException("E_SPAWN_POLICY: invalid ATTO_REQUIRE_EXPLICIT_SUPERVISOR");
+    }
+
+    static int workerLimit(String setting, int ceiling) {
+        if (setting == null) return ceiling;
+        int limit;
+        try { limit = Integer.parseInt(setting); }
+        catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException("E_SPAWN_POLICY: invalid ATTO_WORKERS_MAX_CHILDREN", invalid);
+        }
+        if (limit < 1 || limit > ceiling || !Integer.toString(limit).equals(setting))
+            throw new IllegalArgumentException("E_SPAWN_POLICY: invalid ATTO_WORKERS_MAX_CHILDREN");
+        return limit;
+    }
+
     public record Selection(Ast.NewExpr target, boolean workers, Integer mailboxCapacity) { }
 
     /** Validate the complete internal operand vector in every consumer, even
@@ -16,8 +34,9 @@ public final class ActorStartupProfile {
         if (!call.operation().equals("spawn") || args.isEmpty() || args.size() > 3
                 || !(args.getFirst() instanceof Ast.NewExpr target))
             throw denied("internal spawn requires a single nominal target");
+        boolean strict = requireExplicitSupervisor(System.getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR"));
         if (args.size() == 1) {
-            if ("1".equals(System.getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR")))
+            if (strict)
                 throw new IllegalArgumentException("E_SUPERVISOR_REQUIRED: select a supervisor at spawn");
             return new Selection(target, false, null);
         }

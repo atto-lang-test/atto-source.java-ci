@@ -8304,13 +8304,8 @@ public final class ActorRuntime implements AutoCloseable {
     /** Called with runtimeLifecycleLock held. */
     private ActorGroup sourceWorkers() {
         if (sourceWorkers != null) return sourceWorkers;
-        int limit = dispatcherConfig.maxActors();
-        String configured = System.getenv("ATTO_WORKERS_MAX_CHILDREN");
-        if (configured != null) {
-            try { limit = Integer.parseInt(configured); }
-            catch (NumberFormatException invalid) { throw new IllegalArgumentException("E_SPAWN_QUOTA", invalid); }
-            if (limit <= 0) throw new IllegalArgumentException("E_SPAWN_QUOTA");
-        }
+        int limit = ActorStartupProfile.workerLimit(
+                System.getenv("ATTO_WORKERS_MAX_CHILDREN"), dispatcherConfig.maxActors());
         ActorSupervisor supervisor = createSupervisor();
         try {
             ActorGroup group = createActorGroup(supervisor);

@@ -137,4 +137,22 @@ final class ActorStartupArgumentsLifecycleTest {
             assertTrue(runtime.pollRootSupervisionControl().isEmpty());
         }
     }
+
+    @Test void invalidHostFlagsNeverEnableCompatibilityOrEnlargeTheBudget() {
+        assertTrue(ActorStartupProfile.requireExplicitSupervisor("1"));
+        assertFalse(ActorStartupProfile.requireExplicitSupervisor("0"));
+        assertFalse(ActorStartupProfile.requireExplicitSupervisor(null));
+        assertEquals(8, ActorStartupProfile.workerLimit(null, 8));
+        assertEquals(8, ActorStartupProfile.workerLimit("8", 8));
+        assertEquals(1, ActorStartupProfile.workerLimit("1", 8));
+        for (String value : List.of("", "01", "+1", "1 ", "9", "١", "2147483648", "-1")) {
+            var strict = assertThrows(IllegalArgumentException.class,
+                    () -> ActorStartupProfile.requireExplicitSupervisor(value));
+            assertTrue(strict.getMessage().contains("E_SPAWN_POLICY"));
+            var quota = assertThrows(IllegalArgumentException.class,
+                    () -> ActorStartupProfile.workerLimit(value, 8));
+            assertTrue(quota.getMessage().contains("E_SPAWN_POLICY"));
+        }
+        assertThrows(IllegalArgumentException.class, () -> ActorStartupProfile.workerLimit("0", 8));
+    }
 }
