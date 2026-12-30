@@ -14,7 +14,12 @@ final class ConditionalPurity {
         if (!program.imports().isEmpty() || program.modules().size() != 1) throw reject("module boundary");
         // Parser has already run PureEffectChecker. Restrict the namespace and recheck
         // each pure body under the same no-mutation policy as the caller's arms.
-        for (var fn : verified) pass.pure.add(fn.name());
+        for (var fn : verified) {
+            if (!fn.effects().isEmpty() || !fn.annotations().isEmpty() || !scalar(fn.returnType())
+                    || fn.kind() != Ast.CallableKind.FNC || fn.actorKind() != Ast.ActorKind.NONE)
+                throw reject("unproved callable contract " + fn.name());
+            pass.pure.add(fn.name());
+        }
         var names = new HashSet<String>();
         for (var declaration : program.modules().getFirst().declarations()) {
             if (!(declaration instanceof Ast.FunctionDecl fn) || !names.add(fn.name())
@@ -88,7 +93,8 @@ final class ConditionalPurity {
         } else if (expr instanceof Ast.CallExpr c) {
             if (restricted) {
                 if (!(c.callee() instanceof Ast.NameExpr n) || locals.contains(n.name())
-                        || !pure.contains(n.name())) throw reject("unverified call");
+                        || !pure.contains(n.name())) throw reject("unverified call " + (c.callee() instanceof Ast.NameExpr callee
+                                ? callee.name() : "through dynamic dispatch"));
             } else expression(c.callee(), locals, false);
             for (var arg : c.arguments()) expression(arg, locals, restricted);
         } else if (expr instanceof Ast.MatchExpr m) {
