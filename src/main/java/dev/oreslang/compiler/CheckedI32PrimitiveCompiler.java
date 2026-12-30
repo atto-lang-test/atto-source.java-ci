@@ -45,7 +45,10 @@ public final class CheckedI32PrimitiveCompiler {
             return new Range(lo, hi);
         }
         Range union(Range other) {
-            return new Range(Math.min(lo, other.lo), Math.max(hi, other.hi));
+            var bounds = CheckedI32IntervalMeet.hull(
+                    new CheckedI32IntervalMeet.Bounds(lo, hi),
+                    new CheckedI32IntervalMeet.Bounds(other.lo, other.hi));
+            return new Range(bounds.lo(), bounds.hi());
         }
     }
 
@@ -177,21 +180,16 @@ public final class CheckedI32PrimitiveCompiler {
                 Map<String,Range> remaining = new HashMap<>(locals);
                 Map<String,Range> live=null;
                 for (Ast.IfBranch arm : branch.branches()) {
-                    if (remaining == null) break;
                     expression(arm.condition(), remaining, depth + 1);
                     Map<String,Range> selected=refine(arm.condition(), remaining, true);
-                    if (selected != null) {
-                        Flow flow=statements(arm.body(),selected,depth+1,new HashSet<>(mutable),permittedWrites);
-                        returns=joinReturns(returns,flow.returns());
-                        if (flow.fallsThrough()) live=joinLive(live,selected,visible);
-                    }
+                    Flow flow=statements(arm.body(),selected,depth+1,new HashSet<>(mutable),permittedWrites);
+                    returns=joinReturns(returns,flow.returns());
+                    if (flow.fallsThrough()) live=joinLive(live,selected,visible);
                     remaining = refine(arm.condition(), remaining, false);
                 }
-                if (remaining != null) {
-                    Flow other=statements(branch.elseBody(),remaining,depth+1,new HashSet<>(mutable),permittedWrites);
-                    returns=joinReturns(returns,other.returns());
-                    if (other.fallsThrough()) live=joinLive(live,remaining,visible);
-                }
+                Flow other=statements(branch.elseBody(),remaining,depth+1,new HashSet<>(mutable),permittedWrites);
+                returns=joinReturns(returns,other.returns());
+                if (other.fallsThrough()) live=joinLive(live,remaining,visible);
                 fallsThrough=live!=null;
                 if (fallsThrough) {
                     locals.clear();
@@ -242,8 +240,8 @@ public final class CheckedI32PrimitiveCompiler {
     /**
      * Refine one immutable local against an exact singleton operand. Facts are
      * confined to selected paths and joined only for paths that fall through.
-     * Unrecognized predicates retain the old interval. An empty intersection
-     * returns null: no input reaches that path, so its arithmetic never runs.
+     * Unrecognized predicates and empty intersections retain the old interval:
+     * even syntactically unreachable bodies are still checked conservatively.
      */
     private static Map<String,Range> refine(Ast.Expr predicate, Map<String,Range> input,
                                              boolean truth) {
@@ -263,9 +261,8 @@ public final class CheckedI32PrimitiveCompiler {
         if (b.operator().equals("&&") || b.operator().equals("||")) {
             Map<String,Range> left = refine(b.left(), input, truth, depth + 1);
             if (b.operator().equals("&&") == truth)
-                return left == null ? null : refine(b.right(), left, truth, depth + 1);
+                return refine(b.right(), left, truth, depth + 1);
             Map<String,Range> right = refine(b.right(), input, truth, depth + 1);
-            if (left == null || right == null) return left == null ? right : left;
             for (String name : input.keySet())
                 result.put(name, left.get(name).union(right.get(name)));
             return result;
@@ -292,11 +289,17 @@ public final class CheckedI32PrimitiveCompiler {
         if (current == null) return result;
         Range bound;
         if (right instanceof Ast.NameExpr n) bound = input.get(n.name());
-        else {
-            Long v = integerLiteral(right);
-            if (v == null) return result;
+        else if (right instanceof Ast.LiteralExpr lit
+                && (lit.value() instanceof Byte || lit.value() instanceof Short
+                    || lit.value() instanceof Integer || lit.value() instanceof Long)) {
+            long v = ((Number)lit.value()).longValue();
             bound = Range.checked(v,v);
-        }
+        } else if (right instanceof Ast.UnaryExpr unary && unary.operator().equals("-")
+                && unary.operand() instanceof Ast.LiteralExpr literal) {
+            Long value = CheckedI32LiteralBounds.negatedMagnitude(literal.value());
+            if (value == null) return result;
+            bound = Range.checked(value,value);
+        } else return result;
         if (bound == null || bound.lo != bound.hi) return result;
         if (!truth) op = switch(op) {
             case "<" -> ">="; case "<=" -> ">";
@@ -304,34 +307,12 @@ public final class CheckedI32PrimitiveCompiler {
             case "eq","==" -> "neq"; case "neq","!=" -> "eq";
             default -> "";
         };
-        long k = bound.lo, lo = current.lo, hi = current.hi;
-        switch(op) {
-            case "<" -> hi = Math.min(hi,k-1);
-            case "<=" -> hi = Math.min(hi,k);
-            case ">" -> lo = Math.max(lo,k+1);
-            case ">=" -> lo = Math.max(lo,k);
-            case "eq","==" -> { lo = Math.max(lo,k); hi = Math.min(hi,k); }
-            case "neq","!=" -> {
-                if (lo == k) lo++;
-                if (hi == k) hi--;
-            }
-            default -> { return result; }
-        }
-        if (lo > hi) return null;
-        result.put(name.name(),Range.checked(lo,hi));
+        // Explicit bottom is available, but retain conservative validation of
+        // unreachable source until a separate structural/effect pass exists.
+        CheckedI32IntervalMeet.restrict(
+                new CheckedI32IntervalMeet.Bounds(current.lo,current.hi), bound.lo, op)
+                .ifPresent(r -> result.put(name.name(),Range.checked(r.lo(),r.hi())));
         return result;
-    }
-
-    /** An integer literal or its negation, which the parser keeps as a unary minus. */
-    private static Long integerLiteral(Ast.Expr e) {
-        if (e instanceof Ast.UnaryExpr u && u.operator().equals("-")) {
-            Long magnitude = u.operand() instanceof Ast.LiteralExpr ? integerLiteral(u.operand()) : null;
-            return magnitude == null || magnitude == Long.MIN_VALUE ? null : -magnitude;
-        }
-        return e instanceof Ast.LiteralExpr lit
-                && (lit.value() instanceof Byte || lit.value() instanceof Short
-                    || lit.value() instanceof Integer || lit.value() instanceof Long)
-                ? ((Number) lit.value()).longValue() : null;
     }
 
     private Range expression(Ast.Expr e, Map<String,Range> locals, int depth) {
@@ -358,7 +339,6 @@ public final class CheckedI32PrimitiveCompiler {
                 case "||" -> refine(b.left(), locals, false);
                 default -> locals;
             };
-            if (rightLocals == null) return Range.BOOL; // the right operand never runs
             Range r = expression(b.right(),rightLocals,depth+1);
             return switch (b.operator()) {
                 case "+" -> Range.checked(l.lo+r.lo,l.hi+r.hi);
@@ -385,11 +365,8 @@ public final class CheckedI32PrimitiveCompiler {
         }
         if (e instanceof Ast.ConditionalExpr c) {
             expression(c.condition(),locals,depth+1);
-            Map<String,Range> whenTrue=refine(c.condition(),locals,true);
-            Map<String,Range> whenFalse=refine(c.condition(),locals,false);
-            if (whenTrue==null) return expression(c.whenFalse(),whenFalse,depth+1);
-            Range chosen=expression(c.whenTrue(),whenTrue,depth+1);
-            return whenFalse==null ? chosen : chosen.union(expression(c.whenFalse(),whenFalse,depth+1));
+            return expression(c.whenTrue(),refine(c.condition(),locals,true),depth+1).union(
+                    expression(c.whenFalse(),refine(c.condition(),locals,false),depth+1));
         }
         if (e instanceof Ast.CallExpr c && c.callee() instanceof Ast.NameExpr) {
             if (c.typeArgumentsPresent() || !c.typeArguments().isEmpty())
