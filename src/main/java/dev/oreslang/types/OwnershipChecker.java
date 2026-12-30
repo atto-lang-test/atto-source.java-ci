@@ -2551,7 +2551,7 @@ public final class OwnershipChecker {
         boolean requestFuture = directSourceRequest(binding.initializer(), scope);
         if (requestFuture) {
             if (binding.kind() != Ast.BindingKind.VAL || binding.declaredType() != null)
-                throw error(E_LIFETIME, "E_TYPED_REQUEST: pending request requires an inferred fixed val");
+                throw error(E_LIFETIME, "typed request: pending request requires an inferred fixed val");
             Ast.CallExpr previous = admittedRequestCall;
             admittedRequestCall = (Ast.CallExpr) binding.initializer();
             try { value = checkExpr(binding.initializer(), scope, true); }
@@ -2877,7 +2877,7 @@ public final class OwnershipChecker {
             if (state == null) return new ValueInfo(Ast.TypeRef.inferred(), ValueKind.COPY, null); // function/module/global
             state.debugName = name.name();
             if (state.sourceRequestFuture) throw error(E_LIFETIME,
-                    "E_TYPED_REQUEST: pending reply can only be awaited by its owning source task");
+                    "typed request: pending reply can only be awaited by its owning source task");
             requireUsable(state, name.name(), false);
             if (consuming && state.type.name().equals("$TelemetrySpan")) {
                 throw error(E_LIFETIME, "lexical telemetry span handle cannot escape via assignment, return, or ownership transfer");
@@ -4300,7 +4300,7 @@ public final class OwnershipChecker {
             Ast.TypeRef owner = syntacticType(member.receiver(), scope);
             if (member.member().equals("request") && isVerifiedActorReference(owner)) {
                 if (admittedRequestCall != call || !(member.receiver() instanceof Ast.NameExpr))
-                    throw error(E_LIFETIME, "E_TYPED_REQUEST: directly await a request or retain one task-local pending val");
+                    throw error(E_LIFETIME, "typed request: directly await a request or retain one task-local pending val");
                 checkExpr(member.receiver(), scope, false);
                 if (call.arguments().getFirst() instanceof Ast.NameExpr)
                     throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
@@ -4796,7 +4796,8 @@ public final class OwnershipChecker {
                         fn.parameters(), fn.returnType(), call, scope, Map.of(), fn.genericSpecs());
                 if (!fn.async() && !fn.generator()) recordRuntimeParkingCall(fn, scope, fn.name());
                 if (fn.suspends() && !fn.generator()) checkExplicitSuspension(scope, "suspends call " + fn.name());
-                checkArguments(call.arguments(), signature.parameters(), scope, "function " + fn.name(), fn.suspends() && !fn.generator());
+                if (!checkProductArguments(call, fn, signature, scope))
+                    checkArguments(call.arguments(), signature.parameters(), scope, "function " + fn.name(), fn.suspends() && !fn.generator());
                 Ast.TypeRef callResult = callableResultType(signature.result(), fn.async() || (fn.generator() && fn.suspends()), fn.generator());
                 return new ValueInfo(callResult, kindOfType(callResult), null);
             }
@@ -4838,11 +4839,10 @@ public final class OwnershipChecker {
                         fn.parameters(), fn.returnType(), call, scope, Map.of(), fn.genericSpecs());
                 if (!fn.async() && !fn.generator()) recordRuntimeParkingCall(fn, scope, fn.name());
                 if (fn.suspends() && !fn.generator()) checkExplicitSuspension(scope, "suspends call " + fn.name());
-                checkArguments(
-                        call.arguments(),
-                        signature.parameters(),
-                        scope,
-                        "function " + namespace.name() + "." + qualified.member(), fn.suspends() && !fn.generator());
+                if (!checkProductArguments(call, fn, signature, scope)) {
+                    checkArguments(call.arguments(), signature.parameters(), scope,
+                            "function " + namespace.name() + "." + qualified.member(), fn.suspends() && !fn.generator());
+                }
                 Ast.TypeRef callResult = callableResultType(signature.result(), fn.async() || (fn.generator() && fn.suspends()), fn.generator());
                 return new ValueInfo(callResult, kindOfType(callResult), null);
             }
@@ -6154,6 +6154,72 @@ public final class OwnershipChecker {
     // Argument-root comparison alone does not protect f(&mut q, q.method()).
     private record CallArgumentLoan(VarState root, boolean mutable) { }
 
+    /**
+     * Destructure one fixed product as the entire argument list of an
+     * ordinary synchronous call. Disjoint slots are checked as independent
+     * places. The caller relinquishes the whole record before invocation,
+     * even on a throwing edge. No partially initialized value can survive.
+     */
+    private boolean checkProductArguments(Ast.CallExpr call, Ast.FunctionDecl fn,
+                                           CallSignature signature, Scope scope) {
+        List<Ast.Expr> args = call.arguments();
+        List<Ast.Param> params = signature.parameters();
+        if (call.origin() != Ast.CallOrigin.DIRECT || args.size() < 2 || args.size() != params.size()
+                || fn.async() || fn.suspends() || fn.generator() || fn.actorKind() != Ast.ActorKind.NONE
+                || !fn.genericParameters().isEmpty() || fn.namedLifetimes() != null
+                || containsBorrowType(signature.result()) || containsMutexGuardType(signature.result())) return false;
+        String ownerName = null;
+        boolean moves = false;
+        var slots = new LinkedHashMap<String, String>();
+        for (int i = 0; i < args.size(); i++) {
+            Ast.Expr operand = args.get(i);
+            String operation = "borrow";
+            if (operand instanceof Ast.RuntimeCallExpr op && op.arguments().size() == 1) {
+                operation = op.operation();
+                operand = op.arguments().getFirst();
+            }
+            if (!(operand instanceof Ast.MemberExpr field)
+                    || !(field.receiver() instanceof Ast.NameExpr root)
+                    || ownerName != null && !ownerName.equals(root.name())
+                    || slots.putIfAbsent(field.member(), operation) != null) return false;
+            ownerName = root.name();
+            var param = effectiveParam(params.get(i));
+            if (param.structural()) return false;
+            if (operation.equals("take") && param.consuming() && !param.type().isBorrow()) moves = true;
+            else if (!operation.equals("borrow") || !param.type().isBorrow()
+                    || param.type().mutableBorrow()) return false;
+        }
+        if (!moves) return false;
+        VarState owner = requireState(scope, ownerName);
+        if (owner.origin != Origin.LOCAL && owner.origin != Origin.PARAM || owner.rebindable
+                || owner.kind != ValueKind.MOVE_ONLY || owner.type.isBorrow()
+                || owner.borrowSource != null || owner.aliasSource != null || !owner.aggregateSources.isEmpty()
+                || !owner.type.arguments().isEmpty() || hasLocalTypeAliasNamed(owner.type.name())) return false;
+        Ast.ClassDecl layout = findClass(owner.type.name());
+        if (layout == null || layout.actorKind() != Ast.ActorKind.NONE || layout.isAbstract()
+                || layout.constructor() != null || !layout.methods().isEmpty() || !layout.parents().isEmpty()
+                || !layout.interfaces().isEmpty() || !layout.genericParameters().isEmpty() || !layout.annotations().isEmpty()
+                || !layout.sealedStateFields().isEmpty() || layout.fields().size() != slots.size()) return false;
+        Scope invocation = new Scope(scope);
+        try {
+            for (var field : layout.fields()) {
+                if (!slots.containsKey(field.name()) || field.bindingKind() != Ast.BindingKind.VAL
+                        || !field.annotations().isEmpty() || field.initializer() != null
+                        || !safeSealedOwner(field.type(), new HashSet<>())) return false;
+                invocation.define("$owned_field$" + field.name(),
+                        new VarState(field.type(), false, kindOfType(field.type()), Origin.LOCAL));
+            }
+            var actuals = new ArrayList<Ast.Expr>();
+            slots.forEach((name, op) -> actuals.add(new Ast.RuntimeCallExpr(op,
+                    List.of(new Ast.NameExpr("$owned_field$" + name)))));
+            move(owner, ownerName);
+            checkArguments(actuals, params, invocation, "function " + fn.name(), false);
+            return true;
+        } finally {
+            invocation.close();
+        }
+    }
+
     private void checkArguments(List<Ast.Expr> arguments, List<Ast.Param> params, Scope scope, String callable, boolean suspends) {
         int parameterIndex = 0;
         Map<VarState, Boolean> invocationLoans = new IdentityHashMap<>();
@@ -7192,7 +7258,7 @@ public final class OwnershipChecker {
                     throw error(E_BORROW, "inferred mutable borrow parameter '" + param.name()
                             + "' cannot upgrade shared or unknown callback loans");
                 }
-                param = new Ast.Param(proven, param.name(), param.structural(), param.mutable());
+                param = new Ast.Param(proven, param.name(), param.structural(), param.mutable(), param.consuming());
             }
             checkedParams.add(param);
             closure.define(param.name(), stateForParam(param));
@@ -7500,7 +7566,7 @@ public final class OwnershipChecker {
                 VarState state = outer.lookup(name.name());
                 if (state != null) {
                     requireNoLinePlanAlias(state, outer);
-                    if (state.sourceRequestFuture) throw error(E_LIFETIME, "E_TYPED_REQUEST: pending reply cannot escape its task");
+                    if (state.sourceRequestFuture) throw error(E_LIFETIME, "typed request: pending reply cannot escape its task");
                     captures.add(name.name(), state, write);
                 }
             }
@@ -8527,7 +8593,7 @@ public final class OwnershipChecker {
                     // inferred ownership decisions; value fallback cannot distinguish them.
                     Ast.TypeRef type = substituteType(param.type(), bindings);
                     if (type.equals(param.type())) return param;
-                    return new Ast.Param(type, param.name(), param.structural(), param.mutable());
+                    return new Ast.Param(type, param.name(), param.structural(), param.mutable(), param.consuming());
                 })
                 .toList();
         return new CallSignature(specialized, substituteType(result, bindings));
@@ -8718,7 +8784,7 @@ public final class OwnershipChecker {
         if (state == null) throw error(E_UNKNOWN, "unknown owned binding '" + name + "'");
         state.debugName = name;
         requireNoLinePlanAlias(state, scope);
-        if (state.sourceRequestFuture) throw error(E_LIFETIME, "E_TYPED_REQUEST: pending reply cannot be borrowed or transferred");
+        if (state.sourceRequestFuture) throw error(E_LIFETIME, "typed request: pending reply cannot be borrowed or transferred");
         return state;
     }
 

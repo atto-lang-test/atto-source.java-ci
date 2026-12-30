@@ -148,7 +148,8 @@ final class ForeignModuleQualifier {
         return new Ast.Param(type,
                 node.name(),
                 node.structural(),
-                node.mutable());
+                node.mutable(),
+                node.consuming());
     }
 
     private Ast.GenericParameter rewriteGenericParameter(Ast.GenericParameter node, Set<String> scope) {
