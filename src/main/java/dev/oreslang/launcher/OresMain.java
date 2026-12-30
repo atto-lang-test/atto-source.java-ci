@@ -86,6 +86,7 @@ public final class OresMain {
     }
 
     private static int runForExitStatus(String[] args) throws Exception {
+        if (args.length > 0 && "--machine-v1".equals(args[0])) return MachineV1.run(args);
         if (java.util.Arrays.asList(args).contains("--venv-compiler-facts-v1")) {
             if (args.length != 1) throw new UsageException("--venv-compiler-facts-v1 must be used alone");
             // JVM properties are diagnostic hints, not authenticated hardware facts.
@@ -192,6 +193,41 @@ public final class OresMain {
                 Files.move(temp,output);
             } finally {Files.deleteIfExists(temp);}
             return 0;
+        }
+        if (args.length > 0 && args[0].equals("--verify=strict")) {
+            boolean onlyCheck = args.length == 3 && args[1].equals("--check");
+            boolean printValue = args.length == 3 && args[1].equals("--print-i64");
+            if (!(args.length == 2 || onlyCheck || printValue))
+                throw new UsageException("--verify=strict [--check|--print-i64] source.atto");
+            Path path = Path.of(args[args.length - 1]);
+            if (!isGuestSourceFile(path.toString()))
+                throw new UsageException("--verify=strict requires an Atto source file");
+            String source = readBoundedOresSource(path);
+            Ast.Program checked = OresCompiler.analyze(Parser.parseVerifiedStrictI64(source));
+            if (onlyCheck) return 0;
+            // Bind the checked AST to the exact immutable source snapshot.
+            // Never read the file a second time or invoke the ordinary parser.
+            String id = "strict-verified.atto";
+            var unit = org.graalvm.polyglot.Source.newBuilder(dev.oreslang.OresLanguage.ID, source, id)
+                .mimeType(dev.oreslang.OresLanguage.MIME_TYPE).buildLiteral();
+            try (var context = IsolatePolicy.developer().restrictedContextBuilder().build()) {
+                org.graalvm.polyglot.Value guest;
+                try (var scope = dev.oreslang.OresLanguage.openPrecheckedProgram(id, source, checked)) {
+                    guest = context.parse(unit);
+                }
+                guest.execute(dev.oreslang.nodes.OresEvalRootNode.LINK_ONLY_COMMAND);
+                guest.execute(dev.oreslang.nodes.OresEvalRootNode.INIT_ONLY_COMMAND);
+                var value = guest.execute(dev.oreslang.nodes.OresEvalRootNode.MAIN_ONLY_COMMAND);
+                if (printValue) {
+                    if (!value.fitsInLong())
+                        throw new IllegalArgumentException("strict main must return signed i64");
+                    System.out.println(value.asLong());
+                    return 0;
+                }
+                if (!value.fitsInInt() || value.asInt() < 0 || value.asInt() > 255)
+                    throw new IllegalArgumentException("strict main exit status must be in 0..255");
+                return value.asInt();
+            }
         }
         if (args.length > 0 && args[0].equals("test")) {
             return ConcurrencyTestCommand.run(java.util.Arrays.copyOfRange(args, 1, args.length));
