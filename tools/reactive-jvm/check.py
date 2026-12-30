@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as temp:
         else:
             assert p.returncode == 0 and p.stdout == str(case['result']) + '\n', (case, p)
 
-    for spec in sorted(root.glob('reactive-*-variants-v1.json')):
+    for spec in sorted(root.glob('reactive-*variants-v1.json')):
         data = json.loads(spec.read_text())
         for case in [{'id': 'base', 'result': 42}] + data['cases']:
             source = (root / data['fixture']).read_text()
