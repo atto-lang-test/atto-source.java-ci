@@ -103,6 +103,58 @@ class NativeHttpTest {
             });
     }
 
+    @Test void guestDispatchRetainsFrozenSharedGenerationWitness() throws Exception {
+        run("""
+            define class Witness as
+              pub final int value = 42;
+            end
+            pub define class Dispatcher as
+              val HttpServer server;
+              val Shared<Witness> original;
+              val Shared<Witness> retained;
+              val Shared<Witness> distinct;
+              pub dispatch(self, take! HttpExchange mut request) -> void {
+                if request.target eq "/stop" do
+                  request.respond(200, "text/plain", "stop");
+                  self.server.shutdown(1000);
+                  return;
+                fi
+                if self.original is self.retained && !(self.original is self.distinct)
+                    && self.original.value eq 42 do
+                  request.respond(200, "text/plain", "same-generation");
+                else
+                  request.respond(500, "text/plain", "wrong-generation");
+                fi
+                return;
+              }
+              pub start(self) -> Future<void> { return self.server.serve(self, "dispatch", 2); }
+              pub port(self) -> int { return self.server.port; }
+              pub drain(self) -> Future<void> { return self.server.shutdown(1000); }
+            end
+            pub susp fnc main() -> void {
+              val server = http.listen("127.0.0.1", 0, 16, 1024, 5000);
+              val Shared<Witness> original = share! new Witness();
+              val Shared<Witness> distinct = share! new Witness();
+              val dispatcher = new Dispatcher(server, share! original, share! original, share! distinct);
+              val serving = dispatcher.start();
+              stdio.println(dispatcher.port());
+              await serving;
+              await dispatcher.drain();
+              return;
+            }
+            """, port -> {
+                try (var client = HttpClient.newHttpClient()) {
+                    var uri = java.net.URI.create("http://127.0.0.1:" + port + "/");
+                    var req = HttpRequest.newBuilder(uri).GET().build();
+                    var first = client.sendAsync(req, HttpResponse.BodyHandlers.ofString());
+                    var second = client.sendAsync(req, HttpResponse.BodyHandlers.ofString());
+                    assertEquals("same-generation", first.get(5, TimeUnit.SECONDS).body());
+                    assertEquals("same-generation", second.get(5, TimeUnit.SECONDS).body());
+                }
+                assertEquals("stop", request(port, "GET", "/stop", "").body());
+            });
+    }
+
     @Test void guestServeRejectsUncheckedDispatcherMethods() {
         String template = """
             pub define class Dispatcher as

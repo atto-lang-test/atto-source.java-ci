@@ -371,6 +371,11 @@ public final class OwnershipChecker {
                                 .computeIfAbsent(alias + "." + fn.name(), ignored -> new ArrayList<>())
                                 .add(fn);
                     }
+                } else if (declaration instanceof Ast.InterfaceDecl iface
+                        && iface.visibility() == Ast.Visibility.PUBLIC && !iface.moduleContract()
+                        && iface.declarationKind() != Ast.InterfaceKind.ACTOR_CONTRACT) {
+                    String qualified = alias + "." + iface.name();
+                    checker.interfaces.put(qualified, iface);
                 }
             }
         }
@@ -5787,7 +5792,7 @@ public final class OwnershipChecker {
             requireUsable(state, name.name(), true);
             Ast.TypeRef target = state.type.isBorrow() ? state.type.borrowedTarget() : state.type;
             if (isFrozenSharedType(target)) {
-                throw error(E_MUTABILITY, "E_SHARED_MUTATION: cannot mutate through a frozen shared owner");
+                throw error(E_SHARED_MUTATION, "cannot mutate through a frozen shared owner");
             }
             if (state.type.isReadonlyRecordType()) {
                 throw error(E_MUTABILITY, "cannot mutate readonly structural record '" + name.name() + "'");
@@ -6010,7 +6015,7 @@ public final class OwnershipChecker {
         if (mutable) {
             Ast.TypeRef target = owner.type.isBorrow() ? owner.type.borrowedTarget() : owner.type;
             if (isFrozenSharedType(target)) {
-                throw error(E_MUTABILITY, "E_SHARED_MUTATION: cannot make a mutable loan of a frozen shared owner");
+                throw error(E_SHARED_MUTATION, "cannot make a mutable loan of a frozen shared owner");
             }
             if (owner.type.isReadonlyRecordType()) {
                 throw error(E_MUTABILITY, "cannot mutably borrow readonly structural record '" + owner.debugName + "'");

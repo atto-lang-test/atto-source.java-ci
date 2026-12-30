@@ -905,7 +905,23 @@ public final class OresEvalRootNode extends RootNode {
 
         private Ast.InterfaceDecl findInterface(String name) {
             if (ambiguousInterfaces.contains(name)) throw new IllegalArgumentException("ambiguous interface " + name + "; qualify it with its module");
-            return interfaces.get(name);
+            Ast.InterfaceDecl local = interfaces.get(name);
+            if (local != null) return local;
+            int separator = name.indexOf('.');
+            if (separator <= 0 || separator != name.lastIndexOf('.') || separator == name.length() - 1)
+                return null;
+            String alias = name.substring(0, separator);
+            ImportedBinding binding = namedImports.get(alias);
+            if (binding == null || binding.declaration().kind() != Ast.ImportKind.MODULE) return null;
+            Object value = importedValue(alias);
+            if (!(value instanceof ModuleFacade module)) return null;
+            String member = name.substring(separator + 1);
+            for (Ast.Decl declaration : module.module().declarations()) {
+                if (declaration instanceof Ast.InterfaceDecl iface && iface.name().equals(member)
+                        && iface.visibility() == Ast.Visibility.PUBLIC && !iface.moduleContract()
+                        && iface.declarationKind() != Ast.InterfaceKind.ACTOR_CONTRACT) return iface;
+            }
+            return null;
         }
 
         private Ast.TypeAliasDecl findTypeAlias(String name) {
@@ -11640,6 +11656,17 @@ public final class OresEvalRootNode extends RootNode {
                         || value instanceof Integer || value instanceof Byte || value instanceof Short
                         || value == server || value instanceof NativeHttp.Handler handler && server.ownsHandler(handler))
                     return value;
+                if (value instanceof FrozenSharedOwner shared) {
+                    OresContext ownerContext = shared.payload.owner.context;
+                    // A frozen scalar owner already has stable identity and no
+                    // writable guest path. Supervisor dispatch lanes stay in
+                    // the same context and allocation domain; retain that
+                    // witness rather than clone it as ordinary configuration.
+                    if (!server.ownedBy(ownerContext.http())
+                            || !shared.payload.inAllocationDomain(ownerContext))
+                        throw new SecurityException("E_SHARE_DOMAIN: foreign HTTP dispatcher frozen owner");
+                    return shared;
+                }
                 if (copies.containsKey(value)) {
                     Object copy = copies.get(value);
                     if (copy == null) throw new IllegalArgumentException("cyclic HTTP dispatcher configuration");
