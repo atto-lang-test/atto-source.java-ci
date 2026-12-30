@@ -11549,6 +11549,17 @@ public final class OresEvalRootNode extends RootNode {
                         || value instanceof Integer || value instanceof Byte || value instanceof Short
                         || value == server || value instanceof NativeHttp.Handler handler && server.ownsHandler(handler))
                     return value;
+                if (value instanceof FrozenSharedOwner shared) {
+                    OresContext ownerContext = shared.payload.owner.context;
+                    // A frozen scalar owner already has stable identity and no
+                    // writable guest path. Supervisor dispatch lanes stay in
+                    // the same context and allocation domain; retain that
+                    // witness rather than clone it as ordinary configuration.
+                    if (!server.ownedBy(ownerContext.http())
+                            || !shared.payload.inAllocationDomain(ownerContext))
+                        throw new SecurityException("E_SHARE_DOMAIN: foreign HTTP dispatcher frozen owner");
+                    return shared;
+                }
                 if (copies.containsKey(value)) {
                     Object copy = copies.get(value);
                     if (copy == null) throw new IllegalArgumentException("cyclic HTTP dispatcher configuration");
