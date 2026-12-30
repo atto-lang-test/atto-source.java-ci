@@ -27,6 +27,14 @@ class Lifecycle(Parser):
             raise CompileError("E_LITERAL")
         return self.integer()
 
+    def owner(self):
+        if self.peek() == "under":
+            self.expect("under workers")
+        elif self.peek() == "with":
+            self.expect("with { supervisor = workers ; }")
+        else:
+            raise CompileError("E_SUPERVISOR_REQUIRED")
+
     def counter(self, actor):
         self.expect("state { let int")
         field = self.binding()
@@ -45,9 +53,8 @@ class Lifecycle(Parser):
         self.expect(f"self . send ( {total} ) ; return ; }} end pub async routine main ( ) : void {{ val")
         child = self.binding()
         self.expect(f"= spawn {actor} ( )")
-        if self.peek() != "under":
-            raise CompileError("E_SUPERVISOR_REQUIRED")
-        self.expect(f"under workers ; await {child} . get_ready ( ) ;")
+        self.owner()
+        self.expect(f"; await {child} . get_ready ( ) ;")
         inputs = []
         seen = {child}
         while self.peek() == child:
@@ -95,12 +102,7 @@ class Lifecycle(Parser):
             if name in children or len(children) >= 8:
                 raise CompileError("E_CHILD")
             self.expect("= spawn " + actor + " ( )")
-            if self.peek() == "under":
-                self.expect("under workers")
-            elif self.peek() == "with":
-                self.expect("with { supervisor = workers ; }")
-            else:
-                raise CompileError("E_SUPERVISOR_REQUIRED")
+            self.owner()
             self.expect("; await " + name + " . get_ready ( ) ;")
             children.append(name)
         if not children:
@@ -143,6 +145,7 @@ def generate(source):
         return f"""package dev.oreslang.runtime;
 public final class AttoGeneratedMain {{
     public static void main(String[] args) {{
+        if (!StaticWorkers.admit(1)) System.exit(1);
         try (var workers = new StaticWorkers(1)) {{
             var child = workers.counter({long_literal(initial)});
 {turns}
@@ -159,6 +162,7 @@ public final class AttoGeneratedMain {{
         "        return Math.addExact(mail, " + long_literal(delta) + ");",
         "    }",
         "    public static void main(String[] args) {",
+        f"        if (!StaticWorkers.admit({count})) System.exit(1);",
         f"        try (var workers = new StaticWorkers({count})) {{",
     ]
     for i in range(count):

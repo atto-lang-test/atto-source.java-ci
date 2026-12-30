@@ -10,6 +10,21 @@ final class StaticWorkers implements AutoCloseable {
     private int count;
     private boolean closed;
 
+    // Hosted policy for the entire closed group, before the first READY event.
+    static boolean admit(int children) {
+        String limit = System.getenv("ATTO_WORKERS_MAX_CHILDREN");
+        if (limit == null) return true;
+        if (limit.length() != 1 || limit.charAt(0) < '1' || limit.charAt(0) > '8') {
+            System.err.println("E_SPAWN_POLICY");
+            return false;
+        }
+        if (children > limit.charAt(0) - '0') {
+            System.err.println("E_SPAWN_QUOTA");
+            return false;
+        }
+        return true;
+    }
+
     StaticWorkers(int capacity) {
         if (capacity < 1 || capacity > 8) throw new IllegalArgumentException("E_CAPACITY");
         children = new Child[capacity];
