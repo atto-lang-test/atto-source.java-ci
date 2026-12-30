@@ -1,5 +1,7 @@
 package dev.oreslang.parser;
 
+import dev.oreslang.ast.Ast;
+
 /** No parser entry point may admit projection-first list syntax. */
 public final class ListComprehensionParserV1Test {
     private static void check(String expression, String diagnostic) {
@@ -19,26 +21,63 @@ public final class ListComprehensionParserV1Test {
     public static void main(String[] args) {
         String pending = "E_STD_COMP_LOWERING";
         String body = "for x in numbers, when x > 3, -> x * x";
-        var baseline = new Parser(new Lexer("std.comp(" + body + ")").scan()).parseStdComp();
-        if (baseline.clauses().size() != 2 || !(baseline.clauses().getFirst() instanceof Parser.CompFor)
-                || !(baseline.clauses().getLast() instanceof Parser.CompWhen)
-                || !(baseline.projection() instanceof dev.oreslang.ast.Ast.BinaryExpr))
+        var baseline = new Parser(new Lexer("std.comprehension(" + body + ")").scan()).parseComprehensionBody();
+        if (baseline.qualifiers().size() != 2 || !(baseline.qualifiers().getFirst() instanceof Parser.CompFor)
+                || !(baseline.qualifiers().getLast() instanceof Parser.CompWhen)
+                || !(baseline.projection().value() instanceof Ast.BinaryExpr))
             throw new AssertionError(baseline);
-        for (String name : new String[]{"std.comp", "std.comprehension"}) {
-            for (String expr : new String[]{name + "(" + body + ")", name + "!\n " + body}) {
-                check(expr, pending);
-                var syntax = new Parser(new Lexer(expr + ";").scan()).parseStdComp();
-                if (!baseline.equals(syntax)) throw new AssertionError(expr);
-            }
-            check(name + "(1, -> 2)", null);
-            check(name + "(for x in f(1, 2), when ok(x, 2), for y in [x, 3], -> y)", pending);
-            check(name + "(for x in xs, -> if x > 3 then x else 0 fi)", pending);
-            check(name + "(for x of xs, -> x)", "expected 'in'");
-            check(name + "(for x in xs when x > 3, -> x)", "expected ','");
-            check(name + "(for x in xs, => x)", "expected 'for'");
-            check(name + "(for x in xs, -> x, -> y)", "expected ')'");
-            check(name + "! for x in xs, -> x, 2", "expected ';'");
+        for (String expr : new String[]{"std.comprehension(" + body + ")",
+                "std.comprehension!\n " + body, "list!\n " + body}) {
+            check(expr, pending);
+            var syntax = new Parser(new Lexer(expr + ";").scan()).parseComprehensionBody();
+            if (!baseline.equals(syntax)) throw new AssertionError(expr);
         }
+        check("std.comprehension(1, -> 2)", null);
+        check("list! for x in f(1, 2), when ok(x, 2), for y in [x, 3], -> y", pending);
+        check("list! for x in xs, -> if x > 3 then x else 0 fi", pending);
+        check("list! for x of xs, -> x", "expected 'in'");
+        check("list! for x in xs when x > 3, -> x", "expected ','");
+        check("list! for x in xs, => x", "E_COMP_CLAUSE");
+        check("list! for x in xs, -> x, -> y", "E_COMP_FINAL");
+        check("list! for x in xs, -> x, 2", "E_COMP_FINAL");
+        String pairs = "for x in xs, for y in ys, when x > y, -> x * y";
+        var product = new Parser(new Lexer("std.comprehension(" + pairs + ")").scan()).parseComprehensionBody();
+        if (product.qualifiers().size() != 3
+                || !(product.qualifiers().get(0) instanceof Parser.CompFor x) || !x.binder().equals("x")
+                || !(product.qualifiers().get(1) instanceof Parser.CompFor y) || !y.binder().equals("y")
+                || !(product.qualifiers().get(2) instanceof Parser.CompWhen guard)
+                || !(guard.predicate() instanceof Ast.BinaryExpr predicate) || !predicate.operator().equals(">")
+                || !(product.projection().value() instanceof Ast.BinaryExpr value) || !value.operator().equals("*"))
+            throw new AssertionError(product);
+        var lambda = new Parser(new Lexer("std.comprehension(for x in xs, -> -> x)").scan()).parseComprehensionBody();
+        if (!(lambda.projection().value() instanceof Ast.LambdaExpr)) throw new AssertionError(lambda);
+        for (String open : new String[]{"list! ", "std.comprehension! ", "std.comprehension("}) {
+            String end = open.endsWith("(") ? ")" : "";
+            check(open + pairs + end, pending);
+            check(open + "for x in , -> x" + end, "missing source expression");
+            check(open + "for x in xs, when , -> x" + end, "missing guard expression");
+            check(open + "for x in xs, ->" + end, "missing projection expression");
+            check(open + "for x in xs, " + end, "E_COMP_CLAUSE");
+            check(open + pairs + ", when true" + end, "E_COMP_FINAL");
+            check(open + pairs + "," + end, "E_COMP_FINAL");
+            check(open + "for x in xs, when a(x), when b(x), -> f(x, 2)" + end, pending);
+        }
+        check("list!for x in xs, -> x", "E_COMP_BOUNDARY");
+        check("std.comprehension!for x in xs, -> x", "E_COMP_BOUNDARY");
+        check("list", null);
+        check("list(1, -> 2)", null);
+        check("items.list(1)", null);
+        check("list(for x in xs, -> x)", "expected expression");
+        check("list ! for x in xs, -> x", "binding should end");
+        check("items.list! for x in xs, -> x", "binding should end");
+        check("std.comp(for x in xs, -> x)", "expected expression");
+        check("std.comp! for x in xs, -> x", "binding should end");
+        check("std.comprehension(-> 2)", null);
+        check("std.comprehension(for x in xs, -> -> x)", pending);
+        check("std.comprehension(for x in xs, -> f(1, -> x))", pending);
+        check("for x in xs, -> x", "expected expression");
+        check("other.comp(for x in xs, -> x)", "expected expression");
+        check("f(list! for x in xs, -> x, 1)", "expected ')'");
         check("other.comp(1, -> 2)", null);
         check("comp(1, 2)", null);
         check("[]", null);
