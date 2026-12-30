@@ -187,6 +187,10 @@ final class TheatreRecoveryTest {
             assertSame(ingress, current(children, "ingress"));
             assertNotEquals(worker.id(), fresh.id());
             assertNotEquals(sink.id(), freshSink.id());
+            for (var ref : List.of(ingress, worker, sink, fresh, freshSink)) {
+                assertEquals(4, ref.id().value().version());
+                assertEquals(2, ref.id().value().variant());
+            }
             assertThrows(RuntimeException.class, () -> worker.send(1L));
             assertEquals(0, group.memberCount(), "restart cannot transfer group authority");
             group.join(freshSink);

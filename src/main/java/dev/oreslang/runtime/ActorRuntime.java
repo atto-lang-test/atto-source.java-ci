@@ -1027,7 +1027,31 @@ public final class ActorRuntime implements AutoCloseable {
 
     private final UUID allocationRuntimeId = UUID.randomUUID();
     private final UUID runtimeInstanceId = UUID.randomUUID();
+    private final java.security.SecureRandom actorIdRandom = newActorIdGenerator();
     private final AtomicLong nextActorGeneration = new AtomicLong(1);
+
+    // UUID.randomUUID() can refill NativePRNG from a file while the supervisor
+    // owns CONTROL and the runtime lifecycle lock. Instantiate the JDK DRBG
+    // per runtime and force its first seed during bootstrap. Keep this state
+    // out of static initializers and native-image build-time initialization.
+    private static java.security.SecureRandom newActorIdGenerator() {
+        try {
+            var random = java.security.SecureRandom.getInstance("DRBG");
+            random.nextBytes(new byte[16]);
+            return random;
+        } catch (java.security.NoSuchAlgorithmException unsupported) {
+            throw new IllegalStateException("actor IDs require a DRBG provider", unsupported);
+        }
+    }
+
+    private ActorId nextActorId() {
+        byte[] bytes = new byte[16];
+        actorIdRandom.nextBytes(bytes);
+        bytes[6] = (byte) ((bytes[6] & 0x0f) | 0x40); // UUID version 4
+        bytes[8] = (byte) ((bytes[8] & 0x3f) | 0x80); // IETF variant
+        var data = ByteBuffer.wrap(bytes);
+        return new ActorId(new UUID(data.getLong(), data.getLong()));
+    }
     /** Stable *runtime-local* WAL actor slot, never a persistent database identity. */
     private final AtomicLong nextStorageActorOrdinal = new AtomicLong(1);
     /** ExecutionId runtime domain shared by every actor dispatch of this runtime. */
@@ -8217,7 +8241,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // All potentially throwing incarnation construction belongs
                 // inside the same rollback boundary as actor registration.
                 // Otherwise generation/control reservation leaks are possible.
-                id = ActorId.create();
+                id = nextActorId();
                 generation = nextActorGeneration.getAndIncrement();
                 if (generation <= 0) {
                     throw new IllegalStateException("actor generation sequence exhausted");
