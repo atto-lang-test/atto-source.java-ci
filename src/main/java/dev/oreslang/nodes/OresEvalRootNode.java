@@ -905,7 +905,23 @@ public final class OresEvalRootNode extends RootNode {
 
         private Ast.InterfaceDecl findInterface(String name) {
             if (ambiguousInterfaces.contains(name)) throw new IllegalArgumentException("ambiguous interface " + name + "; qualify it with its module");
-            return interfaces.get(name);
+            Ast.InterfaceDecl local = interfaces.get(name);
+            if (local != null) return local;
+            int separator = name.indexOf('.');
+            if (separator <= 0 || separator != name.lastIndexOf('.') || separator == name.length() - 1)
+                return null;
+            String alias = name.substring(0, separator);
+            ImportedBinding binding = namedImports.get(alias);
+            if (binding == null || binding.declaration().kind() != Ast.ImportKind.MODULE) return null;
+            Object value = importedValue(alias);
+            if (!(value instanceof ModuleFacade module)) return null;
+            String member = name.substring(separator + 1);
+            for (Ast.Decl declaration : module.module().declarations()) {
+                if (declaration instanceof Ast.InterfaceDecl iface && iface.name().equals(member)
+                        && iface.visibility() == Ast.Visibility.PUBLIC && !iface.moduleContract()
+                        && iface.declarationKind() != Ast.InterfaceKind.ACTOR_CONTRACT) return iface;
+            }
+            return null;
         }
 
         private Ast.TypeAliasDecl findTypeAlias(String name) {
@@ -10713,6 +10729,23 @@ public final class OresEvalRootNode extends RootNode {
                     if (operation.equals("copy") && value instanceof NativeAttoSequence sequence) {
                         yield sequence.copyOfScalars();
                     }
+                    if (operation.equals("share")) {
+                        if (value instanceof FrozenSharedOwner shared) {
+                            if (!shared.payload.inAllocationDomain(context)) {
+                                throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
+                            }
+                            yield shared;
+                        }
+                        if (value instanceof OresObject object && object.owner.withCopyEligibleClass(object.klass)) {
+                            // Validate the immutable scalar payload and its allocation domain.
+                            // The same allocation survives conversion, with no writable guest path.
+                            if (!object.inAllocationDomain(context)) {
+                                throw new SecurityException("E_SHARE_DOMAIN: foreign allocated owner");
+                            }
+                            object.owner.checkedCopyClassFields(object);
+                            yield new FrozenSharedOwner(object);
+                        }
+                    }
                     if (operation.equals("copy") && value instanceof OresObject object) {
                         if (!withCopyEligibleClass(object.klass)) {
                             throw new IllegalStateException(
@@ -11630,6 +11663,17 @@ public final class OresEvalRootNode extends RootNode {
                         || value instanceof Integer || value instanceof Byte || value instanceof Short
                         || value == server || value instanceof NativeHttp.Handler handler && server.ownsHandler(handler))
                     return value;
+                if (value instanceof FrozenSharedOwner shared) {
+                    OresContext ownerContext = shared.payload.owner.context;
+                    // A frozen scalar owner already has stable identity and no
+                    // writable guest path. Supervisor dispatch lanes stay in
+                    // the same context and allocation domain; retain that
+                    // witness rather than clone it as ordinary configuration.
+                    if (!server.ownedBy(ownerContext.http())
+                            || !shared.payload.inAllocationDomain(ownerContext))
+                        throw new SecurityException("E_SHARE_DOMAIN: foreign HTTP dispatcher frozen owner");
+                    return shared;
+                }
                 if (copies.containsKey(value)) {
                     Object copy = copies.get(value);
                     if (copy == null) throw new IllegalArgumentException("cyclic HTTP dispatcher configuration");
@@ -11664,6 +11708,16 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object member(Object receiver, String name, Env env) {
+            if (receiver instanceof FrozenSharedOwner shared) {
+                if (!shared.payload.inAllocationDomain(context)) throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
+                for (Ast.FieldDecl field : shared.payload.klass.fields()) {
+                    if (field.name().equals(name) && field.visibility() == Ast.Visibility.PUBLIC) {
+                        Object value = shared.payload.fields.get(name);
+                        if (certifiedWithScalarValue(field.type(), value)) return value;
+                    }
+                }
+                throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: invalid immutable shared field read");
+            }
             if (receiver instanceof String text && name.equals("length")) {
                 return (long) text.codePointCount(0, text.length());
             }
@@ -16632,14 +16686,25 @@ public final class OresEvalRootNode extends RootNode {
         }
     }
 
+    /** JVM-local frozen owner; the immutable allocation stays live through every shared reference. */
+    private static final class FrozenSharedOwner {
+        private final OresObject payload;
+        private FrozenSharedOwner(OresObject payload) { this.payload = payload; }
+    }
+
     private static final class OresObject implements OresMutex.SharedState {
         private final Evaluator owner;
+        private final Object allocationActorDomain;
         private final Ast.ClassDecl klass;
         private final Map<String,Object> fields;
         private OresObject(Evaluator owner, Ast.ClassDecl klass, Map<String,Object> fields) {
             this.owner = owner;
+            this.allocationActorDomain = ActorRuntime.currentActorExecutionDomain();
             this.klass = klass;
             this.fields = fields;
+        }
+        private boolean inAllocationDomain(OresContext context) {
+            return owner.context == context && allocationActorDomain == ActorRuntime.currentActorExecutionDomain();
         }
         @Override public Iterable<?> sharedStateChildren(){return fields.values();}
         @Override public String toString() { return CycleSafeDisplay.render(this); }

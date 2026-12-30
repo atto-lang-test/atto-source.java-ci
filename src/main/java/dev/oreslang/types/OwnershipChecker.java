@@ -371,6 +371,11 @@ public final class OwnershipChecker {
                                 .computeIfAbsent(alias + "." + fn.name(), ignored -> new ArrayList<>())
                                 .add(fn);
                     }
+                } else if (declaration instanceof Ast.InterfaceDecl iface
+                        && iface.visibility() == Ast.Visibility.PUBLIC && !iface.moduleContract()
+                        && iface.declarationKind() != Ast.InterfaceKind.ACTOR_CONTRACT) {
+                    String qualified = alias + "." + iface.name();
+                    checker.interfaces.put(qualified, iface);
                 }
             }
         }
@@ -2704,13 +2709,33 @@ public final class OwnershipChecker {
                 }
                 case "share" -> {
                     ValueInfo source = checkExpr(argument, scope, false);
-                    if (isBorrowValue(source) || containsBorrowType(source.type)) {
-                        throw error(E_LIFETIME, "rt share cannot publish a borrowed capability without explicit lifetime proof");
-                    }
+                    Ast.TypeRef referent = source.type != null && source.type.isBorrow() ? source.type.borrowedTarget() : source.type;
                     CopyPolicyProjection projected = copyProjectionPolicy(argument, scope);
                     if (projected != null && projected.noCopy()) {
                         throw error(E_COPY_FORBIDDEN, "cannot materialize @NoCopy field '"
                                 + projected.origin() + "' through legacy rt share; use a scoped borrow");
+                    }
+                    if (isFrozenSharedType(referent)) {
+                        // Retaining an existing immutable handle may read a checked field
+                        // projection, but it never grants authority to move the field itself.
+                        yield new ValueInfo(referent, ValueKind.MOVE_ONLY, null);
+                    }
+                    if (isBorrowValue(source) || containsBorrowType(source.type)) {
+                        throw error(E_LIFETIME, "rt share cannot publish a borrowed capability without explicit lifetime proof");
+                    }
+                    if (source.kind == ValueKind.MOVE_ONLY && withCopyEligibleClass(referent)) {
+                        if (scope.hasLiveMutexGuard()) throw error(E_SHARE_ALIAS, "cannot freeze with a live mutex guard");
+                        if (!(argument instanceof Ast.NameExpr || argument instanceof Ast.NewExpr)) {
+                            throw error(E_SHARE_ALIAS, "share requires a tracked unique owner or fresh allocation");
+                        }
+                        if (argument instanceof Ast.NameExpr name) {
+                            VarState owner = scope.lookup(name.name());
+                            if (owner == null || owner.borrowSource != null) {
+                                throw error(E_SHARE_ALIAS, "share requires a tracked unique local owner");
+                            }
+                            move(owner, name.name());
+                        }
+                        yield new ValueInfo(new Ast.TypeRef("Shared", List.of(referent), false), ValueKind.MOVE_ONLY, null);
                     }
                     if (source.kind == ValueKind.MOVE_ONLY && !scope.hasLiveMutexGuard()
                             && (isFrozenIdentityClass(source.type)
@@ -2722,9 +2747,7 @@ public final class OwnershipChecker {
                         yield new ValueInfo(source.type, ValueKind.MOVE_ONLY, null);
                     }
                     if (source.kind != ValueKind.COPY) {
-                        throw error(E_SHARE_ALIAS,
-                                "rt share of move-only values requires the owning Shared<T> convergence; "
-                                        + "this current-main patch fails closed instead of manufacturing shared mutable aliasing");
+                        throw error(E_SHARE_ALIAS, "share requires a verified immutable payload and unique owner");
                     }
                     yield source;
                 }
@@ -2980,6 +3003,14 @@ public final class OwnershipChecker {
                         Ast.TypeRef.simple("Symbol"),
                         ValueKind.COPY,
                         null);
+            }
+            if (isFrozenSharedType(concreteReceiver)) {
+                Ast.ClassDecl payload = findClass(concreteReceiver.arguments().getFirst().name());
+                Ast.FieldDecl field = findField(payload, member.member(), new LinkedHashSet<>());
+                if (field == null || field.visibility() != Ast.Visibility.PUBLIC || !isCopyType(field.type())) {
+                    throw error(E_UNSUPPORTED, "shared payload supports public immutable field reads only");
+                }
+                return new ValueInfo(field.type(), ValueKind.COPY, null);
             }
             // Built-in ActorMail<T>/ActorOutput<T> fields are VM-owned immutable
             // projections, not arbitrary mutable guest-class fields. The type
@@ -5767,6 +5798,10 @@ public final class OwnershipChecker {
         if (receiver instanceof Ast.NameExpr name) {
             VarState state = requireState(scope, name.name());
             requireUsable(state, name.name(), true);
+            Ast.TypeRef target = state.type.isBorrow() ? state.type.borrowedTarget() : state.type;
+            if (isFrozenSharedType(target)) {
+                throw error(E_SHARED_MUTATION, "cannot mutate through a frozen shared owner");
+            }
             if (state.type.isReadonlyRecordType()) {
                 throw error(E_MUTABILITY, "cannot mutate readonly structural record '" + name.name() + "'");
             }
@@ -5988,6 +6023,10 @@ public final class OwnershipChecker {
         VarState root = ownershipRoot(owner);
         if (root.moved) throw error(E_MOVED, "cannot borrow moved value '" + owner.debugName + "'");
         if (mutable) {
+            Ast.TypeRef target = owner.type.isBorrow() ? owner.type.borrowedTarget() : owner.type;
+            if (isFrozenSharedType(target)) {
+                throw error(E_SHARED_MUTATION, "cannot make a mutable loan of a frozen shared owner");
+            }
             if (owner.type.isReadonlyRecordType()) {
                 throw error(E_MUTABILITY, "cannot mutably borrow readonly structural record '" + owner.debugName + "'");
             }
@@ -8922,6 +8961,13 @@ public final class OwnershipChecker {
             throw error(E_COPY_FORBIDDEN, "cannot duplicate @NoCopy field '"
                     + policy.origin() + "' by owned projection; use rt borrow");
         }
+    }
+
+    private boolean isFrozenSharedType(Ast.TypeRef type) {
+        return type != null && !type.isBorrow() && !type.inferArguments()
+                && type.name().equals("Shared") && type.arguments().size() == 1
+                && findClass("Shared") == null && !hasLocalTypeAliasNamed("Shared")
+                && withCopyEligibleClass(type.arguments().getFirst());
     }
 
     /** Explicit-only nominal copy contract; classes never become implicit Copy. */
