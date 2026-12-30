@@ -46,6 +46,11 @@ def check(binary, path):
             and "failure" not in edges[1],edges)
     run(binary,path,typed.replace("Declined(reason)","Declined(receipt)"),"ERROR_SOURCE")
     run(binary,path,typed.replace("where receipt neq 0 ",""),"ERROR_WITHOUT_GUARD")
+    multi=Path(__file__).with_name("multi_error.atto").read_text().split("fnc main",1)[0]
+    multi=multi[multi.index("define state_machine"):]
+    edges=run(binary,path,multi)["edges"]
+    require(edges[0]["failure"]=={"type":"PaymentError","variant":"Declined","sources":["reason","amount"]},edges)
+    run(binary,path,multi.replace("Declined(reason, amount)", "Declined(reason, receipt)"),"ERROR_SOURCE")
     graph = run(binary, path, order)
     require(graph["machine"] == "Order", graph)
     require([(s["name"], s["kind"], [(f["type"], f["name"]) for f in s["fields"]])
@@ -103,7 +108,7 @@ def check(binary, path):
         if not reason:
             require([(e["from"],e["to"]) for e in data["edges"]] == edges, data)
             accepted += 1
-    print(f"6 positive fixtures, 19 diagnostic cases, 512 graphs ({accepted} accepted)")
+    print(f"7 positive fixtures, 20 diagnostic cases, 512 graphs ({accepted} accepted)")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

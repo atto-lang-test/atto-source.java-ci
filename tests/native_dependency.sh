@@ -44,3 +44,29 @@ int atto_native_launch(int argc, char **argv, const char *package, const char *s
 C
 "${CC:-cc}" -std=c17 -Wall -Wextra -Werror "$tmp/main.s" "$tmp/check.c" -o "$tmp/guest"
 "$tmp/guest" probe
+bytes_source() {
+    printf 'import db from "native:archive_store"; pub fnc main(%s): int { return db.sum(%s); }\n' "$1" "$2" > "$input"
+}
+bytes_emit() { "$driver" --native-dep-v1 "$1" archive_store sum "$hash" "$input"; }
+for parameter in 'bytes payload' 'Bytes db' 'Bytes payload, Bytes other' 'Bytespayload' 'int payload' ''; do
+    bytes_source "$parameter" payload
+    reject bytes_emit regular
+done
+for argument in '' 'other' 'payload, payload' '1, 2' 'payload.length'; do
+    bytes_source 'Bytes payload' "$argument"
+    reject bytes_emit regular
+done
+bytes_source 'Bytes data' data
+reject bytes_emit tenant
+reject "$tmp/tenant" --native-dep-v1 regular archive_store sum "$hash" "$input"
+bytes_emit regular > "$tmp/bytes.s"
+cat > "$tmp/check-bytes.c" <<'C'
+#include <string.h>
+int atto_native_launch_bytes(int argc, char **argv, const char *package,
+                             const char *symbol, const char *digest) {
+    return !(argc == 2 && !strcmp(argv[1],"probe") && !strcmp(package,"archive_store")
+        && !strcmp(symbol,"sum") && strlen(digest)==64 && strspn(digest,"0")==64);
+}
+C
+"${CC:-cc}" -std=c17 -Wall -Wextra -Werror "$tmp/bytes.s" "$tmp/check-bytes.c" -o "$tmp/byte-guest"
+"$tmp/byte-guest" probe

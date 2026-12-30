@@ -15,6 +15,14 @@ template<class F> void deny(F f,const char* code){
 }
 int main(){
     const Gate::Charge unit{1,1,1,1};
+    for (std::size_t i=0;i<unit.size();++i) {
+        auto invalid=unit;
+        invalid[i]=0;
+        deny([&]{ Gate bad(invalid); }, "E_SPAWN_POLICY");
+        Gate valid(unit);
+        deny([&]{ valid.reserve(invalid); }, "E_SPAWN_QUOTA");
+        check(valid.usage()==Gate::Charge{});
+    }
     Gate g(unit),foreign(unit);
     auto p=g.reserve(unit);
     check(!g.try_enter_receive(p));

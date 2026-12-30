@@ -111,27 +111,47 @@ inline int run(int argc, char **argv) {
         const auto alias = r.name();
         r.take("from");
         r.take("\"native:"+std::string(package)+"\"");
-        for (auto word : {";","pub","fnc","main","(",")",":","int","{","return"}) r.take(word);
+        for (auto word : {";","pub","fnc","main","("}) r.take(word);
+        const auto type = r.token();
+        const bool bytes = type == "Bytes";
+        View parameter;
+        if (bytes) {
+            parameter = r.name();
+            require(parameter != alias);
+            r.take(")");
+        } else require(type == ")");
+        for (auto word : {":","int","{","return"}) r.take(word);
         require(r.name() == alias);
         r.take(".");
         require(r.name() == symbol);
         r.take("(");
-        const auto a = r.integer();
-        r.take(",");
-        const auto b = r.integer();
+        int64_t a = 0, b = 0;
+        if (bytes) {
+            require(r.name() == parameter);
+        } else {
+            a = r.integer();
+            r.take(",");
+            b = r.integer();
+        }
         for (auto word : {")",";","}"}) r.take(word);
         r.finish();
 
-        // System V AMD64: argc/argv stay in edi/rsi. Push argument seven
-        // before call to align the stack to 16 bytes.
+        // System V AMD64: argc/argv stay in edi/rsi. The five-argument
+        // byte launcher uses a tail jump, preserving stack alignment.
         std::cout << ".section .rodata\n.Lpkg: .asciz \"" << package
                   << "\"\n.Lsym: .asciz \"" << symbol << "\"\n.Lhash: .asciz \"" << hash
                   << "\"\n.text\n.globl main\n.type main,@function\nmain:\n"
                      " leaq .Lpkg(%rip),%rdx\n leaq .Lsym(%rip),%rcx\n"
-                     " leaq .Lhash(%rip),%r8\n movabsq $" << std::to_string(a)
-                  << ",%r9\n movabsq $" << std::to_string(b)
-                  << ",%rax\n pushq %rax\n call atto_native_launch@PLT\n"
-                     " addq $8,%rsp\n ret\n.size main,.-main\n"
+                     " leaq .Lhash(%rip),%r8\n";
+        if (bytes) {
+            std::cout << " jmp atto_native_launch_bytes@PLT\n";
+        } else {
+            std::cout << " movabsq $" << std::to_string(a)
+                      << ",%r9\n movabsq $" << std::to_string(b)
+                      << ",%rax\n pushq %rax\n call atto_native_launch@PLT\n"
+                         " addq $8,%rsp\n ret\n";
+        }
+        std::cout << ".size main,.-main\n"
                      ".section .note.GNU-stack,\"\",@progbits\n" << std::flush;
         return std::cout ? 0 : 1;
     } catch (const std::exception&) {
