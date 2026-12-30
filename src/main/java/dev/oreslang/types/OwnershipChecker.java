@@ -116,6 +116,8 @@ public final class OwnershipChecker {
     private BorrowMirAuditV1.Collector borrowMirAudit;
     // Opt-in BorrowReportV1 lane: names of functions in checking order (null otherwise).
     private List<String> borrowReportOrder;
+    private Map<String, BorrowReportV1.CheckedMethod> borrowReportMethods;
+    private IdentityHashMap<Ast.BindingStmt, BorrowReportV1.ResultLoan> borrowReportResultLoans;
     private IdentityHashMap<Ast.BindingStmt, Ast.Stmt> borrowReportLoanExpiries;
     private BorrowMirLoanReplayV3.Collector loanV3;
     private final RuntimeParkingLoanGraph runtimeParking = new RuntimeParkingLoanGraph();
@@ -207,7 +209,9 @@ public final class OwnershipChecker {
             Ast.Program program, Map<Ast.BindingStmt, String> validatedShortAliases) {
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
         checker.borrowReportOrder = new ArrayList<>();
+        checker.borrowReportMethods = new LinkedHashMap<>();
         checker.borrowReportLoanExpiries = new IdentityHashMap<>();
+        checker.borrowReportResultLoans = new IdentityHashMap<>();
         String failure = null;
         try {
             checker.validate(program);
@@ -217,6 +221,8 @@ public final class OwnershipChecker {
         return new BorrowReportV1.Checked(
                 List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType, checker::effectiveParam,
                 (loan, statement) -> checker.borrowReportLoanExpiries.get(loan) == statement,
+                checker.borrowReportResultLoans::get, Map.copyOf(checker.borrowReportMethods),
+                dev.oreslang.ast.CheckedDispatchPlansV1.forProgram(program),
                 task -> checker.pendingTaskCaptures.containsKey(task)
                         && checker.pendingTaskCaptures.get(task).isEmpty());
     }
@@ -853,6 +859,13 @@ public final class OwnershipChecker {
                                         Origin.PARAM));
                     }
                 }
+            }
+            if (borrowReportOrder != null && !TypeChecker.isPreludeClass(klass)) {
+                String key = klass.name() + "." + method.name();
+                borrowReportOrder.add(key);
+                VarState receiver = scope.lookup("self");
+                borrowReportMethods.put(key, new BorrowReportV1.CheckedMethod(
+                        klass, method, receiver != null && receiver.kind == ValueKind.MUT_BORROW));
             }
             for (Ast.Param param : method.parameters()) scope.define(param.name(), stateForParam(effectiveParam(param)));
             defineImplicitArguments(scope, method.parameters());
@@ -2584,6 +2597,31 @@ public final class OwnershipChecker {
         state.borrowSource = value.borrowSource;
         state.borrowLease = value.borrowLease;
         state.inferredFieldView = inferredFieldView;
+        // Only a checked, live lease can survive a call in the report.
+        if (borrowReportResultLoans != null && inferredFieldView && state.borrowLease
+                && state.kind == ValueKind.IMM_BORROW && !state.rebindable
+                && state.borrowSource != null && state.borrowSource.origin == Origin.LOCAL
+                && binding.initializer() instanceof Ast.CallExpr call) {
+            Ast.Expr source = null;
+            if (call.callee() instanceof Ast.MemberExpr member) {
+                source = member.receiver();
+            } else if (call.callee() instanceof Ast.NameExpr name) {
+                Ast.FunctionDecl fn = findFunction(name.name(), call.arguments().size());
+                if (fn != null && fn.namedLifetimes() != null
+                        && fn.body().size() == 1 && fn.body().getFirst() instanceof Ast.ReturnStmt ret
+                        && ret.value() instanceof Ast.NameExpr result) {
+                    for (int i = 0; i < fn.parameters().size(); i++) {
+                        if (fn.parameters().get(i).name().equals(result.name())) source = call.arguments().get(i);
+                    }
+                } else if (fn != null && fn.namedLifetimes() == null && call.arguments().size() == 1)
+                    source = call.arguments().getFirst();
+            }
+            Ast.Expr place = source;
+            if (source instanceof Ast.RuntimeCallExpr op && op.operation().equals("borrow")
+                    && op.arguments().size() == 1) place = op.arguments().getFirst();
+            if (place instanceof Ast.NameExpr owner && scope.lookup(owner.name()) == state.borrowSource)
+                borrowReportResultLoans.put(binding, new BorrowReportV1.ResultLoan(source, owner.name(), storedType));
+        }
         state.sourceRequestFuture = requestFuture;
         state.taskResultTaken = priorTaskOwner != null && ownershipRoot(priorTaskOwner).taskResultTaken;
         state.taskResultReceipt = storedType.name().equals("Future") && (explicitReceipt

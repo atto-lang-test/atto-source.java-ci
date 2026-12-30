@@ -4359,11 +4359,14 @@ public final class TypeChecker {
             if (strictAttoEquality) {
                 Ast.TypeRef sourceType = binding.declaredType();
                 if (sourceType == null && binding.kind() == Ast.BindingKind.VAL
-                        && binding.initializer() instanceof Ast.RuntimeCallExpr op && op.operation().equals("borrow")
+                        && binding.initializer() instanceof Ast.RuntimeCallExpr op
+                        && (op.operation().equals("borrow") || op.operation().equals("take"))
                         && op.arguments().size() == 1 && op.arguments().getFirst() instanceof Ast.NameExpr place) {
                     Ast.ClassDecl owner = exactNewClass(place, env);
-                    if (NamedLifetimeSelectorProfile.plainClass(owner))
-                        sourceType = Ast.TypeRef.borrowed(Ast.TypeRef.simple(owner.name()), false);
+                    if (NamedLifetimeSelectorProfile.plainClass(owner)) {
+                        Ast.TypeRef nominal = Ast.TypeRef.simple(owner.name());
+                        sourceType = op.operation().equals("take") ? nominal : Ast.TypeRef.borrowed(nominal, false);
+                    }
                 }
                 if (sourceType == null) sourceType = inferredChannelSource;
                 if (sourceType == null && binding.kind() == Ast.BindingKind.VAL
