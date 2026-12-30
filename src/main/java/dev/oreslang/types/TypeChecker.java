@@ -17973,6 +17973,14 @@ public final class TypeChecker {
      * owned formal. Every other borrowed value stays a type mismatch here.
      */
     private Type explicitLoanReferent(Ast.Expr argument, Type actual, Type expected) {
+        // Only a direct borrow expression takes its mode from the resolved
+        // parameter. Never coerce a stored read loan to a writable reference.
+        // OwnershipChecker must still validate the entire projected place.
+        if (argument instanceof Ast.RuntimeCallExpr call && call.operation().equals("borrow")
+                && call.arguments().size() == 1 && expected instanceof Borrow formal && formal.mutable()
+                && actual instanceof Borrow loan) {
+            return new Borrow(loan.target(), true);
+        }
         boolean explicit = argument instanceof Ast.RuntimeCallExpr runtime
                 ? runtime.operation().equals("borrow")
                 : argument instanceof Ast.UnaryExpr unary

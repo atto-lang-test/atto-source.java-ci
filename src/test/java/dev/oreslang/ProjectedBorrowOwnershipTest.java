@@ -124,7 +124,7 @@ final class ProjectedBorrowOwnershipTest {
                   val List<Item> values = new List<Item>();
                   values.add(new Item(1));
                   val Holder holder = new Holder(values);
-                  update(mut holder);
+                  update(borrow! holder);
                   stdio.stdout.write(holder.items[0].number);
                   return;
                 }

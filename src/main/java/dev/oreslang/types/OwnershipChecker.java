@@ -5640,7 +5640,10 @@ public final class OwnershipChecker {
         }
         if (arg instanceof Ast.RuntimeCallExpr runtime && runtime.operation().equals("borrow")
                 && runtime.arguments().size() == 1) {
-            arg = new Ast.UnaryExpr("&", runtime.arguments().getFirst());
+            // Reuse the exclusive place and alias checks, including incoming
+            // loan provenance. The loan is held until the invocation returns.
+            boolean writable = param.type().isBorrow() && param.type().mutableBorrow();
+            arg = new Ast.UnaryExpr(writable ? "&mut" : "&", runtime.arguments().getFirst());
         }
         if (param.structural() && !param.type().isBorrow()) {
             rejectReadonlyInvocationTransfer(arg, callable);
@@ -5682,11 +5685,10 @@ public final class OwnershipChecker {
                     // same loan proof as the explicit spelling; it is not a move.
                     validateBorrow(state, mutable);
                     // A writable owner alone is not an explicit exclusive-loan
-                    // request. Keep explicitly declared borrowed formals
-                    // and existing borrowed-value forwarding separate.
-                    if (mutable && isImplicitBorrowParam(param)) {
+                    // request. Existing loan forwarding is checked below.
+                    if (mutable) {
                         throw error(E_BORROW, callable + " argument " + position
-                                + " requires an explicit mutable borrow for an inferred exclusive loan");
+                                + " requires an explicit mutable borrow (borrow! " + name.name() + ")");
                     }
                     return;
                 }
