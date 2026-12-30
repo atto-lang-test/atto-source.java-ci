@@ -90,6 +90,51 @@ final class ActorStartupArgumentsLifecycleTest {
             assertEquals(worker.generation(), observed.generation());
             worker.stop();
             assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+            assertEquals(0, runtime.workersSupervisionStats().orElseThrow().reserved());
+            assertEquals(0, runtime.rootSupervisionStats().reserved());
+        }
+    }
+
+    @Test void workersFailureStaysWithTheImmediateSupervisorThroughRetry() throws Exception {
+        try (var store = new SharedCodeImageStore(); var runtime = new ActorRuntime()) {
+            var image = store.publish("workers-control", Parser.parse("define actor Worker as end"));
+            var denied = new AtomicInteger();
+            var executor = new ActorRuntime.ActorCodeExecutor() {
+                @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
+                @Override public ActorRuntime.ActorOwnedGuestState initializeActor(String type,
+                        ActorRuntime.ActorContext<Object> context) {
+                    assertThrows(SecurityException.class, runtime::workersSupervisionStats);
+                    denied.incrementAndGet();
+                    throw new IllegalStateException("startup failed");
+                }
+                @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
+                        ActorRuntime.ActorInboxMail<Object> mail, ActorRuntime.ActorContext<Object> context) { }
+            };
+            var seen = new ArrayList<ActorRuntime.ActorFailureNotice>();
+            assertFalse(runtime.handleWorkersFailure(seen::add));
+            var ref = runtime.spawnWorkersCodeActor(ActorRuntime.ActorKind.SHARED,
+                    executor, "Worker", List.of(), 1);
+            assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> ref.getReady().get(5, TimeUnit.SECONDS));
+            assertTrue(ref.awaitTermination(5, TimeUnit.SECONDS));
+            assertEquals(1, denied.get());
+            assertTrue(runtime.pollRootSupervisionControl().isEmpty());
+            assertEquals(1, runtime.rootSupervisionStats().reserved());
+            assertEquals(1, runtime.workersSupervisionStats().orElseThrow().pending());
+            assertThrows(UnsupportedOperationException.class, () -> runtime.handleWorkersFailure(notice -> {
+                seen.add(notice);
+                assertEquals(ref.id(), notice.actor());
+                assertEquals(ref.generation(), notice.generation());
+                assertThrows(IllegalStateException.class, () -> runtime.handleWorkersFailure(seen::add));
+                throw new UnsupportedOperationException("observer unavailable");
+            }));
+            assertTrue(runtime.handleWorkersFailure(seen::add));
+            assertSame(seen.getFirst(), seen.getLast());
+            assertEquals(2, seen.size());
+            assertFalse(runtime.handleWorkersFailure(seen::add));
+            assertEquals(0, runtime.workersSupervisionStats().orElseThrow().reserved());
+            assertEquals(0, runtime.rootSupervisionStats().reserved());
+            assertTrue(runtime.pollRootSupervisionControl().isEmpty());
         }
     }
 }

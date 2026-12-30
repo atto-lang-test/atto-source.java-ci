@@ -8270,6 +8270,36 @@ public final class ActorRuntime implements AutoCloseable {
     // A single runtime-minted identity under root. No separate dispatcher.
     private ActorGroup sourceWorkers;
     private int sourceWorkersLimit;
+    // This non-actor supervisor retains terminal receipts independently
+    // of the actor registry. No dispatcher or mailbox thread is needed.
+    private volatile ActorSupervisorControlLane workersControl;
+
+    /** STOP-only observation. The host runs outside the ledger lock. A
+     * failed observer leaves the exact notice queued for another attempt. */
+    public boolean handleWorkersFailure(java.util.function.Consumer<ActorFailureNotice> observer) {
+        requireRawFailureHostAccess("observe workers CONTROL");
+        Objects.requireNonNull(observer, "observer");
+        var lane = workersControl;
+        if (lane == null) return false;
+        var delivery = lane.pollStrictMapped(d -> d).orElse(null);
+        if (delivery == null) return false;
+        var notice = delivery.notice();
+        try {
+            observer.accept(notice);
+        } catch (RuntimeException | Error failure) {
+            lane.retry(delivery);
+            throw failure;
+        }
+        lane.ack(delivery);
+        rootSupervisionControl.retireGracefully(notice.actor(), notice.generation());
+        return true;
+    }
+
+    public Optional<ActorControlStats> workersSupervisionStats() {
+        requireRawFailureHostAccess("inspect workers CONTROL");
+        var lane = workersControl;
+        return lane == null ? Optional.empty() : Optional.of(controlStats(lane.snapshot(), 0L));
+    }
 
     /** Called with runtimeLifecycleLock held. */
     private ActorGroup sourceWorkers() {
@@ -8285,6 +8315,7 @@ public final class ActorRuntime implements AutoCloseable {
         try {
             ActorGroup group = createActorGroup(supervisor);
             sourceWorkersLimit = Math.min(limit, group.memberLimit);
+            workersControl = new ActorSupervisorControlLane(sourceWorkersLimit);
             sourceWorkers = group;
             return group;
         } catch (RuntimeException | Error failure) {
@@ -8526,6 +8557,8 @@ public final class ActorRuntime implements AutoCloseable {
             ActorCell<M> cell = null;
             boolean linkedToParent = false;
             boolean rootControlReserved = false;
+            ActorSupervisorControlLane selectedControl = explicit == null ? null : workersControl;
+            boolean selectedControlReserved = false;
             boolean parentControlReserved = false;
             ActorId id = null;
             long generation = 0L;
@@ -8541,6 +8574,14 @@ public final class ActorRuntime implements AutoCloseable {
                 ActorRef<M> ref = new ActorRef<>(id, kind, generation, codeImage, codeActorType);
                 rootSupervisionControl.reserve(id, generation);
                 rootControlReserved = true;
+                if (selectedControl != null) {
+                    try {
+                        selectedControl.reserve(id, generation);
+                        selectedControlReserved = true;
+                    } catch (RejectedExecutionException exhausted) {
+                        throw new IllegalStateException("E_SPAWN_QUOTA: workers CONTROL full", exhausted);
+                    }
+                }
                 cell = new ActorCell<>(
                         ref,
                         kind,
@@ -8551,7 +8592,7 @@ public final class ActorRuntime implements AutoCloseable {
                         codeExecutor,
                         codeActorType,
                         directorSourceSlot,
-                        parent);
+                        parent, selectedControl);
                 cell.installStartup(startup);
                 // Lazy pools: the first actor of a kind creates its carrier here.
                 startCarrierForAdmission(kind, cell.dispatchLane);
@@ -8589,6 +8630,8 @@ public final class ActorRuntime implements AutoCloseable {
                                     throw new IllegalStateException(
                                             "parent's lifecycle ActorGroup changed during spawn");
                                 }
+                                if (inherited == sourceWorkers && inherited.managedWorkers.size() >= sourceWorkersLimit)
+                                    throw new IllegalStateException("E_SPAWN_QUOTA");
                                 if (inherited.managedWorkers.size() >= inherited.memberLimit) {
                                     throw new IllegalStateException(
                                             "ActorGroup managed worker limit exceeded: maximum "
@@ -8635,6 +8678,13 @@ public final class ActorRuntime implements AutoCloseable {
                 if (parentControlReserved && parent != null && id != null) {
                     try {
                         parent.childControl.retireGracefully(id, generation);
+                    } catch (RuntimeException cleanupFailure) {
+                        failure.addSuppressed(cleanupFailure);
+                    }
+                }
+                if (selectedControlReserved) {
+                    try {
+                        selectedControl.retireGracefully(id, generation);
                     } catch (RuntimeException cleanupFailure) {
                         failure.addSuppressed(cleanupFailure);
                     }
@@ -11503,6 +11553,8 @@ public final class ActorRuntime implements AutoCloseable {
         }
         // Keep identity and ownership live until the last physical receipt.
         if (sourceWorkers != null) {
+            if (workersControl.snapshot().reserved() != 0)
+                throw new IllegalStateException("linked workers CONTROL settlement incomplete");
             sourceWorkers.closeFromRuntime();
             synchronized (runtimeLifecycleLock) {
                 supervisors.remove(sourceWorkers.supervisor.id(), sourceWorkers.supervisor);
@@ -11866,6 +11918,8 @@ public final class ActorRuntime implements AutoCloseable {
         /** Retained only until the physical startup turn claims the packet. */
         private StartupArguments pendingStartup = StartupArguments.EMPTY;
         private final ActorCell<?> parent;
+        // Exact owner captured before publication. Group membership can change.
+        private final ActorSupervisorControlLane selectedControl;
         private final Set<ActorCell<?>> children = ConcurrentHashMap.newKeySet();
         /** Separate pre-reserved child terminal CONTROL plane. */
         private final ActorSupervisorControlLane childControl =
@@ -12056,7 +12110,8 @@ public final class ActorRuntime implements AutoCloseable {
                 ActorCodeExecutor codeExecutor,
                 String codeActorType,
                 SupervisorStrategy.SourceSlot directorSourceSlot,
-                ActorCell<?> parent) {
+                ActorCell<?> parent, ActorSupervisorControlLane selectedControl) {
+            this.selectedControl = selectedControl;
             this.storageActorOrdinal = nextStorageActorOrdinal.getAndIncrement();
             if (storageActorOrdinal <= 0) {
                 throw new IllegalStateException("runtime WAL actor slot sequence exhausted");
@@ -13277,15 +13332,19 @@ public final class ActorRuntime implements AutoCloseable {
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
                 catch (Throwable failure) { recordFinalizationFailure(failure); }
             } else {
-                // A root actor publishes into its pre-reserved root CONTROL slot.
+                // The fallback is capacity only. Root must never consume a
+                // worker failure on behalf of its immediate supervisor.
                 try {
                     ActorFailureNotice notice = ref.terminalFailureNotice.get();
                     if (notice != null) {
-                        if (!rootSupervisionControl.publish(notice)) {
+                        var owner = selectedControl == null ? rootSupervisionControl : selectedControl;
+                        if (!owner.publish(notice)) {
                             throw new IllegalStateException(
-                                    "duplicate root CONTROL publication for " + ref.id());
+                                    "duplicate supervisor CONTROL publication for " + ref.id());
                         }
                     } else {
+                        if (selectedControl != null)
+                            selectedControl.retireGracefully(ref.id(), ref.generation());
                         rootSupervisionControl.retireGracefully(ref.id(), ref.generation());
                     }
                 }
