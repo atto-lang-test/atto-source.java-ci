@@ -1,0 +1,20 @@
+name: Native dependency scalar AOT
+on:
+  pull_request:
+    paths:
+      - compiler/native_dependency_v1.hpp
+      - compiler/main.cpp
+      - compiler/source_input.hpp
+      - tests/native_dependency*
+      - .github/workflows/native-dependency.yml
+permissions:
+  contents: read
+jobs:
+  scalar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh tests/native_dependency.sh
