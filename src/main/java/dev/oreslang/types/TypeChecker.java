@@ -64,7 +64,7 @@ public final class TypeChecker {
             "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
             "Generator", "AsyncGenerator", "AsyncIterator", "IteratorResult",
             "File", "BinaryFile", "ChildProcess", "ExitStatus", "ProcessOutput", "ProcessError",
-            "HttpServer", "HttpExchange", "HttpHandler", "HttpResponse", "HttpResponseDraft",
+            "HttpServer", "HttpExchange", "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
             "TcpConnection", "UdpSocket", "UdpPacket",
             "NioConnection", "NioListener", "NioReader", "NioWriter");
 
@@ -1172,7 +1172,7 @@ public final class TypeChecker {
                 "Box", "Arc", "Weak", "Rc", "RefCell", "Mutex", "RwLock", "ByteBuffer",
                 "SharedMutex", "Atomic", "ShardedCounter", "Channel", "BoundedQueue", "QueueTicket", "QueuePush", "QueuePop", "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
                 "Object", "List", "Option", "Result", "Future",
-                "HttpServer", "HttpExchange", "HttpHandler", "HttpResponse", "TcpConnection",
+                "HttpServer", "HttpExchange", "HttpHandler", "HttpRequest", "HttpResponse", "TcpConnection",
                 "HttpClientResponse", "HttpClientBody",
                 "ChildProcess", "ExitStatus", "ProcessOutput", "ProcessError",
                 "ActorMail", "ActorOutput", "ActorOutputStream", "ActorId", "ActorKind", "ActorGroup", "Topic", "Subscription", "ActorStream", "StreamOperator",
@@ -1203,7 +1203,7 @@ public final class TypeChecker {
                         throw new IllegalArgumentException(
                                 klass.name() + " is a reserved actor protocol type; user classes cannot shadow it");
                     }
-                    if (Set.of("HttpResponse", "HttpClientResponse", "HttpClientBody")
+                    if (Set.of("HttpRequest", "HttpResponse", "HttpClientResponse", "HttpClientBody")
                             .contains(klass.name())) {
                         throw new IllegalArgumentException(
                                 klass.name() + " is a sealed HTTP transport type; user classes cannot shadow it");
@@ -1224,9 +1224,9 @@ public final class TypeChecker {
                         throw new IllegalArgumentException(
                                 alias.name() + " is a reserved actor protocol type; type aliases cannot shadow it");
                     }
-                    if (alias.name().equals("HttpResponse")) {
+                    if (Set.of("HttpRequest", "HttpResponse").contains(alias.name())) {
                         throw new IllegalArgumentException(
-                                "HttpResponse is a sealed transport response type; type aliases cannot shadow it");
+                                alias.name() + " is a sealed HTTP transport type; type aliases cannot shadow it");
                     }
                     { localNames.add(alias.name()); userDeclaredNames.add(alias.name()); }
                     nonFunctionDeclarations.add(alias.name());
@@ -2393,6 +2393,17 @@ public final class TypeChecker {
         // and verified non-suspending critical loan may lower these fields.
         dev.oreslang.runtime.SealedScalarState.validateActor(klass);
         Ast.ActorMessageContract protocol = klass.actorMessageContract();
+        boolean unaryHttp = klass.actorConcurrency().unaryHttp();
+        if (unaryHttp) {
+            if (klass.isAbstract() || klass.actorKind() == Ast.ActorKind.UNTRUSTED
+                    || !klass.parents().isEmpty() || !klass.genericParameters().isEmpty()
+                    || !Ast.TypeRef.simple("HttpRequest").equals(protocol.receives())
+                    || !Ast.TypeRef.simple("HttpResponse").equals(protocol.sends())) {
+                throw new IllegalArgumentException("unary HTTP actor requires concrete trusted receives HttpRequest sends HttpResponse");
+            }
+            if (klass.methods().stream().noneMatch(method -> method.name().equals("receive")))
+                throw new IllegalArgumentException("unary HTTP actor requires receive(ActorMail<HttpRequest>) returning HttpResponse");
+        }
         if (protocol.receives() != null) {
             if (protocol.receives().name().equals("never"))
                 throw new IllegalArgumentException(
@@ -2414,7 +2425,7 @@ public final class TypeChecker {
                 throw new IllegalArgumentException("E_ACTOR_RECEIVES: " + failure.getMessage(), failure);
             }
         }
-        if (protocol.sends() != null && !provablySendsNothing(klass)) {
+        if (!unaryHttp && protocol.sends() != null && !provablySendsNothing(klass)) {
             // Direct calls are already checked against the receiver's
             // ActorRef<ActorClass>, but a complete sends effect must also
             // account for helper calls, callbacks, inherited methods and
@@ -3255,11 +3266,13 @@ public final class TypeChecker {
                                 "actor mailbox handler '" + klass.name()
                                         + ".receive' parameter must be ActorMail<T>");
                     }
-                    validateActorCallableBoundaryType(
-                            mail.arguments().getFirst(),
-                            klass.actorKind(),
-                            false,
-                            "mailbox payload of actor '" + klass.name() + ".receive'");
+                    if (concurrency.unaryHttp()) {
+                        if (!mail.arguments().getFirst().equals(new Named("HttpRequest", List.of())))
+                            throw new IllegalArgumentException("unary HTTP receive requires ActorMail<HttpRequest>");
+                    } else {
+                        validateActorCallableBoundaryType(mail.arguments().getFirst(), klass.actorKind(), false,
+                                "mailbox payload of actor '" + klass.name() + ".receive'");
+                    }
                 }
                 env.define(param.name(), parameterType, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
                 if (strictAttoEquality) env.defineStrictSourceType(param.name(), param.type());
@@ -3271,9 +3284,13 @@ public final class TypeChecker {
                 throw new IllegalArgumentException(
                         "actor lifecycle hook '" + klass.name() + ".on_start' must return void");
             }
-            if (actorReceiveHook && returns != Primitive.VOID) {
-                throw new IllegalArgumentException(
-                        "actor mailbox handler '" + klass.name() + ".receive' must return void");
+            if (actorReceiveHook) {
+                Type expected = concurrency.unaryHttp()
+                        ? new Named("HttpResponse", List.of()) : Primitive.VOID;
+                if (!returns.equals(expected)) {
+                    throw new IllegalArgumentException("actor mailbox handler '" + klass.name()
+                            + ".receive' must return " + (concurrency.unaryHttp() ? "HttpResponse" : "void"));
+                }
             }
             if (method.async()) {
                 validateAsyncBoundaryType(
@@ -6562,6 +6579,8 @@ public final class TypeChecker {
                                         + " does not accept call-site type arguments");
                     }
                     if (member.member().equals("send")) {
+                        if (currentClassOwner != null && currentClassOwner.actorConcurrency().unaryHttp())
+                            throw new IllegalArgumentException("unary HTTP receive returns its response; self.send is unavailable");
                         if (call.arguments().size() != 1) {
                             throw new IllegalArgumentException(
                                     "self.send expects exactly one outbound value");
@@ -11025,7 +11044,7 @@ public final class TypeChecker {
                 : findMethodTarget(klass, nominal, methodName, 1, new LinkedHashSet<>());
         if (callback == null || !isHttpDispatchMethod(callback.method()))
             throw new IllegalArgumentException(
-                    "HTTP dispatcher requires a public synchronous method with readonly self and take! HttpExchange returning void");
+                    "HTTP dispatcher requires a public non-async method with readonly self and take! HttpExchange returning void");
         requireAssignable(typeOf(call.arguments().getLast(), env, generics, self),
                 Primitive.INT, "HTTP dispatch lane count");
         return new Named("Future", List.of(Primitive.VOID));
@@ -11033,10 +11052,10 @@ public final class TypeChecker {
 
     /** The evaluator repeats this check for the method on the actual receiver. */
     public static boolean isHttpDispatchMethod(Ast.MethodDecl method) {
-        return !method.isStatic() && !method.isAbstract() && !method.async() && !method.suspends()
+        return !method.isStatic() && !method.isAbstract() && !method.async()
                 && method.visibility() == Ast.Visibility.PUBLIC && method.genericParameters().isEmpty()
                 && (method.explicitReceiverType() == null || !method.explicitReceiverType().mutableBorrow())
-                && method.annotations().stream().anyMatch(a -> a.name().equals("$ReadonlySelf"))
+                && OwnershipChecker.readonlyDispatcherReceiver(method)
                 && method.parameters().size() == 1
                 && method.parameters().getFirst().consuming() && !method.parameters().getFirst().structural()
                 && method.parameters().getFirst().type().equals(Ast.TypeRef.simple("HttpExchange"))
@@ -11105,6 +11124,12 @@ public final class TypeChecker {
                 case "close" -> new Function(List.of(), voidFuture);
                 default -> throw new IllegalArgumentException(
                         "unknown HttpClientBody member " + name);
+            };
+            case "HttpRequest" -> switch (name) {
+                case "method", "target", "request_id" -> Primitive.STRING;
+                case "header", "query" -> new Function(List.of(Primitive.STRING), Primitive.STRING);
+                case "body_text" -> new Function(List.of(), new Named("Future", List.of(Primitive.STRING)));
+                default -> throw new IllegalArgumentException("unknown unary HTTP request member " + name);
             };
             case "HttpExchange" -> switch (name) {
                 case "can_respond" -> Primitive.BOOL;
@@ -11318,7 +11343,7 @@ public final class TypeChecker {
         }
 
         if (named.name().equals("UdpSocket") || named.name().equals("UdpPacket")
-                || named.name().equals("TcpConnection") || named.name().equals("HttpExchange") || named.name().equals("HttpServer") || named.name().equals("HttpHandler") || named.name().equals("HttpResponse") || named.name().equals("HttpResponseDraft")
+                || named.name().equals("TcpConnection") || named.name().equals("HttpExchange") || named.name().equals("HttpServer") || named.name().equals("HttpHandler") || named.name().equals("HttpRequest") || named.name().equals("HttpResponse") || named.name().equals("HttpResponseDraft")
                 || named.name().equals("HttpClientResponse") || named.name().equals("HttpClientBody")
                 || named.name().equals("Box") || named.name().equals("Arc")
                 || named.name().equals("Weak") || named.name().equals("Rc")

@@ -3005,9 +3005,9 @@ public final class Parser {
      * allocation primitive. Actor construction/spawn must still be lowered by
      * the runtime before source programs may instantiate actor classes.
      */
-    private record ActorPrefix(Ast.ActorTransport transport, boolean serial) {
+    private record ActorPrefix(Ast.ActorTransport transport, boolean serial, boolean unary) {
         private static final ActorPrefix DEFAULT =
-                new ActorPrefix(Ast.ActorTransport.GENERIC, false);
+                new ActorPrefix(Ast.ActorTransport.GENERIC, false, false);
     }
 
     /**
@@ -3017,12 +3017,17 @@ public final class Parser {
      */
     private ActorPrefix parseActorPrefix() {
         boolean serial = false;
+        boolean unary = false;
         Ast.ActorTransport transport = Ast.ActorTransport.GENERIC;
         boolean recognized = false;
         for (;;) {
             if (matchContextualIdentifier("serial")) {
                 if (serial) throw error(previous(), "duplicate serial actor modifier");
                 serial = true;
+                recognized = true;
+            } else if (matchContextualIdentifier("unary")) {
+                if (unary) throw error(previous(), "duplicate unary actor modifier");
+                unary = true;
                 recognized = true;
             } else if (matchContextualIdentifier("http")) {
                 if (transport != Ast.ActorTransport.GENERIC)
@@ -3044,7 +3049,9 @@ public final class Parser {
         }
         if (recognized && !check(ACTOR) && !check(ISOACTOR))
             throw error(peek(), "serial/http/tcp/websocket modifiers require an actor declaration");
-        return new ActorPrefix(transport, serial);
+        if (unary && transport != Ast.ActorTransport.HTTP)
+            throw error(peek(), "unary actor modifier requires HTTP transport in this profile");
+        return new ActorPrefix(transport, serial, unary);
     }
 
     private Ast.Decl parseDefinedActorClass(
@@ -3765,7 +3772,7 @@ public final class Parser {
         return new Ast.ClassDecl(
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
-                        prefix.serial()),
+                        prefix.serial(), prefix.unary()),
                 sealedStateFields, new Ast.ActorMessageContract(receives, sends));
     }
 
