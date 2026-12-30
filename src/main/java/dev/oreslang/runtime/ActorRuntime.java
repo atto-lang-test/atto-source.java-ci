@@ -248,7 +248,8 @@ public final class ActorRuntime implements AutoCloseable {
                         ActorFrameArena.DEFAULT_MAX_FRAMES, ActorFrameArena.DEFAULT_MAX_BYTES,
                         cell.actorChargeLedger,
                         n -> current.runtime().reserveSharedRuntimeBytes(n, "actor continuation frames"),
-                        current.runtime()::releaseSharedRuntimeBytes);
+                        current.runtime()::releaseSharedRuntimeBytes,
+                        INTERNAL_CONTINUATION_SLOTS + 1);
             }
             return cell.frameArena;
         }

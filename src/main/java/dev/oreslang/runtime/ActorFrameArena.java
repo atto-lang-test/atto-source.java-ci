@@ -25,7 +25,7 @@ final class ActorFrameArena {
     // Leaf token: capabilities never retain the arena or other frame payloads.
     private final Object arenaIdentity = new Object();
     private final ExecutionContext.AllocationDomain owner;
-    private final int maxFrames, maxBytes;
+    private final int maxFrames, maxBytes, maxIssuedExecutions;
     private final ActorChargeLedger ledger;
     private final LongConsumer runtimeCharge, runtimeRefund;
     private final IntFunction<byte[]> allocator;
@@ -45,10 +45,22 @@ final class ActorFrameArena {
             ActorChargeLedger ledger, LongConsumer runtimeCharge, LongConsumer runtimeRefund) {
         this(owner, maxFrames, maxBytes, ledger, runtimeCharge, runtimeRefund, byte[]::new);
     }
+    /** The mailbox bounds queued identities independently of physically allocated frames. */
+    ActorFrameArena(ExecutionContext.AllocationDomain owner, int maxFrames, int maxBytes,
+            ActorChargeLedger ledger, LongConsumer runtimeCharge, LongConsumer runtimeRefund,
+            int queuedExecutionCapacity) {
+        this(owner, maxFrames, maxBytes, ledger, runtimeCharge, runtimeRefund, byte[]::new,
+                queuedExecutionCapacity);
+    }
     /** Trusted allocator must return a fresh zeroed exact-size array, without reentry. */
     ActorFrameArena(ExecutionContext.AllocationDomain owner, int maxFrames, int maxBytes,
             ActorChargeLedger ledger, LongConsumer runtimeCharge, LongConsumer runtimeRefund,
             IntFunction<byte[]> allocator) {
+        this(owner, maxFrames, maxBytes, ledger, runtimeCharge, runtimeRefund, allocator, 0);
+    }
+    private ActorFrameArena(ExecutionContext.AllocationDomain owner, int maxFrames, int maxBytes,
+            ActorChargeLedger ledger, LongConsumer runtimeCharge, LongConsumer runtimeRefund,
+            IntFunction<byte[]> allocator, int queuedExecutionCapacity) {
         this.owner = Objects.requireNonNull(owner);
         this.allocator = Objects.requireNonNull(allocator);
         this.ledger = Objects.requireNonNull(ledger);
@@ -56,7 +68,9 @@ final class ActorFrameArena {
         this.runtimeRefund = Objects.requireNonNull(runtimeRefund);
         if (owner.kind() != ExecutionContext.AllocationKind.ACTOR || maxFrames < 1 || maxFrames > 4096
                 || maxBytes < 1 || maxBytes > (1 << 24)) throw new IllegalArgumentException("invalid arena quota/domain");
+        if (queuedExecutionCapacity < 0) throw new IllegalArgumentException("invalid queued execution capacity");
         this.maxFrames = maxFrames; this.maxBytes = maxBytes;
+        this.maxIssuedExecutions = Math.addExact(maxFrames, queuedExecutionCapacity);
         this.synchronousDomain = ExecutionContext.allocateRuntimeDomain();
     }
     ExecutionContext.AllocationDomain allocationDomain() { return owner; }
@@ -71,7 +85,7 @@ final class ActorFrameArena {
             throw new SecurityException("parent execution is not exactly issued in this arena");
         long parentExecution = parent == null ? 0 : parent.id().execution();
         requireExecutable();
-        if (issued.size() == maxFrames || nextLogicalExecution == Long.MAX_VALUE) throw budget();
+        if (issued.size() == maxIssuedExecutions || nextLogicalExecution == Long.MAX_VALUE) throw budget();
         ExecutionContext e = ExecutionContext.actor(schedulerDomain, nextLogicalExecution,
                 owner.domain(), owner.owner(), owner.generation(), parentExecution, 0);
         issued.put(e, new Stack());
