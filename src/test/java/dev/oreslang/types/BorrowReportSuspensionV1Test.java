@@ -72,8 +72,8 @@ class BorrowReportSuspensionV1Test {
     @Test
     void unsupportedSuspensionShapesStayUnavailable() {
         String[] sources = {
-                DATA + "pub susp fnc main(): int { val p = new Parcel(21); const view = borrow! p; "
-                        + "loop { if p.value eq 21 then await process.sleep_async(1); break; fi } return view.value + view.value; }",
+                DATA + "pub susp fnc main(): int { val p = new Parcel(21); "
+                        + "loop { val borrowed = borrow! p; if borrowed.value eq 21 then break; fi } return p.value + p.value; }",
                 "pub susp fnc main(): int { return await task<int> { return 42; }; }",
                 "pub susp fnc main(): int { val x = 42; val pending = task<int> { return x; }; return await pending; }",
         };

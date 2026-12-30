@@ -7,7 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * {@code --emit-borrow-report <source.atto>... --out <report.jsonl> [--compiler-git-sha SHA]}.
+ * {@code --emit-borrow-report <source.atto>... --out <report.jsonl> [--compiler-git-sha SHA] [--strict-atto-standalone]}.
  * Writes one {@link BorrowReportV1} line per checked function, for
  * {@code atto-borrow-conform cross-check} in atto-lang/atto-borrow-checker.rs.
  */
@@ -21,7 +21,7 @@ public final class BorrowReportCli {
     public static int run(String[] args, PrintStream out, PrintStream err) {
         if (args.length == 1 && args[0].equals("--help")) {
             out.println("Usage: BorrowReportCli --emit-borrow-report <source.atto>... --out <report.jsonl>"
-                    + " [--compiler-git-sha SHA]");
+                    + " [--compiler-git-sha SHA] [--strict-atto-standalone]");
             out.println("Each source must be standalone. This command does not link imports.");
             return 0;
         }
@@ -31,10 +31,12 @@ public final class BorrowReportCli {
         }
         String output = null;
         String sha = "unknown";
+        boolean strictStandalone = false;
         java.util.List<String> sources = new java.util.ArrayList<>();
         for (int i = 1; i < args.length; i++) {
             if (args[i].equals("--out") && i + 1 < args.length) output = args[++i];
             else if (args[i].equals("--compiler-git-sha") && i + 1 < args.length) sha = args[++i];
+            else if (args[i].equals("--strict-atto-standalone")) strictStandalone = true;
             else sources.add(args[i]);
         }
         if (output == null || sources.isEmpty()) {
@@ -49,7 +51,7 @@ public final class BorrowReportCli {
                     err.println("Source budget exceeded: " + source);
                     return 2;
                 }
-                report.append(BorrowReportV1.report(new String(bytes, StandardCharsets.UTF_8), source, sha));
+                report.append(BorrowReportV1.report(new String(bytes, StandardCharsets.UTF_8), source, sha, strictStandalone));
             } catch (BorrowReportV1.UnlinkedSource e) {
                 err.println(source + ": " + e.getMessage());
                 return 2;

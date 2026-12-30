@@ -26,7 +26,7 @@ import java.util.function.UnaryOperator;
  *   <li>{@code local}: the production {@link OwnershipChecker}'s own verdict
  *       and stable {@link OwnershipDiagnosticCode}.</li>
  *   <li>{@code mir}: the function lowered to canonical
- *       {@code atto-borrow-mir-v1}, for a restricted straight-line profile.</li>
+ *       {@code atto-borrow-mir-v1}, for a restricted structured control profile.</li>
  * </ul>
  * Anything outside the profile yields {@code mirUnavailable} with a reason,
  * never a partial graph. The lowering is derived from the type-checked AST
@@ -66,11 +66,16 @@ public final class BorrowReportV1 {
      * @throws UnlinkedSource if the input needs import metadata
      */
     public static String report(String source, String sourcePath, String compilerGitSha) {
+        return report(source, sourcePath, compilerGitSha, false);
+    }
+
+    /** Select the same strict parser/type profile as standalone Atto compilation. */
+    public static String report(String source, String sourcePath, String compilerGitSha, boolean strictStandalone) {
         String sha = sha256(source);
         Ast.Program program;
         TypeChecker.TypeCheckResult typed;
         try {
-            program = Parser.parse(source);
+            program = strictStandalone ? Parser.parseStrictAtto(source) : Parser.parse(source);
         } catch (RuntimeException e) {
             return moduleReject("E_SYNTAX", e, sourcePath, compilerGitSha);
         }
@@ -78,7 +83,8 @@ public final class BorrowReportV1 {
         // The L3 local verdict must describe a real compiler decision.
         if (!program.imports().isEmpty()) throw new UnlinkedSource();
         try {
-            typed = TypeChecker.checkTypesWithDiagnostics(program);
+            typed = strictStandalone ? TypeChecker.checkTypesWithDiagnostics(program, true)
+                    : TypeChecker.checkTypesWithDiagnostics(program);
         } catch (RuntimeException e) {
             return moduleReject(codeOf(e.getMessage(), "E_TYPE"), e, sourcePath, compilerGitSha);
         }
@@ -169,6 +175,14 @@ public final class BorrowReportV1 {
         private int nextOwner = 1;
         private int nextLoan = 1;
         private boolean returnsCopy;
+        private Ast.NamedLifetimeContract namedLifetimes;
+        private ExitCollector loopExit;
+        private ExitCollector catchExit;
+        private int branchDepth;
+
+        private record FlowEnd(int block, Set<Integer> must, Set<Integer> may) { }
+
+        private record ExitCollector(Set<Integer> outerOwners, Set<String> outerLoans, List<FlowEnd> ends) { }
 
         Lowering(Checked checked, Map<String, Ast.FunctionDecl> functions,
                  Map<String, Ast.ClassDecl> classes, Map<Ast.BindingStmt, String> aliases,
@@ -184,12 +198,13 @@ public final class BorrowReportV1 {
         }
 
         String lower(Ast.FunctionDecl fn, String gitSha, String sourceSha, long functionId) {
-            if (fn.namedLifetimes() != null || fn.kind() != Ast.CallableKind.FNC || fn.actorKind() != Ast.ActorKind.NONE
+            if (fn.kind() != Ast.CallableKind.FNC || fn.actorKind() != Ast.ActorKind.NONE
                     || fn.async() || fn.generator() || fn.structural()
                     || fn.nonLexical() || fn.trapped() || !fn.effects().isEmpty()
                     || !fn.genericParameters().isEmpty()) {
                 throw new Unsupported("async, actor, generic or effectful callable outside " + PROFILE);
             }
+            namedLifetimes = fn.namedLifetimes();
             suspensionProfile = fn.suspends();
             if (suspensionProfile && (!closedDeclarations || !fn.annotations().isEmpty()
                     || !isBuiltinScalar(fn.returnType()))) {
@@ -229,7 +244,7 @@ public final class BorrowReportV1 {
 
         /**
          * Lower one lexical statement list. Returns true when every path through
-         * it has returned. {@code ownLoans} are the borrow locals whose scope is
+         * it has exited via return, break or exceptional control. {@code ownLoans} are the borrow locals whose scope is
          * this list. A nested ({@code scoped}) list releases its own owners at
          * its end: Drop, or DropIfOwned when consumed on only some paths. Owners
          * of the function body are released by the canonical exit drops instead.
@@ -241,14 +256,18 @@ public final class BorrowReportV1 {
                     for (String name : referencedNames(stmts.get(i))) lastUse.put(name, i);
                 }
             }
+            Set<Integer> outerOwners = new HashSet<>(owners.values());
             List<Integer> ownOwners = new ArrayList<>();
             for (int i = 0; i < stmts.size(); i++) {
                 Ast.Stmt stmt = stmts.get(i);
                 Set<String> before = new HashSet<>(loans.keySet());
                 int ownersBefore = nextOwner;
                 if (suspensionProfile && !(stmt instanceof Ast.BindingStmt || stmt instanceof Ast.ReturnStmt
+                        || stmt instanceof Ast.IfStmt && (loopExit != null || catchExit != null)
+                        || stmt instanceof Ast.LoopStmt || stmt instanceof Ast.TryStmt
+                        || stmt instanceof Ast.BreakStmt
                         || stmt instanceof Ast.ExprStmt expression && expression.expression() instanceof Ast.AwaitExpr)) {
-                    throw new Unsupported("non-straight-line statement in suspension profile");
+                    throw new Unsupported("unsupported statement in suspension profile");
                 }
                 if (stmt instanceof Ast.BindingStmt binding) {
                     binding(binding);
@@ -271,6 +290,36 @@ public final class BorrowReportV1 {
                     // A discarded owned result is a temporary owner, dropped at scope end.
                     if (result != null && !result.isBorrow()
                             && !isCopy.test(result)) define("$discarded" + nextOwner, false);
+                } else if (stmt instanceof Ast.BreakStmt && loopExit != null) {
+                    recordExit(loopExit);
+                    if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after break");
+                    return true;
+                } else if (stmt instanceof Ast.ExprStmt expression
+                        && expression.expression() instanceof Ast.RuntimeCallExpr runtime
+                        && runtime.operation().equals("throw") && catchExit != null) {
+                    if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after throw");
+                    if (runtime.arguments().size() != 1 || !(runtime.arguments().getFirst() instanceof Ast.NewExpr error)
+                            || !Ast.TypeRef.simple("Error").equals(error.type())
+                            || classes.get("Error") == null || !TypeChecker.isPreludeClass(classes.get("Error"))
+                            || error.arguments().size() != 1
+                            || !(error.arguments().getFirst() instanceof Ast.LiteralExpr literal)
+                            || !(literal.value() instanceof String))
+                        throw new Unsupported("unproved thrown payload");
+                    exceptionalEdge(); // Error allocation can fail before transfer
+                    int payload = define("$throw:" + nextOwner, false);
+                    consume(payload); // transfer to the exceptional continuation
+                    recordExit(catchExit);
+                    return true;
+                } else if (stmt instanceof Ast.LoopStmt loop) {
+                    if (loopStatement(loop)) {
+                        if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after loop");
+                        return true;
+                    }
+                } else if (stmt instanceof Ast.TryStmt attempt) {
+                    if (tryStatement(attempt)) {
+                        if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after try");
+                        return true;
+                    }
                 } else if (stmt instanceof Ast.IfStmt conditional) {
                     if (ifStatement(conditional)) {
                         if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after return");
@@ -285,7 +334,9 @@ public final class BorrowReportV1 {
                 else endLoansLastUsedAt(i, lastUse, ownLoans);
             }
             if (!suspensionProfile) endLoansLastUsedAt(Integer.MAX_VALUE, Map.of(), ownLoans);
-            if (scoped) {
+            if (scoped && (loopExit != null || catchExit != null)) {
+                dropRegionLocals(outerOwners);
+            } else if (scoped) {
                 for (int k = ownOwners.size() - 1; k >= 0; k--) {
                     int o = ownOwners.get(k);
                     if (must.contains(o)) continue;
@@ -297,26 +348,33 @@ public final class BorrowReportV1 {
             return false;
         }
 
-        /** if / else-if / else as a structured CFG. True when every arm returns. */
+        /** if / else-if / else as a structured CFG. True when every arm exits. */
         private boolean ifStatement(Ast.IfStmt conditional) {
             Map<String, Integer> savedOwners = new HashMap<>(owners);
             Map<String, int[]> savedLoans = new LinkedHashMap<>(loans);
             List<Integer> ends = new ArrayList<>();
             List<Set<Integer>> endMust = new ArrayList<>();
             List<Set<Integer>> endMay = new ArrayList<>();
-            List<List<Ast.Stmt>> arms = new ArrayList<>();
+            Map<String, Ast.TypeRef> savedTypes = new HashMap<>(types);
+            Map<String, Ast.BindingStmt> savedDeclarations = new HashMap<>(loanDeclarations);
             for (Ast.IfBranch branch : conditional.branches()) {
-                copyOperands(branch.condition(), true);
+                if (suspensionProfile || loopExit != null || catchExit != null) {
+                    if (!suspensionScalar(branch.condition()).name().equals("bool"))
+                        throw new Unsupported("unproved structured condition");
+                } else copyOperands(branch.condition(), true);
                 int test = current; // before newBlock(), which moves current
                 int thenBlock = newBlock();
                 int elseBlock = newBlock();
                 successors.get(test).add(thenBlock);
                 successors.get(test).add(elseBlock);
-                arms.add(branch.body());
+
                 Set<Integer> mustAtTest = new HashSet<>(must);
                 Set<Integer> mayAtTest = new HashSet<>(may);
                 current = thenBlock;
-                if (!lowerList(branch.body(), new HashSet<>(), true)) {
+                branchDepth++;
+                boolean terminal = lowerList(branch.body(), new HashSet<>(), true);
+                branchDepth--;
+                if (!terminal) {
                     ends.add(current);
                     endMust.add(new HashSet<>(must));
                     endMay.add(new HashSet<>(may));
@@ -325,13 +383,20 @@ public final class BorrowReportV1 {
                 owners.putAll(savedOwners);
                 loans.clear();
                 loans.putAll(savedLoans);
+                types.clear();
+                types.putAll(savedTypes);
+                loanDeclarations.clear();
+                loanDeclarations.putAll(savedDeclarations);
                 must.clear();
                 must.addAll(mustAtTest);
                 may.clear();
                 may.addAll(mayAtTest);
                 current = elseBlock;
             }
-            if (!lowerList(conditional.elseBody(), new HashSet<>(), true)) {
+            branchDepth++;
+            boolean terminalElse = lowerList(conditional.elseBody(), new HashSet<>(), true);
+            branchDepth--;
+            if (!terminalElse) {
                 ends.add(current);
                 endMust.add(new HashSet<>(must));
                 endMay.add(new HashSet<>(may));
@@ -340,6 +405,10 @@ public final class BorrowReportV1 {
             owners.putAll(savedOwners);
             loans.clear();
             loans.putAll(savedLoans);
+            types.clear();
+            types.putAll(savedTypes);
+            loanDeclarations.clear();
+            loanDeclarations.putAll(savedDeclarations);
             if (ends.isEmpty()) return true;
             int join = newBlock();
             must.clear();
@@ -352,6 +421,131 @@ public final class BorrowReportV1 {
             }
             current = join;
             return false;
+        }
+
+        private ExitCollector newCollector() {
+            return new ExitCollector(Set.copyOf(owners.values()), Set.copyOf(loans.keySet()), new ArrayList<>());
+        }
+
+        private FlowEnd flowEnd() {
+            return new FlowEnd(current, Set.copyOf(must), Set.copyOf(may));
+        }
+
+        private void joinEnds(List<FlowEnd> ends) {
+            int join = newBlock();
+            must.clear();
+            must.addAll(ends.getFirst().must());
+            may.clear();
+            for (FlowEnd end : ends) {
+                successors.get(end.block()).add(join);
+                must.retainAll(end.must());
+                may.addAll(end.may());
+            }
+        }
+
+        private void dropRegionLocals(Set<Integer> outerOwners) {
+            List<Integer> local = owners.values().stream().distinct().filter(id -> !outerOwners.contains(id))
+                    .sorted(java.util.Comparator.reverseOrder()).toList();
+            for (int id : local) {
+                if (must.contains(id)) continue;
+                // Even Copy slot identities in a repeating scope must be retired
+                // before reinitialization on the next iteration.
+                emit("{\"op\":\"" + (may.contains(id) ? "DropIfOwned" : "Drop") + "\",\"owner\":" + id + "}");
+                must.add(id);
+                may.add(id);
+            }
+        }
+
+        private void recordExit(ExitCollector exits) {
+            if (!loans.keySet().equals(exits.outerLoans()))
+                throw new Unsupported("structured exit with a changed lexical loan set");
+            dropRegionLocals(exits.outerOwners());
+            exits.ends().add(flowEnd());
+        }
+
+        /** Represent the actual back edge and each break, with per-edge cleanup.
+         * Only the closed scalar/nominal region profile is admitted. */
+        private boolean loopStatement(Ast.LoopStmt loop) {
+            requireClosedControl();
+            Map<String, Integer> savedOwners = new HashMap<>(owners);
+            Map<String, Ast.TypeRef> savedTypes = new HashMap<>(types);
+            ExitCollector exits = newCollector();
+            int entry = current;
+            int header = newBlock();
+            successors.get(entry).add(header);
+            loopExit = exits;
+            boolean terminal = lowerList(loop.body(), new HashSet<>(), true);
+            loopExit = null;
+            if (!terminal) {
+                if (suspensionProfile) emit("{\"op\":\"Suspend\"}"); // implicit cooperative backedge
+                successors.get(current).add(header);
+            }
+            owners.clear();
+            owners.putAll(savedOwners);
+            types.clear();
+            types.putAll(savedTypes);
+            if (exits.ends().isEmpty())
+                throw new Unsupported("loop has no bounded break projection");
+            joinEnds(exits.ends());
+            return false;
+        }
+
+        /** Trap an actual exceptional edge at a potentially throwing operation.
+         * The normal successor keeps the original local ownership state. */
+        private void exceptionalEdge() {
+            if (catchExit == null) return;
+            FlowEnd normal = flowEnd();
+            int source = current;
+            int unwind = newBlock();
+            successors.get(source).add(unwind);
+            recordExit(catchExit);
+            int next = newBlock();
+            successors.get(source).add(next);
+            must.clear();
+            must.addAll(normal.must());
+            may.clear();
+            may.addAll(normal.may());
+        }
+
+        private boolean tryStatement(Ast.TryStmt attempt) {
+            requireClosedControl();
+            if (attempt.errorName() == null || ownsName(attempt.errorName()) || !attempt.finallyBody().isEmpty()
+                    || referencedNames(attempt.catchBody()).contains(attempt.errorName()))
+                throw new Unsupported("catch payload use or finally outside closed control profile");
+            Map<String, Integer> savedOwners = new HashMap<>(owners);
+            Map<String, Ast.TypeRef> savedTypes = new HashMap<>(types);
+            ExitCollector exceptional = newCollector();
+            catchExit = exceptional;
+            List<FlowEnd> normal = new ArrayList<>();
+            if (!lowerList(attempt.body(), new HashSet<>(), true)) normal.add(flowEnd());
+            catchExit = null;
+            if (exceptional.ends().isEmpty()) throw new Unsupported("catch has no admitted exceptional edge");
+            owners.clear();
+            owners.putAll(savedOwners);
+            types.clear();
+            types.putAll(savedTypes);
+            joinEnds(exceptional.ends());
+            // The caught exception is owned, but this profile does not permit
+            // reading or forwarding it.
+            int error = define(attempt.errorName(), false);
+            boolean terminal = lowerList(attempt.catchBody(), new HashSet<>(), true);
+            if (!terminal) {
+                consume(error);
+                normal.add(flowEnd());
+            }
+            owners.clear();
+            owners.putAll(savedOwners);
+            types.clear();
+            types.putAll(savedTypes);
+            if (normal.isEmpty()) return true;
+            joinEnds(normal);
+            return false;
+        }
+
+        private void requireClosedControl() {
+            if (!closedDeclarations || loopExit != null || catchExit != null || branchDepth != 0
+                    || !taskResults.isEmpty())
+                throw new Unsupported("nested or open structured control profile");
         }
 
         private int newBlock() {
@@ -369,6 +563,10 @@ public final class BorrowReportV1 {
             Ast.Expr e = b.initializer();
             if (e == null) throw new Unsupported("binding without initializer");
             if (b.declaredType() != null) types.put(b.name(), b.declaredType());
+            if (loopExit != null || catchExit != null) {
+                regionBinding(b);
+                return;
+            }
             if (suspensionProfile) {
                 suspensionBinding(b);
                 return;
@@ -432,6 +630,31 @@ public final class BorrowReportV1 {
             define(b.name(), true);
         }
 
+        private void regionBinding(Ast.BindingStmt binding) {
+            if (binding.kind() == Ast.BindingKind.LET)
+                throw new Unsupported("rebindable structured local");
+            Ast.Expr expression = binding.initializer();
+            if (expression instanceof Ast.NewExpr created && plainDataClass(created.type())) {
+                for (Ast.Expr argument : created.arguments()) suspensionScalar(argument);
+                exceptionalEdge(); // allocation may fail before ownership starts
+                types.put(binding.name(), created.type());
+                define(binding.name(), false, suspensionProfile);
+                return;
+            }
+            if (expression instanceof Ast.RuntimeCallExpr transfer && transfer.operation().equals("take")
+                    && transfer.arguments().size() == 1 && transfer.arguments().getFirst() instanceof Ast.NameExpr source
+                    && !loans.containsKey(source.name()) && plainDataClass(types.get(source.name()))) {
+                int from = owner(source.name());
+                int into = fresh(binding.name(), false);
+                types.put(binding.name(), types.get(source.name()));
+                emit("{\"op\":\"Move\",\"from\":" + from + ",\"into\":" + into + "}");
+                must.add(from);
+                may.add(from);
+                return;
+            }
+            throw new Unsupported("structured local outside closed allocation/move profile");
+        }
+
         private boolean isBuiltinScalar(Ast.TypeRef type) {
             return type != null && !type.isBorrow() && type.arguments().isEmpty()
                     && (type.name().equals("int") || type.name().equals("bool"))
@@ -472,10 +695,17 @@ public final class BorrowReportV1 {
                     }
                 }
             }
-            if (expression instanceof Ast.BinaryExpr binary && binary.operator().equals("+")) {
-                if (suspensionScalar(binary.left()).name().equals("int")
-                        && suspensionScalar(binary.right()).name().equals("int"))
-                    return Ast.TypeRef.simple("int");
+            if (expression instanceof Ast.BinaryExpr binary
+                    && Set.of("+", "eq", "neq", "==", "!=", "<", "<=", ">", ">=").contains(binary.operator())) {
+                String left = suspensionScalar(binary.left()).name();
+                String right = suspensionScalar(binary.right()).name();
+                if (left.equals("int") && right.equals("int")) {
+                    if (binary.operator().equals("+")) {
+                        exceptionalEdge();
+                        return Ast.TypeRef.simple("int");
+                    }
+                    return Ast.TypeRef.simple("bool");
+                }
             }
             throw new Unsupported("unproved scalar expression in suspension profile");
         }
@@ -529,6 +759,8 @@ public final class BorrowReportV1 {
                 var entry = it.next();
                 Ast.BindingStmt declaration = loanDeclarations.get(entry.getKey());
                 if (declaration != null && provedLoanExpiry.test(declaration, statement)) {
+                    if (branchDepth != 0 || loopExit != null || catchExit != null)
+                        throw new Unsupported("branch-local expiry needs a control-edge proof");
                     emit("{\"op\":\"EndBorrow\",\"loan\":" + entry.getValue()[0] + "}");
                     it.remove();
                 }
@@ -590,6 +822,7 @@ public final class BorrowReportV1 {
             int receipt = define("$await:" + nextOwner, false);
             emit("{\"op\":\"Suspend\"}");
             consume(receipt);
+            exceptionalEdge();
             return result;
         }
 
@@ -600,8 +833,14 @@ public final class BorrowReportV1 {
         private void returned(Ast.ReturnStmt ret) {
             Ast.Expr e = ret.value();
             if (e == null) return;
-            if (suspensionProfile) {
+            if (suspensionProfile || loopExit != null || catchExit != null) {
                 suspensionScalar(e);
+                return;
+            }
+            if (namedLifetimes != null && e instanceof Ast.NameExpr named
+                    && loans.containsKey(named.name())
+                    && namedLifetimes.resultLifetime().equals(namedLifetimes.parameterLifetimes().get(named.name()))) {
+                throughLoan(named.name(), false);
                 return;
             }
             if (e instanceof Ast.NameExpr y && !loans.containsKey(y.name())) {
@@ -632,10 +871,12 @@ public final class BorrowReportV1 {
          * class on a named receiver. Returns the result type (null: none).
          */
         private Ast.TypeRef call(Ast.CallExpr call) {
+            if (loopExit != null || catchExit != null)
+                throw new Unsupported("call without structured exceptional-effect proof");
             if (call.typeArgumentsPresent()) throw new Unsupported("generic call");
             if (call.callee() instanceof Ast.NameExpr name) {
                 Ast.FunctionDecl callee = functions.get(name.name());
-                if (callee == null || callee.suspends() || callee.async()
+                if (callee == null || callee.namedLifetimes() != null || callee.suspends() || callee.async()
                         || callee.parameters().size() != call.arguments().size()) {
                     throw new Unsupported("call of an unknown function or arity mismatch");
                 }
@@ -749,8 +990,15 @@ public final class BorrowReportV1 {
                 read(owner);
                 return;
             }
-            if (e instanceof Ast.MemberExpr member && scalar
-                    && member.receiver() instanceof Ast.NameExpr receiver) {
+            if (e instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.CallExpr call
+                    && call.callee() instanceof Ast.NameExpr name && functions.containsKey(name.name())
+                    && functions.get(name.name()).namedLifetimes() != null) {
+                namedProjection(member, call, functions.get(name.name()));
+                return;
+            }
+            if (e instanceof Ast.MemberExpr member
+                    && member.receiver() instanceof Ast.NameExpr receiver
+                    && (scalar || scalarField(receiver.name(), member.member()))) {
                 if (loans.containsKey(receiver.name())) throughLoan(receiver.name(), false);
                 else read(owner(receiver.name()));
                 return;
@@ -766,7 +1014,13 @@ public final class BorrowReportV1 {
             }
             if (e instanceof Ast.BinaryExpr bin) {
                 copyOperands(bin.left(), true);
-                copyOperands(bin.right(), true);
+                if (bin.operator().equals("&&") || bin.operator().equals("||")) {
+                    FlowEnd skip = flowEnd();
+                    int evaluateRight = newBlock();
+                    successors.get(skip.block()).add(evaluateRight);
+                    copyOperands(bin.right(), true);
+                    joinEnds(List.of(skip, flowEnd()));
+                } else copyOperands(bin.right(), true);
                 return;
             }
             if (e instanceof Ast.UnaryExpr un) {
@@ -774,6 +1028,80 @@ public final class BorrowReportV1 {
                 return;
             }
             throw new Unsupported(e.getClass().getSimpleName() + " outside " + PROFILE);
+        }
+
+        private boolean scalarField(String receiver, String member) {
+            Ast.TypeRef type = types.get(receiver);
+            return plainDataClass(type) && classes.get(type.name()).fields().stream()
+                    .anyMatch(field -> field.name().equals(member) && isBuiltinScalar(field.type()));
+        }
+
+        /** A typed selector returns one of its incoming shared loans. Preserve
+         * all call loans until projection, and model each possible return origin
+         * as a distinct CFG edge before ending the loans at their common join. */
+        private void namedProjection(Ast.MemberExpr member, Ast.CallExpr call, Ast.FunctionDecl target) {
+            if (!closedDeclarations || ownsName(target.name()) || call.typeArgumentsPresent()
+                    || call.origin() != Ast.CallOrigin.DIRECT
+                    || call.arguments().size() != target.parameters().size()
+                    || !NamedLifetimeSelectorProfile.readonlyIntField(
+                            classes.get(target.returnType().borrowedTarget().name()), member.member())) {
+                throw new Unsupported("unproved named lifetime projection");
+            }
+            Map<String, int[]> incoming = new LinkedHashMap<>();
+            for (int i = 0; i < target.parameters().size(); i++) {
+                Ast.Param formal = target.parameters().get(i);
+                Ast.Expr actual = call.arguments().get(i);
+                if (formal.type().isBorrow()) {
+                    if (!(actual instanceof Ast.NameExpr named) || loans.containsKey(named.name())
+                            || !formal.type().borrowedTarget().equals(types.get(named.name())))
+                        throw new Unsupported("named lifetime argument is not a stable owned local");
+                    int origin = owner(named.name());
+                    incoming.put(formal.name(), new int[] {borrow(origin), origin});
+                } else {
+                    if (!isBuiltinScalar(formal.type())) throw new Unsupported("unproved selector scalar");
+                    copyOperands(actual, true);
+                }
+            }
+            // The production lifetime profile verifies each direct return,
+            // and verifies that this call is an immediate immutable projection.
+            List<String> origins = new ArrayList<>();
+            for (Ast.Stmt stmt : target.body()) {
+                if (stmt instanceof Ast.ReturnStmt ret && ret.value() instanceof Ast.NameExpr name)
+                    origins.add(name.name());
+                else if (stmt instanceof Ast.IfStmt branch
+                        && branch.branches().size() == 1 && branch.elseBody().isEmpty()
+                        && branch.branches().getFirst().body().size() == 1
+                        && branch.branches().getFirst().body().getFirst() instanceof Ast.ReturnStmt ret
+                        && ret.value() instanceof Ast.NameExpr named)
+                    origins.add(named.name());
+                else throw new Unsupported("unproved selector return origin");
+            }
+            Ast.NamedLifetimeContract contract = target.namedLifetimes();
+            if (origins.isEmpty()) throw new Unsupported("missing selector return");
+            for (String origin : origins) {
+                if (!incoming.containsKey(origin)
+                        || !contract.resultLifetime().equals(contract.parameterLifetimes().get(origin)))
+                    throw new Unsupported("unproved selector return lifetime");
+            }
+            if (origins.size() == 1) {
+                readProjection(incoming.get(origins.getFirst()));
+            } else {
+                int dispatch = current;
+                List<Integer> paths = new ArrayList<>();
+                for (String origin : origins) {
+                    int path = newBlock();
+                    successors.get(dispatch).add(path);
+                    readProjection(incoming.get(origin));
+                    paths.add(path);
+                }
+                int join = newBlock();
+                for (int path : paths) successors.get(path).add(join);
+            }
+            for (int[] loan : incoming.values()) emit("{\"op\":\"EndBorrow\",\"loan\":" + loan[0] + "}");
+        }
+
+        private void readProjection(int[] loan) {
+            emit("{\"op\":\"ReadThrough\",\"owner\":" + loan[1] + ",\"loan\":" + loan[0] + "}");
         }
 
         /** A formal received by borrow: a loan on caller-owned storage. */
