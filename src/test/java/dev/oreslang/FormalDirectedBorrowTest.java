@@ -40,6 +40,24 @@ final class FormalDirectedBorrowTest {
         execute(guest("bump(borrow! cell); val n = read(borrow! cell);"));
     }
 
+    @Test void anImplicitReadEndsBeforeTheFollowingTransfer() throws Exception {
+        String program = TYPES + """
+                fnc keep(borrow! LoanCell row, bool matched): bool {
+                  return !matched || row.total == 1;
+                }
+                fnc encode(take! LoanCell row): int { return row.total + 41; }
+                pub fnc main(): int {
+                  val row = new LoanCell();
+                  if keep(row, true) do return encode(take! row); fi
+                  return 0;
+                }
+                """;
+        execute(program);
+        execute(program.replace("keep(row,", "keep(borrow! row,"));
+        reject(program.replace("return encode(take! row);",
+                "val result = encode(take! row); return row.total;"), "E_MOVED");
+    }
+
     @Test void parametricLoansWriteThroughTheOriginalOwner() throws Exception {
         execute("""
                 fnc add(mut Array<int> items): void { items.add(42); return; }

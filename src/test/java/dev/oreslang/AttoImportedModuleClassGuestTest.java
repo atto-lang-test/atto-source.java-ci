@@ -346,4 +346,20 @@ final class AttoImportedModuleClassGuestTest {
                         Map.of("records.atto", writer, "main.atto", consumer)));
         assertTrue(problem.getMessage().contains("E_BORROW"), problem::getMessage);
     }
+
+    @Test
+    void intrinsicStringChainsAndArrayReadsKeepTheirCopyProof() throws Exception {
+        Path entry = temp.resolve("main.atto");
+        Files.writeString(entry, """
+                pub routine main(): void {
+                  val digits = Array.of("0", "1");
+                  let String line = "AB";
+                  set line <- line.replace_literal("A", "4").replace_literal("B", "2");
+                  set line <- line + digits.get(1);
+                  stdio.stdout.write(line);
+                  return;
+                }
+                """);
+        assertEquals("421", run(entry));
+    }
 }
