@@ -14081,14 +14081,8 @@ public final class OresEvalRootNode extends RootNode {
             Path candidatePath = raw.startsWith(".")
                     ? (parent == null ? Path.of(raw) : parent.resolve(raw)).normalize()
                     : Path.of(raw).normalize();
-            String candidate = normalizeUnitId(candidatePath.toString());
-            if (!context.hasLinkedCodeUnit(candidate)
-                    && !candidate.endsWith(".ores")
-                    && !candidate.endsWith(".java")) {
-                if (context.hasLinkedCodeUnit(candidate + ".ores")) candidate += ".ores";
-                else if (context.hasLinkedCodeUnit(candidate + ".java")) candidate += ".java";
-            }
-            return candidate;
+            return ImportRules.selectSourceUnit(codeUnitId, normalizeUnitId(candidatePath.toString()),
+                    context::hasLinkedCodeUnit);
         }
 
         /**

@@ -94,12 +94,7 @@ final class ImportGraph {
                 : Path.of(raw).normalize();
         String candidate = normalizeUnitId(candidatePath.toString());
         ImportRules.requireGuestSafePath(candidate);
-        if (!available.contains(candidate) && !candidate.endsWith(".atto")
-                && !candidate.endsWith(".ores") && !candidate.endsWith(".java")) {
-            if (available.contains(candidate + ".atto")) candidate += ".atto";
-            else if (available.contains(candidate + ".ores")) candidate += ".ores";
-            else if (available.contains(candidate + ".java")) candidate += ".java";
-        }
+        candidate = ImportRules.selectSourceUnit(normalizedUnitId, candidate, available::contains);
         rejectSelfImport(normalizedUnitId, imported.path(), candidate);
         if (available.contains(candidate)) return candidate;
         if (raw.startsWith(".")) {

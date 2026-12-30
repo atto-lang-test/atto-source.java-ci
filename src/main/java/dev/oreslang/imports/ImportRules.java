@@ -3,6 +3,7 @@ package dev.oreslang.imports;
 import dev.oreslang.ast.Ast;
 
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /** Shared invariants for source imports and capability-gated Java host imports. */
@@ -22,6 +23,24 @@ public final class ImportRules {
             Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*");
 
     private ImportRules() { }
+
+    /** Extensionless source imports use the importing unit's language policy. */
+    public static List<String> sourceSuffixes(String importer) {
+        return importer.endsWith(".atto") ? List.of(".atto") : List.of(".atto", ".ores", ".java");
+    }
+
+    /** Select the same logical source identity in compilation and linked execution. */
+    public static String selectSourceUnit(String importer, String candidate, Predicate<String> exists) {
+        String filename = candidate.substring(candidate.lastIndexOf('/') + 1);
+        if (filename.contains(".")) return candidate;
+        if (importer.endsWith(".atto")) return candidate + ".atto";
+        if (exists.test(candidate)) return candidate;
+        for (String suffix : sourceSuffixes(importer)) {
+            String suffixed = candidate + suffix;
+            if (exists.test(suffixed)) return suffixed;
+        }
+        return candidate;
+    }
 
     /** A namespace selected from a declared package dependency. */
     public record PackageSelector(String source, String namespace) { }
