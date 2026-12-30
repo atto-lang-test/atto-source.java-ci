@@ -33,8 +33,12 @@ final class FrozenSharedOwnerTest {
             """;
 
     private String run(String body) throws Exception {
+        return run(TYPES, body);
+    }
+
+    private String run(String types, String body) throws Exception {
         Path source = temp.resolve("main.atto");
-        Files.writeString(source, TYPES + "pub routine main(): void {\n" + body + "\n}\n");
+        Files.writeString(source, types + "pub routine main(): void {\n" + body + "\n}\n");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         LinkedProgramRunner.run(source, IsolatePolicy.developer(), ExecutionProfile.serverJit(),
                 Set.of(), Map.of(), out, new ByteArrayOutputStream());
@@ -94,4 +98,14 @@ final class FrozenSharedOwnerTest {
                 stdio.stdout.write(loan.value);
                 """, "E_SHARED_MUTATION");
     }
+    @Test void mutableProjectionCannotProduceFrozenHandleLoan() {
+        String publicFields = TYPES.replace("val Shared<Witness> witness;", "pub val Shared<Witness> witness;");
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> run(publicFields, """
+                val Holder holder = new Holder(share! new Witness());
+                val loan = borrow! mut holder.witness;
+                stdio.stdout.write(loan.value);
+                """));
+        assertTrue(failure.getMessage().contains("E_SHARED_MUTATION"), failure::getMessage);
+    }
+
 }

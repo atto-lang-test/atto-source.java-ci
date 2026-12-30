@@ -2067,6 +2067,9 @@ public final class OwnershipChecker {
     }
 
     private String suspensionLoanViolation(Scope scope, String operation) {
+        if (scope.hasTemporaryReadLoan()) {
+            return "cannot " + operation + " while a temporary invocation borrow is live";
+        }
         if (mutexCriticalSectionDepth > 0 || scope.hasLiveMutexGuard()) {
             return "cannot " + operation + " while holding a MutexGuard; release the guard before suspension";
         }
@@ -2152,10 +2155,8 @@ public final class OwnershipChecker {
         } else if (binding.initializer() instanceof Ast.UnaryExpr unary && (unary.operator().equals("&") || unary.operator().equals("&mut"))) {
             // Legacy compatibility only. Canonical source uses rt borrow.
             boolean mutableBorrow = unary.operator().equals("&mut");
-            BorrowPlace place = borrowPlace(unary.operand(), scope);
-            if (mutableBorrow && !(unary.operand() instanceof Ast.NameExpr)) {
-                ensureMutableReceiver(unary.operand(), scope, "mutable projected borrow");
-            }
+            BorrowPlace place = mutableBorrow
+                    ? mutableBorrowPlace(unary.operand(), scope) : borrowPlace(unary.operand(), scope);
             beginPersistentBorrow(place.owner(), mutableBorrow);
             value = new ValueInfo(
                     loanType(place.type(), mutableBorrow),
@@ -2500,10 +2501,8 @@ public final class OwnershipChecker {
                     throw error(E_INIT, "constructor cannot borrow partially initialized self");
                 }
                 boolean mutable = unary.operator().equals("&mut");
-                BorrowPlace place = borrowPlace(unary.operand(), scope);
-                if (mutable && !(unary.operand() instanceof Ast.NameExpr)) {
-                    ensureMutableReceiver(unary.operand(), scope, "mutable projected borrow");
-                }
+                BorrowPlace place = mutable
+                        ? mutableBorrowPlace(unary.operand(), scope) : borrowPlace(unary.operand(), scope);
                 validateBorrow(place.owner(), mutable);
                 return new ValueInfo(loanType(place.type(), mutable), mutable ? ValueKind.MUT_BORROW : ValueKind.IMM_BORROW, ownershipRoot(place.owner()));
             }
@@ -5369,6 +5368,7 @@ public final class OwnershipChecker {
         int parameterIndex = 0;
         Map<VarState, Boolean> invocationLoans = new IdentityHashMap<>();
         List<CallArgumentLoan> activeLoans = new ArrayList<>();
+        int temporaryReadLoans = 0;
         try {
             for (Ast.Expr argument : arguments) {
                 if (argument instanceof Ast.SpreadExpr spread) {
@@ -5423,6 +5423,12 @@ public final class OwnershipChecker {
                     }
                 }
                 checkArgument(argument, param, scope, callable, parameterIndex + 1);
+                if (loanOwner == null && isFreshReadTemporary(argument, param)) {
+                    // There is no lexical owner to reserve. The temporary
+                    // still holds a read-only loan until invocation completes.
+                    scope.temporaryReadLoans++;
+                    temporaryReadLoans++;
+                }
                 if (loanOwner != null) {
                     // Borrowed arguments remain live until the call completes,
                     // including forwarded incoming &mut parameters. Their
@@ -5466,6 +5472,7 @@ public final class OwnershipChecker {
                         + " cannot suspend while an invocation argument borrow is live");
             }
         } finally {
+            scope.temporaryReadLoans -= temporaryReadLoans;
             // Restore the parent scope on every path: successful call,
             // failed argument and nested validation exception alike.
             for (int i = activeLoans.size() - 1; i >= 0; i--) {
@@ -5580,6 +5587,11 @@ public final class OwnershipChecker {
         return place == null ? null : ownershipRoot(borrowPlace(place, scope).owner());
     }
 
+    private static boolean isFreshReadTemporary(Ast.Expr argument, Ast.Param parameter) {
+        return parameter.type().isBorrow() && !parameter.type().mutableBorrow()
+                && (argument instanceof Ast.CallExpr || argument instanceof Ast.NewExpr);
+    }
+
     private void checkArgument(
             Ast.Expr arg,
             Ast.Param param,
@@ -5619,10 +5631,8 @@ public final class OwnershipChecker {
                 if (mutable && !unary.operator().equals("&mut")) {
                     throw error(E_BORROW, callable + " argument " + position + " requires rt mut borrow");
                 }
-                BorrowPlace place = borrowPlace(unary.operand(), scope);
-                if (mutable && !(unary.operand() instanceof Ast.NameExpr)) {
-                    ensureMutableReceiver(unary.operand(), scope, "mutable projected borrow");
-                }
+                BorrowPlace place = mutable
+                        ? mutableBorrowPlace(unary.operand(), scope) : borrowPlace(unary.operand(), scope);
                 validateBorrow(place.owner(), mutable);
                 if (isActorConfinedBorrow(place.owner())) {
                     throw error(E_ACTOR_LOAN_ESCAPE, "actor self borrow cannot cross an ordinary callable boundary");
@@ -5670,9 +5680,7 @@ public final class OwnershipChecker {
             // and can be read-borrowed for this invocation, also when the
             // formal's read-only borrow is written explicitly. The common
             // owned-result check below rejects borrowed/guard-bearing returns.
-            boolean freshReadTemporary = !mutable
-                    && (arg instanceof Ast.CallExpr || arg instanceof Ast.NewExpr);
-            if (!isImplicitBorrowParam(param) && !freshReadTemporary) {
+            if (!isImplicitBorrowParam(param) && !isFreshReadTemporary(arg, param)) {
                 throw error(E_BORROW, callable + " argument " + position + " must be an explicit borrow");
             }
             // A temporary or explicit take! argument to an implicitly borrowed
@@ -5887,18 +5895,40 @@ public final class OwnershipChecker {
      * as strict as a precise projected loan. Linked layouts keep every rule.
      */
     private BorrowPlace borrowPlace(Ast.Expr operand, Scope scope, boolean wholeOwnerForUnlinked) {
+        return borrowPlace(operand, scope, wholeOwnerForUnlinked, false);
+    }
+
+    private BorrowPlace mutableBorrowPlace(Ast.Expr operand, Scope scope) {
+        BorrowPlace place = borrowPlace(operand, scope, false, true);
+        Ast.TypeRef type = place.type().isBorrow() ? place.type().borrowedTarget() : place.type();
+        requireMutableProjectionStorage(type);
+        return place;
+    }
+
+    private void requireMutableProjectionStorage(Ast.TypeRef type) {
+        if (isFrozenSharedType(type)) {
+            throw error(E_SHARED_MUTATION, "cannot make a mutable loan of a frozen shared owner");
+        }
+        if (type.isReadonlyRecordType()) {
+            throw error(E_MUTABILITY, "cannot make a mutable loan of readonly structural storage");
+        }
+    }
+
+    private BorrowPlace borrowPlace(Ast.Expr operand, Scope scope, boolean wholeOwnerForUnlinked,
+                                    boolean mutablePath) {
         if (operand instanceof Ast.CaptureExpr capture) {
             checkExpr(capture, scope, false);
-            return borrowPlace(new Ast.NameExpr(capture.name()), scope, wholeOwnerForUnlinked);
+            return borrowPlace(new Ast.NameExpr(capture.name()), scope, wholeOwnerForUnlinked, mutablePath);
         }
         if (operand instanceof Ast.NameExpr name) {
             VarState owner = borrowOwner(operand, scope);
             return new BorrowPlace(owner, owner.type);
         }
         if (operand instanceof Ast.MemberExpr member) {
-            BorrowPlace receiver = borrowPlace(member.receiver(), scope, wholeOwnerForUnlinked);
+            BorrowPlace receiver = borrowPlace(member.receiver(), scope, wholeOwnerForUnlinked, mutablePath);
             Ast.TypeRef type = receiver.type();
             if (type.isBorrow()) type = type.borrowedTarget();
+            if (mutablePath) requireMutableProjectionStorage(type);
             Ast.TypeRef fieldType = null;
             if (type.isClosedAggregateType()) {
                 fieldType = type.aggregateMembers().get(member.member());
@@ -5915,11 +5945,15 @@ public final class OwnershipChecker {
                             throw error(E_UNSUPPORTED, "cannot project private imported class field '"
                                     + member.member() + "'");
                         }
+                        if (mutablePath && !target.field().mutableReferent()) {
+                            throw error(E_MUTABILITY, "cannot mutably borrow through read-only field '"
+                                    + member.member() + "'");
+                        }
                         fieldType = substituteType(ownershipFieldType(target.field()),
                                 genericBindings(target.owner().genericParameters(),
                                         target.ownerType().arguments()));
                     }
-                } else if (type.name().equals("IteratorResult")
+                } else if (!mutablePath && type.name().equals("IteratorResult")
                         && type.arguments().size() == 1
                         && !hasLocalTypeAliasNamed("IteratorResult")) {
                     // IteratorResult<T> is a sealed runtime-owned protocol
@@ -5944,7 +5978,7 @@ public final class OwnershipChecker {
             return new BorrowPlace(receiver.owner(), fieldType);
         }
         if (operand instanceof Ast.IndexExpr indexed) {
-            BorrowPlace receiver = borrowPlace(indexed.receiver(), scope, wholeOwnerForUnlinked);
+            BorrowPlace receiver = borrowPlace(indexed.receiver(), scope, wholeOwnerForUnlinked, mutablePath);
             // A computed index may call a mutation/side-effect before a loan is
             // issued. Only lexical integer bindings/literals are admissible.
             if (!(indexed.index() instanceof Ast.NameExpr)
@@ -5954,6 +5988,7 @@ public final class OwnershipChecker {
             checkExpr(indexed.index(), scope, false);
             Ast.TypeRef type = receiver.type();
             if (type.isBorrow()) type = type.borrowedTarget();
+            if (mutablePath) requireMutableProjectionStorage(type);
             if (wholeOwnerForUnlinked && type.name().equals("$infer$")) {
                 return new BorrowPlace(receiver.owner(), Ast.TypeRef.inferred());
             }
@@ -5999,6 +6034,9 @@ public final class OwnershipChecker {
             if (!((type.name().equals("Array") || type.name().equals("List"))
                     && type.arguments().size() == 1)) {
                 throw error(E_UNSUPPORTED, "projected borrow index requires a statically typed Array/List");
+            }
+            if (mutablePath && (findClass(type.name()) != null || hasLocalTypeAliasNamed(type.name()))) {
+                throw error(E_UNSUPPORTED, "mutable projected borrow index requires a verified builtin Array/List");
             }
             Ast.TypeRef element = type.arguments().getFirst();
             if (element.name().equals("$infer$") || element.isBorrow()) {
@@ -6136,6 +6174,9 @@ public final class OwnershipChecker {
         VarState source = returned.borrowSource == null
                 ? null
                 : ownershipRoot(returned.borrowSource);
+        if (source != null && isActorConfinedBorrow(source)) {
+            throw error(E_ACTOR_LOAN_ESCAPE, "actor self cannot escape its mailbox turn as a returned borrow");
+        }
         if (source != null && isIncomingBorrow(source)) return;
 
         String name = source == null ? "<unknown>" : source.debugName;
@@ -9397,6 +9438,7 @@ public final class OwnershipChecker {
             return found != null ? found : parent == null ? null : parent.lookupInferredType(name);
         }
         private boolean closed;
+        private int temporaryReadLoans;
 
         private Scope(Scope parent) { this(parent, parent != null && parent.descendantsNonLexical); }
         private Scope(Scope parent, boolean descendantsNonLexical) {
@@ -9429,7 +9471,12 @@ public final class OwnershipChecker {
             return false;
         }
 
+        private boolean hasTemporaryReadLoan() {
+            return temporaryReadLoans > 0 || parent != null && parent.hasTemporaryReadLoan();
+        }
+
         private boolean hasLiveBorrow() {
+            if (hasTemporaryReadLoan()) return true;
             for (VarState state : visibleStates()) {
                 if (state.moved) continue;
                 if (state.kind == ValueKind.IMM_BORROW || state.kind == ValueKind.MUT_BORROW
