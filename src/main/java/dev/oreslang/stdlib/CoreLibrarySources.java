@@ -107,7 +107,7 @@ public final class CoreLibrarySources {
     private static final String LIB_RESOURCE_PREFIX = "dev/oreslang/lib/";
 
     private static final java.util.Map<Layer, Set<String>> V1_UNITS = java.util.Map.of(
-            Layer.CORE, Set.of("num", "cmp", "option", "result", "mem", "range", "cell", "contracts", "utf8_width_v1"),
+            Layer.CORE, Set.of("num", "cmp", "option", "result", "mem", "range", "cell", "contracts", "utf8_width_v1", "budget_growth_v2", "html_text_width_v1"),
             Layer.ALLOC, Set.of("box", "vec", "string", "arena", "heap", "region", "bitset", "linked_list", "map", "allocator", "arc", "drop", "pool", "set", "weak", "actor_heap", "deque", "slab", "aligned", "secure", "stats", "json", "budget_growth_v2"),
             Layer.STD, Set.of("io", "path", "html_text_width_v1"));
 
@@ -212,8 +212,12 @@ public final class CoreLibrarySources {
         if (selected.layer() == Layer.STD && stem.equals("path")) {
             file = targetIsWindows() ? "path_windows" : "path_posix";
         }
-        String relative = selected.layer().label() + "/" + file + ".atto";
-        return new LibraryUnit(selected.layer(), stem, LIB_RESOURCE_PREFIX + relative,
+        // The pure sizing policies now belong to core. Preserve their former
+        // alloc/std selector aliases while registering one core identity.
+        Layer layer = stem.equals("budget_growth_v2") || stem.equals("html_text_width_v1")
+                ? Layer.CORE : selected.layer();
+        String relative = layer.label() + "/" + file + ".atto";
+        return new LibraryUnit(layer, stem, LIB_RESOURCE_PREFIX + relative,
                 "@atto." + relative, file + ".atto");
     }
 
@@ -231,7 +235,7 @@ public final class CoreLibrarySources {
 
     private static LibraryUnit allocUnit(String importPath) {
         LibraryUnit unit = libraryUnit(importPath);
-        if (unit.layer() != Layer.ALLOC) {
+        if (unit.layer() != Layer.ALLOC && !(isAllocImport(importPath) && unit.name().equals("budget_growth_v2"))) {
             throw new IllegalArgumentException("not a compiler-owned atto.alloc module: " + importPath);
         }
         return unit;
