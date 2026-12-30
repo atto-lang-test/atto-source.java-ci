@@ -301,51 +301,40 @@ public final class ByvalPairSource {
             List<String> args = new ArrayList<>();
             for (int i = 0; i < target.scalars(); i++) {
                 if (i != 0) need(COMMA);
-                if (target.loans() == 0 && parameter != null && word(parameter)
+                if (target.loans() == 0 && parameter != null && (word(parameter) || word(next))
                         && tokens.get(position + 1).type() == DOT) {
-                    position++;
-                    args.add(projection());
+                    args.add(projection(name().equals(next)));
                 } else args.add(scalar(scalars));
             }
             if (target.loans() != 0) {
                 if (parameter == null) throw error("ORIGIN");
                 if (target.scalars() != 0) need(COMMA);
-                borrow();
-                requireWord(parameter);
-                args.add("x");
-                args.add("y");
-                if (target.loans() == 2) {
-                    need(COMMA);
+                for (int i = 0; i < target.loans(); i++) {
+                    if (i > 0) need(COMMA);
                     borrow();
-                    if (word(parameter)) {
-                        position++;
-                        args.add("x");
-                        args.add("y");
-                    } else {
-                        if (next == null) throw error("ORIGIN");
-                        requireWord(next);
-                        args.add("nextX");
-                        args.add("nextY");
-                    }
+                    if (!word(parameter) && !word(next)) throw error("ORIGIN");
+                    boolean second = name().equals(next);
+                    args.add(second ? "nextX" : "x");
+                    args.add(second ? "nextY" : "y");
                 }
             }
             need(RPAREN);
             return "atto_pair_" + source + "(" + String.join(",", args) + ")";
         }
         if (scalars.containsKey(source)) return scalars.get(source);
-        if (!source.equals(parameter)) throw error("ORIGIN");
-        return projection();
+        if (!source.equals(parameter) && !source.equals(next)) throw error("ORIGIN");
+        return projection(source.equals(next));
     }
 
-    private String projection() {
+    private String projection(boolean second) {
         need(DOT);
         String field = name();
         while (take(DOT)) {
             if (field.length() > 259) throw error("FIELD");
             field += "." + name();
         }
-        if (field.equals(paths.get(0))) return "x";
-        if (field.equals(paths.get(1))) return "y";
+        if (field.equals(paths.get(0))) return second ? "nextX" : "x";
+        if (field.equals(paths.get(1))) return second ? "nextY" : "y";
         throw error("FIELD");
     }
 }
