@@ -46,6 +46,16 @@ final class ActorInitTest {
         assertEquals("24042|49", run(source));
     }
 
+    @Test void computedInputsAreCapturedBeforeCallerMutation() throws Exception {
+        String source = fixture().replace("pub async routine main", """
+                fnc calculate(int input): int { return input + 2; }
+                pub async routine main""")
+                .replace("data.seed + data.step", "data.seed - data.step")
+                .replace("step = step; seed = 40;", "step = step; seed = calculate(42);")
+                .replace("seed = 40; step = step;", "seed = calculate(56); step = step;");
+        assertEquals("42|49", run(source));
+    }
+
     @Test void privateActors() throws Exception {
         assertEquals("42|49", run(fixture().replace("define actor", "define isoactor")));
     }
