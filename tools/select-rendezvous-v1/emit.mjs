@@ -3,7 +3,11 @@ import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-export async function compileBody(js, source) {
+// This adapter allocates on the Java heap and drives a hosted lane.
+// The embedding compiler supplies its already resolved target permissions.
+export async function compileBody(js, source, target) {
+if (target?.layer !== 'std' || target.hostedJvm !== true)
+  throw Error('E_JVM_SELECT_TARGET');
 const frontend = await import(pathToFileURL(resolve(js, 'src/live-select-compiler-v1.mjs')));
 const unit = frontend.lowerLiveSelectV1(source,
   {rendezvous:true, groupRendezvous:true, mixedGroups:true});
@@ -29,11 +33,11 @@ function expr(node) {
   const [op, a, b, c] = node;
   switch (op) {
     case 'local': return slot(a);
-    case 'member': return 'hit.member(' + num(a) + ')';
+    case 'member': return (b === 'bool01' ? 'hit.boolMember(' : 'hit.member(') + num(a) + ')';
     case 'selected': return '(hit.parts().stream().anyMatch(p -> p.ordinal() == ' + num(a) + ') ? 1L : 0L)';
     case 'if': return '(' + expr(a) + ' != 0 ? ' + expr(b) + ' : ' + expr(c) + ')';
     case 'field':
-      if (!['key','value','version'].includes(b)) throw Error('E_JVM_SELECT_FIELD');
+      if (!['key','value','index','version'].includes(b)) throw Error('E_JVM_SELECT_FIELD');
       return slot(a) + '.' + b + '()';
     case 'part': return slot(a) + '.part(' + num(b) + ').' + (c ? 'value' : 'ordinal') + '()';
     case '+': case '-':
@@ -51,11 +55,11 @@ function expr(node) {
 }
 
 function edit([op, id, key, a, b]) {
-  const plan = slot(id);
+  const plan = 'draft';
   switch (op) {
     case 'edit': key.forEach(edit); return;
-    case 'enable': emit(plan + '.disabled.remove(' + literal(key) + ')'); return;
-    case 'disable': emit(plan + '.disabled.add(' + literal(key) + ')'); return;
+    case 'enable': emit(plan + '.pause(' + literal(key) + ', false)'); return;
+    case 'disable': emit(plan + '.pause(' + literal(key) + ', true)'); return;
     case 'remove': emit(plan + '.drop(' + literal(key) + ')'); return;
     case 'clear': emit(plan + '.reset()'); return;
     case 'after':
@@ -81,15 +85,21 @@ for (const node of unit.body) {
     case 'cancel': emit('cancel(' + slot(a) + ')'); break;
     case 'join': emit(expr(node)); break;
     case 'return': emit('return ' + expr(a)); break;
-    default: edit(node); emit(slot(a) + '.version++'); emit('pump()');
+    default:
+      lines.push('        {');
+      emit('Plan draft = ' + slot(a) + '.copy()');
+      edit(node);
+      emit(slot(a) + '.publish(draft)');
+      lines.push('        }');
+      emit('pump()');
   }
 }
 return lines.join('\n');
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-const [js, input] = process.argv.slice(2);
-const body = await compileBody(js, readFileSync(input, 'utf8'));
+const [js, input, layer, host] = process.argv.slice(2);
+const body = await compileBody(js, readFileSync(input, 'utf8'), {layer, hostedJvm:host === '--hosted-jvm'});
 const lane = readFileSync(new URL('Lane.java', import.meta.url), 'utf8');
 const guest = `class Guest extends Lane {
     public static void main(String[] args) {

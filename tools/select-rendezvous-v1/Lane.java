@@ -16,9 +16,8 @@ class Lane {
     }
 
     record Part(int ordinal, long value) {}
-    record Hit(long version, long key, List<Part> parts, ToLongFunction<Hit> project) {
+    record Hit(long version, int index, long key, List<Part> parts) {
         long value() {
-            if (project != null) return project.applyAsLong(this);
             if (parts.size() != 1 || parts.getFirst().ordinal != -1)
                 throw new GuestError("E_SELECTION_NO_VALUE");
             return parts.getFirst().value;
@@ -27,6 +26,11 @@ class Lane {
             if (i >= parts.size() || parts.getFirst().ordinal < 0)
                 throw new GuestError("E_SELECTION_MISSING_PART");
             return parts.get(i);
+        }
+        long boolMember(int index) {
+            long n = member(index);
+            if (n != 0 && n != 1) throw new GuestError("E_SELECT_BOOL_ENCODING");
+            return n;
         }
         long member(int index) {
             return parts.stream().filter(p -> p.ordinal == index).findFirst().orElseThrow().value;
@@ -44,17 +48,57 @@ class Lane {
     static class Plan extends LinkedHashMap<Long, Arm> {
         long version;
         final Set<Long> disabled = new HashSet<>();
-        void drop(long key) { remove(key); disabled.remove(key); }
-        void reset() { clear(); disabled.clear(); }
-        void add(Arm arm) { disabled.remove(arm.key); put(arm.key, arm); }
+        boolean changed;
+        void drop(long key) { changed |= remove(key) != null; disabled.remove(key); }
+        void reset() { changed |= !isEmpty(); clear(); disabled.clear(); }
+        void pause(long key, boolean paused) {
+            if (containsKey(key)) changed |= paused ? disabled.add(key) : disabled.remove(key);
+        }
+        void add(Arm arm) {
+            disabled.remove(arm.key);
+            put(arm.key, arm);
+            changed = true;
+        }
+        Plan copy() {
+            Plan draft = new Plan();
+            draft.putAll(this);
+            draft.disabled.addAll(disabled);
+            draft.version = version;
+            return draft;
+        }
+        void publish(Plan draft) {
+            if (!draft.changed) return;
+            long next = Math.incrementExact(version);
+            clear();
+            putAll(draft);
+            disabled.clear();
+            disabled.addAll(draft.disabled);
+            version = next;
+        }
     }
 
     static class Ticket {
         final Plan plan;
         Hit result;
+        RuntimeException failure;
+        void finish(Arm arm, List<Part> parts) {
+            int index = new ArrayList<>(plan.keySet()).indexOf(arm.key);
+            result = new Hit(plan.version, index, arm.key, List.copyOf(parts));
+        }
+        void project() {
+            var fn = plan.get(result.key).project;
+            if (fn == null) return;
+            try {
+                long value = fn.applyAsLong(result);
+                result = new Hit(result.version, result.index, result.key, List.of(new Part(-1, value)));
+            } catch (RuntimeException error) {
+                failure = error;
+            }
+        }
         boolean cancelled;
         Ticket(Plan plan) { this.plan = plan; }
         Hit join() {
+            if (failure != null) throw failure;
             if (cancelled) throw new GuestError("E_SELECT_CANCELLED");
             if (result == null) throw new GuestError("E_LIVE_SELECT_NO_PRODUCER");
             return result;
@@ -64,9 +108,7 @@ class Lane {
     final List<Ticket> pending = new ArrayList<>();
 
     Ticket start(Plan plan, boolean live) {
-        Plan view = new Plan();
-        if (!live) { view.putAll(plan); view.disabled.addAll(plan.disabled); view.version = plan.version; }
-        Ticket ticket = new Ticket(live ? plan : view);
+        Ticket ticket = new Ticket(live ? plan : plan.copy());
         pending.add(ticket);
         pump();
         return ticket;
@@ -117,7 +159,7 @@ class Lane {
         if (group.send != null) {
             if (group.send.queue.size() >= group.send.capacity) return false;
             group.send.queue.add(group.payload);
-            reader.result = new Hit(reader.plan.version, group.key, List.of(), null);
+            reader.finish(group, List.of());
             return true;
         }
         var used = new HashMap<Ticket,Integer>();
@@ -137,12 +179,12 @@ class Lane {
                 parts.add(new Part(i, group.inputs.get(i).queue.remove()));
             } else {
                 parts.add(new Part(i, edge.arm.payload));
-                edge.owner.result = new Hit(edge.owner.plan.version, edge.arm.key, List.of(), null);
+                edge.owner.finish(edge.arm, List.of());
             }
         }
         if (group.inputs.size() == 1 && group.project == null)
             parts.set(0, new Part(-1, parts.getFirst().value));
-        reader.result = new Hit(reader.plan.version, group.key, parts, group.project);
+        reader.finish(group, parts);
         return true;
     }
 
@@ -160,7 +202,10 @@ class Lane {
                 }
             }
             if (!progressed) return;
-            pending.removeIf(t -> t.result != null);
+            // Retire all participants before running the winning projection.
+            var completed = pending.stream().filter(t -> t.result != null).toList();
+            pending.removeAll(completed);
+            completed.forEach(Ticket::project);
         }
     }
 }
