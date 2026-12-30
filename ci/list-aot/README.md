@@ -22,8 +22,8 @@ native-image --no-fallback -cp out -o out/native Guest
 ```
 
 The profile requires a single public int main, explicit val integer or
-List<int> locals, and a literal exit or conditional choice of exit codes.
-Sources are integer lists or dependent list literals. Integer operands must
+List<int> or List<bool> locals, and a literal exit or conditional choice of exit codes.
+Sources are homogeneous integer or Boolean lists or dependent list literals. Integer operands must
 stay in a conservatively proven signed 32-bit interval. No effectful calls,
 borrowed elements, arbitrary iterators, captures, escaping lists, or actor
 execution are accepted. Bound the profile to 32 qualifiers per comprehension,
@@ -41,3 +41,8 @@ Run `z3 ci/list-aot/bounds.smt2` and expect five unsat results. These are
 local mathematical obligations for initialized prefixes, filtered append,
 nested cardinality and integer bounds. They do not prove that emitted
 instructions refine the model, or establish general ownership safety.
+
+Boolean projections store canonical 0 or 1 in the existing 64-bit element
+slots. Loads recover a Boolean before evaluating guards. A declared
+List<bool> gives an empty literal its element type. Mixed elements,
+implicit integer truthiness, and arithmetic on Booleans are rejected.

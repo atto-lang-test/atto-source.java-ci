@@ -51,6 +51,11 @@ public final class ListAotTest {
         reject(prefix + "for a in xs, ".repeat(10)
                 + "for b in std.comprehension(" + "for c in xs, ".repeat(6) + "-> c), -> b"
                 + suffix, "E_LIST_WORK");
+        reject(prefix + "for x in [1, false], -> x" + suffix, "E_LIST_ELEMENT");
+        reject(prefix + "for b in [true], -> b + 1" + suffix, "E_LIST_OPERAND");
+        reject(prefix + "for b in [false], -> b" + suffix, "E_LIST_PROJECTION");
+        reject(prefix + "for x in xs, -> x; val List<bool> wrong = [1]" + suffix, "E_LIST_DESTINATION");
+        reject(prefix + "for x in xs, -> x; val List<bool> flags = []; val List<int> bad = list! for b in flags, -> b + 1" + suffix, "E_LIST_OPERAND");
         var shortForm = ListAot.compileSource(prefix + body + suffix);
         for (String form : new String[]{"std.comprehension! " + body, "std.comprehension(" + body + ")"}) {
             if (!shortForm.equals(ListAot.compileSource(longHead + form + suffix)))

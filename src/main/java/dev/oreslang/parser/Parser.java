@@ -750,11 +750,27 @@ public final class Parser {
         return false;
     }
 
-    public static Ast.Program parseStrictAtto(String source) {
-        return strictParser(source).parseProgram();
+    /** Opt-in scalar front end. Ordinary type and ownership checks still follow. */
+    public static Ast.Program parsePureConditionals(String source) {
+        return parseVerifiedConditionals(source).program();
     }
 
-    private static Parser strictParser(String source) {
+    public record VerifiedConditionals(Ast.Program program, java.util.Set<String> pureNames) {
+        public VerifiedConditionals { pureNames = java.util.Set.copyOf(pureNames); }
+    }
+
+    public static VerifiedConditionals parseVerifiedConditionals(String source) {
+        return parseStrictAtto(source, true, false);
+    }
+
+    public static Ast.Program parseStrictAtto(String source) {
+        return parseStrictAtto(source, false, false).program();
+    }
+
+    private final List<Ast.Expr> strictValues = new ArrayList<>();
+    private boolean pureConditionals;
+
+    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile) {
         List<Token> scanned = new Lexer(source).scan();
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
@@ -772,7 +788,14 @@ public final class Parser {
         }
         Parser parser = new Parser(LocalConstantPair.lower(scanned), null, true, false);
         parser.strictStaticTemplateKeys = true;
-        return parser;
+        parser.pureConditionals = pureConditionals;
+        parser.listProfile = listProfile;
+        Ast.Program program = parser.parseProgram();
+        if (pureConditionals) ConditionalPurity.check(program, parser.pureFunctionDecls);
+        else ConditionalPurity.checkStrict(program, parser.pureFunctionDecls, parser.strictValues);
+        var verified = new java.util.HashSet<String>();
+        for (var fn : parser.pureFunctionDecls) verified.add(fn.name());
+        return new VerifiedConditionals(program, verified);
     }
 
 
@@ -2870,13 +2893,13 @@ public final class Parser {
                 actorToken, actorToken.type() == ISOACTOR, modifiers);
         if (modifiers.async || modifiers.suspends || modifiers.generator || modifiers.structural
                 || modifiers.nonLexical || modifiers.trapped || modifiers.isStatic
-                || modifiers.isAbstract) {
+                ) {
             throw error(actorToken,
-                    "actor class declarations accept only visibility and actor-kind modifiers");
+                    "actor class declarations accept only visibility, abstract and actor-kind modifiers");
         }
         rejectCallableStructuralAnnotation(annotations, "actor class declarations");
         rejectDiscardedDeclarationAnnotations(annotations, "actor class declarations");
-        return recordVisibility(parseActorClass(kind, modifiers.visibility, prefix), modifiers);
+        return recordVisibility(parseActorClass(kind, modifiers.visibility, prefix, modifiers.isAbstract), modifiers);
     }
 
     /** Preserve first-class syntax; executable lowering stays type-gated. */
@@ -3167,11 +3190,20 @@ public final class Parser {
     }
 
     private Ast.Decl parseActorClass(Ast.ActorKind actorKind, Ast.Visibility visibility) {
-        return parseActorClass(actorKind, visibility, ActorPrefix.DEFAULT);
+        return parseActorClass(actorKind, visibility, ActorPrefix.DEFAULT, false);
     }
 
     private Ast.Decl parseActorClass(
             Ast.ActorKind actorKind, Ast.Visibility visibility, ActorPrefix prefix) {
+        return parseActorClass(actorKind, visibility, prefix, false);
+    }
+
+    // This is parser/AST admission ONLY. The compiler must separately resolve
+    // the nominal parent, validate actor-kind compatibility, stateless ancestry,
+    // effect/purity constraints, overrides and runtime capability inheritance.
+    private Ast.Decl parseActorClass(
+            Ast.ActorKind actorKind, Ast.Visibility visibility,
+            ActorPrefix prefix, boolean isAbstract) {
         String name = consumeTypeDeclarationName("expected actor name");
         List<String> generics = parseGenericParameters();
         // 'receives' and 'sends' are contextual actor-header keywords. Do
@@ -3183,14 +3215,16 @@ public final class Parser {
             Token clause = advance();
             Ast.TypeRef declared = parseTypeRef();
             if (clause.lexeme().equals("receives")) {
-                if (receives != null) throw error(clause, "duplicate actor receives clause");
+                if (receives != null) throw error(clause, "E_ACTOR_CONTRACT: duplicate actor receives clause");
                 receives = declared;
             } else {
-                if (sends != null) throw error(clause, "duplicate actor sends clause");
+                if (sends != null) throw error(clause, "E_ACTOR_CONTRACT: duplicate actor sends clause");
+                if (declared.name().equals("void"))
+                    throw error(clause, "E_ACTOR_SEND_CONTRACT: sends void is invalid; use sends never for an empty DATA effect");
                 sends = declared;
             }
         }
-        List<Ast.TypeRef> parents = match(EXTENDS) ? parseTypeRefList() : List.of();
+        List<Ast.TypeRef> parents = match(EXTENDS, FROM) ? parseTypeRefList() : List.of();
         // Actors have one runtime-owned mailbox, one lifecycle and one state
         // ownership domain. Multiple actor superclasses would merge those
         // domains without an admission or layout proof; reject at parse time
@@ -3198,6 +3232,9 @@ public final class Parser {
         if (parents.size() > 1) {
             throw error(peek(), "actor '" + name
                     + "' may extend at most one actor superclass");
+        }
+        if (isAbstract && (prefix.transport() != Ast.ActorTransport.GENERIC || prefix.serial())) {
+            throw error(previous(), "abstract actor parents cannot declare transport/concurrency policy");
         }
         List<Ast.TypeRef> interfaces = match(IMPLEMENTS, IMPL) ? parseTypeRefList() : List.of();
 
@@ -3360,11 +3397,17 @@ public final class Parser {
             }
 
             if (isBindingKind(peek().type())) {
+                if (isAbstract) {
+                    throw error(peek(), "abstract actor parents must be stateless; only leaf actors own state");
+                }
                 validateActorFieldModifiers(mods);
                 fields.add(parseField(annotations, mods.visibility));
                 continue;
             }
             if (isContextualIdentifier("final") && checkNext(IDENT)) {
+                if (isAbstract) {
+                    throw error(peek(), "abstract actor parents must be stateless; no inherited state fields");
+                }
                 validateActorFieldModifiers(mods);
                 fields.add(parseFinalActorField(annotations, mods.visibility));
                 continue;
@@ -3379,7 +3422,7 @@ public final class Parser {
             if (explicitFnc || explicitMethod) {
                 mods = mergeModifiers(mods, parseModifiers());
             }
-            validateActorMethodModifiers(mods);
+            validateActorMethodModifiers(mods, isAbstract);
             if (mods.isStatic && explicitMethod) {
                 throw error(previous(), "static actor functions use 'static fnc', not 'static mtd'");
             }
@@ -3507,7 +3550,7 @@ public final class Parser {
                         + "compiler-enforced exhaustiveness and CONTROL dispatch; "
                         + "source handlers are not yet enabled");
             }
-            methods.add(parseMethod(annotations, mods));
+            methods.add(parseMethod(annotations, mods, isAbstract, false));
         }
 
         consume(terminator, braceStyle
@@ -3525,7 +3568,7 @@ public final class Parser {
             throw error(machineStart, "E_MACHINE_LOWERING_UNSUPPORTED: flat actor state machine parsed; typed ownership/effect lowering is not implemented");
         }
         return new Ast.ClassDecl(
-                name, visibility, false, actorKind, generics, parents, interfaces, fields, null, methods,
+                name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial()),
                 sealedStateFields, new Ast.ActorMessageContract(receives, sends));
@@ -3541,10 +3584,11 @@ public final class Parser {
         }
     }
 
-    private void validateActorMethodModifiers(Modifiers modifiers) {
-        if (modifiers.generator || modifiers.nonLexical || modifiers.trapped || modifiers.isAbstract
+    private void validateActorMethodModifiers(Modifiers modifiers, boolean enclosingAbstractActor) {
+        if (modifiers.generator || modifiers.nonLexical || modifiers.trapped
+                || (modifiers.isAbstract && !enclosingAbstractActor)
                 || modifiers.shared || modifiers.untrusted) {
-            throw error(peek(), "actor methods do not accept generator, nlex, abstract, shared, or untrusted modifiers");
+            throw error(peek(), "actor methods do not accept generator, nlex, abstract outside abstract actor, shared, or untrusted modifiers");
         }
     }
 
@@ -8063,7 +8107,14 @@ public final class Parser {
         }
 
         List<Ast.Stmt> elseBody = List.of();
-        if (match(ELSE)) elseBody = parseUntil(FI);
+        if (match(ELSE)) {
+            // Preserve a nested prefix "do if ... then" after a bare else.
+            if (canonicalAttoSource && !explicitImperative && check(DO)
+                    && previous().line() == peek().line()
+                    && !((checkNext(IF) || checkNext(IFNOT) || checkNext(UNLESS))
+                        && peek().line() == tokens.get(current + 1).line())) advance();
+            elseBody = parseUntil(FI);
+        }
         consume(FI, "expected 'fi' to close if");
         return lowerConditionBindings(branches, bindings, elseBody);
     }
@@ -10009,6 +10060,7 @@ public final class Parser {
                     Ast.Expr no = check(LBRACE)
                             ? parseSingleResultTernaryBlock() : parseConditional();
                     value = new Ast.ConditionalExpr(value, yes, no);
+                    if (strictStaticTemplateKeys) strictValues.add(value);
                 }
                 continue;
             }
@@ -10308,10 +10360,13 @@ public final class Parser {
         for (int i = predicates.size() - 1; i >= 0; i--) {
             result = new Ast.ConditionalExpr(predicates.get(i), values.get(i), result);
         }
+        if (strictStaticTemplateKeys) strictValues.add(result);
         return result;
     }
 
     private Ast.Expr parseConditionalValueArm() {
+        if (pureConditionals || (strictStaticTemplateKeys && !check(RETURN) && !check(CARET)))
+            return parsePureValueArm();
         boolean explicitResult = match(RETURN, CARET);
         if (check(BREAK) || check(CONTINUE) || check(DO) || check(SEMICOLON)
                 || check(VOID) || check(FI) || check(ELSE)) {
@@ -10322,6 +10377,36 @@ public final class Parser {
         return value;
     }
 
+    private Ast.Expr parsePureValueArm() {
+        List<Ast.Stmt> prefix = new ArrayList<>();
+        while (true) {
+            if (isBindingKind(peek().type()) || check(AT)) {
+                Ast.Stmt local = parseStatement();
+                if (!(local instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.CONST
+                        || b.mutableReferent() || b.initializer() == null) {
+                    throw error(previous(), "E_IF_EFFECT: expected immutable initialized binding");
+                }
+                prefix.add(local);
+                continue;
+            }
+            if (check(RETURN) || check(CARET) || check(DO) || check(FI) || check(ELSE) || check(ELSEIF)) {
+                throw error(peek(), "E_VALUE_ARM: expected implicit final expression");
+            }
+            Ast.Expr value = parseExpression();
+            boolean comma = match(COMMA);
+            boolean semi = !comma && match(SEMICOLON);
+            if (check(ELSEIF) || check(ELSE) || check(FI)) {
+                if (comma) throw error(previous(), "E_VALUE_ARM: missing value after comma");
+                if (prefix.isEmpty()) return value;
+                // Reuse the lexical scope and ordered prefix of a single exhaustive match.
+                var arm = new Ast.MatchValueArm(new Ast.WildcardPattern(), null, prefix, value);
+                return new Ast.MatchExpr(new Ast.LiteralExpr(true), List.of(arm));
+            }
+            if (!semi && !comma) throw error(peek(), "E_VALUE_ARM: expected separator or arm end");
+            prefix.add(new Ast.ExprStmt(value));
+        }
+    }
+
     private Ast.Expr parseConditional() {
         Ast.Expr condition = parseLogicalOr();
         if (!match(QUESTION)) return condition;
@@ -10330,7 +10415,9 @@ public final class Parser {
         consume(COLON, "expected ':' in ternary expression");
         Ast.Expr whenFalse = canonicalAttoSource && check(LBRACE)
                 ? parseSingleResultTernaryBlock() : parseConditional();
-        return new Ast.ConditionalExpr(condition, whenTrue, whenFalse);
+        var result = new Ast.ConditionalExpr(condition, whenTrue, whenFalse);
+        if (strictStaticTemplateKeys) strictValues.add(result);
+        return result;
     }
 
     // A single explicit result needs no lexical bindings or closure. General
@@ -11977,9 +12064,7 @@ public final class Parser {
     private boolean listProfile;
 
     static Ast.Program parseListProgram(String source) {
-        Parser p = strictParser(source);
-        p.listProfile = true;
-        return p.parseProgram();
+        return parseStrictAtto(source, false, true).program();
     }
 
     private Ast.Expr parseComprehensionExpr() {

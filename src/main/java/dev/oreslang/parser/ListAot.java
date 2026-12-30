@@ -6,13 +6,13 @@ import java.nio.file.Path;
 import java.util.*;
 
 /**
- * Closed, pure List<int> compilation profile. No guest source or AST reaches
+ * Closed, pure integer and Boolean list compilation profile. No guest source or AST reaches
  * either executable. Reject unproved arithmetic, memory and iteration bounds.
  */
 public final class ListAot {
     private ListAot() {}
     record Output(String javaSource, String llvm) {}
-    private enum Kind { INT, BOOL, LIST }
+    private enum Kind { INT, BOOL, LIST, BOOL_LIST }
     // Bounds describe the element range even when a filter excludes all items.
     private record Value(Kind kind, String id, long lo, long hi, int capacity) {}
     private final Map<String, Value> scope = new HashMap<>();
@@ -67,18 +67,19 @@ public final class ListAot {
         if (e instanceof Ast.ListExpr list && !list.explicitArrayConstructor()) {
             List<Value> items = list.elements().stream().map(this::expr).toList();
             long lo = 0, hi = 0;
+            boolean flags = !items.isEmpty() && items.getFirst().kind == Kind.BOOL;
             for (var item : items) {
-                require(item.kind == Kind.INT, "E_LIST_ELEMENT");
+                require(item.kind == (flags ? Kind.BOOL : Kind.INT), "E_LIST_ELEMENT");
                 lo = Math.min(lo, item.lo);
                 hi = Math.max(hi, item.hi);
             }
-            Value v = allocate(items.size(), lo, hi);
+            Value v = allocate(fresh(), items.size(), lo, hi, flags ? Kind.BOOL_LIST : Kind.LIST);
             for (var item : items) append(v, item);
             return v;
         }
         if (!(e instanceof Ast.BinaryExpr b)) throw new IllegalArgumentException("E_LIST_EXPRESSION");
         Value l = expr(b.left()), r = expr(b.right());
-        if (l.kind == Kind.LIST && r.kind == Kind.LIST && b.operator().equals("eq")) {
+        if ((l.kind == Kind.LIST || l.kind == Kind.BOOL_LIST) && r.kind == l.kind && b.operator().equals("eq")) {
             String n = length(l), m = length(r);
             String size = op("mul i64 " + n + ", 8");
             // Compare only the initialized prefix common to both operands.
@@ -111,16 +112,13 @@ public final class ListAot {
         return checkedInt(id, products[0], products[3]);
     }
 
-    private Value allocate(int cap, long lo, long hi) {
-        return allocate(fresh(), cap, lo, hi);
-    }
-    private Value allocate(String a, int cap, long lo, long hi) {
+    private Value allocate(String a, int cap, long lo, long hi, Kind kind) {
         require(cap >= 0 && cap <= 8192 - slots, "E_LIST_STORAGE");
         slots += cap;
         storage.append("  %").append(a).append(" = alloca i64, i64 ").append(Math.max(1, cap))
                 .append("\n  %").append(a).append("n = alloca i64\n");
         emit("long[] " + a + " = new long[" + cap + "]; int " + a + "n = 0;", "store i64 0, ptr %" + a + "n");
-        return new Value(Kind.LIST, a, lo, hi, cap);
+        return new Value(kind, a, lo, hi, cap);
     }
     private String length(Value a) { return op("load i64, ptr " + ref(a) + "n"); }
     private String address(Value a, String index) {
@@ -128,7 +126,11 @@ public final class ListAot {
     }
     private void append(Value a, Value element) {
         String n = length(a), ptr = address(a, n);
-        emit(a.id + "[" + a.id + "n++] = " + element.id + ";", "store i64 " + ref(element) + ", ptr " + ptr);
+        // Storage slots are canonical 0/1 for booleans. Predicates stay i1.
+        boolean flag = element.kind == Kind.BOOL;
+        String value = flag ? op("zext i1 " + ref(element) + " to i64") : ref(element);
+        emit(a.id + "[" + a.id + "n++] = " + element.id + (flag ? " ? 1L : 0L;" : ";"),
+                "store i64 " + value + ", ptr " + ptr);
         String next = op("add i64 " + n + ", 1");
         ir.append("  store i64 ").append(next).append(", ptr ").append(ref(a)).append("n\n");
     }
@@ -144,7 +146,7 @@ public final class ListAot {
         String jbody = java.substring(j), llbody = ir.substring(ll);
         java.setLength(j);
         ir.setLength(ll);
-        allocate(dest, result.capacity, result.lo, result.hi);
+        allocate(dest, result.capacity, result.lo, result.hi, result.kind);
         java.append(jbody);
         ir.append(llbody);
         return result;
@@ -159,8 +161,8 @@ public final class ListAot {
                 throw new IllegalArgumentException("E_LIST_PROJECTION");
             Value item = expr(projection);
             activationBound = saved;
-            require(item.kind == Kind.INT, "E_LIST_PROJECTION");
-            Value result = new Value(Kind.LIST, dest, item.lo, item.hi, bound);
+            require(item.kind == Kind.INT || item.kind == Kind.BOOL, "E_LIST_PROJECTION");
+            Value result = new Value(item.kind == Kind.BOOL ? Kind.BOOL_LIST : Kind.LIST, dest, item.lo, item.hi, bound);
             append(result, item);
             return result;
         }
@@ -184,7 +186,7 @@ public final class ListAot {
         activationBound = Math.multiplyExact(saved, bound);
         Value source = expr(gen.source());
         activationBound = saved;
-        require(source.kind == Kind.LIST, "E_LIST_ITERABLE");
+        require(source.kind == Kind.LIST || source.kind == Kind.BOOL_LIST, "E_LIST_ITERABLE");
         long visits = (long) bound * source.capacity;
         require(visits <= 65536 && visits * activationBound <= 65536 - work, "E_LIST_WORK");
         work += (int) visits * activationBound;
@@ -198,9 +200,11 @@ public final class ListAot {
         String more = op("icmp ult i64 " + i + ", " + length(source));
         ir.append("  br i1 ").append(more).append(", label %").append(enter).append(", label %").append(exit).append('\n');
         label(enter);
-        emit("long " + name + " = " + source.id + "[" + idx + "];",
-                "%" + name + " = load i64, ptr " + address(source, i));
-        Value old = scope.put(gen.binder(), checkedInt(name, source.lo, source.hi));
+        boolean flags = source.kind == Kind.BOOL_LIST;
+        String load = "load i64, ptr " + address(source, i);
+        emit((flags ? "boolean " : "long ") + name + " = " + source.id + "[" + idx + "]" + (flags ? " != 0;" : ";"),
+                "%" + name + " = " + (flags ? "icmp ne i64 " + op(load) + ", 0" : load));
+        Value old = scope.put(gen.binder(), flags ? bool(name) : checkedInt(name, source.lo, source.hi));
         Value result = clauses(body, depth + 1, (int) visits, dest);
         if (old == null) scope.remove(gen.binder()); else scope.put(gen.binder(), old);
         String next = op("add i64 " + i + ", 1");
@@ -239,15 +243,21 @@ public final class ListAot {
 
     private Output compile(List<Ast.Stmt> statements) {
         var integer = Ast.TypeRef.simple("int");
+        var flags = new Ast.TypeRef("List", List.of(Ast.TypeRef.simple("bool")), false);
         var list = new Ast.TypeRef("List", List.of(integer), false);
         for (int i = 0; i < statements.size()-1; ++i) {
             if (!(statements.get(i) instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.VAL
                     || b.inferredTypeName() != null || scope.containsKey(b.name()) || b.name().equals("std"))
                 throw new IllegalArgumentException("E_LIST_BINDING");
             Value v = expr(b.initializer());
-            require(v.kind == Kind.INT && integer.equals(b.declaredType())
-                    || v.kind == Kind.LIST && list.equals(b.declaredType())
-                    && (b.initializer() instanceof Ast.ComprehensionExpr || b.initializer() instanceof Ast.ListExpr), "E_LIST_DESTINATION");
+            boolean boolDest = flags.equals(b.declaredType());
+            if (boolDest && b.initializer() instanceof Ast.ListExpr lit && lit.elements().isEmpty())
+                v = new Value(Kind.BOOL_LIST, v.id, 0, 1, 0);
+            boolean compatible = (v.kind == Kind.LIST && list.equals(b.declaredType()))
+                    || (v.kind == Kind.BOOL_LIST && boolDest);
+            if (b.initializer() instanceof Ast.ComprehensionExpr) require(compatible, "E_LIST_PROJECTION");
+            else require((v.kind == Kind.INT && integer.equals(b.declaredType()))
+                    || (compatible && b.initializer() instanceof Ast.ListExpr), "E_LIST_DESTINATION");
             scope.put(b.name(), v);
         }
 

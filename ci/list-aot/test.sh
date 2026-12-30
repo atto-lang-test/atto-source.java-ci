@@ -15,7 +15,7 @@ check_exit() {
     echo "$case_id $1 returned $actual, expected $expected"
     test "$actual" -eq "$expected"
 }
-for case_id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 pairs shadow nested reversed; do
+for case_id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs shadow nested reversed; do
     expected=42
     if [[ $case_id == reversed ]]; then expected=1; fi
     guest="$dir/$case_id"
