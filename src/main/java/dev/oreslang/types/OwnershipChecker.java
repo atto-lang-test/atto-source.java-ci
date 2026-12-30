@@ -1474,6 +1474,16 @@ public final class OwnershipChecker {
         --fuel[0];
         if (expr == null || expr instanceof Ast.LiteralExpr) return true;
         if (expr instanceof Ast.NameExpr n) return !n.name().equals(name);
+        // A plain await of an existing named capability introduces no lexical
+        // reference to any other local. The direct-loan proof above already
+        // excludes escape through the loan's creation and admitted scalar
+        // reads. Check the capability name and keep scanning the full suffix;
+        // the ordinary suspension checker still validates all live loans and
+        // the awaited operand. Do not admit computed operands or adapters.
+        if (expr instanceof Ast.AwaitExpr awaited && !awaited.coreAdapter()
+                && awaited.expression() instanceof Ast.NameExpr) {
+            return loanAbsentFromExpression(awaited.expression(), name, fuel, depth + 1);
+        }
         if (expr instanceof Ast.MemberExpr member)
             return loanAbsentFromExpression(member.receiver(), name, fuel, depth + 1);
         if (expr instanceof Ast.UnaryExpr unary)
