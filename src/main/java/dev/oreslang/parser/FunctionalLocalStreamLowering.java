@@ -131,7 +131,8 @@ final class FunctionalLocalStreamLowering {
                     && !param.type().isBorrow()
                     && (param.type().arguments().isEmpty()
                         && Set.of("int", "bool", "String", "string").contains(param.type().name())
-                        || param.type().name().equals("ActorRef") && param.type().arguments().size() == 1)) {
+                        || Set.of("ActorRef", "Channel").contains(param.type().name())
+                        && param.type().arguments().size() == 1)) {
                 stableCaptures.add(param.name());
             }
         }
@@ -220,7 +221,7 @@ final class FunctionalLocalStreamLowering {
 
     /**
      * Source before typechecking: enumerate the bounded callback shape and
-     * check that captures are stable declared scalar/actor handle parameters.
+     * check that captures are stable declared scalar or synchronized handle parameters.
      * The normal checker independently validates every actual call and loan.
      */
     private static int callbackExpression(Ast.Expr expression, String param, Set<String> captures,
@@ -229,7 +230,7 @@ final class FunctionalLocalStreamLowering {
         if (expression instanceof Ast.LiteralExpr) return 0;
         if (expression instanceof Ast.NameExpr name) {
             if (!name.name().equals(param) && !captures.contains(name.name()))
-                throw unsupported("callback capture is not a stable declared scalar or ActorRef: " + name.name());
+                throw unsupported("callback capture is not a stable declared scalar, ActorRef or Channel: " + name.name());
             return 0;
         }
         if (expression instanceof Ast.MemberExpr member) {
