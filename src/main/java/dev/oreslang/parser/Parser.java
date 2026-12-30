@@ -750,7 +750,18 @@ public final class Parser {
         return false;
     }
 
+    /** Opt-in scalar front end. Ordinary type and ownership checks still follow. */
+    public static Ast.Program parsePureConditionals(String source) {
+        return parseStrictAtto(source, true);
+    }
+
     public static Ast.Program parseStrictAtto(String source) {
+        return parseStrictAtto(source, false);
+    }
+
+    private boolean pureConditionals;
+
+    private static Ast.Program parseStrictAtto(String source, boolean pureConditionals) {
         List<Token> scanned = new Lexer(source).scan();
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
@@ -768,7 +779,10 @@ public final class Parser {
         }
         Parser parser = new Parser(LocalConstantPair.lower(scanned), null, true, false);
         parser.strictStaticTemplateKeys = true;
-        return parser.parseProgram();
+        parser.pureConditionals = pureConditionals;
+        Ast.Program program = parser.parseProgram();
+        if (pureConditionals) ConditionalPurity.check(program, parser.pureFunctionDecls);
+        return program;
     }
 
 
@@ -8058,7 +8072,14 @@ public final class Parser {
         }
 
         List<Ast.Stmt> elseBody = List.of();
-        if (match(ELSE)) elseBody = parseUntil(FI);
+        if (match(ELSE)) {
+            // Preserve a nested prefix "do if ... then" after a bare else.
+            if (canonicalAttoSource && !explicitImperative && check(DO)
+                    && previous().line() == peek().line()
+                    && !((checkNext(IF) || checkNext(IFNOT) || checkNext(UNLESS))
+                        && peek().line() == tokens.get(current + 1).line())) advance();
+            elseBody = parseUntil(FI);
+        }
         consume(FI, "expected 'fi' to close if");
         return lowerConditionBindings(branches, bindings, elseBody);
     }
@@ -10307,6 +10328,7 @@ public final class Parser {
     }
 
     private Ast.Expr parseConditionalValueArm() {
+        if (pureConditionals) return parsePureValueArm();
         boolean explicitResult = match(RETURN, CARET);
         if (check(BREAK) || check(CONTINUE) || check(DO) || check(SEMICOLON)
                 || check(VOID) || check(FI) || check(ELSE)) {
@@ -10315,6 +10337,36 @@ public final class Parser {
         Ast.Expr value = parseExpression();
         if (explicitResult) match(SEMICOLON);
         return value;
+    }
+
+    private Ast.Expr parsePureValueArm() {
+        List<Ast.Stmt> prefix = new ArrayList<>();
+        while (true) {
+            if (isBindingKind(peek().type()) || check(AT)) {
+                Ast.Stmt local = parseStatement();
+                if (!(local instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.CONST
+                        || b.mutableReferent() || b.initializer() == null) {
+                    throw error(previous(), "E_IF_EFFECT: expected immutable initialized binding");
+                }
+                prefix.add(local);
+                continue;
+            }
+            if (check(RETURN) || check(CARET) || check(DO) || check(FI) || check(ELSE) || check(ELSEIF)) {
+                throw error(peek(), "E_VALUE_ARM: expected implicit final expression");
+            }
+            Ast.Expr value = parseExpression();
+            boolean comma = match(COMMA);
+            boolean semi = !comma && match(SEMICOLON);
+            if (check(ELSEIF) || check(ELSE) || check(FI)) {
+                if (comma) throw error(previous(), "E_VALUE_ARM: missing value after comma");
+                if (prefix.isEmpty()) return value;
+                // Reuse the lexical scope and ordered prefix of a single exhaustive match.
+                var arm = new Ast.MatchValueArm(new Ast.WildcardPattern(), null, prefix, value);
+                return new Ast.MatchExpr(new Ast.LiteralExpr(true), List.of(arm));
+            }
+            if (!semi && !comma) throw error(peek(), "E_VALUE_ARM: expected separator or arm end");
+            prefix.add(new Ast.ExprStmt(value));
+        }
     }
 
     private Ast.Expr parseConditional() {
