@@ -1657,6 +1657,7 @@ public final class OwnershipChecker {
             return;
         }
         if (stmt instanceof Ast.BlockStmt block) {
+            if (block.localStreamTerminal()) checkExplicitSuspension(scope, "stream terminal");
             checkBlock(block.body(), scope, returnType);
             return;
         }
@@ -4040,6 +4041,11 @@ public final class OwnershipChecker {
                             new Ast.MemberExpr(new Ast.NameExpr("self"), implicit.name()),
                             call.typeArguments(), call.typeArgumentsPresent(), call.arguments()),
                     scope);
+        }
+        if (call.origin() == Ast.CallOrigin.STREAM_FILTER_CALLBACK
+                || call.origin() == Ast.CallOrigin.STREAM_COPY_MAP_CALLBACK
+                || call.origin() == Ast.CallOrigin.STREAM_MOVE_MAP_CALLBACK) {
+            return checkLocalStreamCallback(call, scope);
         }
         if (call.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT
                 && call.callee() instanceof Ast.LambdaExpr lambda) {
@@ -6620,6 +6626,31 @@ public final class OwnershipChecker {
         String name = source == null ? "<unknown>" : source.debugName;
         throw error(E_LIFETIME, "cannot return borrow rooted in '" + name
                 + "'; returned borrows must originate from an incoming borrowed parameter/receiver so it cannot outlive its owner");
+    }
+
+    private ValueInfo checkLocalStreamCallback(Ast.CallExpr call, Scope scope) {
+        if (!(call.callee() instanceof Ast.LambdaExpr lambda) || lambda.parameters().size() != 1
+                || call.arguments().size() != 1 || call.typeArgumentsPresent()
+                || !(call.arguments().getFirst() instanceof Ast.NameExpr named)) {
+            throw error(E_UNSUPPORTED, "invalid fused stream callback");
+        }
+        boolean consumes = call.origin() == Ast.CallOrigin.STREAM_MOVE_MAP_CALLBACK;
+        ValueInfo input = checkExpr(named, scope, consumes);
+        if (input.type == null || input.type.name().equals("$infer$") || isBorrowValue(input)
+                || containsBorrowType(input.type) || containsMutexGuardType(input.type)) {
+            throw error(E_LIFETIME, "stream callback requires a concrete owned input without live loans");
+        }
+        boolean filter = call.origin() == Ast.CallOrigin.STREAM_FILTER_CALLBACK;
+        if (!filter && !consumes && !isCopyType(input.type)) {
+            throw error(E_UNSUPPORTED, "stream.map of an affine input requires a consuming callback");
+        }
+        Ast.TypeRef formal = filter && !isCopyType(input.type)
+                ? Ast.TypeRef.borrowed(input.type, false) : input.type;
+        Ast.Param param = new Ast.Param(formal, lambda.parameters().getFirst().name(), false, false);
+        Ast.LambdaExpr contextual = new Ast.LambdaExpr(List.of(param), lambda.expressionBody(),
+                lambda.blockBody(), lambda.nonLexical(), lambda.declaredReturnType());
+        ValueInfo result = checkLambda(contextual, scope, null, false, false, null, true);
+        return filter ? new ValueInfo(Ast.TypeRef.simple("bool"), ValueKind.COPY, null) : result;
     }
 
     private ValueInfo checkLambda(Ast.LambdaExpr lambda, Scope outer, String recursiveBinding) {

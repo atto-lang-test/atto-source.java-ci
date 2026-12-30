@@ -4246,6 +4246,10 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.BlockStmt block) {
+            if (block.localStreamTerminal() && (!currentMaySuspend || currentActorKind != Ast.ActorKind.NONE
+                    || block.body().size() != 1 || !(block.body().getFirst() instanceof Ast.LoopStmt))) {
+                throw new IllegalArgumentException("E_STREAM_LOCAL_PROFILE: invalid local stream terminal scope");
+            }
             checkBlock(block.body(), env, generics, expectedReturn, self);
             return;
         }
@@ -5691,6 +5695,11 @@ public final class TypeChecker {
             };
         }
         if (expr instanceof Ast.CallExpr call) {
+            if (call.origin() == Ast.CallOrigin.STREAM_FILTER_CALLBACK
+                    || call.origin() == Ast.CallOrigin.STREAM_COPY_MAP_CALLBACK
+                    || call.origin() == Ast.CallOrigin.STREAM_MOVE_MAP_CALLBACK) {
+                return checkLocalStreamCallback(call, env, generics, self);
+            }
             if (call.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT
                     && call.callee() instanceof Ast.MemberExpr qualified
                     && (!(qualified.receiver() instanceof Ast.NameExpr namespace)
@@ -13473,6 +13482,41 @@ public final class TypeChecker {
                     || hasSuspendingSumCallbackSyntax(nested.expressionBody());
         throw new IllegalArgumentException(
                 "sum callback contains an unaudited expression form: " + expr.getClass().getSimpleName());
+    }
+
+    private Type checkLocalStreamCallback(Ast.CallExpr call, Env env, Set<String> generics, Type self) {
+        if (!(call.callee() instanceof Ast.LambdaExpr lambda) || call.typeArgumentsPresent()
+                || call.arguments().size() != 1 || !(call.arguments().getFirst() instanceof Ast.NameExpr)) {
+            throw new IllegalArgumentException("E_STREAM_CALLBACK_EFFECT: invalid fused callback site");
+        }
+        Type input = typeOf(call.arguments().getFirst(), env, generics, self);
+        if (containsUnknown(input) || containsChannelBorrow(input, new LinkedHashSet<>(), Map.of())) {
+            throw new IllegalArgumentException("E_STREAM_OWNERSHIP: callback requires concrete owned input");
+        }
+        boolean filter = call.origin() == Ast.CallOrigin.STREAM_FILTER_CALLBACK;
+        boolean scalar = input == Primitive.INT || input == Primitive.BOOL || isStringLike(input)
+                || input == Primitive.FLOAT || input == Primitive.DECIMAL || input == Primitive.COMPLEX;
+        if (call.origin() == Ast.CallOrigin.STREAM_COPY_MAP_CALLBACK && !scalar) {
+            throw new IllegalArgumentException(
+                    "E_STREAM_OWNERSHIP: non-scalar map input requires an explicit consuming callback");
+        }
+        // Reuse the inferred synchronous callback profile, including its
+        // separate non-suspending callable scope. A filter receives a shared
+        // loan on a nominal input and cannot acquire ownership through it.
+        Type formal = filter && !scalar ? new Borrow(input, false) : input;
+        Function callback = inferSumLambda(lambda, formal, false, env, generics, self,
+                "E_STREAM_CALLBACK_EFFECT: fused stream callback");
+        Type result = callback.result();
+        if (filter) {
+            requireAssignable(result, Primitive.BOOL, "stream.filter predicate");
+            return Primitive.BOOL;
+        }
+        if (containsUnknown(result) || result == Primitive.VOID
+                || result instanceof Named named && Set.of("Future", "TaskFuture").contains(named.name())
+                || containsChannelBorrow(result, new LinkedHashSet<>(), Map.of())) {
+            throw new IllegalArgumentException("E_STREAM_CALLBACK_EFFECT: map requires a concrete owned synchronous result");
+        }
+        return result;
     }
 
     private Function inferSumLambda(

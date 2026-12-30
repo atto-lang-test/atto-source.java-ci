@@ -3651,7 +3651,7 @@ public final class OresEvalRootNode extends RootNode {
                         defer.expression(), seen);
             }
             if (stmt instanceof Ast.BlockStmt block) {
-                return block.body().stream().anyMatch(
+                return block.localStreamTerminal() || block.body().stream().anyMatch(
                         nested -> statementContainsPotentialSuspension(nested, seen));
             }
             if (stmt instanceof Ast.UsingTelemetrySpanStmt scope) {
@@ -4034,6 +4034,64 @@ public final class OresEvalRootNode extends RootNode {
                 owner.disarmSourceCleanup(cleanup);
                 continuation.accept(owner, flow);
             });
+        }
+
+        /** Compiler-only stdin stream lease surrounds the whole terminal,
+         * below the ordinary block cleanup frame. Pending reads/deferred
+         * cleanup retire first, then the same logical task releases ownership
+         * on normal completion, guest failure, or cancellation. */
+        private void runLocalStreamTerminal(SourceTask task, Ast.BlockStmt block, Env env,
+                SourceFlowCont continuation) {
+            if (ActorRuntime.inActorExecution()) {
+                throw new IllegalStateException("local stdin stream requires a root source task");
+            }
+            context.requireCapability(IsolatePolicy.Capability.STDIN, "stdio.in.stream");
+            var stdin = context.sourceStdin();
+            stdin.beginStream(task);
+            SourceCleanupFrame lease;
+            try {
+                lease = task.registerSourceCleanup((owner, finished) -> {
+                    SourceFlow retired = SourceFlow.normal();
+                    try {
+                        stdin.endStream(owner);
+                    } catch (RuntimeException | Error failure) {
+                        retired = SourceFlow.throwing(failure);
+                    }
+                    finished.accept(owner, retired);
+                });
+            } catch (RuntimeException | Error failure) {
+                try {
+                    stdin.endStream(task);
+                } catch (RuntimeException | Error releaseFailure) {
+                    if (releaseFailure != failure) failure.addSuppressed(releaseFailure);
+                }
+                throw failure;
+            }
+            try {
+                runBlock(task, block.body(), env, (owner, flow) -> {
+                    owner.disarmSourceCleanup(lease);
+                    SourceFlow retired = flow;
+                    try {
+                        stdin.endStream(owner);
+                    } catch (RuntimeException | Error failure) {
+                        retired = mergeCleanupFailure(flow, failure);
+                    }
+                    continuation.accept(owner, retired);
+                });
+            } catch (RuntimeException | Error failure) {
+                // A downstream continuation may already have observed normal
+                // or failed retirement. Never release a second time in that
+                // case. An early local failure still owns this frame.
+                if (lease.disarmed) throw failure;
+                task.disarmSourceCleanup(lease);
+                SourceFlow retired = SourceFlow.throwing(failure);
+                try {
+                    stdin.endStream(task);
+                } catch (RuntimeException | Error releaseFailure) {
+                    retired = mergeCleanupFailure(retired, releaseFailure);
+                }
+                continuation.accept(task, retired);
+            }
         }
 
         /**
@@ -4530,11 +4588,8 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (stmt instanceof Ast.BlockStmt block) {
-                    runBlock(
-                            task,
-                            block.body(),
-                            env,
-                            continuation);
+                    if (block.localStreamTerminal()) runLocalStreamTerminal(task, block, env, continuation);
+                    else runBlock(task, block.body(), env, continuation);
                     return;
                 }
 
@@ -9493,6 +9548,9 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
             if (stmt instanceof Ast.BlockStmt block) {
+                if (block.localStreamTerminal()) {
+                    throw new IllegalStateException("stream terminal requires its owning SourceTask");
+                }
                 executeBlock(
                         block.body(),
                         env,

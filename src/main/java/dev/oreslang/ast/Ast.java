@@ -1254,7 +1254,8 @@ public final class Ast {
         }
     }
 
-    public record BlockStmt(List<Stmt> body) implements Stmt {
+    public record BlockStmt(List<Stmt> body, boolean localStreamTerminal) implements Stmt {
+        public BlockStmt(List<Stmt> body) { this(body, false); }
         public BlockStmt { body = List.copyOf(body); }
     }
 
@@ -2019,7 +2020,11 @@ public final class Ast {
         /** The upstream value occupies argument zero: value |> stage(args). */
         VALUE_PIPE_ARGUMENT,
         /** Option/Result namespace combinators use the upstream as receiver. */
-        VALUE_PIPE_RECEIVER
+        VALUE_PIPE_RECEIVER,
+        /** Compiler-fused stream stages retain their typed synchronous callback boundary. */
+        STREAM_FILTER_CALLBACK,
+        STREAM_COPY_MAP_CALLBACK,
+        STREAM_MOVE_MAP_CALLBACK
     }
 
     public record CallExpr(

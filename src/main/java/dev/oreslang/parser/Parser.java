@@ -192,6 +192,8 @@ public final class Parser {
     // available: preserving ordinary CallExpr beats inventing guest authority.
     private final java.util.Set<String> shadowedOfTypes = new java.util.HashSet<>();
     private final Set<String> pipelineNamespaceAliases = new HashSet<>();
+    private final Set<Ast.LambdaExpr> explicitlySuspendingLambdas =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private int current;
     private boolean parsingNamedLifetimeSignature;
     // Exact token index of the standalone subject's closing single bar.
@@ -1429,8 +1431,8 @@ public final class Parser {
             }
         }
         return StaticProxySynthesis.expand(
-                new Ast.Program(namespace, imports, modules, exports),
-                staticProxyTargets, staticProxyInterceptors);
+                FunctionalLocalStreamLowering.lower(new Ast.Program(namespace, imports, modules, exports),
+                        explicitlySuspendingLambdas), staticProxyTargets, staticProxyInterceptors);
     }
 
     /** `export pub Foo;` and `export pub[pkg] class Bar;` are file-level declarations. */
@@ -13545,10 +13547,12 @@ public final class Parser {
             return parseLambda(false, true);
         }
         if (check(SUSPENDS) && checkNext(PIPE)) {
-            // `susp |x| -> e`: the marker is admitted, but lambda bodies are still
-            // checked as non-suspending, so an awaiting body fails closed.
+            // Record source effect provenance for the bounded fused stream
+            // lowerer. Other lambda consumers retain their existing checks.
             advance();
-            return parsePipeLambda(false);
+            Ast.LambdaExpr lambda = parsePipeLambda(false);
+            explicitlySuspendingLambdas.add(lambda);
+            return lambda;
         }
         if (check(PIPE)) return parsePipeLambda(false);
         if (check(LPAREN) && looksLikeLambda()) return parseLambda(false);

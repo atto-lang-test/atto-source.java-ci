@@ -80,7 +80,7 @@ final class QualifiedValuePipelineTest {
 
     @Test void importedFactorySyntaxParsesWithoutInventingADeclaration() {
         Ast.Program ast = Parser.parse("""
-                import namespace stream as s from std.stream;
+                import module stages as s from "./stages.atto";
                 pub fnc main() -> int {
                   return 42 |> s.map(|n| -> n);
                 }
@@ -93,7 +93,7 @@ final class QualifiedValuePipelineTest {
         assertEquals(new Ast.LiteralExpr(42L), stage.arguments().getFirst());
         assertThrows(IllegalArgumentException.class,
                 () -> OresCompiler.parseAndTypeCheck("""
-                        import namespace stream as s from std.stream;
+                        import module stages as s from "./stages.atto";
                         pub fnc main() -> int { return 42 |> s.map(|n| -> n); }
                         """));
     }
