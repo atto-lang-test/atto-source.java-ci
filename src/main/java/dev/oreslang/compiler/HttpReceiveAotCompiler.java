@@ -68,6 +68,10 @@ public final class HttpReceiveAotCompiler {
         return new HttpReceiveAotCompiler(graph).generate(id, actorName);
     }
 
+    static Generated generateLinked(LinkedProgramRunner.StaticSourceGraph graph, String unit, String actorName) {
+        return new HttpReceiveAotCompiler(graph).generate(unit, actorName);
+    }
+
     /** Emit verified Java source and classfiles using build-time javac only. */
     public static Generated compile(Path entry, String actorName, Map<String, String> environment,
                                     Path output) throws IOException {
@@ -145,6 +149,10 @@ public final class HttpReceiveAotCompiler {
                         this.image = java.util.Objects.requireNonNull(image);
                         this.http = java.util.Objects.requireNonNull(http);
                     }
+                    /** Trusted static launcher entry; no source program or AST is installed. */
+                    public static ActorRuntime.ActorCodeExecutor install(SharedCodeImageStore store, NativeHttp http) {
+                        return new %s(store.publishCompiled(%s.class.getName(), "%s"), http);
+                    }
                     @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
                     private record State(ActorRuntime.ActorId ownerActorId)
                             implements ActorRuntime.ActorOwnedGuestState {
@@ -219,8 +227,8 @@ public final class HttpReceiveAotCompiler {
         String identity = NamespaceArtifactIdentity.sourceDigest(actorName + template
                 + checkedDigests.values().stream().sorted().toList() + frame.code.toString() + helperCode);
         String className = "HttpReceive_" + identity;
-        String code = template.formatted(GENERATED_PACKAGE, className, className, serial, !serial,
-                actorLiteral, actorKind, actorLiteral, frame.fields, frame.cleanup, frame.code, helperCode);
+        String code = template.formatted(GENERATED_PACKAGE, className, className, className, className, identity,
+                serial, !serial, actorLiteral, actorKind, actorLiteral, frame.fields, frame.cleanup, frame.code, helperCode);
         Map<String, String> linked = new LinkedHashMap<>();
         pureHelpers.values().forEach(p -> linked.put(p.binaryName(), p.javaSource()));
         return new Generated(code, GENERATED_PACKAGE + "." + className, actorName, checked.sourceDigest(), digests, pc,
