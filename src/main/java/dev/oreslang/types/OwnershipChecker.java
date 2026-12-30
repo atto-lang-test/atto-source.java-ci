@@ -675,6 +675,25 @@ public final class OwnershipChecker {
     private Set<String> constructorFixedFieldWrites;
     private int repeatedConstructorExpressionDepth;
 
+    private boolean sqliteConnection(Ast.TypeRef type) {
+        if (type == null || type.isBorrow() || type.inferArguments() || !type.arguments().isEmpty()) return false;
+        Ast.ClassDecl declaration = findClass(type.name());
+        if (declaration == null || !linkedClassLayouts.contains(declaration)
+                || !declaration.name().equals("Connection") || declaration.fields().size() != 1
+                || !declaration.fields().getFirst().type().name().equals("SqliteNativeHandle")) return false;
+        return checkedProgram.imports().stream().anyMatch(use -> use.kind() == Ast.ImportKind.MODULE
+                && "atto.std/db/sqlite".equals(use.path()) && use.names().equals(List.of("sqlite"))
+                && type.name().equals(ImportRules.localName(use, "sqlite") + ".Connection"));
+    }
+
+    private boolean sqliteSlot(Ast.ProtectedStateField field) {
+        var type = field.type();
+        return type.name().equals("Option") && type.arguments().size() == 1
+                && !hasLocalTypeAliasNamed("Option") && findClass("Option") == null
+                && dev.oreslang.runtime.SealedOwnedState.noneInitializer(type, field.initializer())
+                && sqliteConnection(type.arguments().getFirst());
+    }
+
     private boolean safeSealedOwner(Ast.TypeRef type, Set<String> visiting) {
         if (type == null || type.isBorrow() || type.inferArguments() || containsBorrowType(type)
                 || containsMutexGuardType(type)) return false;
@@ -713,7 +732,7 @@ public final class OwnershipChecker {
         }
         if (dev.oreslang.runtime.SealedOwnedState.selected(klass)) {
             for (var field : klass.sealedStateFields()) {
-                if (!safeSealedOwner(field.type(), new HashSet<>()))
+                if (!sqliteSlot(field) && !safeSealedOwner(field.type(), new HashSet<>()))
                     throw error(E_UNSUPPORTED, "owned sealed state requires a verified plain owned graph or ActorRef: " + field.name());
             }
         }
@@ -2882,8 +2901,10 @@ public final class OwnershipChecker {
                         if (capture == null) continue;
                         ValueInfo value = checkExpr(capture.expression(), scope, false);
                         ValueKind expected = capture.moves() ? ValueKind.MOVE_ONLY : ValueKind.COPY;
+                        boolean connection = assignment.optionSome() && capture.moves()
+                                && sqliteConnection(capture.type()) && capture.type().equals(value.type);
                         if (value.kind != expected || value.type == null || isBorrowValue(value)
-                                || containsBorrowType(value.type) || !safeSealedOwner(value.type, new HashSet<>()))
+                                || containsBorrowType(value.type) || !(connection || safeSealedOwner(value.type, new HashSet<>())))
                             throw error(E_BORROW, "sealed state capture requires a live " + expected + " value");
                     }
                     return new ValueInfo(plan.result(), kindOfType(plan.result()), null);

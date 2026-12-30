@@ -254,7 +254,17 @@ public final class OresContext implements AutoCloseable {
             actors.setNativeIoLoanRetirementGate(nativeIo::actorPhysicallyRetired);
             nativeIo.setActorLoanRetiredListener(actors::onNativeIoLoanRetired);
             nativeIo.bindActorPhysicalReceipts(actors);
-            actors.setActorExitHook(gc::retireActorDomain);
+            RuntimeGarbageCollector collector = gc;
+            actors.setActorExitHook(domain -> {
+                Throwable failure = null;
+                try { sourceSqlite.retireActorConnections(domain); }
+                catch (RuntimeException | Error cleanup) { failure = cleanup; }
+                try { collector.retireActorDomain(domain); }
+                catch (RuntimeException | Error cleanup) {
+                    failure = CleanupFailurePrecedence.merge(failure, cleanup);
+                }
+                if (failure != null) CleanupFailurePrecedence.throwUnchecked(failure);
+            });
 
             this.vm = vm;
             this.actors = actors;

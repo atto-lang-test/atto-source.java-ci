@@ -177,6 +177,17 @@ public final class SealedOwnedState implements AutoCloseable {
         return new Plan(List.copyOf(assignments), resultField, movesResult, result);
     }
 
+    // A failing validation can exit startup before the slot transfer.
+    // Neither path may skip a required write and still publish READY.
+    private static boolean startupFailureGuard(Ast.Stmt statement) {
+        if (!(statement instanceof Ast.IfStmt guard) || guard.branches().size() != 1
+                || !guard.elseBody().isEmpty()) return false;
+        List<Ast.Stmt> body = guard.branches().getFirst().body();
+        return body.size() == 1 && body.getFirst() instanceof Ast.ExprStmt failure
+                && failure.expression() instanceof Ast.RuntimeCallExpr call
+                && call.operation().equals("throw");
+    }
+
     static void validateDeclaration(Ast.ClassDecl actor) {
         if (!actor.actorConcurrency().serialReceive()) throw denied("owned state requires a serial actor");
         if (actor.sealedStateFields().size() > 64) throw denied("owned state field capacity");
@@ -204,7 +215,8 @@ public final class SealedOwnedState implements AutoCloseable {
                     Plan startup = plan(actor, call);
                     if (startup.movesResult()) throw denied("startup cannot extract owned slots");
                     startup.assignments().forEach(next -> required.remove(next.field()));
-                } else if (!(statement instanceof Ast.BindingStmt) && !(statement instanceof Ast.ReturnStmt returned && returned.value() == null
+                } else if (!startupFailureGuard(statement) && !(statement instanceof Ast.BindingStmt)
+                        && !(statement instanceof Ast.ReturnStmt returned && returned.value() == null
                         && i == method.body().size() - 1)) {
                     throw denied("owned startup requires straight-line bindings and checked slot transfers");
                 }
@@ -229,7 +241,8 @@ public final class SealedOwnedState implements AutoCloseable {
     }
 
     private void requireOwner() {
-        if (retired || ActorRuntime.currentActorRuntime() != runtime
+        if (ActorRuntime.currentActorRuntime() != runtime
+                || retired && !runtime.ownsGracefulTeardown(this)
                 || !ActorRuntime.currentActorId().filter(actorId::equals).isPresent()
                 || ActorRuntime.currentActorExecutionDomain() != domain
                 || ActorRuntime.currentMutexExecutionSegment() == null) {

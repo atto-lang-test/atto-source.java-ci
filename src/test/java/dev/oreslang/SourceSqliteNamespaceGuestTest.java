@@ -138,6 +138,110 @@ final class SourceSqliteNamespaceGuestTest {
         assertArrayEquals(before, Files.readAllBytes(path));
     }
 
+    private static final String STORE = """
+            import namespace sqlite as db_api from std.db.sqlite;
+            define serial actor Store as
+              state { let Option<db_api.Connection> connection = None; }
+              init(String path) using state.write {
+                val opened = db_api.open_readonly(path);
+                if opened.is_err() do throw! new Error("open failed"); fi
+                val db = (take! opened).unwrap();
+                self.handle_state(critical-write |s| -> { set s.connection <- Some(take! db); });
+              }
+              private fnc checkout() -> Option<db_api.Connection> using state.write {
+                return self.handle_state(critical-write |s| -> {
+                  val current = take! s.connection;
+                  set s.connection <- None;
+                  return take! current;
+                });
+              }
+              private fnc put(take! db_api.Connection connection): void using state.write {
+                self.handle_state(critical-write |s| -> { set s.connection <- Some(take! connection); });
+              }
+              receive(ActorMail<int> mail): void using state.write {
+                val held = checkout();
+                val db = (take! held).unwrap();
+                val statement = db.prepare("SELECT name FROM users WHERE uuid = 'id'").unwrap();
+                statement.step().unwrap();
+                val value = statement.column_text(0).unwrap();
+                statement.close().unwrap();
+                put(take! db);
+                if value neq "café" do throw! new Error("incorrect row"); fi
+              }
+              tear_down(): void using state.write {
+                val held = checkout();
+                if held.is_some() do
+                  val db = (take! held).unwrap();
+                  db.close().unwrap();
+                fi
+              }
+            end
+            pub susp fnc main() -> int {
+              val store = await spawn Store("%s");
+              store.send(1);
+              store.send(2);
+              stop! store;
+              await store.get_done();
+              return 42;
+            }
+            """;
+
+    @Test void serialConnectionIsMovedIntoEachTurnAndClosedOnGracefulStop() throws Exception {
+        Path path = database();
+        var permissions = RuntimePermissions.denyAll().withAllowed(RuntimePermissions.Permission.READ, path.toString());
+        String program = STORE.formatted(path);
+        assertEquals(42, run(program, permissions));
+        // The second close fails only if the reserved teardown turn actually ran.
+        assertActorFailure(program.replace("db.close().unwrap();",
+                "db.close().unwrap(); db.close().unwrap();"), permissions);
+        assertActorFailure(program.replace("statement.close().unwrap();", ""), permissions);
+        assertActorFailure(program.replace("put(take! db);", "db.close().unwrap(); put(take! db);"), permissions);
+        assertActorFailure(program, RuntimePermissions.denyAll());
+    }
+
+    private void assertActorFailure(String source, RuntimePermissions permissions) throws Exception {
+        Path entry = temporary.resolve("main.atto");
+        Files.writeString(entry, source);
+        LinkedProgramRunner.validate(entry, Map.of());
+        var failure = assertThrows(RuntimeException.class, () -> run(source, permissions));
+        assertTrue(failure.toString().contains("ActorFailureSnapshotException"), failure.toString());
+    }
+
+    @Test void retiringActorsFreeQuotaEvenWithoutAnExplicitClose() throws Exception {
+        Path path = database();
+        // Exceed the context's 64-slot connection quota cumulatively. A
+        // different, task-owned handle must survive every actor's retirement.
+        String program = STORE.substring(0, STORE.indexOf("  tear_down")) + """
+                end
+                pub susp fnc main() -> int {
+                  val external = db_api.open_readonly("%1$s").unwrap();
+                  let int i = 0;
+                  loop {
+                    if i == 70 do break; fi
+                    val store = await spawn Store("%1$s");
+                    stop! store;
+                    await store.get_done();
+                    set i <- i + 1;
+                  }
+                  external.close().unwrap();
+                  return 42;
+                }
+                """.formatted(path);
+        assertEquals(42, run(program, RuntimePermissions.denyAll()
+                .withAllowed(RuntimePermissions.Permission.READ, path.toString())));
+    }
+
+    @Test void actorSlotRejectsStatementStorageAndMovedConnectionReuse() throws Exception {
+        Path entry = temporary.resolve("main.atto");
+        for (String source : new String[] {
+                STORE.replace("put(take! db);", "put(take! db); db.close();"),
+                STORE.replace("Some(take! db)", "Some(db)"),
+                STORE.replace("db_api.Connection", "db_api.Statement")}) {
+            Files.writeString(entry, source.formatted("no-db-needed"));
+            assertThrows(Exception.class, () -> LinkedProgramRunner.validate(entry, Map.of()), source);
+        }
+    }
+
     @Test void compilerRejectsNativeForgeryAndTaskCapture() throws Exception {
         Path entry = temporary.resolve("main.atto");
         for (String source : new String[]{

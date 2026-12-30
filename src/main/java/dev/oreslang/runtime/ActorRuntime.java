@@ -7730,6 +7730,18 @@ public final class ActorRuntime implements AutoCloseable {
         }
     }
 
+    // Only the reserved final turn may access a fenced owned slot.
+    // Ordinary turns, forced retirement and revoked callbacks stay fenced.
+    boolean ownsGracefulTeardown(SealedOwnedState state) {
+        ActorCell<?> cell = currentActor.get();
+        if (cell == null || currentActorRuntime() != this) return false;
+        synchronized (cell.lifecycleLock) {
+            return cell.gracefulTeardownActive && !cell.gracefulTeardownRevoked
+                    && !cell.forceKillFenced && !cell.finalized && cell.codeActorState != null
+                    && cell.codeActorState.sealedOwnedState() == state;
+        }
+    }
+
     private void requireActorLifecycleAuthority(
             ActorRef<?> target,
             String operation) {

@@ -1293,7 +1293,8 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.MethodDecl startup = init != null ? init : findMethod(
                         klass, CallableSelector.instance("on_start", 0));
                 if (startup != null) {
-                    if (methodContainsPotentialSuspension(startup) && !provedSealedScalarStartup(startup)) {
+                    if (methodContainsPotentialSuspension(startup) && !provedSealedScalarStartup(startup)
+                            && !provedOwnedLifecycle(klass, startup)) {
                         throw new IllegalStateException(
                                 "actor on_start cannot suspend; startup must finish before ready settles");
                     }
@@ -1523,7 +1524,8 @@ public final class OresEvalRootNode extends RootNode {
                     CallableSelector.instance("tear_down", 0));
             if (teardown == null) return;
             if (teardown.async() || teardown.suspends()
-                    || methodContainsPotentialSuspension(teardown)) {
+                    || methodContainsPotentialSuspension(teardown)
+                            && !provedOwnedLifecycle(state.object().klass, teardown)) {
                 throw new IllegalStateException(
                         "actor tear_down cannot suspend until scheduler-owned teardown awaits are supported");
             }
@@ -7598,6 +7600,17 @@ public final class OresEvalRootNode extends RootNode {
                 return value instanceof OptionValue option && (!option.present()
                         || validOwnedStateValue(type.arguments().getFirst(), option.value()));
             if (!(value instanceof OresObject object) || !object.inAllocationDomain(context)) return false;
+            if (isSqliteCapability(object)) {
+                // A namespace can have a caller-local alias. Resolve it to
+                // the exact std module that minted this private handle.
+                int dot = type.name().indexOf('.');
+                return dot > 0 && type.name().substring(dot).equals(".Connection")
+                        && type.arguments().isEmpty() && object.klass.name().equals("Connection")
+                        && importedValue(type.name().substring(0, dot)) instanceof ModuleFacade module
+                        && module.owner() == object.owner && module.module().name().equals("sqlite")
+                        && object.fields.get("handle") instanceof dev.oreslang.runtime.SourceSqlite.Connection db
+                        && db.canStoreInCurrentActor();
+            }
             Ast.ClassDecl expected = findClass(type.name());
             if (expected == null) {
                 ClassFacade facade = importedConstructibleClass(type.name());
@@ -9527,6 +9540,18 @@ public final class OresEvalRootNode extends RootNode {
                 return false;
             }
             return true;
+        }
+
+        private boolean provedOwnedLifecycle(Ast.ClassDecl actor, Ast.MethodDecl method) {
+            return new OwnedLifecycleProof(actor, alias ->
+                    namedImports.containsKey(alias) && !modules.containsKey(alias)
+                            && importedValue(alias) instanceof ModuleFacade module
+                            && module.owner().codeUnitId.equals("@std/db/sqlite.atto")
+                            && module.module().name().equals("sqlite"),
+                    name -> !functions.containsKey(name) && !ambiguousFunctions.contains(name)
+                            && !namedImports.containsKey(name) && !hostFunctionImports.containsKey(name)
+                            && !namespaceImports.containsKey(name) && !isSynchronousIntrinsicName(name))
+                    .synchronous(method);
         }
 
         private boolean methodBodyMaySuspend(Ast.MethodDecl method) {

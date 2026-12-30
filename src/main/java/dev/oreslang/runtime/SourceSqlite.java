@@ -127,6 +127,26 @@ public final class SourceSqlite {
         }
     }
 
+    // Called after physical quiescence, even on failed startup and forced
+    // stop. Do not hold the registry lock while closing a JDBC connection.
+    void retireActorConnections(Object domain) {
+        Objects.requireNonNull(domain, "domain");
+        Connection[] snapshot;
+        synchronized (this) {
+            if (connections.isEmpty()) return;
+            snapshot = connections.stream().filter(c -> c.owner.actorDomain() == domain)
+                    .toArray(Connection[]::new);
+        }
+        Throwable failure = null;
+        for (Connection connection : snapshot) {
+            try { connection.close(); }
+            catch (SQLException | RuntimeException | Error cleanup) {
+                failure = CleanupFailurePrecedence.merge(failure, cleanup);
+            }
+        }
+        if (failure != null) CleanupFailurePrecedence.throwUnchecked(failure);
+    }
+
     public final class Connection implements AutoCloseable {
         private final Owner owner = Owner.current();
         private final Path path;
@@ -138,6 +158,10 @@ public final class SourceSqlite {
             this.db = db;
             this.path = path;
             this.original = original;
+        }
+
+        public synchronized boolean canStoreInCurrentActor() {
+            return db != null && owner.actorDomain() != null && owner.matches() && statements.isEmpty();
         }
 
         private DbError denied() {
