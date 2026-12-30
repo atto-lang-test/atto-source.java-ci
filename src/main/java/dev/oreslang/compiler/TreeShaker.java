@@ -1084,7 +1084,7 @@ public final class TreeShaker {
                     values.add(rewriteExpression(selected.armValues().get(i), module, armLocals));
                 }
                 return new Ast.SelectExpr(new Ast.SelectStmt(selected.select().mode(),
-                        selected.select().policy(), arms, false), values, selected.armResultTypes());
+                        selected.select().policy(), arms, false), values, selected.armResultTypes(), selected.resultType());
             }
             if (expression instanceof Ast.ListExpr list) {
                 List<Ast.Expr> elements = new ArrayList<>();
@@ -1529,7 +1529,9 @@ public final class TreeShaker {
             } else if (expression instanceof Ast.DynamicSelectExpr selected) {
                 scanExpression(module, selected.cases(), locals);
             } else if (expression instanceof Ast.SelectExpr selected) {
+                if (selected.resultType() != null) scanType(selected.resultType());
                 for (Ast.SelectArm arm : selected.select().arms()) {
+                    if (arm.bindingType() != null) scanType(arm.bindingType());
                     scanExpression(module, arm.channel(), locals);
                     scanExpression(module, arm.value(), locals);
                 }

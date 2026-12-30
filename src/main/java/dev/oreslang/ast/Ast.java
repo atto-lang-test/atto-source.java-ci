@@ -1625,17 +1625,18 @@ public final class Ast {
 
 
     /**
-     * Value-producing static select (atto-spec ch. 6):
-     * {@code select { when readch a: val x -> x + 1, ... }} suspends until one
-     * arm commits and evaluates to that arm's value ({@code T});
-     * {@code nb select { ... }} registers the arms and returns a
-     * {@code Future<T>} immediately; {@code try select { ... }} probes once
-     * and yields {@code Option<T>}. The procedural statement form
-     * {@code do select { ... }} produces no value. {@code armValues} is
-     * parallel to {@code select.arms()}; arm bodies are empty.
+     * A bare static select registers eagerly and yields a Future. A directly
+     * awaited select evaluates the winning arm in place. A try select probes once.
+     * The optional resultType is the payload T in select&lt;T&gt;, independent
+     * of event bindings, arm annotations and the mode's outer carrier.
      */
     public record SelectExpr(SelectStmt select, List<Expr> armValues,
-            List<java.util.Optional<TypeRef>> armResultTypes) implements Expr {
+            List<java.util.Optional<TypeRef>> armResultTypes, TypeRef resultType) implements Expr {
+        public SelectExpr(SelectStmt select, List<Expr> armValues,
+                List<java.util.Optional<TypeRef>> armResultTypes) {
+            this(select, armValues, armResultTypes, null);
+        }
+
         public SelectExpr {
             java.util.Objects.requireNonNull(select, "select");
             armValues = List.copyOf(armValues);

@@ -4253,6 +4253,13 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.ExprStmt expression) {
+            if ((expression.expression() instanceof Ast.SelectExpr selection
+                    && selection.select().mode() == Ast.WaitMode.NONBLOCKING)
+                    || (expression.expression() instanceof Ast.TaskExpr task
+                        && (task.typedDefaultSelectI64() || task.typedCountedSelectI64()))) {
+                throw new IllegalArgumentException(
+                        "unused select Future: bind the result, await select, or use do select");
+            }
             Type value = typeOf(expression.expression(), env, generics, self);
             requireRuntimeValue(value, "expression statement");
             // A checked Result is not an ordinary unused expression value.
@@ -8719,7 +8726,15 @@ public final class TypeChecker {
         }
         if (expr instanceof Ast.SelectExpr valueSelect) {
             Ast.SelectStmt selected = valueSelect.select();
-            Type result = null;
+            Ast.TypeRef payload = valueSelect.resultType();
+            Type declared = payload == null ? null : resolve(payload, generics, self);
+            if (declared != null) {
+                if (selected.mode() == Ast.WaitMode.BLOCKING && currentActorKind == Ast.ActorKind.NONE)
+                    requireSuspendableCall(true, "await select");
+                if (containsUnknown(declared) || declared instanceof Borrow)
+                    throw new IllegalArgumentException("select payload requires a known owned type");
+            }
+            Type result = declared;
             for (int i = 0; i < selected.arms().size(); i++) {
                 Ast.SelectArm arm = selected.arms().get(i);
                 Env armEnv = new Env(env);
@@ -8753,17 +8768,31 @@ public final class TypeChecker {
                         preserveStrictSelectReadWidth(arm, env, armEnv);
                     }
                 }
-                Ast.TypeRef annotation = valueSelect.armResultTypes().get(i).orElse(null);
+                Ast.TypeRef annotation = valueSelect.armResultTypes().get(i).orElse(payload);
                 Type expected = annotation == null ? null : resolve(annotation, generics, self);
-                if (expected == Primitive.VOID || expected == Unknown.INSTANCE || expected instanceof Borrow) {
+                if ((expected == Primitive.VOID && declared != Primitive.VOID)
+                        || expected == Unknown.INSTANCE || expected instanceof Borrow) {
                     throw new IllegalArgumentException(
                             "select arm result must be a known, non-void, non-borrowed payload type");
                 }
                 Ast.Expr armValue = valueSelect.armValues().get(i);
-                Type actual = expected == null
-                        ? typeOf(armValue, armEnv, generics, self)
-                        : typeOfAgainstExpected(armValue, expected, armEnv, generics, self);
-                if (actual == Primitive.VOID || (expected != null && actual == Unknown.INSTANCE)) {
+                // Only the committed arm runs. Its initialization facts cannot
+                // be used by a sibling arm or by the caller after registration.
+                var initialized = env.initializationSnapshot();
+                boolean savedMaySuspend = currentMaySuspend;
+                Type actual;
+                try {
+                    if (payload != null && selected.mode() == Ast.WaitMode.NONBLOCKING)
+                        currentMaySuspend = false;
+                    actual = expected == null
+                            ? typeOf(armValue, armEnv, generics, self)
+                            : typeOfAgainstExpected(armValue, expected, armEnv, generics, self);
+                } finally {
+                    currentMaySuspend = savedMaySuspend;
+                    env.restoreInitialization(initialized);
+                }
+                if ((actual == Primitive.VOID && declared != Primitive.VOID)
+                        || (expected != null && actual == Unknown.INSTANCE)) {
                     throw new IllegalArgumentException(
                             "value select arm must produce a value; use 'do select { ... }' for effects only");
                 }
@@ -8783,7 +8812,13 @@ public final class TypeChecker {
                     requireAssignable(actual, expected, "select arm result");
                     actual = expected;
                 }
-                if (result == null) {
+                if (declared != null) {
+                    requireReadonlyCapabilityPreserved(actual, declared, "select payload");
+                    requireAssignable(actual, declared, "select payload");
+                    String width = strictNumericName(payload);
+                    if (strictAttoEquality && width != null && !width.equals(strictNumericName(annotation)))
+                        throw new IllegalArgumentException("select arm width does not match the declared payload");
+                } else if (result == null) {
                     result = actual;
                 } else {
                     requireReadonlyCapabilityPreserved(actual, result, "select arm");

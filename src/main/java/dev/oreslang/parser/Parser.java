@@ -11143,7 +11143,15 @@ public final class Parser {
                 if (valueSelect != null) return valueSelect;
                 current = beforeSelect;
             }
+            boolean typedSelect = check(SELECT) && checkNext(LT);
             Ast.Expr operand = parseUnary();
+            if (typedSelect && operand instanceof Ast.SelectExpr selected) {
+                // Fuse only the immediately awaited selection. The winning arm
+                // runs on this continuation, and may itself suspend.
+                return new Ast.SelectExpr(new Ast.SelectStmt(Ast.WaitMode.BLOCKING,
+                        selected.select().policy(), selected.select().arms(), false),
+                        selected.armValues(), selected.armResultTypes(), selected.resultType());
+            }
             // First direct callable-await slice: a closed zero-argument
             // integer lambda, invoked through ordinary checked call lowering.
             // Keep the outer await for effect checking and the existing int
@@ -11570,9 +11578,6 @@ public final class Parser {
         if (mode == Ast.WaitMode.NONBLOCKING && (check(LPAREN) || check(LT))) {
             throw error(peek(), "'nb select' is not a static value form: 'select' already returns a Future");
         }
-        // Static select expressions will return a tracked Future, including
-        // explicit select<T>. Do not lower them as legacy blocking/detached
-        // statements or pretend that parsing a generic admits the feature.
         if (match(LPAREN)) {
             if (mode == Ast.WaitMode.IMMEDIATE)
                 throw error(previous(), "counted select requires tracked Future result lowering");
@@ -11581,19 +11586,25 @@ public final class Parser {
             return parseRestrictedCountedSelect();
         }
         if (match(LT)) {
-            // First executable value-select slice: exactly one default arm,
-            // no event operands to evaluate or commit. The checked CPU task
-            // machinery supplies deferred execution, scope and cleanup.
-            // Keep all event and counted forms fail-closed.
-            if (!peek().lexeme().equals("int"))
-                throw error(peek(), "typed static select<T> requires tracked Future result lowering");
-            advance();
-            if (!match(GT) || mode == Ast.WaitMode.IMMEDIATE)
-                throw error(peek(), "typed/count select requires tracked Future result lowering");
-            if (match(LPAREN)) return parseRestrictedCountedSelect();
+            Ast.TypeRef payload = parseTypeRef();
+            consume(GT, "select<T> requires exactly one result type");
+            boolean intPayload = payload.equals(Ast.TypeRef.simple("int"));
+            if (match(LPAREN)) {
+                if (!intPayload || mode == Ast.WaitMode.IMMEDIATE)
+                    throw error(previous(), "counted select requires tracked Future<Array<int>> lowering");
+                return parseRestrictedCountedSelect();
+            }
+            int policyStart = current;
+            Ast.SelectPolicy policy = parseSelectPolicy();
+            // Preserve the existing int-only default task and its cleanup
+            // semantics. All event forms share the atomic SelectSet lowering.
+            if (!intPayload || !checkNext(DEFAULT) || mode == Ast.WaitMode.IMMEDIATE) {
+                return parseSelectValue(mode == Ast.WaitMode.IMMEDIATE
+                        ? mode : Ast.WaitMode.NONBLOCKING, policy, payload);
+            }
+            current = policyStart;
             // The closed int expression arm is the same checked default
-            // selection as a block containing one return. Do not broaden
-            // typed event arms or treat the result as a synchronous int.
+            // selection as a block containing one return.
             if (looksLikeClosedTypedDefaultExpression()) {
                 Ast.SelectExpr expression = parseSelectValue(Ast.WaitMode.NONBLOCKING, parseSelectPolicy());
                 if (expression.select().arms().size() != 1
@@ -11712,7 +11723,7 @@ public final class Parser {
     }
 
     /**
-     * Value select (atto-spec ch. 6): {@code select}, {@code nb select} or
+     * Value select (atto-spec ch. 6): {@code select}, {@code await select} or
      * {@code try select} in expression position with expression arms:
      * {@code when readch ch: val x -> expr}, {@code when await f: v -> expr},
      * {@code when writech ch, v: -> expr} and {@code default: -> expr},
@@ -11720,6 +11731,11 @@ public final class Parser {
      * is {@code do select} and produces no value.
      */
     private Ast.SelectExpr parseSelectValue(Ast.WaitMode mode, Ast.SelectPolicy policy) {
+        return parseSelectValue(mode, policy, null);
+    }
+
+    private Ast.SelectExpr parseSelectValue(
+            Ast.WaitMode mode, Ast.SelectPolicy policy, Ast.TypeRef payload) {
         boolean endDelimited = match(OVER) || matchContextualIdentifier("over");
         if (!endDelimited) consume(LBRACE, "value select requires '{ ... }' or 'over ... end'");
         List<Ast.SelectArm> arms = new ArrayList<>();
@@ -11780,7 +11796,8 @@ public final class Parser {
                 // Preserve existing block-arm lowering; the same checked result
                 // type constrains the lambda and the enclosing select payload.
                 values.add(new Ast.CallExpr(
-                        new Ast.LambdaExpr(List.of(), null, armBody, false, armType), List.of()));
+                        new Ast.LambdaExpr(List.of(), null, armBody, false,
+                                armType != null ? armType : payload), List.of()));
             } else {
                 values.add(parseExpression());
                 armType = parseTrailingValueArmResultType(armType);
@@ -11799,7 +11816,7 @@ public final class Parser {
         if (endDelimited) consume(END, "expected 'end' after select over");
         else consume(RBRACE, "expected '}' after select");
         if (arms.isEmpty()) throw error(previous(), "select requires at least one arm");
-        return new Ast.SelectExpr(new Ast.SelectStmt(mode, policy, arms, false), values, resultTypes);
+        return new Ast.SelectExpr(new Ast.SelectStmt(mode, policy, arms, false), values, resultTypes, payload);
     }
 
     private Ast.Expr parsePostfix() {

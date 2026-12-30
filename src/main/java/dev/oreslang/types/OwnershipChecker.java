@@ -1517,6 +1517,13 @@ public final class OwnershipChecker {
     private boolean discardingSelectReturn;
 
     private void checkStatement(Ast.Stmt stmt, Scope scope, Ast.TypeRef returnType) {
+        checkStatement(stmt, scope, returnType, null);
+    }
+
+    // A static value select reuses statement registration, capture and branch
+    // checks. Its arm values additionally publish an owned result.
+    private void checkStatement(Ast.Stmt stmt, Scope scope, Ast.TypeRef returnType,
+                                Ast.SelectExpr valueSelect) {
         if (borrowMirAudit != null
                 && !(stmt instanceof Ast.ReturnStmt ret && ret.value() instanceof Ast.NameExpr)) {
             borrowMirAudit.unsupported("statement outside the linear parameter-return profile");
@@ -2023,7 +2030,21 @@ public final class OwnershipChecker {
                                     Origin.LOCAL));
                 }
 
-                if (selected.mode() == Ast.WaitMode.NONBLOCKING) {
+                if (valueSelect != null && valueSelect.resultType() != null) {
+                    Ast.Expr result = valueSelect.armValues().get(i);
+                    // The parser represents an arm block as an immediately invoked
+                    // lambda. Its body runs on the winning turn, unlike a returned closure.
+                    if (selected.mode() == Ast.WaitMode.NONBLOCKING
+                            && (containsSuspension(result)
+                                || (result instanceof Ast.CallExpr call
+                                    && call.callee() instanceof Ast.LambdaExpr invoked
+                                    && (containsSuspension(invoked.blockBody())
+                                        || containsSuspension(invoked.expressionBody())))))
+                        throw error(E_LOAN_SUSPEND, "a deferred select value arm cannot suspend");
+                    ValueInfo value = checkExpr(result, armScope, true);
+                    if (isBorrowValue(value) || containsBorrowType(value.type) || containsMutexGuardType(value.type))
+                        throw error(E_LIFETIME, "select arm cannot return a borrow or MutexGuard");
+                } else if (selected.mode() == Ast.WaitMode.NONBLOCKING) {
                     int previousLoopDepth = loopDepth;
                     boolean previousDiscard = discardingSelectReturn;
                     loopDepth = 0;
@@ -3516,8 +3537,11 @@ public final class OwnershipChecker {
             // Same registration, borrow-suspension, deferred-capture and
             // per-arm move rules as the procedural select; each arm's value
             // is checked in that arm's binding scope.
-            checkStatement(valueSelect.asStatement(), scope, Ast.TypeRef.inferred());
-            Ast.TypeRef element = Ast.TypeRef.inferred();
+            Ast.TypeRef element = valueSelect.resultType() == null
+                    ? Ast.TypeRef.inferred() : valueSelect.resultType();
+            if (containsBorrowType(element) || containsMutexGuardType(element))
+                throw error(E_LIFETIME, "select payload cannot contain a borrow or MutexGuard");
+            checkStatement(valueSelect.asStatement(), scope, element, valueSelect);
             Ast.TypeRef result = switch (valueSelect.select().mode()) {
                 case BLOCKING -> element;
                 case NONBLOCKING -> new Ast.TypeRef("Future", List.of(element), false);
