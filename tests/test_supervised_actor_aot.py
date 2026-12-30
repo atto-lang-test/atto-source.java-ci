@@ -1,3 +1,5 @@
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -38,6 +40,33 @@ class LifecycleTests(unittest.TestCase):
         for name in ["cpu", "gpu", "quantum"]:
             with self.assertRaisesRegex(CompileError, "E_NAME"):
                 generate(source.replace("intermediate", name))
+
+    @unittest.skipUnless(os.environ.get("ATTO_TEST_JVM") == "1", "requires JDK 21+")
+    def test_hosted_admission(self):
+        base = ROOT / "tools/supervised"
+        for name, cap, code, output, diagnostic in [
+            ("siblings", "1", 1, b"", b"E_SPAWN_QUOTA\\n"),
+            ("siblings", "2", 0, b"42", None),
+            ("ordinary", "01", 1, b"", b"E_SPAWN_POLICY\\n"),
+            ("counter", "1", 0, b"742", None),
+        ]:
+            with self.subTest(name=name, cap=cap):
+                run = subprocess.run(["bash", base / "run.sh", base / (name + ".atto")],
+                    env={**os.environ, "ATTO_WORKERS_MAX_CHILDREN": cap},
+                    capture_output=True, timeout=90)
+                self.assertEqual((run.returncode, run.stdout), (code, output), run.stderr)
+                if diagnostic:
+                    self.assertEqual(run.stderr, diagnostic)
+
+    def test_counter_supervisor_selection(self):
+        source = (ROOT / "tools/supervised/counter.atto").read_text()
+        grouped = "with { supervisor = workers; }"
+        self.assertIn("under workers", source)
+        self.assertEqual(generate(source), generate(source.replace("under workers", grouped)))
+        for invalid in ("", "under other", "under workers " + grouped,
+                        "with { supervisor = workers; supervisor = workers; }"):
+            with self.subTest(invalid=invalid), self.assertRaises(CompileError):
+                generate(source.replace("under workers", invalid))
 
     def test_eight_and_nine(self):
         source = (ROOT / "tools/supervised/ordinary.atto").read_text()
