@@ -3557,12 +3557,21 @@ public final class ActorRuntime implements AutoCloseable {
          */
         default boolean serialReceive() { return false; }
 
+        /** Compiler-sealed source state, inaccessible to guest objects. */
+        default SealedScalarState sealedScalarState() { return null; }
+
         /**
          * Frees native storage of a state an upgrade replaced or abandoned. Runs
          * on the owning actor's turn; state still live at retirement goes with
          * the actor heap instead.
          */
         default void releaseState() { }
+    }
+
+    private static SealedActorStateRegion sealedRegion(ActorOwnedGuestState state) {
+        if (state instanceof SealedActorStateRegion region) return region;
+        SealedScalarState scalar = state == null ? null : state.sealedScalarState();
+        return scalar == null ? null : scalar.region();
     }
 
     /**
@@ -12688,7 +12697,8 @@ public final class ActorRuntime implements AutoCloseable {
             // retains its scalar storage until every finally releases.
             ActorOwnedGuestState retiringState = codeActorState;
             codeActorState = null;
-            if (retiringState instanceof SealedActorStateRegion sealedState) {
+            SealedActorStateRegion sealedState = sealedRegion(retiringState);
+            if (sealedState != null) {
                 try { sealedState.close(); }
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
                 catch (Throwable failure) { recordFinalizationFailure(failure); }
@@ -13816,8 +13826,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // Capture only the sealed compiler-owned region. This is a
                 // non-guest STOP fence; do not hold lifecycleLock while
                 // closing the region's loan arbiter.
-                sealedRegionToFence = codeActorState instanceof SealedActorStateRegion state
-                        ? state : null;
+                sealedRegionToFence = sealedRegion(codeActorState);
                 sealing = true;
                 // STOP invalidates ordinary wake receipts before draining the
                 // queue; already-admitted SourceTask cleanup retains authority.

@@ -2509,6 +2509,15 @@ public final class OwnershipChecker {
             return checkExpr(unary.operand(), scope, false);
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
+                String result = dev.oreslang.runtime.SealedScalarState.resultType(currentInstanceMethodOwner, runtime, name -> {
+                    ValueInfo value = checkExpr(new Ast.NameExpr(name), scope, false);
+                    if (value.kind != ValueKind.COPY || value.type == null || value.type.isBorrow()) return null;
+                    return value.type.name();
+                });
+                Ast.TypeRef type = Ast.TypeRef.simple(result);
+                return new ValueInfo(type, ValueKind.COPY, null);
+            }
             if (runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT)) {
                 checkExpr(runtime.arguments().getFirst(), scope, false);
                 return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
@@ -3002,6 +3011,11 @@ public final class OwnershipChecker {
                         Ast.TypeRef.simple("Symbol"),
                         ValueKind.COPY,
                         null);
+            }
+            if (concreteReceiver != null && concreteReceiver.name().equals("HttpServer")
+                    && findClass("HttpServer") == null && !hasLocalTypeAliasNamed("HttpServer")
+                    && Set.of("port", "active", "peak_active", "accepted", "rejected", "completed", "pooled_created", "pooled_reused").contains(member.member())) {
+                return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
             }
             if (isFrozenSharedType(concreteReceiver)) {
                 Ast.ClassDecl payload = findClass(concreteReceiver.arguments().getFirst().name());
@@ -4064,6 +4078,11 @@ public final class OwnershipChecker {
                 Ast.TypeRef callResult = callableResultType(signature.result(), fn.async() || (fn.generator() && fn.suspends()), fn.generator());
                 return new ValueInfo(callResult, kindOfType(callResult), null);
             }
+            if (name.name().equals("sleep") && !importedFncs.contains(name.name())
+                    && call.arguments().size() == 1 && !call.typeArgumentsPresent()) {
+                checkExpr(call.arguments().getFirst(), scope, false);
+                return new ValueInfo(new Ast.TypeRef("Future", List.of(Ast.TypeRef.simple("void")), false), ValueKind.MOVE_ONLY, null);
+            }
             if (call.origin() == Ast.CallOrigin.DIRECT
                     && importedFncs.contains(name.name())
                     && !functions.containsKey(name.name())
@@ -4102,6 +4121,17 @@ public final class OwnershipChecker {
         }
 
         if (call.callee() instanceof Ast.MemberExpr member) {
+            if (member.receiver() instanceof Ast.NameExpr process && process.name().equals("process")
+                    && scope.lookup("process") == null && member.member().equals("unique_id")
+                    && call.arguments().isEmpty() && !call.typeArgumentsPresent()) {
+                return new ValueInfo(Ast.TypeRef.simple("String"), ValueKind.COPY, null);
+            }
+            if (member.receiver() instanceof Ast.NameExpr http && http.name().equals("http")
+                    && scope.lookup("http") == null && member.member().equals("listen")
+                    && call.arguments().size() == 5 && !call.typeArgumentsPresent()) {
+                for (Ast.Expr argument : call.arguments()) checkExpr(argument, scope, false);
+                return new ValueInfo(Ast.TypeRef.simple("HttpServer"), ValueKind.MOVE_ONLY, null);
+            }
             ValueInfo sumCall = checkBuiltinSumCall(member, call.arguments(), scope);
             if (sumCall != null) return sumCall;
             ValueInfo stringCall = checkBuiltinStringCall(member, call.arguments(), scope);

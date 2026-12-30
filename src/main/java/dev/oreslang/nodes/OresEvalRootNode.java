@@ -711,10 +711,7 @@ public final class OresEvalRootNode extends RootNode {
                     else if (decl instanceof Ast.ClassDecl klass) {
                         // Also deny raw parsed-AST callers that bypass normal
                         // TypeChecker admission: no silent empty actor object.
-                        if (!klass.sealedStateFields().isEmpty())
-                            throw new IllegalStateException(
-                                    "ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: "
-                                    + "sealed actor state cannot run as ordinary fields");
+                        dev.oreslang.runtime.SealedScalarState.validateActor(klass);
                         // Raw AST evaluation is not required to pass TypeChecker.
                         // A forged user method must never shadow the future
                         // compiler-owned state loan intrinsic in this path.
@@ -984,6 +981,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override
         public ActorRuntime.SourceUpgradeIdentity upgradeIdentity(String actorTypeName) {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            if (!klass.sealedStateFields().isEmpty()) throw new UnsupportedOperationException("sealed state checkpoint/upgrade lowering is not verified");
             Ast.MethodDecl receive = findMethod(klass, CallableSelector.instance("receive", 1));
             if (receive == null || receive.parameters().size() != 1) {
                 throw new IllegalStateException("source actor '" + actorTypeName
@@ -1009,6 +1007,7 @@ public final class OresEvalRootNode extends RootNode {
         @Override
         public ActorRuntime.CrossBackendImageIds crossBackendImageIds(String actorTypeName) {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            if (!klass.sealedStateFields().isEmpty()) throw new UnsupportedOperationException("sealed state checkpoint/upgrade lowering is not verified");
             Ast.MethodDecl receive = findMethod(klass, CallableSelector.instance("receive", 1));
             if (receive == null || receive.parameters().size() != 1) {
                 throw new IllegalStateException("source actor '" + actorTypeName
@@ -1252,49 +1251,55 @@ public final class OresEvalRootNode extends RootNode {
                     effectiveFields(klass, classVisitSet());
             Map<String, Object> fields = newActorStateFields(klass, actorContext);
             OresObject object = new OresObject(this, klass, fields);
+            if (!klass.sealedStateFields().isEmpty()) object.sealed = dev.oreslang.runtime.SealedScalarState.allocate(klass);
 
-            // Field initializers are actor-local state construction. They run
-            // only after ActorRuntime has installed this actor's execution
-            // context and before ready is allowed to settle.
-            for (Ast.FieldDecl field : classFields) {
-                if (field.initializer() == null) continue;
-                OwnedField owned =
-                        findField(klass, field.name(), classVisitSet());
-                Ast.ClassDecl fieldOwner =
-                        owned == null ? klass : owned.owner();
-                Env initializerEnv =
-                        new Env(null, false, fieldOwner, object);
-                initializerEnv.define("self", object, Ast.BindingKind.VAL, fieldOwner);
-                fields.put(
-                        field.name(),
-                        eval(field.initializer(), initializerEnv));
-            }
-
-            Ast.MethodDecl startup =
-                    findMethod(
-                            klass,
-                            CallableSelector.instance("on_start", 0));
-            if (startup != null) {
-                if (methodContainsPotentialSuspension(startup)) {
-                    throw new IllegalStateException(
-                            "actor on_start cannot suspend; startup must finish before ready settles");
+            try {
+                // Field initializers are actor-local state construction. They run
+                // only after ActorRuntime has installed this actor's execution
+                // context and before ready is allowed to settle.
+                for (Ast.FieldDecl field : classFields) {
+                    if (field.initializer() == null) continue;
+                    OwnedField owned =
+                            findField(klass, field.name(), classVisitSet());
+                    Ast.ClassDecl fieldOwner =
+                            owned == null ? klass : owned.owner();
+                    Env initializerEnv =
+                            new Env(null, false, fieldOwner, object);
+                    initializerEnv.define("self", object, Ast.BindingKind.VAL, fieldOwner);
+                    fields.put(
+                            field.name(),
+                            eval(field.initializer(), initializerEnv));
                 }
-                executeActorStartup(object, startup);
-            }
 
-            for (Map.Entry<String, Object> field : fields.entrySet()) {
-                if (field.getValue() == UNINITIALIZED_FIELD) {
-                    throw new IllegalStateException(
-                            "actor '" + klass.name()
-                                    + "' startup did not initialize field '"
-                                    + field.getKey() + "'");
+                Ast.MethodDecl startup =
+                        findMethod(
+                                klass,
+                                CallableSelector.instance("on_start", 0));
+                if (startup != null) {
+                    if (methodContainsPotentialSuspension(startup) && !provedSealedScalarStartup(startup)) {
+                        throw new IllegalStateException(
+                                "actor on_start cannot suspend; startup must finish before ready settles");
+                    }
+                    executeActorStartup(object, startup);
                 }
-            }
 
-            return new SourceActorState(
-                    actorContext.self().id(),
-                    actorTypeName,
-                    object);
+                for (Map.Entry<String, Object> field : fields.entrySet()) {
+                    if (field.getValue() == UNINITIALIZED_FIELD) {
+                        throw new IllegalStateException(
+                                "actor '" + klass.name()
+                                        + "' startup did not initialize field '"
+                                        + field.getKey() + "'");
+                    }
+                }
+
+                return new SourceActorState(
+                        actorContext.self().id(),
+                        actorTypeName,
+                        object);
+            } catch (RuntimeException | Error failure) {
+                if (object.sealed != null) object.sealed.close();
+                throw failure;
+            }
         }
 
         @Override
@@ -7036,11 +7041,23 @@ public final class OresEvalRootNode extends RootNode {
                     });
         }
 
+        private Object evalSealedState(Ast.RuntimeCallExpr runtime, Env env) {
+            Object receiver = env.lookup("self");
+            if (!(receiver instanceof OresObject object) || object.sealed == null)
+                throw new SecurityException("state guard requires the current owning sealed actor");
+            return object.sealed.execute(runtime, env::lookup);
+        }
+
         private void evalSuspendableRuntimeCall(
                 SourceTask task,
                 Ast.RuntimeCallExpr runtime,
                 Env env,
                 SourceValueCont continuation) {
+            if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
+                try { continuation.accept(task, evalSealedState(runtime, env), null); }
+                catch (RuntimeException | Error failure) { continuation.accept(task, null, failure); }
+                return;
+            }
             if (runtime.operation().equals("cooperate")) {
                 if (!runtime.arguments().isEmpty()) {
                     continuation.accept(
@@ -8828,6 +8845,33 @@ public final class OresEvalRootNode extends RootNode {
             boolean result = methodBodyMaySuspend(method);
             callableSuspensionCache.put(key, result);
             return result;
+        }
+
+        /** The generic member scanner deliberately treats imported calls as
+         * potentially suspending. The typed scalar-state startup profile can
+         * prove the direct unshadowed unique-id intrinsic and checked guard
+         * operations without weakening that general call-domain gate. */
+        private boolean provedSealedScalarStartup(Ast.MethodDecl method) {
+            if (!method.name().equals("on_start") || method.suspends() || method.async()
+                    || !method.parameters().isEmpty()
+                    || method.annotations().stream().noneMatch(a -> a.name().equals(dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY))
+                    || namedImports.containsKey("process") || namespaceImports.containsKey("process") || modules.containsKey("process")) return false;
+            for (Ast.Stmt statement : method.body()) {
+                if (statement instanceof Ast.BindingStmt binding) {
+                    if (binding.name().equals("process")) return false;
+                    if (binding.initializer() instanceof Ast.LiteralExpr) continue;
+                    if (binding.initializer() instanceof Ast.CallExpr call && call.arguments().isEmpty()
+                            && !call.typeArgumentsPresent() && call.callee() instanceof Ast.MemberExpr member
+                            && member.receiver() instanceof Ast.NameExpr receiver && receiver.name().equals("process")
+                            && member.member().equals("unique_id")) continue;
+                    return false;
+                }
+                if (statement instanceof Ast.ExprStmt expr && expr.expression() instanceof Ast.RuntimeCallExpr call
+                        && dev.oreslang.runtime.SealedScalarState.isGuard(call.operation())) continue;
+                if (statement instanceof Ast.ReturnStmt returned && returned.value() == null) continue;
+                return false;
+            }
+            return true;
         }
 
         private boolean methodBodyMaySuspend(Ast.MethodDecl method) {
@@ -10979,6 +11023,12 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     return namedFunctionValue(fn);
                 }
+                if (name.name().equals("sleep")) return (Invokable) args -> {
+                    requireOne(args, "sleep");
+                    long millis = bytesIndex(args.getFirst(), "sleep milliseconds");
+                    if (millis < 0 || millis > 86_400_000L) throw new IllegalArgumentException("sleep milliseconds must be 0..86400000");
+                    return context.guestTimers().sleepNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(millis));
+                };
                 if (name.name().equals("to_string")) return (Invokable) args -> {
                     requireOne(args, "to_string");
                     return guestPrimitiveToString(args.getFirst());
@@ -11114,6 +11164,7 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalArgumentException("spread expressions are only valid inside call argument lists");
             }
             if (expr instanceof Ast.RuntimeCallExpr runtime) {
+                if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) return evalSealedState(runtime, env);
                 if (runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT)) {
                     return checkedRefinement(runtime, eval(runtime.arguments().getFirst(), env));
                 }
@@ -16699,7 +16750,9 @@ public final class OresEvalRootNode extends RootNode {
             return object.klass.actorConcurrency().serialReceive();
         }
 
+        @Override public dev.oreslang.runtime.SealedScalarState sealedScalarState() { return object.sealed; }
         @Override public void releaseState() {
+            if (object.sealed != null) object.sealed.close();
             if (object.fields instanceof dev.oreslang.runtime.AttoActorStateFields words) words.close();
         }
     }
@@ -16715,6 +16768,7 @@ public final class OresEvalRootNode extends RootNode {
         private final Object allocationActorDomain;
         private final Ast.ClassDecl klass;
         private final Map<String,Object> fields;
+        private dev.oreslang.runtime.SealedScalarState sealed;
         private OresObject(Evaluator owner, Ast.ClassDecl klass, Map<String,Object> fields) {
             this.owner = owner;
             this.allocationActorDomain = ActorRuntime.currentActorExecutionDomain();

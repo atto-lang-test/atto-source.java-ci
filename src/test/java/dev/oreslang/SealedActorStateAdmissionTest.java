@@ -120,7 +120,7 @@ final class SealedActorStateAdmissionTest {
                 define actor Ledger as
                   state { let Map<int,int> x = 1; }
                 end
-                """, "requires scalar int/bool fields");
+                """, "requires scalar int/bool/String fields");
         rejected("""
                 define actor Ledger as
                   state {}
