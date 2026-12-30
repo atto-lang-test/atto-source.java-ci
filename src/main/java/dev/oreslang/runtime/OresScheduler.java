@@ -898,9 +898,28 @@ public final class OresScheduler implements AutoCloseable {
         else executor.execute(carrierTurn);
     }
 
+    /** Authenticated refusal of a new Task from a scheduler's own live
+     * actor turn. Ordinary executor/quota denials do not carry this witness. */
+    private static final class ActorStopAdmissionRejected extends RejectedExecutionException {
+        private final OresScheduler scheduler;
+        private ActorStopAdmissionRejected(OresScheduler scheduler) {
+            super("OresScheduler " + scheduler.name + " sealed for actor cleanup");
+            this.scheduler = scheduler;
+        }
+    }
+
+    public static boolean currentActorStopAdmissionRejected(Throwable failure) {
+        return failure instanceof ActorStopAdmissionRejected stopped
+                && current() == stopped.scheduler && stopped.scheduler.actorStopSealed.get()
+                && currentExecutionContext() != null && ActorRuntime.inActorExecution()
+                && !cancellationCleanupTurn();
+    }
+
     private void ensureTaskAdmissionOpen() {
         ensureOpen();
         if (actorStopSealed.get()) {
+            if (current() == this && ActorRuntime.inActorExecution() && !cancellationCleanupTurn())
+                throw new ActorStopAdmissionRejected(this);
             throw new RejectedExecutionException(
                     "OresScheduler " + name + " sealed for actor cleanup");
         }

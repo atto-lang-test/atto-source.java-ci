@@ -3166,6 +3166,20 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
 
+            private boolean pauseForStoppedAdmission(Throwable failure) {
+                if (cancellationUnwinding || !OresScheduler.currentActorStopAdmissionRejected(failure))
+                    return false;
+                // STOP captured this already admitted Task in its cancellation
+                // snapshot while sealing new admission. Do not turn an
+                // authenticated refusal into guest failure or retry the child
+                // launch. The only next turn is the scheduler-owned lexical
+                // unwind; this private wait has no completing producer.
+                suspend(new OresFuture<Void>(), (owner, ignored, unexpected) -> {
+                    throw new OresScheduler.CleanupIncompleteError("STOP barrier resumed without authenticated cancellation");
+                });
+                return true;
+            }
+
             private void suspend(
                     OresFuture<?> future,
                     SourceValueCont continuation) {
@@ -4534,6 +4548,7 @@ public final class OresEvalRootNode extends RootNode {
                             continuation);
                     return;
                 } catch (RuntimeException | Error failure) {
+                    if (task.pauseForStoppedAdmission(failure)) return;
                     finishBlock(
                             task,
                             env,
@@ -6344,6 +6359,7 @@ public final class OresEvalRootNode extends RootNode {
                 try {
                     value = eval(expr, env);
                 } catch (RuntimeException | Error failure) {
+                    if (task.pauseForStoppedAdmission(failure)) return;
                     downstream.accept(task, null, failure);
                     return;
                 }
@@ -6355,6 +6371,7 @@ public final class OresEvalRootNode extends RootNode {
             java.util.concurrent.atomic.AtomicBoolean delivered =
                     new java.util.concurrent.atomic.AtomicBoolean();
             SourceValueCont continuation = (resumedTask, value, failure) -> {
+                if (failure != null && !delivered.get() && resumedTask.pauseForStoppedAdmission(failure)) return;
                 if (!delivered.compareAndSet(false, true)) {
                     // A failure raised by the first delivery reaches here through a nested
                     // catch. Rethrow it: the downstream already owns it, and an ISE would mask it.
@@ -8950,18 +8967,15 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 SourceValueCont continuation,
                 boolean tail) {
-            // A checked ordinary function with a cooperative continuation is
-            // still the caller's logical invocation. Use its declaring
-            // evaluator for imported calls, and keep its unwind state on
-            // the already admitted Task. Launching a new scheduler Task here
-            // races actor STOP and can strand the caller's lexical cleanup.
+            // A checked ordinary callable borrowing an opaque database handle
+            // must retain the caller's logical execution authority. Its
+            // continuation may park, but it cannot become an independent
+            // task. Imported callables use their declaring evaluator.
             if (!declaredFuture && invocation.kind() == InvocationKind.FUNCTION
                     && invocation.target() instanceof Ast.FunctionDecl function
-                    && !function.async() && !function.trapped() && !function.generator()
+                    && !function.async() && !function.trapped()
                     && function.actorKind() == Ast.ActorKind.NONE
-                    && (function.kind() == Ast.CallableKind.FNC
-                        || invocation.arguments().stream().anyMatch(this::isSqliteCapability))
-                    && !guardedCallActive() && !env.hasLiveMutexGuards()
+                    && invocation.arguments().stream().anyMatch(this::isSqliteCapability)
                     && invocation.owner().functionContainsPotentialSuspension(function)) {
                 invocation.owner().runInlineSuspendsFunction(task, function, invocation.arguments(), continuation);
                 return;
@@ -8978,6 +8992,7 @@ public final class OresEvalRootNode extends RootNode {
                     if (tail) dev.oreslang.runtime.LogicalStackQuota.clearTailCall();
                 }
             } catch (RuntimeException | Error failure) {
+                if (task.pauseForStoppedAdmission(failure)) return;
                 task.dispatchImmediateSourceCallback(
                         () -> continuation.accept(task, null, failure));
                 return;
