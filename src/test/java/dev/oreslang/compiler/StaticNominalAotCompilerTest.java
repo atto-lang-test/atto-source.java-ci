@@ -155,6 +155,35 @@ final class StaticNominalAotCompilerTest {
     }
 
     @Test
+    void checkedArrayReadAndAssignmentPreserveActualSourceWidth() throws Exception {
+        Path entry = Files.writeString(root.resolve("array.atto"), """
+                define class Value as
+                  pub val int n;
+                  pub get_value(): int { return self.n; }
+                end
+                pub fnc main(): int {
+                  val Array<int> values = Array.of(20, 2);
+                  val value = new Value(20);
+                  let int result = 0;
+                  val int original = values.get(0);
+                  set result <- value.get_value();
+                  return original + result + values[1];
+                }
+                """);
+        Path output = root.resolve("array-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(42L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+        }
+        Path wrong = Files.writeString(root.resolve("width.atto"), Files.readString(entry)
+                .replace("Array<int> values = Array.of(20, 2)", "Array<i32> values = Array.of(20, 2)"));
+        Path invalidOutput = root.resolve("width-classes");
+        assertThrows(RuntimeException.class, () ->
+                StaticNominalAotCompiler.compileExecutable(wrong, Map.of(), invalidOutput));
+        assertFalse(Files.exists(invalidOutput));
+    }
+
+    @Test
     void rejectsUnsupportedReachableOperationWithoutArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("option.atto"), """
                 fnc option(): Option<int> { return Some(1); }

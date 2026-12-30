@@ -679,8 +679,14 @@ public final class StaticNominalAotCompiler {
                 }
                 return new Value(array(element), "new ArrayList<>(List.of(" + join(values) + "))", ValueMode.OWNER);
             }
+            if (expr instanceof Ast.IndexExpr index) {
+                return element(expression(index.receiver(), false, depth + 1),
+                        expression(index.index(), false, depth + 1));
+            }
             if (expr instanceof Ast.NewExpr fresh) {
                 Type type = type(callable.module, fresh.type());
+                if (type.kind == Kind.ARRAY && fresh.arguments().isEmpty())
+                    return new Value(type, "new ArrayList<>()", ValueMode.OWNER);
                 if (type.kind != Kind.NOMINAL) throw unsupported("unsupported constructor");
                 ClassId klass = type.nominal;
                 var constructor = klass.ast.constructor();
@@ -706,6 +712,16 @@ public final class StaticNominalAotCompiler {
                 return call(call, tail, depth);
             throw unsupported("unsupported expression " + expr.getClass().getSimpleName());
         }
+        private Value element(Value collection, Value index) {
+            if (collection.type.kind != Kind.ARRAY) throw unsupported("only checked array indexing");
+            require(INT, index.type);
+            Type element = collection.type.element;
+            if (element.reference() && collection.mode == ValueMode.OWNER)
+                throw unsupported("borrow from temporary array");
+            return new Value(element, "(" + collection.code + ").get(Math.toIntExact(" + index.code + "))",
+                    element.reference() ? ValueMode.BORROW : ValueMode.COPY);
+        }
+
         private Value binary(Ast.BinaryExpr b, int depth) {
             Value left = expression(b.left(), false, depth + 1), right = expression(b.right(), false, depth + 1);
             require(left.type, right.type);
@@ -758,6 +774,8 @@ public final class StaticNominalAotCompiler {
             Value value = expression(receiver, false, depth + 1);
             if (value.type.kind == Kind.NOMINAL)
                 return invoke(method(value.type.nominal, member.member(), call.arguments().size(), false), value, call.arguments(), tail, depth);
+            if (value.type.kind == Kind.ARRAY && member.member().equals("get") && call.arguments().size() == 1)
+                return element(value, expression(call.arguments().getFirst(), false, depth + 1));
             if (value.type == TEXT && member.member().equals("replace_literal") && call.arguments().size() == 2) {
                 Value target = expression(call.arguments().get(0), false, depth + 1), replacement = expression(call.arguments().get(1), false, depth + 1);
                 require(TEXT, target.type); require(TEXT, replacement.type);

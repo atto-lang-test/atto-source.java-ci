@@ -5223,9 +5223,10 @@ public final class TypeChecker {
                 throw new IllegalArgumentException(
                         "E_WILDCARD_ASSIGNMENT: '_' is a pattern wildcard, not an assignment target");
             }
-            if (strictAttoEquality) {
-                requireStrictNumericSourceAssignment(
-                        strictSourceRef(assignment.target(), env),
+            Ast.TypeRef strictAssignmentSource = strictAttoEquality
+                    ? strictSourceRef(assignment.target(), env) : null;
+            if (strictAttoEquality && !closedAotNominals) {
+                requireStrictNumericSourceAssignment(strictAssignmentSource,
                         assignment.value(), env, "assignment");
             }
             Type targetType;
@@ -5400,6 +5401,12 @@ public final class TypeChecker {
                 where = "index";
             } else throw new IllegalArgumentException("unsupported assignment target");
             Type value = typeOf(assignment.value(), env, generics, self);
+            if (closedAotNominals) {
+                // Exact member dispatch and builtin width witnesses are only
+                // published after the RHS has actually been type checked.
+                requireStrictNumericSourceAssignment(strictAssignmentSource,
+                        assignment.value(), env, "assignment");
+            }
             requireReadonlyCapabilityPreserved(value, targetType, "assignment to " + where);
             requireAssignable(value, targetType, "assignment to " + where);
             for (Type slot : dynamicFixedSlots) {
@@ -7658,6 +7665,16 @@ public final class TypeChecker {
                                 actualArgument,
                                 builtin.parameters().get(i),
                                 "collection member argument " + (i + 1));
+                    }
+                    if (closedAotNominals && receiver instanceof ListType
+                            && member.member().equals("get") && builtin.result() == Primitive.INT) {
+                        Ast.TypeRef source = strictSourceRef(member.receiver(), env);
+                        if (source != null && source.isBorrow()) source = source.borrowedTarget();
+                        if (source != null && Set.of("Array", "List", "Vector", "Slice").contains(source.name())
+                                && source.arguments().size() == 1 && !source.inferArguments()
+                                && "int".equals(strictNumericName(source.arguments().getFirst()))) {
+                            checkedAotBuiltinIntScopes.put(call, env);
+                        }
                     }
                     return builtin.result();
                 }
@@ -15565,6 +15582,7 @@ public final class TypeChecker {
             }
             Ast.TypeRef receiver = strictSourceRef(index.receiver(), env);
             if (receiver == null) return null;
+            if (closedAotNominals && receiver.isBorrow()) receiver = receiver.borrowedTarget();
             if (Set.of("Array", "List", "Vector", "Slice", "FixedArray", "FixedList")
                     .contains(receiver.name()) && receiver.arguments().size() == 1) {
                 return receiver.arguments().getFirst();
@@ -15609,6 +15627,11 @@ public final class TypeChecker {
     }
 
     private String strictNumericSource(Ast.Expr expr, Env env) {
+        if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
+                && transfer.operation().equals("$binding_transfer") && transfer.arguments().size() == 1) {
+            // The parser-owned assignment transfer preserves scalar width.
+            return strictNumericSource(transfer.arguments().getFirst(), env);
+        }
         if (expr instanceof Ast.ClosedRecurExpr) return "int";
         if (expr instanceof Ast.LiteralExpr lit) {
             if (lit.value() instanceof Long) return "int";
