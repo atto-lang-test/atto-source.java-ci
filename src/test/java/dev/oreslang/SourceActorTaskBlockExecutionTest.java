@@ -16,15 +16,16 @@ final class SourceActorTaskBlockExecutionTest {
     @Test
     void trustedActorRunsCheckedTaskAndAwaitsItInsideItsMailboxTurn() throws Exception {
         assertEquals("42", run("""
-                define actor Worker as
-                  receive(ActorMail<String> mail): void {
+                define serial actor Worker as
+                  susp receive(ActorMail<String> mail): void {
                     if mail.value == "run"; do
                       val int base = 40;
                       let Future<int> child = task {
                         rt cooperate;
-                        stdio.stdout.write(base + 2);
                         return base + 2;
                       };
+                      val int received = await child;
+                      stdio.stdout.write(received);
                       return;
                     fi
                     self.end();
@@ -85,7 +86,7 @@ final class SourceActorTaskBlockExecutionTest {
                 define actor Worker as
                   let int count;
                   on_start(): void { self.count = 7; return; }
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     let Future<int> child = task {
                       return self.count;
                     };
@@ -101,14 +102,14 @@ final class SourceActorTaskBlockExecutionTest {
                   return;
                 }
                 """));
-        assertNotNull(error.getMessage());
+        assertTrue(error.getMessage().contains("independent task cannot capture actor self"), error::getMessage);
     }
 
     @Test
     void untrustedActorCannotBypassItsExistingTaskQuotaWithTrackedTask() {
         PolyglotException error = assertThrows(PolyglotException.class, () -> run("""
                 define untrusted actor Worker as
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     let Future<int> child = task { return 1; };
                     self.end();
                     return;
