@@ -421,8 +421,8 @@ public final class IncrementalCompiler {
                             + "' is private and is not exported through 'import * as "
                             + imported.namespace() + "'");
                 }
-                for (Ast.ModuleDecl module : target.modules()) {
-                    if (!module.name().equals(Parser.ROOT_MODULE) || onlyPrelude(module)) continue;
+                for (Ast.ModuleDecl module : Reexports.publicRoot(targetId, parsed, importResolutions)) {
+                    if (onlyPrelude(module)) continue;
                     Ast.ModuleDecl qualified = ForeignModuleQualifier.qualify(imported.namespace(), module);
                     if (result.putIfAbsent(imported.namespace(), new Ast.ModuleDecl(imported.namespace(),
                             qualified.annotations(), qualified.contracts(), qualified.declarations(),
@@ -479,6 +479,12 @@ public final class IncrementalCompiler {
                         }
                     }
                 }
+                if (matches == 0 && Reexports.find(targetId, Ast.ImportKind.FUNCTION, name, parsed,
+                        importResolutions) instanceof Reexports.Origin origin
+                        && origin.declaration() instanceof Ast.FunctionDecl fn) {
+                    match = fn;
+                    matches = 1;
+                }
                 // Overloads stay opaque; ImportGraph already rejects ambiguity.
                 if (matches == 1) result.putIfAbsent(ImportRules.localName(imported, name), match);
             }
@@ -510,8 +516,7 @@ public final class IncrementalCompiler {
                         unitId, imported, parsed.keySet(), importResolutions);
                 Ast.Program source = sourceId == null ? null : parsed.get(sourceId);
                 if (source == null) continue;
-                for (Ast.ModuleDecl module : source.modules()) {
-                    if (!module.name().equals(Parser.ROOT_MODULE)) continue;
+                for (Ast.ModuleDecl module : Reexports.publicRoot(sourceId, parsed, importResolutions)) {
                     for (Ast.Decl declaration : module.declarations()) {
                         if (declaration instanceof Ast.ClassDecl klass
                                 && klass.visibility() == Ast.Visibility.PUBLIC
@@ -530,6 +535,7 @@ public final class IncrementalCompiler {
                 }
                 continue;
             }
+            if (ImportRules.isReexport(imported)) continue; // adds nothing to this file's scope
             if (imported.wildcard() || (imported.kind() != Ast.ImportKind.CLASS
                     && imported.kind() != Ast.ImportKind.ACTOR
                     && imported.kind() != Ast.ImportKind.MODULE)) continue;
@@ -592,7 +598,9 @@ public final class IncrementalCompiler {
             for (String name : imported.names()) {
                 Ast.ClassDecl resolved = null;
                 Map<String, Ast.TypeAliasDecl> classAliases = Map.of();
-                for (Ast.ModuleDecl module : source.modules()) {
+                Reexports.Origin origin = ImportGraph.exportedMatches(source, imported.kind(), name) > 0 ? null
+                        : Reexports.find(sourceId, imported.kind(), name, parsed, importResolutions);
+                for (Ast.ModuleDecl module : origin == null ? source.modules() : List.of(origin.module())) {
                     // Visibility of an inner class is not a substitute for
                     // visibility of its owning module.
                     if (!module.name().equals(Parser.ROOT_MODULE)
@@ -870,6 +878,11 @@ public final class IncrementalCompiler {
     private static String abiDigest(Ast.Program program) {
         StringBuilder abi = new StringBuilder("ores-abi-v4\n");
         abi.append("namespace=").append(program.namespace() == null ? "" : program.namespace()).append('\n');
+
+        program.imports().stream().filter(ImportRules::isReexport)
+                .map(use -> "reexport " + use.kind() + ' ' + use.namespace() + '=' + use.names()
+                        + " from " + use.path() + '\n')
+                .sorted().forEach(abi::append);
 
         for (Ast.ModuleDecl module : program.modules()) {
             abi.append("module ").append(module.name())
