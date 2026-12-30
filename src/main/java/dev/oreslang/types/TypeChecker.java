@@ -187,6 +187,7 @@ public final class TypeChecker {
     private Type currentReturnScope;
     private boolean currentMaySuspend;
     private boolean canonicalStdoutCheckOnly;
+    private boolean linkedSuspendingStdio;
     private boolean canonicalStdoutWildcardImport;
     private final Set<Ast.CallExpr> canonicalStdoutSites = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private int loopDepth;
@@ -249,7 +250,12 @@ public final class TypeChecker {
     public record TypeCheckResult(
             Ast.Program program,
             List<String> warnings,
-            Map<Ast.BindingStmt, String> shortInferredAliases) {
+            Map<Ast.BindingStmt, String> shortInferredAliases,
+            BufferedStdioParkingProof typedStdioSites) {
+        public TypeCheckResult(Ast.Program program, List<String> warnings,
+                               Map<Ast.BindingStmt, String> shortInferredAliases) {
+            this(program, warnings, shortInferredAliases, null);
+        }
         public TypeCheckResult {
             warnings = List.copyOf(warnings);
             // BindingStmt is a value record. Two separately declared bindings
@@ -550,9 +556,16 @@ public final class TypeChecker {
         private final Ast.Program program;
         private final Map<Ast.CallExpr, BufferedStdioSite> sites;
         private final boolean closedExecutable;
+        private final boolean linkedCandidate;
 
         private BufferedStdioParkingProof(Ast.Program program, Set<Ast.CallExpr> checked, boolean closedExecutable) {
+            this(program, checked, closedExecutable, false);
+        }
+
+        private BufferedStdioParkingProof(Ast.Program program, Set<Ast.CallExpr> checked,
+                                          boolean closedExecutable, boolean linkedCandidate) {
             this.closedExecutable = closedExecutable;
+            this.linkedCandidate = linkedCandidate;
             this.program = program;
             Map<Ast.CallExpr, BufferedStdioSite> identified = new IdentityHashMap<>();
             for (Ast.CallExpr call : checked) {
@@ -575,6 +588,17 @@ public final class TypeChecker {
         public Ast.Program program() { return program; }
         public int size() { return sites.size(); }
         public boolean closedExecutable() { return closedExecutable; }
+
+        Set<Ast.CallExpr> linkedOwnershipSites(Ast.Program candidate) {
+            if (!linkedCandidate || closedExecutable || candidate != program)
+                throw new IllegalArgumentException("invalid linked buffered stdio ownership candidate");
+            return sites.keySet();
+        }
+
+        // Only the linked ownership pass may certify its completed visitation.
+        BufferedStdioParkingProof afterLinkedOwnershipCheck(Ast.Program candidate) {
+            return new BufferedStdioParkingProof(program, linkedOwnershipSites(candidate), true, false);
+        }
 
         /** Value-equal or foreign ASTs cannot replay this metadata. */
         public BufferedStdioSite site(Ast.Program candidate, Ast.CallExpr call) {
@@ -888,6 +912,22 @@ public final class TypeChecker {
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedImportFunctions,
             boolean strictAttoEquality, boolean checkedI64Arithmetic) {
+        return checkTypesWithLinkedMetadataWithDiagnostics(program, linkedClasses, linkedAliases,
+                linkedContracts, linkedModules, linkedImportFunctions, strictAttoEquality,
+                checkedI64Arithmetic, false);
+    }
+
+    /** The source-linked runner may request typed sites for its suspended entry unit.
+     * The resulting candidate grants no execution authority until OwnershipChecker
+     * validates it against this exact expanded program and linked metadata. */
+    public static TypeCheckResult checkTypesWithLinkedMetadataWithDiagnostics(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<String, Map<String, Ast.TypeAliasDecl>> linkedAliases,
+            Map<String, Ast.InterfaceDecl> linkedContracts,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedImportFunctions,
+            boolean strictAttoEquality, boolean checkedI64Arithmetic,
+            boolean linkedSuspendingStdio) {
         if (linkedImportFunctions == null) {
             throw new IllegalArgumentException("linked import functions cannot be null");
         }
@@ -931,6 +971,8 @@ public final class TypeChecker {
         checker.strictAttoEquality = strictAttoEquality;
         checker.nominalEnums = NominalEnumRegistry.forProgram(program);
         checker.checkedI64Arithmetic = checkedI64Arithmetic || strictAttoEquality;
+        checker.canonicalStdoutCheckOnly = linkedSuspendingStdio;
+        checker.linkedSuspendingStdio = linkedSuspendingStdio;
         checker.validateImports(program);
         checker.collect(program);
         for (Map.Entry<String, Ast.ModuleDecl> entry : linkedModules.entrySet()) {
@@ -1188,7 +1230,10 @@ public final class TypeChecker {
         checker.validateSerializableClasses();
         checker.validate(program);
         CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
-        return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames);
+        BufferedStdioParkingProof typedSites = linkedSuspendingStdio && !checker.canonicalStdoutSites.isEmpty()
+                ? new BufferedStdioParkingProof(program, checker.canonicalStdoutSites, false, true)
+                : null;
+        return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames, typedSites);
     }
 
     private final Set<String> opaqueJsonBindings = new HashSet<>();
@@ -5758,6 +5803,9 @@ public final class TypeChecker {
                 if (!canonicalStdoutCheckOnly) {
                     throw new IllegalArgumentException("STDOUT_RUNTIME_PARK_LOWERING_UNVERIFIED: canonical buffered stdio write/write_line is check-only");
                 }
+                if (linkedSuspendingStdio && !linkedStdioSuspensionContext(call)) {
+                    throw new IllegalArgumentException("STDOUT_RUNTIME_PARK_LOWERING_UNVERIFIED: linked stdio requires a suspended entry function");
+                }
                 canonicalStdoutSites.add(call);
                 return Primitive.VOID;
             }
@@ -9654,6 +9702,24 @@ public final class TypeChecker {
                     || root.name().equals("process") && endpoint.member().equals("stderr")
                     || root.name().equals("stdio") && endpoint.member().equals("meta")
                     || root.name().equals("process") && endpoint.member().equals("stdmeta"));
+    }
+
+    private boolean linkedStdioSuspensionContext(Ast.CallExpr call) {
+        // In the linked profile only the entry's suspended source functions
+        // run on the existing SourceTask continuation path. A regular function,
+        // member, actor, generator or non-suspending callback cannot acquire
+        // this effect by naming a stdio member.
+        if (!currentMaySuspend || currentFunction == null || currentClassOwner != null
+                || currentActorKind != Ast.ActorKind.NONE || !currentFunction.suspends()
+                || currentFunction.async() || currentFunction.generator()
+                || currentFunction.kind() != Ast.CallableKind.FNC
+                || currentFunction.structural() || currentFunction.nonLexical()
+                || currentFunction.trapped()
+                || currentFunction.visibility() == Ast.Visibility.PUBLIC
+                    && !currentFunction.name().equals("main")) return false;
+        Ast.MemberExpr method = (Ast.MemberExpr) call.callee();
+        Ast.MemberExpr endpoint = (Ast.MemberExpr) method.receiver();
+        return !endpoint.member().equals("meta") && !endpoint.member().equals("stdmeta");
     }
 
     private boolean canonicalStdoutRoot(String name, Env env) {

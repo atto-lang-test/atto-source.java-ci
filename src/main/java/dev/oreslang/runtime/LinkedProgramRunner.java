@@ -196,9 +196,12 @@ public final class LinkedProgramRunner {
         Map<String, String> sources = oresSources(units);
         IncrementalCompiler compiler = new IncrementalCompiler();
         PackageLayout layout = pinnedLayout == null ? PackageLayout.NONE : pinnedLayout;
-        IncrementalCompiler.BuildResult build = strictStandaloneAtto
-                ? compiler.compileStrictAtto(sources, importResolutions, layout)
-                : compiler.compile(sources, importResolutions, layout);
+        IncrementalCompiler.BuildResult build = permitsLinkedBufferedStdio(entry, units, policy)
+                ? IncrementalCompiler.compileLinkedSuspendingStdio(
+                        sources, importResolutions, strictStandaloneAtto, layout, unitId(entry))
+                : strictStandaloneAtto
+                        ? compiler.compileStrictAtto(sources, importResolutions, layout)
+                        : compiler.compile(sources, importResolutions, layout);
         Map<String, Ast.Program> programs = parsePrograms(sources, strictStandaloneAtto);
         if (policy != null) {
             for (Ast.Program program : programs.values()) {
@@ -429,9 +432,13 @@ public final class LinkedProgramRunner {
         Map<String, String> sources = oresSources(units);
         IncrementalCompiler compiler = new IncrementalCompiler();
         PackageLayout layout = pinnedLayout == null ? PackageLayout.NONE : pinnedLayout;
-        IncrementalCompiler.BuildResult build = strictStandaloneAtto
-                ? compiler.compileStrictAtto(sources, importResolutions, layout)
-                : compiler.compile(sources, importResolutions, layout);
+        IncrementalCompiler.BuildResult build = executionProfile.guestJitAllowed()
+                && permitsLinkedBufferedStdio(entry, units, policy)
+                ? IncrementalCompiler.compileLinkedSuspendingStdio(
+                        sources, importResolutions, strictStandaloneAtto, layout, unitId(entry))
+                : strictStandaloneAtto
+                        ? compiler.compileStrictAtto(sources, importResolutions, layout)
+                        : compiler.compile(sources, importResolutions, layout);
         Map<String, Ast.Program> programs = parsePrograms(sources, strictStandaloneAtto);
         Map<String, CheckedLinkedImportAdmission> checkedAdmissions = new LinkedHashMap<>();
         for (var unit : build.units().values()) {
@@ -499,11 +506,13 @@ public final class LinkedProgramRunner {
                         dev.oreslang.compiler.AttoCoverageV1.prepare(unit.program(), unit.sourceText());
                         Source source = Source.newBuilder(OresLanguage.ID, unit.sourceText(), id)
                                 .mimeType(OresLanguage.MIME_TYPE)
-                                .cached(admission == null)
+                                .cached(admission == null && unit.bufferedStdioProof() == null)
                                 .buildLiteral();
-                        try (OresLanguage.PrecheckedProgramScope ignored = admission == null
-                                ? OresLanguage.openPrecheckedProgram(id, unit.sourceText(), unit.program())
-                                : OresLanguage.openCheckedLinkedProgram(admission)) {
+                        try (OresLanguage.PrecheckedProgramScope ignored = admission != null
+                                ? OresLanguage.openCheckedLinkedProgram(admission)
+                                : unit.bufferedStdioProof() != null
+                                    ? OresLanguage.openLinkedBufferedStdioProgram(unit)
+                                    : OresLanguage.openPrecheckedProgram(id, unit.sourceText(), unit.program())) {
                             parsedUnits.put(id, context.parse(source));
                         }
                     }
@@ -552,6 +561,16 @@ public final class LinkedProgramRunner {
             }
         }
         return new RunResult(build, exitStatus);
+    }
+
+    private static boolean permitsLinkedBufferedStdio(Path entry,
+            Map<String, MixedSourceUnit> units, IsolatePolicy policy) {
+        // The verified SourceTask path owns the parking continuation; do not
+        // extend this authority to foreign source islands or adversarial contexts.
+        return entry.toString().endsWith(".atto")
+                && (policy == null || !policy.adversarial())
+                && units.values().stream().noneMatch(unit -> unit.hasJavaSource()
+                    || !unit.foreignIslands().isEmpty());
     }
 
     private static int requireExitStatus(Value value) {

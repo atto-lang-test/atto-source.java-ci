@@ -313,6 +313,28 @@ public final class OwnershipChecker {
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions,
             Set<Ast.Param> linkedReads, List<Boolean> exportedModes) {
+        checkLinkedOwnership(program, linkedClasses, validatedShortAliases, linkedModules,
+                linkedFunctions, linkedReads, exportedModes, null);
+        return program;
+    }
+
+    public static TypeChecker.BufferedStdioParkingProof checkLinkedBufferedStdio(
+            TypeChecker.TypeCheckResult analysis, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<String, Ast.ModuleDecl> linkedModules, Map<String, Ast.FunctionDecl> linkedFunctions,
+            Set<Ast.Param> linkedReads, List<Boolean> exportedModes) {
+        var candidate = java.util.Objects.requireNonNull(analysis.typedStdioSites(), "typed parking sites");
+        checkLinkedOwnership(analysis.program(), linkedClasses, analysis.shortInferredAliases(),
+                linkedModules, linkedFunctions, linkedReads, exportedModes, candidate);
+        return candidate.afterLinkedOwnershipCheck(analysis.program());
+    }
+
+    private static void checkLinkedOwnership(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<Ast.BindingStmt, String> validatedShortAliases,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedFunctions,
+            Set<Ast.Param> linkedReads, List<Boolean> exportedModes,
+            TypeChecker.BufferedStdioParkingProof candidate) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -320,6 +342,10 @@ public final class OwnershipChecker {
             throw new IllegalArgumentException("linked public classes cannot be null");
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
+        if (candidate != null) {
+            checker.typedParkingSites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            checker.typedParkingSites.addAll(candidate.linkedOwnershipSites(program));
+        }
         for (Map.Entry<String, Ast.ClassDecl> entry : linkedClasses.entrySet()) {
             String name = entry.getKey();
             Ast.ClassDecl declaration = entry.getValue();
@@ -403,12 +429,14 @@ public final class OwnershipChecker {
             }
         }
         checker.validate(program);
+        if (candidate != null && checker.visitedTypedParkingSites.size() != checker.typedParkingSites.size()) {
+            throw error(E_LOAN_SUSPEND, "unvisited typed stdout runtime-parking site; linked ownership proof incomplete");
+        }
         if (exportedModes != null && !exportedModes.equals(
                 exportedMethodModes(program, checker.exportedMethodReads()))) {
             throw error(E_BORROW, "exported method ownership changed during linking");
         }
         checker.publishTaskAdmissions();
-        return program;
     }
 
     /** Public generic functions of imported modules, keyed by {@code alias.name}. */
@@ -1461,7 +1489,7 @@ public final class OwnershipChecker {
                 && findClass(result.type.name()) == null;
     }
 
-    private static boolean loanAbsentFromStatement(Ast.Stmt stmt, String name,
+    private boolean loanAbsentFromStatement(Ast.Stmt stmt, String name,
                                                     int[] fuel, int depth) {
         if (depth > 64 || fuel[0] <= 0) return false;
         --fuel[0];
@@ -1477,7 +1505,7 @@ public final class OwnershipChecker {
         return false;
     }
 
-    private static boolean loanAbsentFromExpression(Ast.Expr expr, String name,
+    private boolean loanAbsentFromExpression(Ast.Expr expr, String name,
                                                      int[] fuel, int depth) {
         if (depth > 64 || fuel[0] <= 0) return false;
         --fuel[0];
@@ -1493,6 +1521,13 @@ public final class OwnershipChecker {
                 && awaited.expression() instanceof Ast.NameExpr) {
             return loanAbsentFromExpression(awaited.expression(), name, fuel, depth + 1);
         }
+        // A compiler-resolved output site cannot access other lexical locals.
+        // Its single owned String operand must itself pass the existing
+        // bounded no-escape scan. Unknown or nested arbitrary calls still
+        // keep the loan live.
+        if (expr instanceof Ast.CallExpr call && typedParkingSites != null
+                && typedParkingSites.contains(call) && call.arguments().size() == 1)
+            return loanAbsentFromExpression(call.arguments().getFirst(), name, fuel, depth + 1);
         if (expr instanceof Ast.MemberExpr member)
             return loanAbsentFromExpression(member.receiver(), name, fuel, depth + 1);
         if (expr instanceof Ast.UnaryExpr unary)
