@@ -295,6 +295,17 @@ public final class OwnershipChecker {
             Map<Ast.BindingStmt, String> validatedShortAliases,
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions) {
+        return checkWithImportedClasses(program, linkedClasses, validatedShortAliases, linkedModules,
+                linkedFunctions, Set.of(), null);
+    }
+
+    /** The importer must use the same readonly slots that the defining unit actually checks. */
+    public static Ast.Program checkWithImportedClasses(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<Ast.BindingStmt, String> validatedShortAliases,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedFunctions,
+            Set<Ast.Param> linkedReads, List<Boolean> exportedModes) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -350,6 +361,11 @@ public final class OwnershipChecker {
             checker.rejectBorrowedFields(declaration);
             checker.classes.put(name, declaration);
             checker.linkedClassLayouts.add(declaration);
+            for (Ast.MethodDecl method : declaration.methods()) {
+                for (Ast.Param param : method.parameters()) {
+                    if (linkedReads.contains(param)) checker.importedReadLoans.add(param);
+                }
+            }
         }
         linkedFunctions.forEach((local, fn) -> {
             if (checker.hasLinkedOwnershipSignature(fn)) checker.linkedImportedFunctions.put(local, fn);
@@ -380,6 +396,10 @@ public final class OwnershipChecker {
             }
         }
         checker.validate(program);
+        if (exportedModes != null && !exportedModes.equals(
+                exportedMethodModes(program, checker.exportedMethodReads()))) {
+            throw error(E_BORROW, "exported method ownership changed during linking");
+        }
         checker.publishTaskAdmissions();
         return program;
     }
@@ -830,6 +850,52 @@ public final class OwnershipChecker {
         return false;
     }
 
+    private final Set<Ast.Param> importedReadLoans =
+            java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** Provisional signature only. Check the defining unit against it before publishing a build. */
+    public static Set<Ast.Param> exportedMethodReads(Ast.Program source) {
+        // Analysis must not invalidate checked Task admissions on a cached program.
+        var isolated = new Ast.Program(source.namespace(), source.imports(), source.modules(), source.exports());
+        return new OwnershipChecker(isolated).exportedMethodReads();
+    }
+
+    private Set<Ast.Param> exportedMethodReads() {
+        Set<Ast.Param> reads = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        for (var module : checkedProgram.modules()) {
+            for (var decl : module.declarations()) {
+                if (!(decl instanceof Ast.ClassDecl klass) || klass.visibility() != Ast.Visibility.PUBLIC
+                        || klass.actorKind() != Ast.ActorKind.NONE || !klass.genericParameters().isEmpty()) continue;
+                for (var method : klass.methods()) {
+                    if (method.visibility() != Ast.Visibility.PUBLIC || method.isAbstract()
+                            || method.async() || method.suspends() || !method.genericParameters().isEmpty()) continue;
+                    for (var param : method.parameters()) {
+                        if (implicitBorrowParams == null) computeImplicitBorrowParams();
+                        Ast.Param loan = implicitBorrowParams.get(param);
+                        if (loan != null && !loan.type().mutableBorrow()
+                                && !implicitBorrowOwnedByOverride.contains(loan)) reads.add(param);
+                    }
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableSet(reads);
+    }
+
+    public static List<Boolean> exportedMethodModes(Ast.Program program, Set<Ast.Param> reads) {
+        List<Boolean> modes = new ArrayList<>();
+        for (var module : program.modules()) {
+            for (var decl : module.declarations()) {
+                if (!(decl instanceof Ast.ClassDecl klass) || klass.visibility() != Ast.Visibility.PUBLIC) continue;
+                for (var method : klass.methods()) {
+                    if (method.visibility() == Ast.Visibility.PUBLIC) {
+                        for (var param : method.parameters()) modes.add(reads.contains(param));
+                    }
+                }
+            }
+        }
+        return List.copyOf(modes);
+    }
+
     /** Declared parameter (by identity) to its effective implicit-borrow parameter. */
     private Map<Ast.Param, Ast.Param> implicitBorrowParams;
     /** Every candidate declaration, by identity (owned formals map to themselves). */
@@ -896,6 +962,17 @@ public final class OwnershipChecker {
                         && passesToOwnedFormal(candidate.getValue(), param.name())) {
                     implicitBorrowParams.remove(param);
                     changed = true;
+                }
+            }
+        }
+        // Install only exact formal identities mapped by the linker. Do not
+        // let unrelated equal-looking local signatures opt into this proof.
+        for (var klass : linkedClassLayouts) {
+            for (var method : klass.methods()) {
+                for (var param : method.parameters()) {
+                    if (!importedReadLoans.contains(param)) continue;
+                    implicitBorrowParams.put(param, new Ast.Param(
+                            Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false));
                 }
             }
         }
@@ -1034,7 +1111,8 @@ public final class OwnershipChecker {
 
     /**
      * True when every mention of {@code name} is {@code name.size} or
-     * {@code name.get(...)} outside a lambda. This is an allow-list: a move,
+     * {@code name.get(...)}, {@code name.get_copy(...)} or a direct loan at a
+     * call outside a lambda. The body checker still validates the destination. This is an allow-list: a move,
      * write, capture, alias or unrecognised node shape answers false.
      */
     private static boolean onlyReadsArray(Object node, String name, boolean inLambda) {
@@ -1050,8 +1128,18 @@ public final class OwnershipChecker {
                 && isName(member.receiver(), name) && member.member().equals("size")) return true;
         if (!inLambda && node instanceof Ast.CallExpr call
                 && call.callee() instanceof Ast.MemberExpr member
-                && isName(member.receiver(), name) && member.member().equals("get")) {
+                && isName(member.receiver(), name)
+                && (member.member().equals("get") || member.member().equals("get_copy"))) {
             return onlyReadsArray(call.arguments(), name, false);
+        }
+        if (!inLambda && node instanceof Ast.CallExpr call) {
+            if (!onlyReadsArray(call.callee(), name, false)) return false;
+            for (var argument : call.arguments()) {
+                if (argument instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
+                        && loan.arguments().size() == 1 && isName(loan.arguments().getFirst(), name)) continue;
+                if (!onlyReadsArray(argument, name, false)) return false;
+            }
+            return true;
         }
         if (node instanceof Ast.AssignExpr assign && assign.target() instanceof Ast.MemberExpr target
                 && isName(target.receiver(), name)) return false;
@@ -5687,7 +5775,7 @@ public final class OwnershipChecker {
                     // A writable owner alone is not an explicit exclusive-loan
                     // request. Existing loan forwarding is checked below.
                     if (mutable) {
-                        throw error(E_BORROW, callable + " argument " + position
+                        throw error(E_BORROW, "E_BORROW_MUT_REQUIRED: " + callable + " argument " + position
                                 + " requires an explicit mutable borrow (borrow! " + name.name() + ")");
                     }
                     return;
