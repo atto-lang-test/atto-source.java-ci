@@ -437,6 +437,9 @@ public final class CoreLibrarySources {
     /** Hosted std identity remains stable while public imports migrate. */
     public static String unitId(String importPath) {
         String relative = canonicalStdRelativePath(importPath);
+        if (!STD_SOURCES.contains(relative)) {
+            throw unknownStdModule(importPath);
+        }
         if (relative.endsWith(".atto") && MIGRATED_STD_STEMS.contains(
                 relative.substring(0, relative.length() - ".atto".length()))) {
             relative = relative.substring(0, relative.length() - ".atto".length()) + ".ores";
@@ -444,16 +447,20 @@ public final class CoreLibrarySources {
         return STD_UNIT_PREFIX + relative;
     }
 
+    private static IllegalArgumentException unknownStdModule(String importPath) {
+        if (importPath.startsWith(LEGACY_STD_IMPORT_PREFIX)) {
+            return new IllegalArgumentException(
+                    "unknown compiler-owned atto.std module '" + importPath
+                            + "' (unknown Oreslang core-library module: " + importPath + ")");
+        }
+        return new IllegalArgumentException(
+                "unknown compiler-owned ores.std module: " + importPath);
+    }
+
     public static String source(String importPath) throws IOException {
         String relative = canonicalStdRelativePath(importPath);
         if (!STD_SOURCES.contains(relative)) {
-            if (importPath.startsWith(LEGACY_STD_IMPORT_PREFIX)) {
-                throw new IllegalArgumentException(
-                        "unknown compiler-owned atto.std module '" + importPath
-                                + "' (unknown Oreslang core-library module: " + importPath + ")");
-            }
-            throw new IllegalArgumentException(
-                    "unknown compiler-owned ores.std module: " + importPath);
+            throw unknownStdModule(importPath);
         }
         return readPackagedSource(STD_RESOURCE_PREFIX + relative, importPath);
     }
