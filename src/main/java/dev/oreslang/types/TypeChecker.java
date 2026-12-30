@@ -128,6 +128,12 @@ public final class TypeChecker {
     private final IdentityHashMap<Ast.InterfaceDecl, String> interfaceOwners = new IdentityHashMap<>();
     private final IdentityHashMap<Ast.TypeAliasDecl, String> typeAliasOwners = new IdentityHashMap<>();
     private final IdentityHashMap<Ast.ClassDecl, Record> classShapeCache = new IdentityHashMap<>();
+    // A private leaf actor with completely checked, homogeneous outbound DATA
+    // sites has an exact local ActorOutputStream payload. Unresolved or mixed
+    // payloads remain unknown; this summary never grants pipeline authority.
+    private final IdentityHashMap<Ast.ClassDecl, Type> checkedActorOutputTypes = new IdentityHashMap<>();
+    private final Set<Ast.ClassDecl> checkedClasses = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Ast.ClassDecl> checkingClasses = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     // The slot arity inventory depends only on declarations, not specialization.
     // Cache successful results by declaration identity for this checker instance.
     private final IdentityHashMap<Ast.InterfaceDecl, Map<Ast.MethodArity, Integer>> interfaceArityCache = new IdentityHashMap<>();
@@ -2388,6 +2394,30 @@ public final class TypeChecker {
     }
 
     private void checkClass(String module, Ast.ClassDecl klass) {
+        if (checkedClasses.contains(klass) || !checkingClasses.add(klass)) return;
+        try {
+            if (klass.actorKind() != Ast.ActorKind.NONE) {
+                // An actor-owned child capability can expose its checked output
+                // before a later declaration is visited. Check that same-unit
+                // child first, independently of textual declaration order.
+                for (Ast.FieldDecl field : klass.fields()) {
+                    Ast.TypeRef type = field.type();
+                    if (type == null || !type.name().equals("ActorRef") || type.arguments().size() != 1) continue;
+                    Ast.ClassDecl child = findClass(type.arguments().getFirst().name());
+                    if (child != null && child.actorKind() != Ast.ActorKind.NONE
+                            && module.equals(classOwners.get(child))) {
+                        checkClass(module, child);
+                    }
+                }
+            }
+            checkClassDeclaration(module, klass);
+            checkedClasses.add(klass);
+        } finally {
+            checkingClasses.remove(klass);
+        }
+    }
+
+    private void checkClassDeclaration(String module, Ast.ClassDecl klass) {
         // State metadata must NEVER be typechecked as ordinary actor fields.
         // Only a compiler-issued, turn/incarnation-bound physical state region
         // and verified non-suspending critical loan may lower these fields.
@@ -6592,6 +6622,9 @@ public final class TypeChecker {
                                 false,
                                 "self.send outbound value");
                         if (currentClassOwner != null) {
+                            Type emittedType = payload instanceof StringLiteral ? Primitive.STRING : payload;
+                            checkedActorOutputTypes.merge(currentClassOwner, emittedType,
+                                    (first, next) -> first.equals(next) ? first : Unknown.INSTANCE);
                             StreamPorts ports = streamPortsForClass(
                                     currentClassOwner, nominalClassType(currentClassOwner));
                             if (ports != null) {
@@ -7750,7 +7783,7 @@ public final class TypeChecker {
             if (futureMember != null) return futureMember;
             if (sumReceiver instanceof Named actorRef
                     && actorRef.name().equals("ActorRef")) {
-                actorClassForRef(actorRef);
+                Ast.ClassDecl targetActor = actorClassForRef(actorRef);
                 return switch (member.member()) {
                     case "get_ready", "get_done" ->
                             throw new IllegalArgumentException(
@@ -7761,7 +7794,7 @@ public final class TypeChecker {
                                     "ActorRef lifecycle futures are methods: use get_ready() or get_done()");
                     case "outputs" -> new Named(
                             "ActorOutputStream",
-                            List.of(Unknown.INSTANCE));
+                            List.of(checkedActorOutputType(targetActor)));
                     case "id" -> new Named("ActorId", List.of());
                     case "kind" -> new Named("ActorKind", List.of());
                     case "send", "try_send", "send_async", "stop", "cancel", "kill" ->
@@ -10737,6 +10770,58 @@ public final class TypeChecker {
                             + ".receive' must accept ActorMail<T>");
         }
         return mail.arguments().getFirst();
+    }
+
+    private Type checkedActorOutputType(Ast.ClassDecl actor) {
+        if (!checkedClasses.contains(actor) || actor.visibility() != Ast.Visibility.PRIVATE
+                || actor.isAbstract() || !actor.parents().isEmpty() || !actor.genericParameters().isEmpty()) {
+            return Unknown.INSTANCE;
+        }
+        // Source-private leaves cannot be extended by a different package.
+        // Conservatively deny any local declaration that names this actor as a
+        // parent, even if an ambiguous qualified name resolves elsewhere.
+        for (Ast.ClassDecl candidate : classOwners.keySet()) {
+            if (candidate.parents().stream().anyMatch(parent -> parent.name().equals(actor.name())
+                    || parent.name().endsWith("." + actor.name()))) return Unknown.INSTANCE;
+        }
+        // A reference to actor self outside a direct member access could
+        // erase the receiver provenance behind a call or captured callable.
+        // Only infer output types when every direct self.send is a checked
+        // call and the actor's self capability never escapes that form.
+        if (!actorOutputSitesClosed(actor.methods()) || !actorOutputSitesClosed(actor.fields())) {
+            return Unknown.INSTANCE;
+        }
+        return checkedActorOutputTypes.getOrDefault(actor, Unknown.INSTANCE);
+    }
+
+    private static boolean actorOutputSitesClosed(Object node) {
+        if (node instanceof Ast.CallExpr call
+                && call.callee() instanceof Ast.MemberExpr member
+                && member.member().equals("send")
+                && member.receiver() instanceof Ast.NameExpr receiver
+                && receiver.name().equals("self")) {
+            return actorOutputSitesClosed(call.arguments());
+        }
+        if (node instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr receiver
+                && receiver.name().equals("self")) {
+            return !member.member().equals("send");
+        }
+        if (node instanceof Ast.NameExpr name && name.name().equals("self")) return false;
+        if (node instanceof java.util.Collection<?> items) {
+            for (Object item : items) if (!actorOutputSitesClosed(item)) return false;
+        } else if (node instanceof java.lang.Record record) {
+            for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+                Class<?> type = component.getType();
+                if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+                try {
+                    if (!actorOutputSitesClosed(component.getAccessor().invoke(record))) return false;
+                } catch (ReflectiveOperationException ignored) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private Ast.ClassDecl actorClassForRef(Named actorRef) {
