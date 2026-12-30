@@ -5373,7 +5373,9 @@ public final class Parser {
                 || type.arguments().size() != 2 || !type.arguments().getFirst().arguments().isEmpty())
             throw error(previous(), "E_LIFETIME: expected Borrow<PlainClass, lt=name>");
         Ast.TypeRef region = type.arguments().getLast();
-        if (!region.isNamedParameter() || !region.namedParameterName().equals("lt")
+        if (!region.isNamedParameter())
+            throw error(previous(), "E_SYNTAX: a lifetime argument must use lt=name");
+        if (!region.namedParameterName().equals("lt")
                 || !region.namedParameterValue().arguments().isEmpty()
                 || !binders.contains(region.namedParameterValue().name()))
             throw error(previous(), "E_LIFETIME: expected a bound named lifetime argument lt=name");
@@ -5899,6 +5901,10 @@ public final class Parser {
                             throw error(previous(), "E_LIFETIME: named borrow lifetime requires an admitted callable binder");
                         }
                         consume(EQUAL, "expected '=' after named type parameter");
+                        if (parsingNamedLifetimeSignature && parameterName.equals("lt") && check(STATIC)
+                                && (name.equals("Borrow") || name.equals("BorrowMut"))) {
+                            throw error(peek(), "E_LIFETIME: the static lifetime requires independently verified storage");
+                        }
                         seenNamedTypeArgument = true;
                         args.add(Ast.TypeRef.namedParameter(parameterName, parseMetaValue()));
                     } else {

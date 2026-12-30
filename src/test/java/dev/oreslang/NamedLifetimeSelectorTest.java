@@ -65,7 +65,7 @@ final class NamedLifetimeSelectorTest {
         rejects(RECORD + LEFT.replace("return left;", "if first do return left; fi return right;") + CONTROL, "E_LIFETIME");
         rejects(RECORD + SELECT.replace("<lt! a>", "<lt! a, lt! a>") + CONTROL, "E_LIFETIME");
         rejects(RECORD + SELECT.replace("lt=a", "lt=missing") + CONTROL, "E_LIFETIME");
-        rejects(RECORD + SELECT.replace("lt=a", "a") + CONTROL, "E_LIFETIME");
+        rejects(RECORD + SELECT.replace("lt=a", "a") + CONTROL, "E_SYNTAX");
         rejects(RECORD + SELECT.replace("lt!", "lt !") + CONTROL, "E_LIFETIME");
         rejects(RECORD + SELECT.replace("lt! a", "lt!a") + CONTROL, "E_LIFETIME");
         rejects(RECORD + SELECT.replace("<lt! a>", "") + CONTROL, "E_LIFETIME");

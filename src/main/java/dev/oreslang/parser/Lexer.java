@@ -294,7 +294,7 @@ public final class Lexer {
             }
             if (c == '\n') { newline(); value.append('\n'); continue; }
             if (c == '\\') {
-                if (isAtEnd()) throw error("unterminated string escape");
+                if (isAtEnd()) throw error("E_SYNTAX: unterminated string escape");
                 char escaped = advance();
                 value.append(switch (escaped) {
                     case 'u' -> unicodeEscape();
@@ -302,7 +302,7 @@ public final class Lexer {
                 });
             } else value.append(c);
         }
-        if (isAtEnd()) throw error("unterminated string");
+        if (isAtEnd()) throw error("E_SYNTAX: unterminated string");
         advance();
         validateDecodedUnicode(value, "string");
         tokens.add(new Token(STRING, value.toString(), tokenLine, startColumn, quote));

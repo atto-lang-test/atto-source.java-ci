@@ -2463,8 +2463,13 @@ public final class OwnershipChecker {
         } else {
             value = checkExpr(binding.initializer(), scope, true);
             if (isBorrowValue(value) && binding.initializer() instanceof Ast.CallExpr call) {
-                if (value.borrowSource == null) value = inferredFieldView(call, scope, value);
-                inferredFieldView = value.borrowSource != null;
+                if (value.borrowSource == null) {
+                    value = inferredFieldView(call, scope, value);
+                    inferredFieldView = value.borrowSource != null;
+                } else if (call.callee() instanceof Ast.NameExpr name && scope.lookup(name.name()) == null) {
+                    Ast.FunctionDecl target = findFunction(name.name(), call.arguments().size());
+                    inferredFieldView = target != null && target.namedLifetimes() != null;
+                }
             }
         }
 
