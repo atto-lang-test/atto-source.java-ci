@@ -752,16 +752,25 @@ public final class Parser {
 
     /** Opt-in scalar front end. Ordinary type and ownership checks still follow. */
     public static Ast.Program parsePureConditionals(String source) {
+        return parseVerifiedConditionals(source).program();
+    }
+
+    public record VerifiedConditionals(Ast.Program program, java.util.Set<String> pureNames) {
+        public VerifiedConditionals { pureNames = java.util.Set.copyOf(pureNames); }
+    }
+
+    public static VerifiedConditionals parseVerifiedConditionals(String source) {
         return parseStrictAtto(source, true);
     }
 
     public static Ast.Program parseStrictAtto(String source) {
-        return parseStrictAtto(source, false);
+        return parseStrictAtto(source, false).program();
     }
 
+    private final List<Ast.Expr> strictValues = new ArrayList<>();
     private boolean pureConditionals;
 
-    private static Ast.Program parseStrictAtto(String source, boolean pureConditionals) {
+    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals) {
         List<Token> scanned = new Lexer(source).scan();
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
@@ -782,7 +791,10 @@ public final class Parser {
         parser.pureConditionals = pureConditionals;
         Ast.Program program = parser.parseProgram();
         if (pureConditionals) ConditionalPurity.check(program, parser.pureFunctionDecls);
-        return program;
+        else ConditionalPurity.checkStrict(program, parser.pureFunctionDecls, parser.strictValues);
+        var verified = new java.util.HashSet<String>();
+        for (var fn : parser.pureFunctionDecls) verified.add(fn.name());
+        return new VerifiedConditionals(program, verified);
     }
 
 
@@ -10025,6 +10037,7 @@ public final class Parser {
                     Ast.Expr no = check(LBRACE)
                             ? parseSingleResultTernaryBlock() : parseConditional();
                     value = new Ast.ConditionalExpr(value, yes, no);
+                    if (strictStaticTemplateKeys) strictValues.add(value);
                 }
                 continue;
             }
@@ -10324,11 +10337,13 @@ public final class Parser {
         for (int i = predicates.size() - 1; i >= 0; i--) {
             result = new Ast.ConditionalExpr(predicates.get(i), values.get(i), result);
         }
+        if (strictStaticTemplateKeys) strictValues.add(result);
         return result;
     }
 
     private Ast.Expr parseConditionalValueArm() {
-        if (pureConditionals) return parsePureValueArm();
+        if (pureConditionals || (strictStaticTemplateKeys && !check(RETURN) && !check(CARET)))
+            return parsePureValueArm();
         boolean explicitResult = match(RETURN, CARET);
         if (check(BREAK) || check(CONTINUE) || check(DO) || check(SEMICOLON)
                 || check(VOID) || check(FI) || check(ELSE)) {
@@ -10377,7 +10392,9 @@ public final class Parser {
         consume(COLON, "expected ':' in ternary expression");
         Ast.Expr whenFalse = canonicalAttoSource && check(LBRACE)
                 ? parseSingleResultTernaryBlock() : parseConditional();
-        return new Ast.ConditionalExpr(condition, whenTrue, whenFalse);
+        var result = new Ast.ConditionalExpr(condition, whenTrue, whenFalse);
+        if (strictStaticTemplateKeys) strictValues.add(result);
+        return result;
     }
 
     // A single explicit result needs no lexical bindings or closure. General

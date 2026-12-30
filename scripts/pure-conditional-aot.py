@@ -23,6 +23,10 @@ def expected(i, x):
         42, 1 if x > 0 else 2, 3 if x > 0 else 5,
         8 if x <= 0 else 9 if x > 2 else 7,
         10 if x != 1 else 11,
+        2*x+1 if x > 0 else 4*x,
+        10*x+3 if x > 2 else 30+x,
+        42 if x == 2 else None if x > 0 else x+MAX,
+        5 if x == 0 else max(0, x)+1,
     ][i]
 
 def check(cmd, **kwargs):
@@ -41,7 +45,7 @@ def qualify(root):
     for name in ("PureConditionalProbe", "PureConditionalAotProbe"):
         check(["java", "-cp", classes, "dev.oreslang."+name, root])
     java_files = []
-    for i in range(12):
+    for i in range(16):
         d = root / str(i)
         guest = d/"AttoGuest.java"
         guest.write_text(f"package g{i};\n" + guest.read_text())
@@ -66,7 +70,7 @@ int main(int argc, char **argv) {
 }
 """)
     check(JAVAC + ["-proc:none", "-d", classes, *java_files])
-    for i in range(12):
+    for i in range(16):
         d = root / str(i)
         oracle = [expected(i,x) for x in INPUTS]
         result = run(["java", "-cp", classes, f"g{i}.Runner", *map(str,INPUTS)],
@@ -82,7 +86,7 @@ int main(int argc, char **argv) {
                 want = (70,"","ORES_I64_OVERFLOW\n") if v is None else (0,f"{v}\n","")
                 if (r.returncode,r.stdout,r.stderr) != want:
                     raise RuntimeError((i,x,opt,r,want))
-    print("396 JVM and 792 native UBSan cases passed")
+    print("528 JVM and 1056 native UBSan cases passed")
 
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp:

@@ -12,7 +12,11 @@ public final class PureConditionalCompiler {
     private PureConditionalCompiler() {}
 
     public static Ast.Program check(String source) {
-        var checked = TypeChecker.checkTypesWithDiagnostics(Parser.parsePureConditionals(source), true);
+        return checked(Parser.parsePureConditionals(source));
+    }
+
+    private static Ast.Program checked(Ast.Program input) {
+        var checked = TypeChecker.checkTypesWithDiagnostics(input, true);
         OwnershipChecker.check(checked.program(), checked.shortInferredAliases());
         return checked.program();
     }
@@ -21,15 +25,26 @@ public final class PureConditionalCompiler {
 
     /** One exported main(int x): int. No guest fallback when lowering fails. */
     public static Output compile(String source) {
-        var declarations = check(source).modules().getFirst().declarations();
-        if (declarations.size() != 1 || !(declarations.getFirst() instanceof Ast.FunctionDecl f)
-                || !f.name().equals("main") || f.visibility() != Ast.Visibility.PUBLIC
+        var input = Parser.parseVerifiedConditionals(source);
+        var declarations = checked(input.program()).modules().getFirst().declarations();
+        var functions = new HashMap<String,Ast.FunctionDecl>();
+        for (var declaration : declarations) {
+            if (!(declaration instanceof Ast.FunctionDecl fn) || functions.put(fn.name(), fn) != null
+                    || (!fn.name().equals("main") && !input.pureNames().contains(fn.name()))
+                    || fn.parameters().size() > 8 || !integer(fn.returnType())
+                    || fn.parameters().stream().anyMatch(p -> !integer(p.type()) || p.structural())
+                    || !fn.genericParameters().isEmpty() || fn.body().isEmpty()
+                    || !(fn.body().getLast() instanceof Ast.ReturnStmt))
+                throw deny("expected closed pure int helpers");
+        }
+        var f = functions.remove("main");
+        if (f == null || f.visibility() != Ast.Visibility.PUBLIC
                 || f.actorKind() != Ast.ActorKind.NONE || f.kind() != Ast.CallableKind.FNC || f.async() || f.suspends() || f.generator()
                 || !f.annotations().isEmpty() || !f.effects().isEmpty() || f.parameters().size() != 1
                 || !integer(f.returnType()) || !integer(f.parameters().getFirst().type())
                 || f.body().isEmpty() || !(f.body().getLast() instanceof Ast.ReturnStmt ret))
             throw deny("expected one public scalar main with terminal return");
-        var builder = new Builder();
+        var builder = new Builder(functions);
         var names = new HashMap<String,Value>();
         names.put(f.parameters().getFirst().name(), new Ref(0));
         builder.prefix(f.body().subList(0, f.body().size()-1), names);
@@ -70,6 +85,39 @@ public final class PureConditionalCompiler {
     private static final class Builder {
         final List<Cursor> all = new ArrayList<>();
         Cursor current = start(1);
+        final Map<String,Ast.FunctionDecl> helpers;
+        final Set<String> active = new HashSet<>();
+        int calls;
+
+        Builder(Map<String,Ast.FunctionDecl> helpers) {
+            this.helpers = Map.copyOf(helpers);
+        }
+
+        Value call(Ast.CallExpr call, Map<String,Value> caller) {
+            if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                    || !(call.callee() instanceof Ast.NameExpr n) || caller.containsKey(n.name()))
+                throw deny("unresolved call");
+            var target = helpers.get(n.name());
+            if (target == null || target.parameters().size() != call.arguments().size())
+                throw deny("missing helper or wrong arity");
+            if (++calls > 128) throw deny("helper expansion budget");
+            // Evaluate arguments once, left to right, before entering the callee.
+            // In particular f(f(x)) does not imply a recursive call.
+            var scope = new HashMap<String,Value>();
+            for (int i = 0; i < target.parameters().size(); i++) {
+                Value argument = expr(call.arguments().get(i), caller);
+                if (scope.put(target.parameters().get(i).name(), argument) != null)
+                    throw deny("duplicate parameter");
+            }
+            if (active.size() >= 32 || !active.add(n.name())) throw deny("recursive helper or depth budget");
+            try {
+                var body = target.body();
+                prefix(body.subList(0, body.size()-1), scope);
+                return expr(((Ast.ReturnStmt) body.getLast()).value(), scope);
+            } finally {
+                active.remove(n.name());
+            }
+        }
 
         Cursor start(int arity) {
             if (all.size() >= 64 || arity > 8) throw deny("block or capture budget");
@@ -93,6 +141,7 @@ public final class PureConditionalCompiler {
         Value expr(Ast.Expr e, Map<String,Value> names) {
             if (e instanceof Ast.NameExpr n && names.containsKey(n.name())) return names.get(n.name());
             if (e instanceof Ast.LiteralExpr l && l.value() instanceof Long n) return new Literal(n);
+            if (e instanceof Ast.CallExpr call) return call(call, names);
             if (e instanceof Ast.ConditionalExpr c) return branch(c, names);
             if (e instanceof Ast.BinaryExpr b) {
                 Op op = switch (b.operator()) {

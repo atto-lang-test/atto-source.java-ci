@@ -34,10 +34,21 @@ public final class PureConditionalAotProbe {
             "unless x > 0 then 8 elif x > 2 then 9 else 7 fi",
             "ifnot x eq 1 then 10 else 11 fi"
         );
+        var sources = new java.util.ArrayList<String>();
+        for (String p : programs) sources.add(source(p));
+        String helpers = "pure fnc twice(int n): int { return n * 2; } "
+                + "pure fnc plus_one(int n): int { return twice(n) + 1; } "
+                + "pure fnc combine(int a, int b): int { return a * 10 + b; } ";
+        sources.add(helpers + source("if x > 0 then plus_one(x) else twice(twice(x)) fi"));
+        sources.add(helpers + source("if twice(x) > 4 then combine(x, 3) else combine(3, x) fi"));
+        sources.add("pure fnc bump(int n): int { return n + 9223372036854775807; } "
+                + source("if x eq 2 then 42 else bump(x) fi"));
+        sources.add("pure fnc pick(int n): int { return if n > 0 then n else 0 fi; } "
+                + source("if x eq 0 then 5 else pick(x) + 1 fi"));
         int id = 0;
-        for (String p : programs) {
-            var output = PureConditionalCompiler.compile(source(p));
-            if (output.blocks() < 4) throw new AssertionError(p);
+        for (String src : sources) {
+            var output = PureConditionalCompiler.compile(src);
+            if (output.blocks() < 4) throw new AssertionError(src);
             Path dir = Files.createDirectories(Path.of(args[0], Integer.toString(id++)));
             Files.writeString(dir.resolve("AttoGuest.java"), output.javaSource());
             Files.writeString(dir.resolve("guest.c"), output.c());
@@ -53,6 +64,17 @@ public final class PureConditionalAotProbe {
                 + source("if true then 1 else wrapper(x) fi"), "E_PURE_EFFECT");
         PureConditionalCompiler.check("pure fnc twice(int n): int { return n * 2; } "
                 + source("if true then twice(x) else 3 fi"));
-        System.out.println(id + " programs emitted, 9 typed checks passed");
+        for (String bad : List.of(
+                "fnc sneaky(int n): int { return n; } " + source("if true then 1 else sneaky(x) fi"),
+                "pure fnc loop_fn(int n): int { return loop_fn(n); } " + source("if true then 1 else loop_fn(x) fi"))) {
+            try {
+                PureConditionalCompiler.compile(bad);
+                throw new AssertionError("unexpected lowering " + bad);
+            } catch (IllegalArgumentException e) {
+                if (!e.getMessage().contains("E_IF_EFFECT") && !e.getMessage().contains("recursive helper"))
+                    throw e;
+            }
+        }
+        System.out.println(id + " programs emitted, 9 typed and 2 negative lowering checks passed");
     }
 }

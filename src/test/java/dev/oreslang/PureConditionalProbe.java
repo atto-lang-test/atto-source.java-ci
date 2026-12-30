@@ -65,6 +65,21 @@ public final class PureConditionalProbe {
         reject("pure fnc twice(int n): int { return n * 2; } "
                 + value("if true then const int twice = 1; twice(x) else 0 fi"), "E_IF_EFFECT");
         accept("fnc f(): int { if false do return 1; else do if true then return 2; else return 3; fi fi }");
+        for (String bad : new String[]{"if true then 1 else io() fi",
+                "if io() then 2 else 1 fi", "if true then 1 elif io() then 2 else 3 fi",
+                "if true then x = 2; x else 1 fi", "true ? 1 : io()",
+                "if false then stdio.stdout.write(x); x else 1 fi"}) {
+            try {
+                Parser.parseStrictAtto(value(bad));
+                throw new AssertionError("strict accepted " + bad);
+            } catch (IllegalArgumentException e) {
+                if (!e.getMessage().contains("E_IF_EFFECT")) throw e;
+                checks++;
+            }
+        }
+        Parser.parseStrictAtto(value("if x > 0 then const int y = x + 1; y; else 0 fi"));
+        Parser.parseStrictAtto("fnc f(): int { if true do stdio.stdout.write(1); fi return 0; }");
+        checks += 2;
         System.out.println(checks + " front-end checks passed");
     }
 }

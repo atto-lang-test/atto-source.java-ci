@@ -9,6 +9,21 @@ import java.util.Set;
 final class ConditionalPurity {
     private final Set<String> pure = new HashSet<>();
 
+    private boolean regionOnly;
+    private boolean sawCall;
+
+    // Inspect only source value regions. Unrelated imperative bodies must not
+    // inherit the scalar profile's statement restrictions. Calls require the
+    // full lexical, closed-module proof to rule out shadowing and overloads.
+    static void checkStrict(Ast.Program program, List<Ast.FunctionDecl> verified, List<Ast.Expr> roots) {
+        if (roots.isEmpty()) return;
+        var pass = new ConditionalPurity();
+        pass.regionOnly = true;
+        for (var fn : verified) pass.pure.add(fn.name());
+        for (var root : roots) pass.expression(root, Set.of(), true);
+        if (pass.sawCall) check(program, verified);
+    }
+
     static void check(Ast.Program program, List<Ast.FunctionDecl> verified) {
         var pass = new ConditionalPurity();
         if (!program.imports().isEmpty() || program.modules().size() != 1) throw reject("module boundary");
@@ -92,6 +107,7 @@ final class ConditionalPurity {
             expression(u.operand(), locals, restricted);
         } else if (expr instanceof Ast.CallExpr c) {
             if (restricted) {
+                sawCall = true;
                 if (!(c.callee() instanceof Ast.NameExpr n) || locals.contains(n.name())
                         || !pure.contains(n.name())) throw reject("unverified call " + (c.callee() instanceof Ast.NameExpr callee
                                 ? callee.name() : "through dynamic dispatch"));
