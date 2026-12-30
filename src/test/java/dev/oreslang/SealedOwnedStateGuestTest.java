@@ -146,4 +146,84 @@ final class SealedOwnedStateGuestTest {
             assertTrue(failure.getMessage().contains(edit[2]), failure::getMessage);
         }
     }
+
+    @Test void serialScalarStartupAndIndependentSnapshot() throws Exception {
+        Files.writeString(temp.resolve("peers.atto"), """
+                define pub module peers as
+                define pub serial actor Peer as
+                  receive(ActorMail<int> mail): void {}
+                end
+                end
+                """);
+        Files.writeString(temp.resolve("snap.atto"), """
+                import module peers from "./peers.atto";
+                define pub module snap as
+                  pub define class Snapshot as
+                  pub val ActorRef<peers.Peer> peer;
+                  pub val bool enabled;
+                end
+                end
+                """);
+        String source = """
+                import module peers from "./peers.atto";
+                import module snap from "./snap.atto";
+                define serial actor Filter as
+                  state { let String level; }
+                  init(String level) using state.write {
+                    self.handle_state(critical-write |s| -> { set s.level <- level; });
+                  }
+                  receive(ActorMail<String> mail): void using state.read {
+                    val accepted = self.handle_state(critical-read |s| -> mail.value eq s.level);
+                    if accepted do stdio.stdout.write("4"); fi
+                  }
+                end
+                define serial actor Stage as
+                  state { let ActorRef<peers.Peer> peer; let bool enabled; }
+                  init(ActorRef<peers.Peer> peer, bool enabled) using state.write {
+                    self.handle_state(critical-write |s| -> {
+                      set s.peer <- peer;
+                      set s.enabled <- enabled;
+                    });
+                  }
+                  receive(ActorMail<int> mail): void using state.read {
+                    val refs = self.handle_state(critical-read |s| -> new snap.Snapshot(s.peer,s.enabled));
+                    if refs.enabled do stdio.stdout.write("2"); fi
+                  }
+                end
+                pub susp fnc main() -> int {
+                  val stage_one = await spawn Filter("info");
+                  stage_one.send("error");
+                  stage_one.send("info");
+                  stop! stage_one;
+                  await stage_one.get_done();
+                  val peer = await spawn peers.Peer();
+                  val stage_two = await spawn Stage(peer, true);
+                  stage_two.send(1);
+                  stop! stage_two;
+                  await stage_two.get_done();
+                  stop! peer;
+                  await peer.get_done();
+                  return 42;
+                }
+                """;
+
+        Path entry = temp.resolve("main.atto");
+        Files.writeString(entry, source);
+        var out = new ByteArrayOutputStream();
+        var err = new ByteArrayOutputStream();
+        int status = LinkedProgramRunner.runWithExitStatus(entry, IsolatePolicy.developer(),
+                dev.oreslang.runtime.RuntimePermissions.denyAll(),
+                dev.oreslang.runtime.PermissionCheckMode.RUNTIME, ExecutionProfile.serverJit(),
+                Set.of(), Map.of(), out, err).exitStatus();
+        assertEquals(42, status, err.toString(StandardCharsets.UTF_8));
+        assertEquals("42", out.toString(StandardCharsets.UTF_8));
+        for (String bad : new String[] {
+                source.replace("set s.level <- level;", ""),
+                source.replace("s.peer,s.enabled", "s.peer,s"),
+                source.replace("s.peer,s.enabled", "s.peer,mail.value"),
+                source.replace("mail.value eq s.level", "mail.value eq s")}) {
+            Files.writeString(entry, bad);
+            assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(entry, Map.of()));
+        }
+    }
 }

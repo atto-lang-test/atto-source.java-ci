@@ -5514,6 +5514,21 @@ public final class TypeChecker {
             }
             if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
                 if (dev.oreslang.runtime.SealedOwnedState.selected(currentInstanceMethodOwner)) {
+                    var projection = dev.oreslang.runtime.SealedOwnedState.projection(currentInstanceMethodOwner, runtime);
+                    if (projection != null) {
+                        Env scoped = new Env(env);
+                        for (var entry : projection.slots().entrySet())
+                            scoped.define(entry.getKey(), resolve(entry.getValue().type(), generics, self), Ast.BindingKind.VAL);
+                        if (projection.value() instanceof Ast.NewExpr created) {
+                            var record = findClass(created.type().name());
+                            if (record == null || record.actorKind() != Ast.ActorKind.NONE || record.isAbstract()
+                                    || !record.genericParameters().isEmpty() || !record.parents().isEmpty()
+                                    || !record.methods().isEmpty() || record.fields().size() != created.arguments().size()
+                                    || record.fields().stream().anyMatch(f -> f.initializer() != null))
+                                throw new IllegalArgumentException("state snapshot requires a plain generated constructor");
+                        }
+                        return typeOf(projection.value(), scoped, generics, self);
+                    }
                     var guarded = dev.oreslang.runtime.GuardedStateCalls.site(currentInstanceMethodOwner, runtime);
                     if (guarded != null) {
                         Type slot = resolve(guarded.field().type(), generics, self);

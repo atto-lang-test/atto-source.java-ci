@@ -7794,6 +7794,13 @@ public final class OresEvalRootNode extends RootNode {
             if (!(receiver instanceof OresObject object) || object.sealed == null && object.ownedState == null)
                 throw new SecurityException("state guard requires the current owning sealed actor");
             if (object.ownedState != null) {
+                var projection = dev.oreslang.runtime.SealedOwnedState.projection(object.klass, runtime);
+                if (projection != null) {
+                    Env scoped = new Env(env);
+                    object.ownedState.snapshot(projection).forEach((name, value) ->
+                            scoped.define(name, value, Ast.BindingKind.VAL));
+                    return eval(projection.value(), scoped);
+                }
                 var call = dev.oreslang.runtime.GuardedStateCalls.site(object.klass, runtime);
                 if (call != null) return object.ownedState.executeCall(call, value -> evalGuardedStateCall(call, value, env));
                 return object.ownedState.execute(runtime, env::lookup, this::validOwnedStateValue,

@@ -2923,6 +2923,28 @@ public final class OwnershipChecker {
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
             if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
                 if (dev.oreslang.runtime.SealedOwnedState.selected(currentInstanceMethodOwner)) {
+                    var projection = dev.oreslang.runtime.SealedOwnedState.projection(currentInstanceMethodOwner, runtime);
+                    if (projection != null) {
+                        Scope scoped = new Scope(scope);
+                        try {
+                            for (var entry : projection.slots().entrySet()) {
+                                Ast.TypeRef type = entry.getValue().type();
+                                if (!isCopyType(type)) throw error(E_COPY_UNPROVEN, "state snapshot requires Copy fields");
+                                scoped.define(entry.getKey(), new VarState(type, false, ValueKind.COPY, Origin.PARAM));
+                            }
+                            ValueInfo result = checkExpr(projection.value(), scoped, false);
+                            // Only equality projections reach this arm. Both
+                            // operands were checked for live read authority.
+                            if (projection.value() instanceof Ast.BinaryExpr && result.kind == ValueKind.COPY)
+                                return new ValueInfo(Ast.TypeRef.simple("bool"), ValueKind.COPY, null);
+                            if (result.type == null || isBorrowValue(result) || result.borrowSource != null
+                                    || !safeSealedOwner(result.type, new HashSet<>()))
+                                throw error(E_LIFETIME, "state snapshot requires an independent result");
+                            return result;
+                        } finally {
+                            scoped.close();
+                        }
+                    }
                     var guarded = dev.oreslang.runtime.GuardedStateCalls.site(currentInstanceMethodOwner, runtime);
                     if (guarded != null) {
                         Scope scoped = new Scope(scope);

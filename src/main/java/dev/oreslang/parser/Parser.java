@@ -3606,9 +3606,8 @@ public final class Parser {
                     sealedStateFields.add(new Ast.ProtectedStateField(fieldName, type, initializer, binding));
                 }
                 consume(RBRACE, "unterminated sealed actor state container");
-                if (sealedStateFields.stream().allMatch(field -> dev.oreslang.runtime.SealedOwnedState.scalar(field.type()))
-                        && sealedStateFields.stream().anyMatch(field -> field.initializer() instanceof Ast.LiteralExpr literal && literal.value() == null))
-                    throw error(previous(), "sealed actor state field needs a literal initializer");
+                // Serial slots can instead be initialized by a checked,
+                // unconditional startup transfer before the actor publishes READY.
                 if (sealedStateFields.isEmpty() && !inspectMachines)
                     throw error(previous(), "sealed actor state must contain at least one field");
                 continue;

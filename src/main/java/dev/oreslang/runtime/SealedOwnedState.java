@@ -61,7 +61,7 @@ public final class SealedOwnedState implements AutoCloseable {
     }
 
     public static boolean selected(Ast.ClassDecl actor) {
-        return actor != null && actor.sealedStateFields().stream().anyMatch(field -> !scalar(field.type()));
+        return actor != null && actor.sealedStateFields().stream().anyMatch(field -> !scalar(field.type()) || uninitialized(field));
     }
 
     private static boolean uninitialized(Ast.ProtectedStateField field) {
@@ -256,6 +256,66 @@ public final class SealedOwnedState implements AutoCloseable {
         if (values.size() != actor.sealedStateFields().size())
             throw new IllegalStateException("owned state startup left uninitialized slot");
     }
+
+    /** A read returns only independent Copy values. Bind these in an
+     * ordinary lexical scope, never expose the state object itself. */
+    public record Projection(Ast.Expr value, Map<String, Ast.ProtectedStateField> slots) { }
+
+    public static Projection projection(Ast.ClassDecl actor, Ast.RuntimeCallExpr guard) {
+        if (!guard.operation().equals(SealedScalarState.READ)) return null;
+        var lambda = lambda(guard);
+        Ast.Expr body = lambda.expressionBody();
+        if (!(body instanceof Ast.BinaryExpr) && !(body instanceof Ast.NewExpr)) return null;
+        if (lambda.declaredReturnType() != null) throw denied("snapshot requires an inferred result");
+        String binder = lambda.parameters().getFirst().name();
+        var slots = new LinkedHashMap<String, Ast.ProtectedStateField>();
+        Function<Ast.Expr, Ast.Expr> copy = expr -> {
+            String key = fieldName(expr, binder);
+            if (key == null) throw denied("snapshot requires a direct copied field");
+            var field = findField(actor, key);
+            if (!copied(field.type())) throw denied("snapshot cannot copy a move-only state field");
+            String name = "$state_copy$" + key;
+            slots.put(name, field);
+            return new Ast.NameExpr(name);
+        };
+        Ast.Expr result;
+        if (body instanceof Ast.NewExpr created) {
+            if (created.arguments().isEmpty()) throw denied("empty snapshot");
+            result = new Ast.NewExpr(created.type(), created.arguments().stream().map(copy).toList());
+        } else {
+            Ast.BinaryExpr binary = (Ast.BinaryExpr) body;
+            if (!List.of("eq", "neq", "==", "!=").contains(binary.operator()))
+                throw denied("snapshot comparison requires equality");
+            Function<Ast.Expr, Ast.Expr> operand = expr -> {
+                if (fieldName(expr, binder) != null) return copy.apply(expr);
+                Ast.Expr root = expr;
+                while (root instanceof Ast.MemberExpr member) root = member.receiver();
+                if (root instanceof Ast.NameExpr name && !name.name().equals(binder)
+                        && !name.name().equals("self") && !name.name().startsWith("$")
+                        || expr instanceof Ast.LiteralExpr literal && literal.value() != null) return expr;
+                throw denied("snapshot comparison requires a stable outer place");
+            };
+            result = new Ast.BinaryExpr(binary.operator(), operand.apply(binary.left()), operand.apply(binary.right()));
+            if (slots.isEmpty() || slots.values().stream().anyMatch(field -> !scalar(field.type())))
+                throw denied("snapshot comparison requires a scalar slot");
+        }
+        return new Projection(result, Map.copyOf(slots));
+    }
+
+    public synchronized Map<String, Object> snapshot(Projection projection) {
+        requireOwner();
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (var entry : projection.slots().entrySet()) {
+            var field = entry.getValue();
+            if (findField(actor, field.name()) != field || !copied(field.type()))
+                throw denied("foreign or non-copy snapshot slot");
+            Object value = values.get(field.name());
+            if (value == null) throw new IllegalStateException("uninitialized snapshot field");
+            result.put(entry.getKey(), value);
+        }
+        return result;
+    }
+
 
     /** The evaluator reads only admitted capture AST nodes. No guest callback
      * or state view runs under this lock. Slot replacement commits atomically. */
