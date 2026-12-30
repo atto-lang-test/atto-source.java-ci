@@ -27,6 +27,10 @@ public class Build {
                     if flag eq 1 do set p <- q; fi
                     return add(p.x.n, p.y.n);
                 }
+                fnc reverse(u64 flag, rebind byval Point p, Point q): u64 {
+                    if flag eq 1 do set p <- q; fi
+                    return pick(flag, borrow! q, p) + add(q.x.n, p.y.n) + q.y.n + read_x(q);
+                }
                 fnc alias_read(byval Point p): u64 {
                     return pick(1, p, p) + p.y.n;
                 }
@@ -78,6 +82,8 @@ public class Build {
                 s.replace("pick(1, p, p)", "pick(1, p, mut p)"),
                 s.replace("pick(1, p, p)", "pick(1, p, share! p)"),
                 s.replace("pick(1, p, p)", "pick(1, p, missing)"),
+                s.replace("read_x(q)", "read_x(mut q)"),
+                s.replace("q.y.n + read_x", "ghost.y.n + read_x"),
                 s.replace("square(p.x.n)", "square(p)"),
                 s.replace("pick(flag, p, borrow! q)", "pick(flag, p)"),
                 s.replace("p.x.n * p.x.n", "p.x.n + ".repeat(65) + "p.x.n"),
@@ -134,6 +140,8 @@ public class Peer {
             throw new AssertionError("local selection");
         if (AttoPair.atto_pair_relay(1,3,4,17,23)!=49 ||
             AttoPair.atto_pair_relay(4294967297L,3,4,17,23)!=16 ||
+            AttoPair.atto_pair_reverse(0,3,4,17,23)!=101 ||
+            AttoPair.atto_pair_reverse(1,3,4,17,23)!=120 ||
             AttoPair.atto_pair_alias_read(3,4)!=11 ||
             AttoPair.atto_pair_distance_squared(3,4)!=25 ||
             AttoPair.atto_pair_distance_squared(4294967295L,0)!=-8589934591L)
