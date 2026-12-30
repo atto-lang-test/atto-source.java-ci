@@ -93,7 +93,7 @@ final class ConditionalPurity {
     private void expression(Ast.Expr expr, Set<String> locals, boolean restricted) {
         if (expr instanceof Ast.LiteralExpr) return;
         if (expr instanceof Ast.NameExpr n) {
-            if (restricted && !locals.contains(n.name())) throw reject("ambient read " + n.name());
+            if (restricted && !regionOnly && !locals.contains(n.name())) throw reject("ambient read " + n.name());
         } else if (expr instanceof Ast.ConditionalExpr c) {
             predicate(c.condition());
             expression(c.condition(), locals, true);
