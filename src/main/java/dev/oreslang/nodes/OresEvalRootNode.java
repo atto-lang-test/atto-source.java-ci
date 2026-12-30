@@ -10711,6 +10711,13 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield value;
                 }
+                case "$binding_transfer" -> {
+                    if (!(value instanceof Long || value instanceof Boolean || value instanceof String)) {
+                        throw new IllegalStateException(
+                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
+                    }
+                    yield value;
+                }
                 case "share", "copy" -> {
                     if (containsAtomicCell(value,
                             java.util.Collections.newSetFromMap(new IdentityHashMap<>()),

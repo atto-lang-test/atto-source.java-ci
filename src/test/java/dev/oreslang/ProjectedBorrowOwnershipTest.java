@@ -11,11 +11,11 @@ import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Executable and negative controls for root-tracked, read-only projected loans. */
+/** Executable and negative controls for root-tracked, projected loans. */
 final class ProjectedBorrowOwnershipTest {
     private static final String TYPES = """
             define class Item as
-              pub val int number;
+              pub let int number;
             end
 
             define class Holder as
@@ -113,16 +113,43 @@ final class ProjectedBorrowOwnershipTest {
     }
 
     @Test
-    void mutableProjectedBorrowIsNotYetAdmitted() {
-        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+    void mutableProjectedLoanUpdatesElementAndReleasesWholeOwner() throws Exception {
+        assertEquals("42", run(TYPES + """
+                fnc update(mut Holder holder): void {
+                  val view = borrow! mut holder.items[0];
+                  set view.number <- 42;
+                  return;
+                }
+                pub routine main(): void {
+                  val List<Item> values = new List<Item>();
+                  values.add(new Item(1));
+                  val Holder holder = new Holder(values);
+                  update(mut holder);
+                  stdio.stdout.write(holder.items[0].number);
+                  return;
+                }
+                """));
+    }
+
+    @Test
+    void mutableProjectedLoanRejectsOwnerReadAndReadonlyIntermediate() {
+        IllegalArgumentException overlap = assertThrows(IllegalArgumentException.class,
                 () -> TypeChecker.check(Parser.parse(TYPES + """
-                        fnc bad(Holder mut holder): void {
-                          val view = rt mut borrow holder.items[0];
-                          return;
+                        fnc bad(Holder mut holder): int {
+                          val view = borrow! mut holder.items[0];
+                          val int original = holder.items[0].number;
+                          return original + view.number;
                         }
                         """)));
-        assertTrue(failure.getMessage().contains("path-exclusive")
-                || failure.getMessage().contains("mutable projected"), failure.getMessage());
+        assertTrue(overlap.getMessage().contains("borrow"), overlap.getMessage());
+        IllegalArgumentException readonly = assertThrows(IllegalArgumentException.class,
+                () -> TypeChecker.check(Parser.parse(TYPES.replace("pub let mut List", "pub let List") + """
+                        fnc bad(Holder mut holder): int {
+                          val view = borrow! mut holder.items[0];
+                          return view.number;
+                        }
+                        """)));
+        assertTrue(readonly.getMessage().contains("read-only field"), readonly.getMessage());
     }
 
     @Test

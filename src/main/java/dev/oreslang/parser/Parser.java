@@ -7496,12 +7496,12 @@ public final class Parser {
                 // ownership checks own write authority. No transfer is implied.
                 value = rhs;
             } else {
-                // Nonliteral scalar transfer reuses the proven independent-value
-                // copy!! lane (int/bool only). Keep the declaration arrow pilot
-                // unchanged; no affine or nominal transfer is granted here.
+                // Binding transfer has its own checked intrinsic Copy lane.
+                // A transfer arrow neither requests nor implies a deep copy.
+                // Affine/nominal local transfer remains separately gated.
                 value = rhs instanceof Ast.LiteralExpr literal
                         && (literal.value() instanceof Long || literal.value() instanceof Boolean)
-                        ? rhs : new Ast.RuntimeCallExpr("copy!!", List.of(rhs));
+                        ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
             }
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");

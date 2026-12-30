@@ -2154,7 +2154,7 @@ public final class OwnershipChecker {
             boolean mutableBorrow = unary.operator().equals("&mut");
             BorrowPlace place = borrowPlace(unary.operand(), scope);
             if (mutableBorrow && !(unary.operand() instanceof Ast.NameExpr)) {
-                throw error(E_UNSUPPORTED, "mutable projected borrows need path-exclusive loan tracking");
+                ensureMutableReceiver(unary.operand(), scope, "mutable projected borrow");
             }
             beginPersistentBorrow(place.owner(), mutableBorrow);
             value = new ValueInfo(
@@ -2502,7 +2502,7 @@ public final class OwnershipChecker {
                 boolean mutable = unary.operator().equals("&mut");
                 BorrowPlace place = borrowPlace(unary.operand(), scope);
                 if (mutable && !(unary.operand() instanceof Ast.NameExpr)) {
-                    throw error(E_UNSUPPORTED, "mutable projected borrows need path-exclusive loan tracking");
+                    ensureMutableReceiver(unary.operand(), scope, "mutable projected borrow");
                 }
                 validateBorrow(place.owner(), mutable);
                 return new ValueInfo(loanType(place.type(), mutable), mutable ? ValueKind.MUT_BORROW : ValueKind.IMM_BORROW, ownershipRoot(place.owner()));
@@ -2632,7 +2632,7 @@ public final class OwnershipChecker {
                     }
                     yield taken;
                 }
-                case "copy", "copy!!" -> {
+                case "copy", "copy!!", "$binding_transfer" -> {
                     ValueInfo source = checkExpr(argument, scope, false);
                     CopyPolicyProjection projected = copyProjectionPolicy(argument, scope);
                     if (projected != null && projected.noCopy()) {
@@ -2672,12 +2672,14 @@ public final class OwnershipChecker {
                         } else {
                             Ast.TypeRef proven = provenComputedCopyType(argument, scope, 0);
                             if (proven == null || !isCopyType(proven)) {
-                                throw error(E_COPY_FORBIDDEN, "rt copy requires a statically resolved Copy type");
+                                throw error(E_COPY_FORBIDDEN, runtime.operation() + " requires a statically resolved Copy type");
                             }
                             copied = new ValueInfo(proven, ValueKind.COPY, null);
                         }
-                    } else if (runtime.operation().equals("copy!!")) {
-                        throw error(E_COPY_GRAPH_UNPROVEN, "copy!! requires a proven independent value");
+                    } else if (!runtime.operation().equals("copy")) {
+                        throw error(E_COPY_GRAPH_UNPROVEN, runtime.operation().equals("$binding_transfer")
+                                ? "binding transfer requires a proven intrinsic Copy value"
+                                : "copy!! requires a proven independent value");
                     } else if (source.type != null && withCopyEligibleClass(source.type)
                             && source.kind != ValueKind.MUT_BORROW
                             && !scope.hasLiveMutexGuard()) {
@@ -5619,7 +5621,7 @@ public final class OwnershipChecker {
                 }
                 BorrowPlace place = borrowPlace(unary.operand(), scope);
                 if (mutable && !(unary.operand() instanceof Ast.NameExpr)) {
-                    throw error(E_UNSUPPORTED, "mutable projected borrows need path-exclusive loan tracking");
+                    ensureMutableReceiver(unary.operand(), scope, "mutable projected borrow");
                 }
                 validateBorrow(place.owner(), mutable);
                 if (isActorConfinedBorrow(place.owner())) {
@@ -5664,7 +5666,13 @@ public final class OwnershipChecker {
                 }
                 return;
             }
-            if (!isImplicitBorrowParam(param)) {
+            // An owned fresh call/construction result has no external owner
+            // and can be read-borrowed for this invocation, also when the
+            // formal's read-only borrow is written explicitly. The common
+            // owned-result check below rejects borrowed/guard-bearing returns.
+            boolean freshReadTemporary = !mutable
+                    && (arg instanceof Ast.CallExpr || arg instanceof Ast.NewExpr);
+            if (!isImplicitBorrowParam(param) && !freshReadTemporary) {
                 throw error(E_BORROW, callable + " argument " + position + " must be an explicit borrow");
             }
             // A temporary or explicit take! argument to an implicitly borrowed
@@ -5843,7 +5851,9 @@ public final class OwnershipChecker {
      *
      * Only stable field/index places are admitted: no temporary owners, method
      * invocations, side-effecting indexes, or unresolved/dynamic field types.
-     * Mutable projections stay fail-closed until path-exclusive loans land.
+     * Mutable projections additionally check every receiver path for write
+     * authority; the whole named owner is reserved (including sibling
+     * fields/elements) until the exclusive lease ends.
      */
     private record BorrowPlace(VarState owner, Ast.TypeRef type) { }
 
@@ -7273,7 +7283,13 @@ public final class OwnershipChecker {
         if (!(expr instanceof Ast.BinaryExpr binary)) return null;
         Ast.TypeRef left = provenComputedCopyType(binary.left(), scope, depth + 1);
         Ast.TypeRef right = provenComputedCopyType(binary.right(), scope, depth + 1);
-        if (left == null || right == null || !left.equals(right)) return null;
+        if (left == null || right == null) return null;
+        if (Set.of("string", "String").contains(left.name())
+                && Set.of("string", "String").contains(right.name())
+                && binary.operator().equals("+")) {
+            return Ast.TypeRef.simple("String");
+        }
+        if (!left.equals(right)) return null;
         boolean numeric = Set.of("int", "uint", "i8", "i16", "i32", "i64",
                 "u8", "u16", "u32", "u64", "float", "f32", "f64").contains(left.name());
         if (numeric && Set.of("+", "-", "*", "/").contains(binary.operator())) return left;
