@@ -1161,6 +1161,9 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     private final Map<ActorId, ActorCell<?>> actors = new ConcurrentHashMap<>();
+    // Guarded by runtimeLifecycleLock. Directory removal precedes logical DONE,
+    // but shutdown and admission also join in-flight terminal observers.
+    private final Set<ActorCell<?>> retiringActors = new java.util.HashSet<>();
     private final Map<ActorGroupId, ActorGroup> actorGroups = new ConcurrentHashMap<>();
     /** Stable logical virtual-actor ownership; passivation does not release this edge. */
     private final ConcurrentHashMap<VirtualActorActivationRegistry.Identity, SupervisorId> virtualActorOwners =
@@ -1270,6 +1273,7 @@ public final class ActorRuntime implements AutoCloseable {
     private final ExecutorService untrustedDispatcher;
     private final ActorPhysicalTurnGate physicalTurnGate;
     private final ThreadLocal<ActorCell<?>> currentActor = new ThreadLocal<>();
+    private final ThreadLocal<ActorCell<?>> finalizingActor = new ThreadLocal<>();
     private final AtomicLong watchdogOverruns = new AtomicLong();
     private final AtomicLong watchdogNoticesDropped = new AtomicLong();
     private final ArrayBlockingQueue<WatchdogNotice> watchdogNotices =
@@ -2035,14 +2039,16 @@ public final class ActorRuntime implements AutoCloseable {
         if (!owner.ownedBy(this)) throw new IllegalArgumentException("foreign resource owner");
         ActorCell<?> cell = actors.get(owner.id());
         if (cell == null || cell.ref != owner) return false;
+        final boolean settled;
         synchronized (cell.lifecycleLock) {
             if (cell.finalized || actors.get(owner.id()) != cell || cell.physicalResources == null)
                 return false;
-            boolean settled = cell.physicalResources.settle(receipt, releaseFailure);
+            settled = cell.physicalResources.settle(receipt, releaseFailure);
             if (cell.stopped.get()) cell.finalizeStopLocked();
             cell.lifecycleLock.notifyAll();
-            return settled;
         }
+        cell.completeFinalizationOutsideLock();
+        return settled;
     }
 
     /**
@@ -2078,6 +2084,7 @@ public final class ActorRuntime implements AutoCloseable {
                     if (cell.stopped.get()) cell.finalizeStopLocked();
                     cell.lifecycleLock.notifyAll();
                 }
+                cell.completeFinalizationOutsideLock();
             };
         }
     }
@@ -2090,6 +2097,7 @@ public final class ActorRuntime implements AutoCloseable {
             if (cell.stopped.get() && !cell.finalized) cell.finalizeStopLocked();
             cell.lifecycleLock.notifyAll();
         }
+        cell.completeFinalizationOutsideLock();
     }
 
     /**
@@ -4902,6 +4910,9 @@ public final class ActorRuntime implements AutoCloseable {
                     "synchronously wait for actor termination");
             Objects.requireNonNull(unit);
             if (timeout < 0) throw new IllegalArgumentException("timeout must be non-negative");
+            if (timeout != 0 && finalizingActor.get() != null) {
+                throw new IllegalStateException("actor retirement callback cannot block on physical retirement");
+            }
             // ActorCell.finalized becomes true at the START of teardown and
             // the cell leaves actors before doneFuture is signaled. Neither
             // observation is a complete host-visible retirement barrier.
@@ -7518,9 +7529,8 @@ public final class ActorRuntime implements AutoCloseable {
                             createdGroupsByActor.computeIfAbsent(
                                     creator, ignored -> new java.util.HashSet<>()).add(id);
                         }
-                        // Finalization calls unregisterActor() while holding
-                        // ActorCell.lifecycleLock. Never acquire that lock here:
-                        // instead recheck the stop flag after publication. If
+                        // Never acquire ActorCell.lifecycleLock here. Recheck
+                        // the stop flag after group publication instead. If
                         // retirement beat group creation's registration, the
                         // group is closed before it can escape to the caller.
                         if (creatorCell != null && creatorCell.stopped.get()) {
@@ -8645,7 +8655,8 @@ public final class ActorRuntime implements AutoCloseable {
     private void reserveActorSlot() {
         while (true) {
             int current = actorCount.get();
-            if (current >= dispatcherConfig.maxActors()) {
+            // Admission and the live-to-retiring transfer both hold R.
+            if ((long) current + retiringActors.size() >= dispatcherConfig.maxActors()) {
                 throw new IllegalStateException(
                         "actor runtime limit exceeded: maximum " + dispatcherConfig.maxActors());
             }
@@ -8654,10 +8665,8 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     private boolean unregisterActor(ActorCell<?> cell) {
-        // Keep the actor discoverable until all runtime-owned teardown that is
-        // part of its termination contract has completed. ActorRef.awaitTermination()
-        // treats absence from this map as terminal, so removing the actor first
-        // would let observers race ahead of creator-owned ActorGroup cleanup.
+        // Keep the actor discoverable through creator-owned ActorGroup cleanup.
+        // The subsequent directory removal is not a physical notification receipt.
         Throwable deregistrationFailure = null;
         Set<ActorGroupId> affected = new java.util.HashSet<>();
         synchronized (groupMembershipLock) {
@@ -8689,12 +8698,18 @@ public final class ActorRuntime implements AutoCloseable {
             while (observationRetired.size() > 512)
                 observationRetired.remove(observationRetired.keySet().iterator().next());
         }
-        boolean physicallyRemoved = actors.remove(cell.ref.id(), cell);
-        if (physicallyRemoved) {
-            int remaining = actorCount.decrementAndGet();
-            if (remaining < 0) {
-                actorCount.incrementAndGet();
-                throw new IllegalStateException("actor count accounting underflow");
+        final boolean physicallyRemoved;
+        synchronized (runtimeLifecycleLock) {
+            physicallyRemoved = actors.remove(cell.ref.id(), cell);
+            if (physicallyRemoved) {
+                if (!retiringActors.add(cell)) {
+                    throw new IllegalStateException("duplicate actor retirement notification owner");
+                }
+                int remaining = actorCount.decrementAndGet();
+                if (remaining < 0) {
+                    actorCount.incrementAndGet();
+                    throw new IllegalStateException("actor count accounting underflow");
+                }
             }
         }
         if (deregistrationFailure != null) {
@@ -8884,14 +8899,26 @@ public final class ActorRuntime implements AutoCloseable {
             throw new SecurityException("untrusted actors cannot stop other actors");
         }
         ActorCell<?> cell = actors.get(ref.id());
-        if (cell == null) return;
+        if (cell == null) {
+            if (currentActor.get() == null && finalizingActor.get() == null) {
+                try {
+                    if (!ref.retirementBarrier.await(CLOSE_WAIT_NANOS, TimeUnit.NANOSECONDS)) {
+                        throw new IllegalStateException("actor retirement notification did not finish within the stop deadline");
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while waiting for actor retirement", interrupted);
+                }
+            }
+            return;
+        }
 
         cell.stop();
 
         // Only a host/supervisor stop is a synchronization point. Actor turns
         // may stop self/descendants but must never park a bounded carrier while
         // waiting for another actor to finalize.
-        if (currentActor.get() != null) return;
+        if (currentActor.get() != null || finalizingActor.get() != null) return;
 
         try {
             cell.awaitFinalized(CLOSE_WAIT_NANOS);
@@ -8901,7 +8928,7 @@ public final class ActorRuntime implements AutoCloseable {
                     "interrupted while waiting for actor " + ref.id() + " to finalize",
                     interrupted);
         }
-        if (!cell.finalized()) {
+        if (!cell.retirementFinished()) {
             throw new IllegalStateException(
                     "actor " + ref.id()
                             + " or one of its child actors did not finalize within the stop deadline");
@@ -11146,7 +11173,9 @@ public final class ActorRuntime implements AutoCloseable {
                                 "linked actor drain requires explicit group/supervisor retirement");
                     linkedExitSealed = true;
                 }
-                for (ActorCell<?> cell : actors.values()) {
+                List<ActorCell<?>> physicalOwners = new ArrayList<>(actors.values());
+                physicalOwners.addAll(retiringActors);
+                for (ActorCell<?> cell : physicalOwners) {
                     if (!handled.add(cell)) continue;
                     round.add(cell);
                     synchronized (cell.lifecycleLock) {
@@ -11178,7 +11207,7 @@ public final class ActorRuntime implements AutoCloseable {
         for (ActorCell<?> cell : snapshot) cell.stop();
         for (ActorCell<?> cell : snapshot) {
             cell.awaitFinalized(Math.max(0L, deadline - System.nanoTime()));
-            if (!cell.finalized())
+            if (!cell.retirementFinished())
                 throw new IllegalStateException("linked actor carrier retirement incomplete: " + cell.ref.id());
         }
     }
@@ -11186,13 +11215,20 @@ public final class ActorRuntime implements AutoCloseable {
     @Override
     public void close() {
         requireSupervisorContext("close an ActorRuntime");
+        if (finalizingActor.get() != null) {
+            throw new IllegalStateException("runtime close cannot join its own actor retirement callback");
+        }
         sealShutdownAdmission();
         // Seal SyncCell handles immediately, even if physical actor execution
         // cannot retire within CLOSE_WAIT_NANOS. This is an atomic flag only:
         // resource deallocation remains behind the actor/carrier exit gate.
         for (SyncCell<?> cell : List.copyOf(syncCells)) cell.markClosedFromRuntime();
 
-        final List<ActorCell<?>> snapshot = List.copyOf(actors.values());
+        final List<ActorCell<?>> snapshot;
+        synchronized (runtimeLifecycleLock) {
+            snapshot = new ArrayList<>(actors.values());
+            snapshot.addAll(retiringActors);
+        }
         for (ActorCell<?> cell : snapshot) cell.stop();
         // Distinct from closed CAS: admission may have been sealed before
         // the physical STOP and dispatcher shutdown sequence began.
@@ -11216,6 +11252,9 @@ public final class ActorRuntime implements AutoCloseable {
             // until their executor finally exits.
             for (ActorCell<?> cell : snapshot) cell.cancelQueuedScheduleOnShutdown();
         }
+        // A nested retirement handoff may have been queued before shutdownNow.
+        // Claim publication here if no carrier won it; every actor stays rooted.
+        for (ActorCell<?> cell : snapshot) cell.completeFinalizationOutsideLock();
 
         long deadline = System.nanoTime() + CLOSE_WAIT_NANOS;
         boolean interrupted = false;
@@ -11230,7 +11269,7 @@ public final class ActorRuntime implements AutoCloseable {
                     break;
                 }
             }
-            if (!cell.finalized()) stillRunning.add(cell.ref.id());
+            if (!cell.retirementFinished()) stillRunning.add(cell.ref.id());
         }
 
         boolean dispatchersTerminated = true;
@@ -11256,7 +11295,7 @@ public final class ActorRuntime implements AutoCloseable {
         if (!stillRunning.isEmpty() || !dispatchersTerminated || interrupted) {
             if (interrupted) {
                 for (ActorCell<?> cell : snapshot) {
-                    if (!cell.finalized() && !stillRunning.contains(cell.ref.id())) {
+                    if (!cell.retirementFinished() && !stillRunning.contains(cell.ref.id())) {
                         stillRunning.add(cell.ref.id());
                     }
                 }
@@ -11688,7 +11727,12 @@ public final class ActorRuntime implements AutoCloseable {
         /** Cancellation, fatal failure and runtime close revoke all further
          * guest finalization callbacks, even if teardown already began. */
         private boolean gracefulTeardownRevoked;
+        // finalized seals actor authority; the host barrier joins post-monitor notifications.
         private boolean finalized;
+        private boolean finalizationReady;
+        private boolean finalizationPublished;
+        private boolean finalizationDeferred;
+        private ActorOwnedGuestState retiringState;
         private volatile ActorTurnWatchdog.Lease watchdogLease;
         private long turnStartedWallNanos;
         private long turnStartedCpuNanos = -1L;
@@ -12143,6 +12187,7 @@ public final class ActorRuntime implements AutoCloseable {
                     if (stopped.get()) finalizeStopLocked();
                     lifecycleLock.notifyAll();
                 }
+                completeFinalizationOutsideLock();
             }
         }
 
@@ -12604,6 +12649,7 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 lifecycleLock.notifyAll();
             }
+            completeFinalizationOutsideLock();
         }
 
         private void closeSourceSchedulerOutsideLock(OresScheduler scheduler) {
@@ -12626,6 +12672,7 @@ public final class ActorRuntime implements AutoCloseable {
                     if (stopped.get()) finalizeStopLocked();
                     lifecycleLock.notifyAll();
                 }
+                completeFinalizationOutsideLock();
             }
             if (failure instanceof VirtualMachineError fatal) throw fatal;
             if (failure instanceof ThreadDeath fatal) throw fatal;
@@ -12739,10 +12786,6 @@ public final class ActorRuntime implements AutoCloseable {
             }
             abortUpgradesLocked();
             finalized = true;
-            // Only release virtual activation ownership after *all* physical
-            // reclamation, group deregistration and parent-child finalization.
-            // Cleanup failures quarantine the logical identity, not guest data.
-            boolean virtualPhysicalCleanupComplete = true;
             sourceScheduler = null;
             // All physical turns, scheduler retirement, native loans and continuation
             // receipts have quiesced above. STOP alone is never a reclamation receipt.
@@ -12766,9 +12809,66 @@ public final class ActorRuntime implements AutoCloseable {
             // Do not release live state on the first STOP request: closing
             // the loan arbiter fences future reads/writes and the region
             // retains its scalar storage until every finally releases.
-            ActorOwnedGuestState retiringState = codeActorState;
+            retiringState = codeActorState;
             codeActorState = null;
-            SealedActorStateRegion sealedState = sealedRegion(retiringState);
+            finalizationReady = true;
+            lifecycleLock.notifyAll();
+        }
+
+        private void completeFinalizationOutsideLock() {
+            // A trusted receipt may run inline on an enclosing runtime operation.
+            // Hand off that exceptional case to the same actor dispatcher;
+            // ordinary carrier exit publishes directly, with no extra thread.
+            if (Thread.holdsLock(lifecycleLock) || Thread.holdsLock(runtimeLifecycleLock)) {
+                synchronized (lifecycleLock) {
+                    if (!finalizationReady || finalizationPublished || finalizationDeferred) return;
+                    finalizationDeferred = true;
+                    try {
+                        ExecutorService dispatcher = dispatcherFor(kind);
+                        if (dispatcher instanceof ActorAffinityDispatcher lanes) {
+                            lanes.executeOnLane(dispatchLane, this::completeFinalizationOutsideLock);
+                        } else {
+                            dispatcher.execute(this::completeFinalizationOutsideLock);
+                        }
+                    } catch (RejectedExecutionException rejected) {
+                        finalizationDeferred = false;
+                        // Shutdown drains claimed finalizers from its physical
+                        // snapshot, including queued work removed by shutdownNow.
+                        if (!closed.get()) {
+                            recordFinalizationFailure(rejected);
+                            throw rejected;
+                        }
+                    }
+                }
+                return;
+            }
+            final ActorOwnedGuestState state;
+            final List<ActorShardLease> leases;
+            final List<ActorShardSnapshotLease> snapshots;
+            synchronized (lifecycleLock) {
+                if (!finalizationReady || finalizationPublished) return;
+                finalizationPublished = true;
+                state = retiringState;
+                retiringState = null;
+                leases = List.copyOf(shardLeases);
+                snapshots = List.copyOf(shardSnapshotLeases);
+            }
+            ActorCell<?> previous = finalizingActor.get();
+            finalizingActor.set(this);
+            try {
+                publishFinalizationOutsideLock(state, leases, snapshots);
+            } finally {
+                if (previous == null) finalizingActor.remove();
+                else finalizingActor.set(previous);
+            }
+        }
+
+        private void publishFinalizationOutsideLock(ActorOwnedGuestState state,
+                List<ActorShardLease> leases, List<ActorShardSnapshotLease> snapshots) {
+            // Only release virtual activation ownership after all physical
+            // reclamation, group deregistration and parent-child finalization.
+            boolean virtualPhysicalCleanupComplete = true;
+            SealedActorStateRegion sealedState = sealedRegion(state);
             if (sealedState != null) {
                 try { sealedState.close(); }
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
@@ -12782,7 +12882,7 @@ public final class ActorRuntime implements AutoCloseable {
                 virtualPhysicalCleanupComplete = false;
                 recordFinalizationFailure(failure);
             }
-            for (ActorShardLease lease : List.copyOf(shardLeases)) {
+            for (ActorShardLease lease : leases) {
                 try { lease.revokeFromActorStop(); }
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
                 catch (Throwable failure) {
@@ -12790,8 +12890,7 @@ public final class ActorRuntime implements AutoCloseable {
                     recordFinalizationFailure(failure);
                 }
             }
-            shardLeases.clear();
-            for (ActorShardSnapshotLease snapshot : List.copyOf(shardSnapshotLeases)) {
+            for (ActorShardSnapshotLease snapshot : snapshots) {
                 try { snapshot.revokeFromActorStop(); }
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
                 catch (Throwable failure) {
@@ -12799,7 +12898,10 @@ public final class ActorRuntime implements AutoCloseable {
                     recordFinalizationFailure(failure);
                 }
             }
-            shardSnapshotLeases.clear();
+            synchronized (lifecycleLock) {
+                shardLeases.clear();
+                shardSnapshotLeases.clear();
+            }
             // The heap closes only here, after turns, tasks, loans and leases
             // have quiesced; outstanding read leases make close fail, which
             // quarantines the identity instead of freeing pinned memory.
@@ -12899,8 +13001,11 @@ public final class ActorRuntime implements AutoCloseable {
                     && parentReleased && ref.terminationCause.get() == null) {
                 ref.cleanRetirementAvailable.set(true);
             }
-            ref.retirementBarrier.countDown();
-            lifecycleLock.notifyAll();
+            synchronized (runtimeLifecycleLock) {
+                retiringActors.remove(this);
+                ref.retirementBarrier.countDown();
+            }
+            synchronized (lifecycleLock) { lifecycleLock.notifyAll(); }
         }
 
         private void sourceTaskCleanupQuiesced() {
@@ -12909,6 +13014,7 @@ public final class ActorRuntime implements AutoCloseable {
                         && activeTurns == 0) finalizeStopLocked();
                 lifecycleLock.notifyAll();
             }
+            completeFinalizationOutsideLock();
         }
 
         private void childFinalized(ActorCell<?> child) {
@@ -12942,6 +13048,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (stopped.get() && activeTurns == 0) finalizeStopLocked();
                 lifecycleLock.notifyAll();
             }
+            completeFinalizationOutsideLock();
             if (reschedule) schedule();
         }
 
@@ -12951,16 +13058,12 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        private boolean retirementFinished() {
+            return ref.retirementBarrier.getCount() == 0;
+        }
+
         private void awaitFinalized(long remainingNanos) throws InterruptedException {
-            long deadline = System.nanoTime() + Math.max(0L, remainingNanos);
-            synchronized (lifecycleLock) {
-                while (!finalized) {
-                    long remaining = deadline - System.nanoTime();
-                    if (remaining <= 0) return;
-                    long millis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining));
-                    lifecycleLock.wait(millis);
-                }
-            }
+            ref.retirementBarrier.await(Math.max(0L, remainingNanos), TimeUnit.NANOSECONDS);
         }
 
         private void cancelQueuedScheduleOnShutdown() {
@@ -12972,6 +13075,7 @@ public final class ActorRuntime implements AutoCloseable {
                     lifecycleLock.notifyAll();
                 }
             }
+            completeFinalizationOutsideLock();
         }
 
         /** Caller must hold lifecycleLock. Both output reservation and
@@ -13291,6 +13395,7 @@ public final class ActorRuntime implements AutoCloseable {
                         else ACTOR_CARRIER.remove();
                     }
                 }
+                completeFinalizationOutsideLock();
                 if (reschedule) schedule();
             }
         }
@@ -13958,6 +14063,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (stopped.get()) finalizeStopLocked();
                 lifecycleLock.notifyAll();
             }
+            completeFinalizationOutsideLock();
         }
 
         private void terminateTree(Throwable cause, boolean recordCause) {
@@ -14169,6 +14275,7 @@ public final class ActorRuntime implements AutoCloseable {
                             }
                             lifecycleLock.notifyAll();
                         }
+                        completeFinalizationOutsideLock();
                     });
                 } catch (RuntimeException | Error failure) {
                     // A registration failure cannot be mistaken for a drain
@@ -14215,6 +14322,7 @@ public final class ActorRuntime implements AutoCloseable {
                     finalizeStopLocked();
                     lifecycleLock.notifyAll();
                 }
+                completeFinalizationOutsideLock();
             }
 
             // The snapshot and admission seal happened AT STOP under its
@@ -14245,6 +14353,7 @@ public final class ActorRuntime implements AutoCloseable {
                         finalizeStopLocked();
                         lifecycleLock.notifyAll();
                     }
+                    completeFinalizationOutsideLock();
                 }
                 if (admissionFailure == null || gracefulTeardownPending) schedule();
             }
@@ -14276,6 +14385,7 @@ public final class ActorRuntime implements AutoCloseable {
                             }
                             lifecycleLock.notifyAll();
                         }
+                        completeFinalizationOutsideLock();
                     });
                     observer.failFromRuntime(drainFailure);
                 } catch (RuntimeException | Error failure) {
