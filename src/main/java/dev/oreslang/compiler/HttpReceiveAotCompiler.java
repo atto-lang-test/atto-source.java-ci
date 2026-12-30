@@ -102,6 +102,10 @@ public final class HttpReceiveAotCompiler {
                 && c.name().equals(actorName)).map(d -> (Ast.ClassDecl) d).toList();
         if (matching.size() != 1) throw unsupported("ambiguous actor declaration");
         Ast.ClassDecl actor = matching.getFirst();
+        if (actor.actorConcurrency().unaryHttp()) {
+            if (shadowsHttp(owner)) throw unsupported("ambiguous builtin HTTP binding");
+            return HttpUnaryAotCompiler.generate(graph, unit, actor);
+        }
         if (!(actor.actorKind() == Ast.ActorKind.SHARED || actor.actorKind() == Ast.ActorKind.PRIVATE)
                 || actor.isAbstract() || actor.constructor() != null || !actor.fields().isEmpty()
                 || !actor.sealedStateFields().isEmpty() || !actor.parents().isEmpty()

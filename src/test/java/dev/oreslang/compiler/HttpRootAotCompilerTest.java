@@ -127,6 +127,64 @@ final class HttpRootAotCompilerTest {
         }
     }
 
+    @Test @Timeout(40)
+    void compiledUnaryPublishesOneResponseAfterActualSourceReturn() throws Exception {
+        Path entry = Files.writeString(root.resolve("unary.atto"), """
+                define unary http actor Echo receives HttpRequest sends HttpResponse as
+                  susp receive(ActorMail<HttpRequest> mail): HttpResponse {
+                    val body = await mail.value.body_text();
+                    rt cooperate;
+                    return http.response(202, "text/plain; charset=utf-8", body);
+                  }
+                end
+                pub susp fnc main(): void {
+                  val handler = http.handler("Echo").pooled(1);
+                  val server = http.listen("127.0.0.1", 0, 16, 1024, 10000);
+                  stdio.println(server.port);
+                  loop {
+                    val request = await server.accept();
+                    if request.target eq "/__stop" do
+                      await request.respond(200, "text/plain", "stop");
+                      break;
+                    fi
+                    handler.dispatch(borrow! request);
+                  }
+                  await server.shutdown(1000);
+                  stdio.println(server.completed);
+                  stdio.println(server.active);
+                  return;
+                }
+                """);
+        Path output = root.resolve("unary-classes");
+        var generated = HttpRootAotCompiler.compile(entry, Map.of(), output);
+        assertEquals(1, generated.actorTypes());
+        assertTrue(generated.javaSources().values().stream().anyMatch(code -> code.contains("http.claimUnary")));
+        assertFalse(generated.javaSources().values().stream().anyMatch(code -> code.contains("http.claim(")));
+        Process process = launch(generated, output, "--allow-net-listen=127.0.0.1:0");
+        try (var stdout = new BufferedReader(new InputStreamReader(process.getInputStream()));
+             var client = HttpClient.newHttpClient()) {
+            int port = Integer.parseInt(stdout.readLine());
+            var requests = new ArrayList<java.util.concurrent.CompletableFuture<HttpResponse<String>>>();
+            for (int i = 0; i < 8; i++)
+                requests.add(client.sendAsync(request(port, "/echo", "message " + i + " λ 😀"), HttpResponse.BodyHandlers.ofString()));
+            for (int i = 0; i < requests.size(); i++) {
+                var response = requests.get(i).get(10, TimeUnit.SECONDS);
+                assertEquals(202, response.statusCode());
+                assertEquals("message " + i + " λ 😀", response.body());
+                assertEquals("text/plain; charset=utf-8", response.headers().firstValue("Content-Type").orElseThrow());
+            }
+            assertEquals("stop", client.send(request(port, "/__stop", ""), HttpResponse.BodyHandlers.ofString()).body());
+            assertEquals("9", stdout.readLine());
+            assertEquals("0", stdout.readLine());
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), () -> readError(process));
+            assertNull(stdout.readLine());
+            assertEquals("", readError(process));
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
     @Test
     void unsupportedNonparkingRootLoopHasNoArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("loop.atto"), """
