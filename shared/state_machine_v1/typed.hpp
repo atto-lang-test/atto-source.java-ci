@@ -28,6 +28,7 @@ struct TransitionResult {
   std::vector<Name> transfers;
   // Index into transfers and statically checked identity callable.
   std::map<std::size_t,Name> calls;
+  std::optional<Name> consumer;
 };
 struct TypedProgram {
   Machine graph;
@@ -111,8 +112,46 @@ class ProgramParser {
     if (type.error.text!=result.error.type.text) reject("RESULT_ERROR",type.error.offset);
   }
   std::map<std::string,ResultType> forwarders;
-  void forwarder(Name name) {
-    if (forwarders.contains(name.text) || name.text==ir.graph.name.text || name.text=="take" || name.text=="rt")
+  struct Consumer { ResultType input; Name output, arg; Parser body; };
+  std::map<std::string,Consumer> consumers;
+
+  // Check a consumer independently of main, including unreachable helpers.
+  // Symbolic slots describe types only. At a call the same arm checker uses
+  // the caller's real frozen payload slots, without access to caller names.
+  void validate_consumer(const Consumer& fn, const Edge& edge) {
+    auto frame=*this;
+    frame.ir.result_type=fn.output;
+    frame.bindings.emplace(fn.arg.text,no_owner);
+    frame.live=0;
+    auto owner=[&](const Name& state) {
+      Owner o{fn.arg,edge.operation,states.at(state.text),{},no_owner};
+      for (const auto& field:ir.graph.states.at(o.state).fields) {
+        o.payload.push_back({field.name,frame.ir.parameter_types.size(),false});
+        frame.ir.parameter_types.push_back(field.type);
+      }
+      return o;
+    };
+    auto original=owner(edge.from);
+    auto next=owner(edge.to);
+    ErrorPayload error{edge.error_type,edge.variant,{}};
+    auto add=[&](const Field& field) {
+      error.slots.push_back({field,frame.ir.parameter_types.size()});
+      frame.ir.parameter_types.push_back(field.type);
+    };
+    if (edge.error_type.text.empty()) add({{"int",0},{"rejected_value",0}});
+    else for (const auto& field:errors.at(edge.error_type.text).at(edge.variant.text)) add(field);
+    frame.ir.owners.push_back(std::move(original));
+    frame.ir.transition=TransitionResult{fn.arg,0,1,edge.operation,error,{},{},{}};
+    auto success=frame;
+    success.ir.owners[0]=std::move(next);
+    success.arm_binding(false);
+    frame.p=success.p;
+    frame.arm_binding(true);
+    p=frame.p;
+    p.expect("end"); p.expect(";"); p.expect("}");
+  }
+  void helper(Name name) {
+    if (consumers.contains(name.text) || forwarders.contains(name.text) || name.text=="match" || name.text==ir.graph.name.text || name.text=="take" || name.text=="rt")
       reject("DUPLICATE_BINDING",name.offset);
     p.expect("(");
     transfer_prefix();
@@ -122,18 +161,31 @@ class ProgramParser {
     if (!input) reject("RESULT_SIGNATURE",p.start);
     p.expect(")"); p.expect(":");
     const auto output=annotation(p);
-    if (!output || output->next.text!=input->next.text ||
-        output->original.text!=input->original.text || output->error.text!=input->error.text)
+    if (output && (output->next.text!=input->next.text ||
+        output->original.text!=input->original.text || output->error.text!=input->error.text))
       reject("RESULT_SIGNATURE",name.offset);
     // Validate even uncalled functions against a real guarded edge.
-    bool compatible=false;
+    const Edge* compatible=nullptr;
     for (const auto& edge : ir.graph.edges) {
       if (edge.nonzero.text.empty()) continue;
       const auto error=edge.error_type.text.empty() ? "NonZeroGuardError" : edge.error_type.text;
       if (edge.from.text==input->original.text && edge.to.text==input->next.text &&
-          error==input->error.text) { compatible=true; break; }
+          error==input->error.text) { compatible=&edge; break; }
     }
     if (!compatible) reject("RESULT_SIGNATURE",name.offset);
+    if (!output) {
+      const auto scalar=p.identifier();
+      if (!ir.types.contains(scalar.text)) reject("RESULT_SIGNATURE",scalar.offset);
+      p.expect("{"); return_marker(); p.expect("match");
+      transfer_prefix();
+      const auto value=p.identifier();
+      if (value.text!=arg.text) reject("RESULT_BINDING",value.offset);
+      p.expect("over");
+      Consumer fn{*input,scalar,arg,p};
+      validate_consumer(fn,*compatible);
+      consumers.emplace(name.text,fn);
+      return;
+    }
     p.expect("{");
     return_marker();
     transfer_prefix();
@@ -288,8 +340,8 @@ public:
     }
     p.expect("fnc");
     while (!p.take("main")) {
-      if (forwarders.size()>=64) reject("LIMIT",p.start);
-      forwarder(p.identifier());
+      if (forwarders.size()+consumers.size()>=64) reject("LIMIT",p.start);
+      helper(p.identifier());
       p.expect("fnc");
     }
     p.expect("(");
@@ -425,7 +477,7 @@ private:
     } else {
       error.slots.push_back({{{"int",op.offset},{"rejected_value",op.offset}},success.ir.condition});
     }
-    ir.transition=TransitionResult{result,live,success.live,op,error,{},{}};
+    ir.transition=TransitionResult{result,live,success.live,op,error,{},{},{}};
     if (type) check_result(*type);
     if (result) {
       // The only permitted intervening statements transfer the entire result.
@@ -464,6 +516,33 @@ private:
         current_result=dest;
       }
       success.return_marker();
+      if (consumers.contains(std::string(success.p.token))) {
+        const auto function=success.p.identifier();
+        if (bindings.contains(function.text) || arguments.contains(function.text))
+          reject("RESULT_BINDING",function.offset);
+        const auto& fn=consumers.at(function.text);
+        check_result(fn.input);
+        if (fn.output.text!=ir.result_type.text) reject("RESULT_TYPE",function.offset);
+        success.p.expect("("); success.transfer_prefix();
+        const auto value=success.p.identifier();
+        if (value.text!=current_result.text) reject("RESULT_BINDING",value.offset);
+        success.p.expect(")"); success.p.expect(";");
+        const auto resume=success.p;
+        ir.transition->consumer=function;
+        success.p=fn.body;
+        arguments.clear(); success.arguments.clear();
+        bindings.clear(); success.bindings.clear();
+        reserve(fn.arg);
+        success.arm_binding(false);
+        p=success.p;
+        ir.condition=success.ir.condition;
+        arm_binding(true);
+        p.expect("end"); p.expect(";"); p.expect("}");
+        ir.else_result=success.ir.result_parameter;
+        ir.else_owners=std::move(success.ir.owners);
+        p=resume;
+        return;
+      }
       if (!success.p.take("match")) reject("UNHANDLED_FAILURE",success.p.start);
       success.transfer_prefix();
       const auto used=success.p.identifier();
