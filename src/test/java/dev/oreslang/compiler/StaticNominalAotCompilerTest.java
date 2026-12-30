@@ -184,14 +184,87 @@ final class StaticNominalAotCompilerTest {
     }
 
     @Test
+    void routesMutableElementsAndOwnedSumsWithFrozenIdentityAndRealTailLoop() throws Exception {
+        Path entry = Files.writeString(root.resolve("routing.atto"), """
+                define class Cell as
+                  pub let int value;
+                end
+                define class Registry as
+                  val mut Array<Cell> cells = new Array<Cell>();
+                  pub push(mut self)(int value): void { self.cells.add(new Cell(value)); return; }
+                  pub increment(mut self)(): void {
+                    val current = borrow! mut self.cells[0];
+                    set current.value <- current.value + 1;
+                    return;
+                  }
+                  pub sum(): int {
+                    let int total = 0;
+                    for (let int i = 0; i < self.cells.size; set i <- i + 1) {
+                      val int current = self.cells[i].value;
+                      set total <- total + current;
+                    }
+                    return total;
+                  }
+                  pub remove(mut self)(): Option<Cell> { return self.cells.pop(); }
+                end
+                define class Marker as final int value = 0; end
+                fnc marker(): Shared<Marker> { return share! new Marker(); }
+                fnc same(borrow! Shared<Marker> left, borrow! Shared<Marker> right): bool {
+                  return left is right;
+                }
+                fnc answer(int value): Result<Cell, String> {
+                  if value < 0 do return Err("negative"); fi
+                  return Ok(new Cell(value));
+                }
+                fnc tail_count(int remaining, int count): int {
+                  if remaining eq 0 do return count; fi
+                  return tail_count(remaining - 1, count + 1);
+                }
+                pub fnc main(): int {
+                  val registry = new Registry();
+                  registry.push(19);
+                  registry.push(21);
+                  registry.increment();
+                  if registry.sum() neq 41 do return 1; fi
+                  val removed = registry.remove().unwrap();
+                  val witness = marker();
+                  val other = marker();
+                  if !same(borrow! witness, borrow! witness) || same(borrow! witness, borrow! other) do return 2; fi
+                  val outcome = answer(removed.value);
+                  if outcome.is_err() do return 3; fi
+                  val owned = outcome.unwrap();
+                  if tail_count(5000, 0) neq 5000 do return 4; fi
+                  return owned.value + 21;
+                }
+                """);
+        Path output = root.resolve("routing-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(42L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+        }
+        assertTrue(generated.javaSource().contains("continue tailLoop;"));
+        Path invalid = Files.writeString(root.resolve("moved-sum.atto"), Files.readString(entry).replace(
+                "return owned.value + 21;", "val second = outcome.unwrap(); return second.value;"));
+        Path denied = root.resolve("moved-sum-classes");
+        var error = assertThrows(RuntimeException.class,
+                () -> StaticNominalAotCompiler.compileExecutable(invalid, Map.of(), denied));
+        assertTrue(error.getMessage().contains("E_MOVED"), error::toString);
+        assertFalse(Files.exists(denied));
+    }
+
+    @Test
     void rejectsUnsupportedReachableOperationWithoutArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("option.atto"), """
-                fnc option(): Option<int> { return Some(1); }
-                pub fnc main(): int { val result = option(); return result.unwrap(); }
+                pub fnc main(): int {
+                  val String value = " test ";
+                  if value.trim() eq "test" do return 42; fi
+                  return 1;
+                }
                 """);
         Path output = root.resolve("unsupported");
-        assertThrows(RuntimeException.class, () ->
+        var diagnostic = assertThrows(RuntimeException.class, () ->
                 StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output));
+        assertTrue(diagnostic.getMessage().startsWith("ATTO_STATIC_NOMINAL_AOT:"), diagnostic::toString);
         assertFalse(Files.exists(output));
     }
 }

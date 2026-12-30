@@ -93,9 +93,14 @@ public final class StaticNominalAotCompiler {
             return constructor.body();
         }
     }
-    private enum Kind { TEXT, INT, BOOL, VOID, NOMINAL, ARRAY }
-    private record Type(Kind kind, ClassId nominal, Type element) {
-        boolean reference() { return kind == Kind.NOMINAL || kind == Kind.ARRAY; }
+    private enum Kind { TEXT, INT, BOOL, VOID, NOMINAL, ARRAY, OPTION, RESULT, SHARED }
+    private record Type(Kind kind, ClassId nominal, Type element, Type error) {
+        Type(Kind kind, ClassId nominal, Type element) { this(kind, nominal, element, null); }
+        boolean reference() {
+            return kind == Kind.NOMINAL || kind == Kind.ARRAY
+                    || kind == Kind.OPTION && element.reference()
+                    || kind == Kind.RESULT && (element.reference() || error.reference());
+        }
     }
     private static final Type TEXT = new Type(Kind.TEXT, null, null);
     private static final Type INT = new Type(Kind.INT, null, null);
@@ -103,7 +108,10 @@ public final class StaticNominalAotCompiler {
     private static final Type VOID = new Type(Kind.VOID, null, null);
     private static Type nominal(ClassId id) { return new Type(Kind.NOMINAL, id, null); }
     private static Type array(Type element) { return new Type(Kind.ARRAY, null, element); }
-    private enum ValueMode { COPY, BORROW, OWNER }
+    private static Type option(Type element) { return new Type(Kind.OPTION, null, element); }
+    private static Type result(Type value, Type error) { return new Type(Kind.RESULT, null, value, error); }
+    private static Type shared(Type element) { return new Type(Kind.SHARED, null, element); }
+    private enum ValueMode { COPY, BORROW, MUT_BORROW, OWNER }
     private record Value(Type type, String code, ValueMode mode) { }
     private record Local(Type type, String code, boolean slot, boolean writable, boolean rebind) {
         String read() { return slot ? code + ".get()" : code; }
@@ -149,7 +157,8 @@ public final class StaticNominalAotCompiler {
         Code code = lower(target);
         // This first public native link surface accepts scalar supplied inputs.
         // Nominal returns may expose source-defined read methods to static callers.
-        if (code.params.stream().anyMatch(Type::reference)) throw unsupported("reference entry argument requires a linked owner");
+        if (code.params.stream().anyMatch(type -> !scalar(type)))
+            throw unsupported("entry argument requires a linked value bridge");
         if (code.resultMode == ValueMode.BORROW) throw unsupported("borrowed entry result requires a linked lifetime");
         Map<String, ScalarAccessor> accessors = new LinkedHashMap<>();
         if (code.result.kind == Kind.NOMINAL) exportResultMethods(code.result.nominal, accessors);
@@ -161,7 +170,7 @@ public final class StaticNominalAotCompiler {
                 layouts.append("        private ").append(javaType(field.type)).append(' ')
                         .append(field.name);
                 if (field.source.initializer() != null)
-                    layouts.append(" = ").append(fieldLiteral(field));
+                    layouts.append(" = ").append(fieldInitializer(klass.module, field));
                 layouts.append(";\n");
             }
             if (klass.ast.constructor() == null) {
@@ -210,6 +219,48 @@ public final class StaticNominalAotCompiler {
                         T take() { T result = get(); value = null; return result; }
                         void set(T replacement) { value = Objects.requireNonNull(replacement); }
                     }
+                    private static final class Maybe<T> {
+                        private final boolean present;
+                        private final T value;
+                        private Maybe(boolean present, T value) { this.present = present; this.value = value; }
+                        static <T> Maybe<T> none() { return new Maybe<>(false, null); }
+                        static <T> Maybe<T> some(T value) { return new Maybe<>(true, Objects.requireNonNull(value)); }
+                        boolean isSome() { return present; }
+                        boolean isNone() { return !present; }
+                        T unwrap() {
+                            if (!present) throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
+                                    dev.oreslang.runtime.GuestErrorValue.optionUnwrap());
+                            return value;
+                        }
+                    }
+                    private static final class Outcome<T, E> {
+                        private final boolean success;
+                        private final T value;
+                        private final E error;
+                        private Outcome(boolean success, T value, E error) {
+                            this.success = success; this.value = value; this.error = error;
+                        }
+                        static <T, E> Outcome<T, E> ok(T value) {
+                            return new Outcome<>(true, Objects.requireNonNull(value), null);
+                        }
+                        static <T, E> Outcome<T, E> err(E error) {
+                            return new Outcome<>(false, null, Objects.requireNonNull(error));
+                        }
+                        boolean isOk() { return success; }
+                        boolean isErr() { return !success; }
+                        T unwrap() {
+                            if (!success) throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
+                                    dev.oreslang.runtime.GuestErrorValue.resultUnwrap(error));
+                            return value;
+                        }
+                    }
+                    private static final class SharedRef<T> {
+                        private final T frozen;
+                        SharedRef(T frozen) { this.frozen = Objects.requireNonNull(frozen); }
+                    }
+                    private static <T> Maybe<T> pop(List<T> values) {
+                        return values.isEmpty() ? Maybe.none() : Maybe.some(values.remove(values.size() - 1));
+                    }
                     private static String replaceLiteral(String text, String target, String replacement) {
                         if (target.isEmpty()) throw new IllegalArgumentException("string.replace_literal needle must not be empty");
                         return text.replace(target, replacement);
@@ -239,9 +290,10 @@ public final class StaticNominalAotCompiler {
         for (Ast.MethodDecl method : klass.ast.methods()) {
             // Expose parameterless scalar read members of a returned owner.
             // All other calls remain statically bound inside the guest graph.
-            if (method.visibility() != Ast.Visibility.PUBLIC || method.isStatic() || !method.parameters().isEmpty()) continue;
+            if (method.visibility() != Ast.Visibility.PUBLIC || method.isStatic() || !method.parameters().isEmpty()
+                    || mutableSelf(method)) continue;
             Type result = type(klass.module, method.returnType());
-            if (result.reference() || result == VOID) continue;
+            if (!scalar(result)) continue;
             Code code = lower(new Callable(klass.module, klass, null, method, null));
             String methodName = SourceVersion.isIdentifier(method.name()) && !SourceVersion.isKeyword(method.name())
                     ? "atto$" + method.name() : "access$" + code.name;
@@ -268,15 +320,19 @@ public final class StaticNominalAotCompiler {
             Field lowered = new Field(field, type, "f" + layout.fields.size());
             if (type == VOID || layout.fields.putIfAbsent(field.name(), lowered) != null)
                 throw unsupported("invalid nominal field");
-            if (field.initializer() != null) {
-                if (c.constructor() != null) throw unsupported("explicit constructor plus field initializer requires lowering");
-                fieldLiteral(lowered);
-            }
+            if (field.initializer() != null) fieldInitializer(klass.module, lowered);
         }
         return layout;
     }
 
-    private static String fieldLiteral(Field field) {
+    private String fieldInitializer(Module module, Field field) {
+        if (field.type.kind == Kind.ARRAY && field.source.initializer() instanceof Ast.NewExpr fresh
+                && fresh.arguments().isEmpty() && type(module, fresh.type()).equals(field.type)) {
+            return "new ArrayList<>()";
+        }
+        if (field.type == INT && field.source.initializer() instanceof Ast.UnaryExpr negative
+                && negative.operator().equals("-") && negative.operand() instanceof Ast.LiteralExpr literal
+                && literal.value() instanceof Long n && n >= 0) return "-" + n + "L";
         if (field.source.initializer() instanceof Ast.LiteralExpr literal) {
             Object value = literal.value();
             if (field.type == INT && value instanceof Long n) return n + "L";
@@ -323,6 +379,21 @@ public final class StaticNominalAotCompiler {
             if (element == VOID) throw unsupported("void array element");
             return array(element);
         }
+        if (ref.name().equals("Option") && ref.arguments().size() == 1) {
+            Type element = type(module, ref.arguments().getFirst());
+            if (element == VOID) throw unsupported("void option payload");
+            return option(element);
+        }
+        if (ref.name().equals("Result") && ref.arguments().size() == 2) {
+            Type value = type(module, ref.arguments().get(0)), error = type(module, ref.arguments().get(1));
+            if (value == VOID || error == VOID) throw unsupported("void result payload");
+            return result(value, error);
+        }
+        if (ref.name().equals("Shared") && ref.arguments().size() == 1) {
+            Type element = type(module, ref.arguments().getFirst());
+            if (!frozenMarker(element)) throw unsupported("only immutable nominal marker sharing");
+            return shared(element);
+        }
         if (!ref.arguments().isEmpty()) throw unsupported("unsupported generic " + ref.name());
         return switch (ref.name()) {
             case "String", "string" -> TEXT;
@@ -338,6 +409,19 @@ public final class StaticNominalAotCompiler {
         };
     }
 
+    private static boolean scalar(Type type) {
+        return type == INT || type == BOOL || type == TEXT;
+    }
+
+    private static boolean frozenMarker(Type type) {
+        return type.kind == Kind.NOMINAL && type.nominal.ast.methods().isEmpty()
+                && type.nominal.ast.constructor() == null
+                && type.nominal.ast.fields().stream().allMatch(field ->
+                    field.bindingKind() != Ast.BindingKind.LET
+                            && field.type().arguments().isEmpty()
+                            && Set.of("int", "bool", "String", "string").contains(field.type().name()));
+    }
+
     private String javaType(Type type) {
         return switch (type.kind) {
             case INT -> "long";
@@ -346,6 +430,9 @@ public final class StaticNominalAotCompiler {
             case VOID -> "void";
             case NOMINAL -> layout(type.nominal).name;
             case ARRAY -> "List<" + boxedType(type.element) + ">";
+            case OPTION -> "Maybe<" + boxedType(type.element) + ">";
+            case RESULT -> "Outcome<" + boxedType(type.element) + ", " + boxedType(type.error) + ">";
+            case SHARED -> "SharedRef<" + boxedType(type.element) + ">";
         };
     }
     private String boxedType(Type type) {
@@ -353,7 +440,6 @@ public final class StaticNominalAotCompiler {
     }
 
     private Code lower(Callable callable) {
-        if (active.contains(callable)) throw unsupported("recursive callable requires general stack lowering");
         Code prior = callables.get(callable);
         if (prior != null) return prior;
         if (callables.size() >= MAX_CALLABLES || active.size() >= MAX_DEPTH) throw unsupported("call graph budget");
@@ -368,7 +454,7 @@ public final class StaticNominalAotCompiler {
         } else if (callable.method != null) {
             var m = callable.method;
             if (m.async() || m.suspends() || m.isAbstract() || m.structural() || m.critical()
-                    || m.explicitReceiverType() != null || !m.genericParameters().isEmpty()
+                    || m.explicitReceiverType() != null && !mutableSelf(m) || !m.genericParameters().isEmpty()
                     || !m.annotations().isEmpty() || !m.effects().equals(Ast.EffectSpec.none()))
                 throw unsupported("unsupported nominal method " + m.name());
         } else if (!callable.constructor.annotations().isEmpty()) throw unsupported("annotated constructor");
@@ -393,9 +479,13 @@ public final class StaticNominalAotCompiler {
         declarations.add("boolean charge");
         if (callable.instance()) {
             declarations.add(javaType(nominal(callable.owner)) + " self");
-            frame.locals.put("self", new Local(nominal(callable.owner), "self", false, false, false));
+            frame.locals.put("self", new Local(nominal(callable.owner), "self", false,
+                    mutableSelf(callable.method), false));
         } else if (callable.constructor != null) {
             frame.locals.put("self", new Local(nominal(callable.owner), "self", false, true, false));
+            for (Field field : layout(callable.owner).fields.values()) {
+                if (field.source.initializer() != null) frame.initializedFields.add(field.source.name());
+            }
             frame.line(javaType(nominal(callable.owner)) + " self = new " + layout(callable.owner).name + "();");
         }
         for (int i = 0; i < params.size(); i++) {
@@ -417,16 +507,26 @@ public final class StaticNominalAotCompiler {
         }
         methods.append("    private static ").append(javaType(result)).append(' ').append(code.name)
                 .append('(').append(declarations).append(") {\n")
-                .append("        if (charge) LogicalStackQuota.pushFrame();\n        try {\n")
-                .append(frame.java).append("        } finally { if (charge) LogicalStackQuota.popFrame(); }\n    }\n");
+                .append("        if (charge) LogicalStackQuota.pushFrame();\n        try {\n");
+        if (frame.selfTail) methods.append("            tailLoop: while (true) {\n");
+        methods.append(frame.java);
+        if (frame.selfTail) methods.append("            }\n");
+        methods.append("        } finally { if (charge) LogicalStackQuota.popFrame(); }\n    }\n");
         active.remove(callable);
         return code;
+    }
+
+    private static boolean mutableSelf(Ast.MethodDecl method) {
+        Ast.TypeRef receiver = method.explicitReceiverType();
+        return receiver != null && receiver.isBorrow() && receiver.mutableBorrow()
+                && receiver.borrowedTarget().equals(Ast.TypeRef.simple("self"));
     }
 
     private Type parameterType(Module module, Ast.Param parameter) {
         Ast.TypeRef ref = parameter.type();
         Type type = type(module, ref.isBorrow() ? ref.borrowedTarget() : ref);
-        if (ref.isBorrow() && (!type.reference() || parameter.consuming()))
+        if (ref.isBorrow() && ((!type.reference() && type.kind != Kind.SHARED) || parameter.consuming()
+                || type.kind == Kind.SHARED && ref.mutableBorrow()))
             throw unsupported("unsupported borrowed formal");
         return type;
     }
@@ -485,6 +585,8 @@ public final class StaticNominalAotCompiler {
         final Set<String> initializedFields = new HashSet<>();
         final StringBuilder java = new StringBuilder();
         int nextLocal;
+        int loopDepth;
+        boolean selfTail;
         Frame(Callable callable, Code function) { this.callable = callable; this.function = function; }
         void line(String text) { java.append("            ").append(text).append('\n'); }
         Local local(String name) {
@@ -496,18 +598,25 @@ public final class StaticNominalAotCompiler {
             if (depth > MAX_DEPTH) throw unsupported("block nesting budget");
             for (Ast.Stmt stmt : body) {
                 if (++statements > MAX_STATEMENTS) throw unsupported("statement budget");
-                if (callable.constructor != null && (!(stmt instanceof Ast.ExprStmt expression)
-                        || !(expression.expression() instanceof Ast.AssignExpr assign)
-                        || !(assign.target() instanceof Ast.MemberExpr member)
-                        || !(member.receiver() instanceof Ast.NameExpr receiver) || !receiver.name().equals("self")))
-                    throw unsupported("constructor currently requires unconditional field assignments");
+                if (callable.constructor != null && !(stmt instanceof Ast.BindingStmt)
+                        && !(stmt instanceof Ast.ExprStmt))
+                    throw unsupported("constructor currently requires unconditional initialization");
+                if (callable.constructor != null && stmt instanceof Ast.ExprStmt expression
+                        && expression.expression() instanceof Ast.AssignExpr assign
+                        && !(assign.target() instanceof Ast.NameExpr)
+                        && (!(assign.target() instanceof Ast.MemberExpr member)
+                            || !(member.receiver() instanceof Ast.NameExpr receiver) || !receiver.name().equals("self")))
+                    throw unsupported("constructor assignment must target a local or own field");
                 if (stmt instanceof Ast.BindingStmt binding) {
                     if (binding.initializer() == null || binding.inferredTypeName() != null || locals.containsKey(binding.name()))
                         throw unsupported("unsupported binding");
-                    Value value = expression(binding.initializer(), false, depth + 1);
                     Ast.TypeRef declared = binding.declaredType();
+                    Type expected = declared == null ? null : type(callable.module,
+                            declared.isBorrow() ? declared.borrowedTarget() : declared);
+                    Value value = expression(binding.initializer(), false, depth + 1, expected);
                     if (declared != null && declared.isBorrow()
-                            && (declared.mutableBorrow() || value.mode != ValueMode.BORROW))
+                            && (declared.mutableBorrow()
+                                    ? value.mode != ValueMode.MUT_BORROW : value.mode != ValueMode.BORROW))
                         throw unsupported("unsupported explicit borrow binding");
                     Type type = declared == null ? value.type : type(callable.module,
                             declared.isBorrow() ? declared.borrowedTarget() : declared);
@@ -518,7 +627,8 @@ public final class StaticNominalAotCompiler {
                     if (type.reference() && binding.kind() == Ast.BindingKind.LET && !slot)
                         throw unsupported("mutable borrowed binding");
                     locals.put(binding.name(), new Local(type, name, slot,
-                            slot && (binding.mutableReferent() || binding.kind() == Ast.BindingKind.VAL),
+                            value.mode == ValueMode.MUT_BORROW
+                                    || slot && (binding.mutableReferent() || binding.kind() == Ast.BindingKind.VAL),
                             binding.kind() == Ast.BindingKind.LET));
                     line((slot ? "Slot<" + javaType(type) + ">" : javaType(type)) + " " + name
                             + " = " + (slot ? "new Slot<>(" + value.code + ")" : value.code) + ";");
@@ -526,7 +636,8 @@ public final class StaticNominalAotCompiler {
                     if (callable.constructor != null) throw unsupported("constructor control exit");
                     if (ret.value() == null) { require(VOID, function.result); line("return;"); }
                     else {
-                        Value value = expression(ret.value(), true, depth + 1);
+                        if (emitSelfTail(ret.value(), depth + 1)) continue;
+                        Value value = expression(ret.value(), true, depth + 1, function.result);
                         require(function.result, value.type);
                         if (value.type.reference() && value.mode != function.resultMode)
                             throw unsupported("returned reference has the wrong ownership mode");
@@ -555,21 +666,79 @@ public final class StaticNominalAotCompiler {
                     String variable = "v" + nextLocal++;
                     line("for (" + javaType(element) + " " + variable + " : " + collection.code + ") {");
                     locals.put(loop.bindingName(), new Local(element, variable, false, false, false));
+                    loopDepth++;
                     scoped(loop.body(), depth + 1);
+                    loopDepth--;
                     locals.remove(loop.bindingName()); line("}");
+                } else if (stmt instanceof Ast.ForStmt loop) {
+                    if (callable.constructor != null || !(loop.initializer() instanceof Ast.BindingStmt)
+                            || !(loop.update() instanceof Ast.AssignExpr update) || !(update.target() instanceof Ast.NameExpr name))
+                        throw unsupported("unsupported counted loop shape");
+                    Set<String> prior = Set.copyOf(locals.keySet());
+                    line("{");
+                    block(List.of(loop.initializer()), depth + 1);
+                    Local counter = local(name.name());
+                    if (!counter.rebind || counter.slot || counter.type != INT)
+                        throw unsupported("counted loop requires a rebindable int counter");
+                    Value test = expression(loop.condition(), false, depth + 1); require(BOOL, test.type);
+                    Value advance = expression(transferOperand(update.value()), false, depth + 1);
+                    require(INT, advance.type);
+                    line("for (; " + test.code + "; " + counter.code + " = " + advance.code + ") {");
+                    loopDepth++;
+                    scoped(loop.body(), depth + 1);
+                    loopDepth--;
+                    line("}"); line("}");
+                    locals.keySet().retainAll(prior);
+                } else if (stmt instanceof Ast.BreakStmt || stmt instanceof Ast.ContinueStmt) {
+                    if (loopDepth == 0) throw unsupported("control exit outside loop");
+                    line(stmt instanceof Ast.BreakStmt ? "break;" : "continue;");
+                } else if (stmt instanceof Ast.BlockStmt nested && !nested.localStreamTerminal()) {
+                    line("{"); scoped(nested.body(), depth + 1); line("}");
                 } else throw unsupported("unsupported statement " + stmt.getClass().getSimpleName());
             }
         }
+        private boolean emitSelfTail(Ast.Expr expr, int depth) {
+            if (!(expr instanceof Ast.CallExpr call) || call.typeArgumentsPresent()
+                    || call.origin() != Ast.CallOrigin.DIRECT || call.arguments().size() != function.params.size()) return false;
+            boolean direct = callable.function != null && call.callee() instanceof Ast.NameExpr name
+                    && !locals.containsKey(name.name()) && name.name().equals(callable.name());
+            boolean sameReceiver = callable.instance() && call.callee() instanceof Ast.MemberExpr member
+                    && member.receiver() instanceof Ast.NameExpr name && name.name().equals("self")
+                    && member.member().equals(callable.name());
+            if (!direct && !sameReceiver) return false;
+            selfTail = true;
+            List<String> temps = new ArrayList<>();
+            for (int index = 0; index < function.params.size(); index++) {
+                Ast.Param formal = callable.parameters().get(index);
+                Type expected = function.params.get(index);
+                Value value = expression(call.arguments().get(index), false, depth + 1, expected);
+                require(expected, value.type);
+                if (formal.consuming() && value.type.reference() && value.mode != ValueMode.OWNER)
+                    throw unsupported("tail call requires an owned argument");
+                if (!formal.consuming() && (formal.mutable() || formal.type().isBorrow() && formal.type().mutableBorrow()))
+                    writablePlace(call.arguments().get(index));
+                String temp = "tailArgument" + nextLocal++;
+                line(javaType(expected) + " " + temp + " = " + value.code + ";");
+                temps.add(temp);
+            }
+            for (int index = 0; index < temps.size(); index++) line("argument" + index + " = " + temps.get(index) + ";");
+            line("continue tailLoop;");
+            return true;
+        }
+
         private void scoped(List<Ast.Stmt> body, int depth) {
             Set<String> prior = Set.copyOf(locals.keySet());
             block(body, depth);
             locals.keySet().retainAll(prior);
         }
+        private Ast.Expr transferOperand(Ast.Expr rhs) {
+            if (rhs instanceof Ast.RuntimeCallExpr op && op.operation().equals("$binding_transfer")
+                    && op.arguments().size() == 1) return op.arguments().getFirst();
+            return rhs;
+        }
+
         private void assignment(Ast.AssignExpr assign, int depth) {
-            Ast.Expr rhs = assign.value();
-            boolean transfer = rhs instanceof Ast.RuntimeCallExpr op && op.operation().equals("$binding_transfer") && op.arguments().size() == 1;
-            if (transfer) rhs = ((Ast.RuntimeCallExpr)rhs).arguments().getFirst();
-            Value value = expression(rhs, false, depth);
+            Value value = expression(transferOperand(assign.value()), false, depth);
             if (assign.target() instanceof Ast.NameExpr name) {
                 Local local = local(name.name()); require(local.type, value.type);
                 if (!local.rebind) throw unsupported("assignment to fixed binding");
@@ -591,15 +760,26 @@ public final class StaticNominalAotCompiler {
                 if (!init && field.source.bindingKind() != Ast.BindingKind.LET) throw unsupported("assignment to fixed field");
                 if (field.type.reference() && value.mode != ValueMode.OWNER) throw unsupported("field assignment needs an owned replacement");
                 line("(" + owner.code + ")." + field.name + " = " + value.code + ";");
+            } else if (assign.target() instanceof Ast.IndexExpr index) {
+                Value owner = writablePlace(index.receiver());
+                if (owner.type.kind != Kind.ARRAY) throw unsupported("indexed assignment requires an owned array");
+                Value position = expression(index.index(), false, depth + 1);
+                require(INT, position.type);
+                require(owner.type.element, value.type);
+                if (value.type.reference() && value.mode != ValueMode.OWNER)
+                    throw unsupported("indexed replacement requires an owned element");
+                line("(" + owner.code + ").set(Math.toIntExact(" + position.code + "), " + value.code + ");");
             } else throw unsupported("unsupported assignment target");
         }
         private Value writablePlace(Ast.Expr expr) {
+            if (expr instanceof Ast.UnaryExpr unary && unary.operator().equals("&mut"))
+                return writablePlace(unary.operand());
             if (expr instanceof Ast.RuntimeCallExpr borrow && borrow.operation().equals("borrow")
                     && borrow.arguments().size() == 1) return writablePlace(borrow.arguments().getFirst());
             if (expr instanceof Ast.NameExpr name) {
                 Local local = local(name.name());
                 if (!local.writable) throw unsupported("field assignment requires writable owner");
-                return new Value(local.type, local.read(), ValueMode.BORROW);
+                return new Value(local.type, local.read(), ValueMode.MUT_BORROW);
             }
             if (expr instanceof Ast.MemberExpr member) {
                 Value receiver = writablePlace(member.receiver());
@@ -607,7 +787,19 @@ public final class StaticNominalAotCompiler {
                 Field field = field(receiver.type.nominal, member.member());
                 if (!field.source.mutableReferent() || !field.type.reference())
                     throw unsupported("readonly field projection");
-                return new Value(field.type, "(" + receiver.code + ")." + field.name, ValueMode.BORROW);
+                if (callable.constructor != null && member.receiver() instanceof Ast.NameExpr name
+                        && name.name().equals("self") && !initializedFields.contains(member.member()))
+                    throw unsupported("write through an uninitialized field");
+                return new Value(field.type, "(" + receiver.code + ")." + field.name, ValueMode.MUT_BORROW);
+            }
+            if (expr instanceof Ast.IndexExpr index) {
+                Value collection = writablePlace(index.receiver());
+                if (collection.type.kind != Kind.ARRAY || !collection.type.element.reference())
+                    throw unsupported("exclusive indexed projection requires mutable array of references");
+                Value position = expression(index.index(), false, 0);
+                require(INT, position.type);
+                return new Value(collection.type.element, "(" + collection.code + ").get(Math.toIntExact("
+                        + position.code + "))", ValueMode.MUT_BORROW);
             }
             throw unsupported("unsupported writable place");
         }
@@ -620,8 +812,15 @@ public final class StaticNominalAotCompiler {
         }
 
         private Value expression(Ast.Expr expr, boolean tail, int depth) {
+            return expression(expr, tail, depth, null);
+        }
+
+        private Value expression(Ast.Expr expr, boolean tail, int depth, Type expected) {
             if (depth > MAX_DEPTH) throw unsupported("expression nesting budget");
             if (expr instanceof Ast.NameExpr n) {
+                if (n.name().equals("None") && !locals.containsKey("None") && expected != null
+                        && expected.kind == Kind.OPTION)
+                    return new Value(expected, "Maybe.<" + boxedType(expected.element) + ">none()", mode(expected));
                 if (callable.constructor != null && n.name().equals("self")
                         && !initializedFields.equals(layout(callable.owner).fields.keySet()))
                     throw unsupported("use of incomplete constructor self");
@@ -642,12 +841,22 @@ public final class StaticNominalAotCompiler {
                 }
                 if (op.operation().equals("borrow")) {
                     Value value = expression(op.arguments().getFirst(), false, depth + 1);
+                    if (value.type.kind == Kind.SHARED) return value;
                     if (!value.type.reference() || value.mode != ValueMode.BORROW) throw unsupported("borrow requires a live reference");
                     return value;
+                }
+                if (op.operation().equals("share")) {
+                    Value value = expression(op.arguments().getFirst(), false, depth + 1);
+                    if (value.type.kind == Kind.SHARED) return value;
+                    if (value.mode != ValueMode.OWNER || !frozenMarker(value.type)
+                            || !(op.arguments().getFirst() instanceof Ast.NewExpr))
+                        throw unsupported("only fresh immutable nominal marker sharing");
+                    return copy(shared(value.type), "new SharedRef<>(" + value.code + ")");
                 }
             }
             if (expr instanceof Ast.BinaryExpr binary) return binary(binary, depth);
             if (expr instanceof Ast.UnaryExpr unary) {
+                if (unary.operator().equals("&mut")) return writablePlace(unary.operand());
                 Value value = expression(unary.operand(), false, depth + 1);
                 return switch (unary.operator()) {
                     case "!" -> { require(BOOL, value.type); yield copy(BOOL, "!(" + value.code + ")"); }
@@ -666,7 +875,10 @@ public final class StaticNominalAotCompiler {
                     return new Value(field.type, "(" + receiver.code + ")." + field.name,
                             field.type.reference() ? ValueMode.BORROW : ValueMode.COPY);
                 }
-                if (receiver.type.kind == Kind.ARRAY && member.member().equals("size")) return copy(INT, "(long)" + receiver.code + ".size()");
+                if (receiver.type.kind == Kind.ARRAY && Set.of("size", "length").contains(member.member()))
+                    return copy(INT, "(long)(" + receiver.code + ").size()");
+                if (receiver.type == TEXT && member.member().equals("length"))
+                    return copy(INT, "(long)(" + receiver.code + ").codePoints().count()");
                 throw unsupported("unsupported member " + member.member());
             }
             if (expr instanceof Ast.ListExpr list && list.explicitArrayConstructor()) {
@@ -696,7 +908,7 @@ public final class StaticNominalAotCompiler {
                     if (fields.size() != fresh.arguments().size()) throw unsupported("positional constructor arity");
                     List<Value> values = new ArrayList<>();
                     for (int i = 0; i < fields.size(); i++) {
-                        Value value = expression(fresh.arguments().get(i), false, depth + 1);
+                        Value value = expression(fresh.arguments().get(i), false, depth + 1, fields.get(i).type);
                         require(fields.get(i).type, value.type);
                         if (value.type.reference() && value.mode != ValueMode.OWNER)
                             throw unsupported("positional constructor requires owned field");
@@ -708,8 +920,27 @@ public final class StaticNominalAotCompiler {
                     throw unsupported("unavailable constructor");
                 return invoke(new Callable(klass.module, klass, null, null, constructor), null, fresh.arguments(), false, depth);
             }
-            if (expr instanceof Ast.CallExpr call && !call.typeArgumentsPresent() && call.origin() == Ast.CallOrigin.DIRECT)
+            if (expr instanceof Ast.CallExpr call && !call.typeArgumentsPresent() && call.origin() == Ast.CallOrigin.DIRECT) {
+                if (call.callee() instanceof Ast.NameExpr name && !locals.containsKey(name.name())
+                        && Set.of("Some", "Ok", "Err").contains(name.name())) {
+                    if (expected == null || call.arguments().size() != 1)
+                        throw unsupported("sum constructor requires exact contextual type");
+                    boolean optional = expected.kind == Kind.OPTION && name.name().equals("Some");
+                    boolean success = expected.kind == Kind.RESULT && name.name().equals("Ok");
+                    boolean error = expected.kind == Kind.RESULT && name.name().equals("Err");
+                    if (!optional && !success && !error) throw unsupported("sum constructor type mismatch");
+                    Type payload = error ? expected.error : expected.element;
+                    Value value = expression(call.arguments().getFirst(), false, depth + 1, payload);
+                    require(payload, value.type);
+                    if (payload.reference() && value.mode != ValueMode.OWNER)
+                        throw unsupported("sum requires owned payload transfer");
+                    String constructor = optional ? "Maybe.<" + boxedType(payload) + ">some"
+                            : "Outcome.<" + boxedType(expected.element) + ", " + boxedType(expected.error) + ">"
+                                + (success ? "ok" : "err");
+                    return new Value(expected, constructor + "(" + value.code + ")", mode(expected));
+                }
                 return call(call, tail, depth);
+            }
             throw unsupported("unsupported expression " + expr.getClass().getSimpleName());
         }
         private Value element(Value collection, Value index) {
@@ -727,8 +958,12 @@ public final class StaticNominalAotCompiler {
             require(left.type, right.type);
             String l = left.code, r = right.code;
             return switch (b.operator()) {
+                case "is" -> {
+                    if (left.type.kind != Kind.SHARED) throw unsupported("unsupported identity domain");
+                    yield copy(BOOL, "(" + l + " == " + r + ")");
+                }
                 case "eq", "neq" -> {
-                    if (left.type.reference() || left.type == VOID) throw unsupported("unsupported equality domain");
+                    if (!scalar(left.type)) throw unsupported("unsupported equality domain");
                     String equality = left.type == TEXT ? "(" + l + ").equals(" + r + ")" : "(" + l + " == " + r + ")";
                     yield copy(BOOL, b.operator().equals("neq") ? "!(" + equality + ")" : equality);
                 }
@@ -772,10 +1007,53 @@ public final class StaticNominalAotCompiler {
                 }
             }
             Value value = expression(receiver, false, depth + 1);
-            if (value.type.kind == Kind.NOMINAL)
-                return invoke(method(value.type.nominal, member.member(), call.arguments().size(), false), value, call.arguments(), tail, depth);
+            if (value.type.kind == Kind.NOMINAL) {
+                Callable target = method(value.type.nominal, member.member(), call.arguments().size(), false);
+                if (mutableSelf(target.method) && value.mode != ValueMode.OWNER) value = writablePlace(receiver);
+                return invoke(target, value, call.arguments(), tail, depth);
+            }
             if (value.type.kind == Kind.ARRAY && member.member().equals("get") && call.arguments().size() == 1)
                 return element(value, expression(call.arguments().getFirst(), false, depth + 1));
+            if ((value.type.kind == Kind.OPTION || value.type.kind == Kind.RESULT) && call.arguments().isEmpty()) {
+                boolean optional = value.type.kind == Kind.OPTION;
+                String name = member.member();
+                if (optional && (name.equals("is_some") || name.equals("is_none")))
+                    return copy(BOOL, "(" + value.code + ")." + (name.equals("is_some") ? "isSome()" : "isNone()"));
+                if (!optional && (name.equals("is_ok") || name.equals("is_err")))
+                    return copy(BOOL, "(" + value.code + ")." + (name.equals("is_ok") ? "isOk()" : "isErr()"));
+                if (name.equals("unwrap")) {
+                    String source = value.code;
+                    if (value.type.reference() && value.mode != ValueMode.OWNER) {
+                        if (!(receiver instanceof Ast.NameExpr root) || !local(root.name()).slot)
+                            throw unsupported("owned sum unwrap requires an owner");
+                        source = local(root.name()).code + ".take()";
+                    }
+                    return new Value(value.type.element, "(" + source + ").unwrap()", mode(value.type.element));
+                }
+            }
+            if (value.type.kind == Kind.ARRAY && member.member().equals("pop") && call.arguments().isEmpty()) {
+                Value owner = writablePlace(receiver);
+                Type popped = option(owner.type.element);
+                return new Value(popped, "pop(" + owner.code + ")", mode(popped));
+            }
+            if (value.type.kind == Kind.ARRAY && Set.of("add", "push").contains(member.member()) && call.arguments().size() == 1) {
+                Value owner = writablePlace(receiver);
+                Value item = expression(call.arguments().getFirst(), false, depth + 1);
+                require(owner.type.element, item.type);
+                if (item.type.reference() && item.mode != ValueMode.OWNER) throw unsupported("array insertion requires owned element");
+                return copy(VOID, "(" + owner.code + ").add(" + item.code + ")");
+            }
+            if (value.type == TEXT && Set.of("starts_with", "ends_with", "contains_literal").contains(member.member())
+                    && call.arguments().size() == 1) {
+                Value needle = expression(call.arguments().getFirst(), false, depth + 1);
+                require(TEXT, needle.type);
+                String method = switch (member.member()) {
+                    case "starts_with" -> "startsWith";
+                    case "ends_with" -> "endsWith";
+                    default -> "contains";
+                };
+                return copy(BOOL, "(" + value.code + ")." + method + "(" + needle.code + ")");
+            }
             if (value.type == TEXT && member.member().equals("replace_literal") && call.arguments().size() == 2) {
                 Value target = expression(call.arguments().get(0), false, depth + 1), replacement = expression(call.arguments().get(1), false, depth + 1);
                 require(TEXT, target.type); require(TEXT, replacement.type);
@@ -799,17 +1077,23 @@ public final class StaticNominalAotCompiler {
             return found.getFirst();
         }
         private Value invoke(Callable target, Value receiver, List<Ast.Expr> args, boolean tail, int depth) {
+            boolean recursiveEdge = active.contains(target);
+            if (recursiveEdge && !target.equals(callable))
+                throw unsupported("mutually recursive callable requires a trampoline");
+            if (recursiveEdge && tail) throw unsupported("unresolved self-tail call");
             Code code = lower(target);
             if (args.size() != code.params.size()) throw unsupported("call arity mismatch");
             List<Value> arguments = new ArrayList<>();
             if (target.instance()) {
                 if (receiver == null) throw unsupported("missing receiver");
                 require(nominal(target.owner), receiver.type);
+                if (mutableSelf(target.method) && receiver.mode != ValueMode.MUT_BORROW && receiver.mode != ValueMode.OWNER)
+                    throw unsupported("mutating method requires an exclusive receiver");
                 arguments.add(receiver);
             } else if (receiver != null) throw unsupported("unexpected static receiver");
             for (int i = 0; i < args.size(); i++) {
                 Ast.Param formal = target.parameters().get(i);
-                Value value = expression(args.get(i), false, depth + 1);
+                Value value = expression(args.get(i), false, depth + 1, code.params.get(i));
                 require(code.params.get(i), value.type);
                 if (!formal.consuming() && (formal.mutable() || formal.type().isBorrow() && formal.type().mutableBorrow())) {
                     Value writable = writablePlace(args.get(i));
@@ -823,6 +1107,7 @@ public final class StaticNominalAotCompiler {
         }
     }
 
+    private static ValueMode mode(Type type) { return type.reference() ? ValueMode.OWNER : ValueMode.COPY; }
     private static Value copy(Type type, String java) { return new Value(type, java, ValueMode.COPY); }
     private static String join(List<Value> values) { return String.join(", ", values.stream().map(Value::code).toList()); }
     private static void require(Type expected, Type actual) { if (!expected.equals(actual)) throw unsupported("static type mismatch " + expected.kind + "/" + actual.kind); }
