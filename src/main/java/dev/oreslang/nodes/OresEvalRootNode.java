@@ -2199,6 +2199,7 @@ public final class OresEvalRootNode extends RootNode {
             private CountedGuestPlan countedGuestPlan;
             /** Independent Task launch authority is one-shot even if a scheduler mis-dispatches it. */
             private boolean taskLaunchConsumed;
+            private boolean typedActorParameters;
 
             // Direct suspends calls share this Task's continuation and identity.
             // Bound same-turn nesting before a real await; no host stack overflow.
@@ -2381,6 +2382,9 @@ public final class OresEvalRootNode extends RootNode {
                     validateTaskLaunchAuthority();
                 }
 
+                if (!resume.initial() && typedActorParameters) {
+                    OresScheduler.verifyActorSourceParameters(arguments);
+                }
                 if (resume.initial()) {
                     Env params;
                     if (blockBody != null) {
@@ -2417,10 +2421,14 @@ public final class OresEvalRootNode extends RootNode {
                                 function != null
                                         ? function.parameters()
                                         : method.parameters();
+                        typedActorParameters = typedActorScalarParameters(parameters)
+                                && ActorRuntime.inActorExecution();
+                        List<?> boundArguments = typedActorParameters
+                                ? OresScheduler.bindActorSourceParameters(arguments) : arguments;
                         bindCallableArguments(
                                 params,
                                 parameters,
-                                arguments,
+                                boundArguments,
                                 function != null
                                         ? "function " + function.name()
                                         : "method " + method.name());
@@ -8586,6 +8594,12 @@ public final class OresEvalRootNode extends RootNode {
                     failure, OresPanic.class);
         }
 
+        private static boolean typedActorScalarParameters(List<Ast.Param> parameters) {
+            return !parameters.isEmpty() && parameters.stream().allMatch(param ->
+                    !param.structural() && param.type().arguments().isEmpty()
+                    && (param.type().name().equals("int") || param.type().name().equals("bool")));
+        }
+
         private Object callFunctionBodyUnchecked(Ast.FunctionDecl fn, List<?> args) {
             if (fn.async() || functionContainsPotentialSuspension(fn)) {
                 OresFuture<Object> future =
@@ -8597,6 +8611,14 @@ public final class OresEvalRootNode extends RootNode {
                 return returnSourceTaskResult(future, fn.async());
             }
 
+            if (typedActorScalarParameters(fn.parameters()) && ActorRuntime.inActorExecution()) {
+                return ActorRuntime.withScalarCallArguments(args,
+                        decoded -> executeSynchronousFunctionBody(fn, decoded));
+            }
+            return executeSynchronousFunctionBody(fn, args);
+        }
+
+        private Object executeSynchronousFunctionBody(Ast.FunctionDecl fn, List<?> args) {
             Env env = new Env(null, fn.nonLexical(), null, null, declarationModules.get(fn));
             bindSyncReadonlyShapeArguments(env, fn.parameters(), args, "function " + fn.name());
             boolean recovering = registersRecover(fn.body());

@@ -245,9 +245,51 @@ public final class ActorRuntime implements AutoCloseable {
             // Cleanup may access an existing arena after STOP; never create a new one.
             if (cell.frameArena == null && !cell.stopped.get() && !current.runtime().closed.get()) {
                 cell.frameArena = new ActorFrameArena(current.logical().allocationDomain(),
-                        ActorFrameArena.DEFAULT_MAX_FRAMES, ActorFrameArena.DEFAULT_MAX_BYTES);
+                        ActorFrameArena.DEFAULT_MAX_FRAMES, ActorFrameArena.DEFAULT_MAX_BYTES,
+                        cell.actorChargeLedger,
+                        n -> current.runtime().reserveSharedRuntimeBytes(n, "actor continuation frames"),
+                        current.runtime()::releaseSharedRuntimeBytes);
             }
             return cell.frameArena;
+        }
+    }
+
+    /** Compiler bridge for synchronous, statically typed int/bool function arguments. */
+    public static <T> T withScalarCallArguments(List<?> arguments, Function<List<?>, T> body) {
+        if (arguments.isEmpty() || arguments.size() > GuestScalarFrameCodec.MAX_SCALAR_ARGUMENTS
+                || arguments.stream().anyMatch(value -> !(value instanceof Long || value instanceof Boolean))) {
+            return body.apply(arguments);
+        }
+        ActorFrameArena arena = currentActorFrameArena();
+        if (arena == null) return body.apply(arguments);
+
+        ActorSourceTaskFrame task = OresScheduler.currentActorSourceTaskFrame();
+        if (task != null) {
+            // Synchronous evaluator calls borrow the current SourceTask's activation chain.
+            // Zero denotes this evaluator entry; machine dispatch uses its own code IDs.
+            ActorCallContinuation chain = task.callContinuation();
+            chain.pushFrame(0, 0, arguments.size(), 0);
+            try {
+                for (int i = 0; i < arguments.size(); i++) chain.writeLocal(i, arguments.get(i));
+                List<Object> decoded = new ArrayList<>(arguments.size());
+                for (int i = 0; i < arguments.size(); i++) decoded.add(chain.readLocal(i));
+                return body.apply(decoded);
+            } finally {
+                chain.popFrame();
+            }
+        }
+
+        byte[] encoded = GuestScalarFrameCodec.encode(arguments);
+        ExecutionContext execution = arena.newSynchronousExecution();
+        try {
+            // The legacy evaluator has a bounded 16-byte activation header.
+            byte[] image = ByteBuffer.allocate(16 + encoded.length)
+                    .putInt(0x41524731).putInt(encoded.length).putLong(execution.id().execution())
+                    .put(encoded).array();
+            ActorFrameArena.FrameRef frame = arena.pushInitialized(execution, image.length, image);
+            return body.apply(GuestScalarFrameCodec.decode(arena.read(execution, frame, 16, encoded.length)));
+        } finally {
+            arena.cancel(execution);
         }
     }
 
@@ -12415,11 +12457,18 @@ public final class ActorRuntime implements AutoCloseable {
                     }
                 };
 
+                // Untrusted task quota/cleanup behavior remains unchanged.
+                // Trusted source tasks bind to the exact physical cell arena.
+                ActorFrameArena frames = kind == ActorKind.UNTRUSTED
+                        ? null : currentActorFrameArena();
+                if (kind != ActorKind.UNTRUSTED && frames == null)
+                    throw new SecurityException("trusted source scheduler requires owning actor turn");
                 sourceScheduler = OresScheduler.runtimeOwned(
                         "ores-actor-" + ref.id(),
                         1,
                         mailboxExecutor,
-                        Runnable::run);
+                        Runnable::run,
+                        frames);
                 return sourceScheduler;
             }
         }
@@ -12668,6 +12717,22 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 if (!physicalResources.tryRetire()) return;
             }
+            // All physical leases are quiesced. Refund failure quarantines the
+            // cell before publishing finalization or releasing its identity.
+            if (frameArena != null) {
+                try {
+                    frameArena.retireQuiesced();
+                    frameArena = null;
+                } catch (VirtualMachineError | ThreadDeath fatal) {
+                    throw fatal;
+                } catch (Throwable failure) {
+                    sourceStopCleanupAborted = true;
+                    recordFinalizationFailure(new OresScheduler.CleanupIncompleteError(
+                            "actor continuation frame refund incomplete; quarantine arena", failure));
+                    lifecycleLock.notifyAll();
+                    return;
+                }
+            }
             abortUpgradesLocked();
             finalized = true;
             // Only release virtual activation ownership after *all* physical
@@ -12675,12 +12740,6 @@ public final class ActorRuntime implements AutoCloseable {
             // Cleanup failures quarantine the logical identity, not guest data.
             boolean virtualPhysicalCleanupComplete = true;
             sourceScheduler = null;
-            // All physical turns, scheduler retirement, native loans and continuation
-            // receipts have quiesced above. STOP alone is never a reclamation receipt.
-            if (frameArena != null) {
-                frameArena.retireQuiesced();
-                frameArena = null;
-            }
             staticSelectCursors.clear();
             // STOP has already joined physical SourceTask cleanup at this
             // finalization point. Only now retire the outstanding receive
