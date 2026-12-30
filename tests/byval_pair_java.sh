@@ -1,6 +1,11 @@
 #!/bin/sh
 # From repository root with a JDK supporting the project's Java 22 sources.
 set -eu
+case "${1-}" in
+    '') ;;
+    --native) command -v native-image >/dev/null ;;
+    *) echo "usage: $0 [--native]" >&2; exit 2 ;;
+esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/Build.java" <<'JAVA'
@@ -124,3 +129,17 @@ for descriptor in '(JJJJ)J' '(JJJJJ)J' '(JJJJJJ)J'; do
 done
 java -Xint -cp "$tmp" Peer
 java -cp "$tmp" Peer
+
+if [ "${1-}" = --native ]; then
+    # Expose only the already generated application classes to image build.
+    # A successful host JVM run cannot satisfy this native assertion.
+    mkdir "$tmp/image"
+    cp "$tmp/AttoPair.class" "$tmp/Peer.class" "$tmp/image/"
+    (
+        cd "$tmp/image"
+        native-image --no-fallback -O1 -J-Xmx4g -cp . Peer pair-peer
+        test -x ./pair-peer
+        ./pair-peer
+        echo "PASS GraalVM Native Image byval peer"
+    )
+fi
