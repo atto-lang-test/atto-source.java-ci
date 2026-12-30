@@ -162,7 +162,7 @@ public final class OresContext implements AutoCloseable {
         this.guestArguments = GuestProcessArguments.forNewContext();
         this.input = new BufferedReader(new InputStreamReader(env.in(), StandardCharsets.UTF_8));
         this.output = new PrintWriter(new OutputStreamWriter(env.out(), StandardCharsets.UTF_8), true);
-        this.asyncStdio = new AsyncStdioLogs(this.output);
+        this.asyncStdio = AsyncStdioLogs.standardOutput(this.output);
         this.asyncStderr = new AsyncStdioLogs(new PrintWriter(
                 new OutputStreamWriter(env.err(), StandardCharsets.UTF_8), true));
         this.bufferedOutputs = new BufferedStdioOutputs(asyncStdio, asyncStderr, null);
