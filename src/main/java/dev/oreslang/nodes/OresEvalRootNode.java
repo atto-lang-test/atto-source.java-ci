@@ -11711,6 +11711,33 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: invalid immutable shared field read");
             }
+            // Keep ordinary guest fields and methods out of the large host dispatch.
+            // OresObject is final and cannot match any of the facade types below.
+            if (receiver instanceof OresObject object) {
+                if (object.fields.containsKey(name)) {
+                    OwnedField ownedField = object.owner.findField(
+                            object.klass, name, classVisitSet());
+                    if (ownedField != null) {
+                        object.owner.requireClassMemberVisible(
+                                ownedField.field().visibility(),
+                                ownedField.owner(),
+                                env == null ? null : env.accessClass(),
+                                "field",
+                                ownedField.field().name());
+                    }
+                    Object value = object.fields.get(name);
+                    if (value == UNINITIALIZED_FIELD) {
+                        throw new IllegalArgumentException(
+                                "field '" + object.klass.name() + "." + name
+                                        + "' is read before constructor initialization");
+                    }
+                    return value;
+                }
+                if (object.owner.hasInstanceMethodNamed(object.klass, name, classVisitSet())) {
+                    return new BoundMethod(object, name, env == null ? null : env.accessClass());
+                }
+                throw new IllegalArgumentException("unknown member " + object.klass.name() + "." + name);
+            }
             if (receiver instanceof String text && name.equals("length")) {
                 return (long) text.codePointCount(0, text.length());
             }
@@ -11995,6 +12022,10 @@ public final class OresEvalRootNode extends RootNode {
                     return text.replace(needle, replacement);
                 };
             }
+            return hostAndIoMember(receiver, name, env);
+        }
+
+        private Object hostAndIoMember(Object receiver, String name, Env env) {
             if (receiver instanceof HostClassFacade host) {
                 context.requireCapability(IsolatePolicy.Capability.JAVA_INTEROP,
                         "Java host class " + host.className());
@@ -12389,6 +12420,10 @@ public final class OresEvalRootNode extends RootNode {
                     default -> throw new IllegalArgumentException("unknown network socket member " + name);
                 };
             }
+            return httpAndProcessMember(receiver, name, env);
+        }
+
+        private Object httpAndProcessMember(Object receiver, String name, Env env) {
             if (receiver instanceof NativeHttp.Handler handler) {
                 return switch (name) {
                     case "isolated" -> handler.isolated();
@@ -12843,6 +12878,10 @@ public final class OresEvalRootNode extends RootNode {
                             "unknown ProcessError member " + name);
                 };
             }
+            return actorAndChannelMember(receiver, name, env);
+        }
+
+        private Object actorAndChannelMember(Object receiver, String name, Env env) {
             if (receiver instanceof ActorFacade actor) {
                 return switch (name) {
                     case "gc" -> (Invokable) actor::gc;
@@ -13294,6 +13333,10 @@ public final class OresEvalRootNode extends RootNode {
                             "unknown ActorMail member " + name);
                 };
             }
+            return futureAndCollectionMember(receiver, name, env);
+        }
+
+        private Object futureAndCollectionMember(Object receiver, String name, Env env) {
             if (receiver instanceof OresFuture<?> future) {
                 return switch (name) {
                     case "map" -> (Invokable) args -> {
@@ -13458,31 +13501,6 @@ public final class OresEvalRootNode extends RootNode {
                     return new StaticFunctionValue(klass.owner(), klass.klass(), name, env == null ? null : env.accessClass());
                 }
                 throw new IllegalArgumentException("unknown static member " + klass.klass().name() + "." + name);
-            }
-            if (receiver instanceof OresObject object) {
-                if (object.fields.containsKey(name)) {
-                    OwnedField ownedField = object.owner.findField(
-                            object.klass, name, classVisitSet());
-                    if (ownedField != null) {
-                        object.owner.requireClassMemberVisible(
-                                ownedField.field().visibility(),
-                                ownedField.owner(),
-                                env == null ? null : env.accessClass(),
-                                "field",
-                                ownedField.field().name());
-                    }
-                    Object value = object.fields.get(name);
-                    if (value == UNINITIALIZED_FIELD) {
-                        throw new IllegalArgumentException(
-                                "field '" + object.klass.name() + "." + name
-                                        + "' is read before constructor initialization");
-                    }
-                    return value;
-                }
-                if (object.owner.hasInstanceMethodNamed(object.klass, name, classVisitSet())) {
-                    return new BoundMethod(object, name, env == null ? null : env.accessClass());
-                }
-                throw new IllegalArgumentException("unknown member " + object.klass.name() + "." + name);
             }
             if (receiver instanceof List<?> rawList) {
                 return switch (name) {
