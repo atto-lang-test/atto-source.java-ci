@@ -1345,7 +1345,7 @@ class Parser {
         binding->second.source=previous;
         flow.falls=flows.at(static_cast<std::size_t>(flow.after)).falls;
       } else {
-        flow.yes=parse_flow(flows,d+1);
+        if(!imperative || !flow_boundary()) flow.yes=parse_flow(flows,d+1);
         if(braced) expect("}");
         if(!braced && token_.text=="elif") {
           flow.no=parse_flow(flows,d+1,false,imperative?"do":"then");
@@ -1362,12 +1362,12 @@ class Parser {
                 token_=marker; at_=saved;
               }
             }
-            flow.no=parse_flow(flows,d+1);
+            if(!imperative || !flow_boundary()) flow.no=parse_flow(flows,d+1);
             if(braced) expect("}");
           }
           if(!braced) expect("fi");
         }
-        flow.falls=flows.at(static_cast<std::size_t>(flow.yes)).falls ||
+        flow.falls=flow.yes<0 || flows.at(static_cast<std::size_t>(flow.yes)).falls ||
                    flow.no<0 || flows.at(static_cast<std::size_t>(flow.no)).falls;
         if(chain.empty() && flow.falls && !flow_boundary()) {
           flow.after=parse_flow(flows,d+1,allow_bindings);

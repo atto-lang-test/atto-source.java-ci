@@ -65,4 +65,38 @@ with TemporaryDirectory() as tmp:
                  "if true then 1 else let int y = 1; y fi"]:
         result=compile_guest("pub fnc main(int x):int{return "+expr+";}")
         assert result.returncode and not result.stdout, (expr,result)
+    run("pub fnc main(int x):int{if x eq 0 do elif x eq 1 do return 1; else do fi return 7;}",
+        [0,1,2],[7,1,7])
+    run("pub fnc main(int x):int{if false do return 1; else do if true then return 2; else return 3; fi fi}",
+        [0],[2])
+    # Independent first-match oracle. Repeated tests distinguish first and last matches.
+    inputs=list(range(-64,64))
+    for index in range(80):
+        head=["if","ifnot","unless"][index%3]
+        tests=[(index*3+j*5)%7-3 for j in range(1+index%10)]
+        arms=" ".join(f"{head if j==0 else 'elif'} x eq {v} then {index+j}" for j,v in enumerate(tests))
+        expected=[next((index+j for j,v in enumerate(tests)
+                        if (x==v) != (j==0 and head!='if')), -1) for x in inputs]
+        run("pub fnc main(int x):int{return "+arms+" else -1 fi;}",inputs,expected)
+    # A successful imperative control prevents syntax rejection from counting as purity.
+    for depth in range(1,11):
+        defs=helpers
+        for j in range(depth):
+            prev="change" if j==0 else f"f{j-1}"
+            defs+=f"fnc f{j}(int x):int{{return {prev}(x);}}"
+        call=f"f{depth-1}(x)"
+        run(defs+"pub fnc main(int x):int{return "+call+";}",[4],[5])
+        for prefix in range(10):
+            value="("*prefix+call+")"*prefix
+            for expr in [f"true ? 0 : {value}",f"false ? {value} : 0",
+                         f"if true then 0 else {value} fi",f"if false then {value} else 0 fi",
+                         f"if {value} > 1 then 0 else 1 fi",
+                         f"if true then 0 elif {value} > 1 then 2 else 3 fi",
+                         f"if false then const int q = {value}; q else 0 fi",
+                         f"if true then 0 else {value}; 1 fi",
+                         f"if true then 0 else 2, {value} fi",
+                         f"if true then 0 else if false then {value} else 1 fi fi"]:
+                r=compile_guest(defs+"pub fnc main(int x):int{return "+expr+";}")
+                assert r.returncode and not r.stdout and "E_IF_EFFECT" in r.stderr, (expr,r)
+    print("10240 generated outcomes, 1000 resolved mutation rejections and 14 controls passed")
     print("396 unmodified guest outcomes, 10 additional executions, 9 rejections passed")
