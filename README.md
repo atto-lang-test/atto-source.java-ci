@@ -2,11 +2,42 @@
 
 # atto-source.forge
 
-Independent AttoLang execution engine with JIT, AOT, and native runtime infrastructure.
+## Guest execution requirements
+
+[Atto execution policy](https://github.com/atto-lang/atto-spec/pull/951) requires **full guest AOT** even during development and debugging. OresVM dispatches compiled entries. No Atto interpreter, first-use compilation or fallback is permitted. Reject unsupported paths before emitting executable code.
+
+JIT may only optimize existing compiled paths or instrument authorized side effects such as logs and traces. Sealed images forbid both forms of JIT. Test the same artifact with JIT disabled first. Compare results, errors, application effects and cleanup after enabling and removing optional probes. Qualify guest and process zero-GC separately.
+
+**Dependency linkage and call dispatch are independent.** Static linkage includes a dependency in the image. Dynamic linkage binds an authenticated, ABI-compatible precompiled module before its initializers run. Either can use a fixed call target or select among admitted compiled targets at runtime. For example, a shared library can export one fixed function, and a static executable can use a vtable. Mixed linkage chooses per dependency. Sealed builds require static guest linkage but still permit closed dynamic dispatch. Neither choice authorizes runtime compilation or live rebinding. Only actors may upgrade under the separate generation protocol. See [package linkage](https://github.com/atto-lang/atto-spec/blob/main/language/package-linkage-profiles-v1.md).
+
+Compare the linked guest against optional optimizations under identical inputs. On a guard miss resume compiled code without replaying an effect. JIT-only experiments cannot qualify.
+
+
+Independent AttoLang execution engine targeting full guest AOT with optional optimization and instrumentation.
+
+## Native backend design role
+
+**Intelligent native engine — Forge.** Motto: “Let Atto handle it.” Forge is the automation-first production backend: prioritize developer productivity and let the compiler and runtime choose efficient resource policies within declared limits.
+
+Adaptive actor-local arena selection, bounded mailbox tuning, scheduling and placement heuristics, collection representation, semantics-preserving batching, and optional profile-guided specialization are design priorities. Prefer automatic defaults in core/alloc/std-lib with explicit overrides, observable decisions and bounded resource use.
+
+Cranelift is the rapid-compilation/lightweight execution backend; LLVM is the precision and predictable-resource backend. See [Forge](https://github.com/atto-lang/atto-source.forge), [Cranelift](https://github.com/atto-lang/atto-source.cranelift), and [LLVM](https://github.com/atto-lang/atto-source.llvm).
+
+### Shared contracts and profile boundaries
+
+- One language: [atto-spec](https://github.com/atto-lang/atto-spec) defines observable semantics; portable core, alloc and std-lib APIs remain shared through [atto-common-source](https://github.com/atto-lang/atto-common-source). Backend selection must not silently change ownership, actor isolation, message ordering, error behavior or permission enforcement.
+- Runtime policy and backend are separate axes. Defaults may vary, but explicit constraints must be honored or rejected with a diagnostic; unsupported capabilities must be reported, not emulated silently. Profile names and capabilities belong in [atto-target-profiles](https://github.com/atto-lang/atto-target-profiles).
+- Automatic resource decisions must remain within explicit budgets and preserve cancellation, backpressure, lifecycle and exactly-once cleanup. Zero guest tracing-GC and process zero-GC are different claims. Sealed full guest AOT forbids runtime source compilation and silent interpreter/JIT fallback; see the [controlled dynamism policy](https://github.com/atto-lang/.github/blob/main/docs/AOT_ZERO_GC_DYNAMISM_POLICY.md).
+- **Verification priorities:** Prove that adaptive policies refine the shared abstract actor/mailbox/ownership contracts, preserve ordering and backpressure, respect quotas and do not introduce hidden fallback. Compare JIT and AOT guest results wherever both are supported.
+- Require exact-head positive and negative guest receipts, named toolchains and targets, nonzero executed steps, and separately identified host/model tests. A bounded model check is not an unbounded implementation proof.
+
+**Roadmap, not current feature support:** these priorities describe the intended architecture, not implemented APIs, measured performance rankings, or certified parity. The existing implementation and evidence sections below remain authoritative about present scope.
 
 ## Naming and specification migration
 
 This is the canonical [AttoLang backend repository](https://github.com/atto-lang/atto-source.forge). Use `.atto` for portable AttoLang source and update local remotes to `https://github.com/atto-lang/atto-source.forge.git`; do not use historical repository links or naming in new examples.
+
+AttoLang (formerly Oreslang / ores-lang) uses `atto` as the canonical developer CLI and `attoc` as the compiler CLI where implemented. These are naming targets, not a claim that this backend installs both commands. Preserve historical executable, fixture and ABI identifiers until compatible replacements are independently tested. Record exact source head, actual executable names, help/version support, valid and invalid `.atto` inputs, and alias equivalence before certifying CLI parity.
 
 - **Normative grammar and semantics:** [atto-spec](https://github.com/atto-lang/atto-spec). Check the current versioned contracts for ownership operations (`borrow!`, `take!`, `share!`, `copy!`, `copy!!`), implicit argument borrowing, `lt!` binders, `eq`/`neq` value equality, `susp` effects and file/module `define const`. These are *specification targets*, not claims of executable support in this backend.
 - **Positive and negative guest execution evidence:** [atto-platform-conformance](https://github.com/atto-lang/atto-platform-conformance) and [atto-compilers-parity-testing](https://github.com/atto-lang/atto-compilers-parity-testing). Report `passed`, `failed`, `unsupported` or `not executed`, and pin exact compiler, source tree, target and toolchain.
@@ -46,6 +77,8 @@ This README describes the repository's intended responsibilities. Feature suppor
 Build the independent primitive tests with `cmake -S . -B build -DATTO_FORGE_SANITIZERS=ON && cmake --build build && ctest --test-dir build --output-on-failure`. CI exercises GCC and Clang with ASan/UBSan. These are native library tests only: no Forge compiler, actor runtime, AOT code emission, or Atto guest execution has been implemented or verified by this PR.
 
 ## Repository ownership and contribution routing
+
+See [shared standard-library adoption](docs/SHARED_STDLIB_ADOPTION.md) for source ownership, pinned integration and this backend’s rollout.
 
 **Belongs here:** Independent Forge execution backend, native code generation, runtime ABI, actor/scheduler integration, AOT/JIT experiments and backend conformance receipts.
 
@@ -108,13 +141,21 @@ and atto-platform-conformance#76.
 
 ## Restricted native scalar compiled guest (stage 0)
 
+The `forge_scalar` AOT emitter accepts nested and fallthrough
+`using telemetry.span("checkout") as span { ... }` scopes around a scalar
+return. Operation names use 1–256 printable ASCII bytes without quote or
+backslash escapes. Link scoped guests with a hosted provider of
+`ores_native_telemetry_span_begin` and `ores_native_telemetry_span_end` (historical Oreslang ABI symbols retained for AttoLang compatibility; do not rename without verified provider and consumer migration).
+Generated lexical guards close active scopes on normal return and checked
+arithmetic failure. The hosted provider controls recording.
+
 Build CMake and invoke `build/forge_scalar fixtures/scalar-v1/arithmetic.atto -o /tmp/atto-scalar.cpp`,
 then compile generated native C++ with `c++ -std=c++20 -I include /tmp/atto-scalar.cpp -o /tmp/atto-scalar`.
 The actual guest binary prints `34`. Signed overflow emits `E_OVERFLOW` and exits 70;
 division by zero emits `E_DIVZERO` and exits 71.
 The C++ frontend and test harness contain no Python. The CMake integration test
 compiles and executes four source fixtures on GCC and Clang and denies malformed
-or over-budget sources while removing a stale output artifact.
+or over-budget sources without modifying existing user-selected output files or creating new artifacts.
 
 Scope: one scalar main function with literals, parentheses, unary arithmetic
 and checked i64 operators. This is not a general Forge JIT/AOT compiler, actor
@@ -128,7 +169,7 @@ Restricted decimal scalar literals permit leading zeros in the signed `INT64_MIN
 
 The native Forge tests compile and execute an additional 29-case `.atto` scalar conformance corpus, including signed arithmetic, bitwise precedence, masked shifts, INT64_MIN, overflow and division-by-zero exits. When `ATTO_FORGE_SANITIZERS=ON`, **generated guest binaries** themselves are built under ASan/UBSan, as well as the Forge frontend. This validates only the restricted stage-0 compiled scalar subset, not the full Forge JIT/AOT or actor runtime.
 
-The native Forge CLI now reports sanitized parse codes (`E_PARSE_LEXICAL`, `E_PARSE_SYNTAX`, `E_PARSE_RANGE`, `E_PARSE_DEPTH`, `E_PARSE_NODES`) with source byte offsets, without echoing source text. Invalid source removes stale emitted artifacts and exits 2.
+The native Forge CLI reports sanitized parse codes (`E_PARSE_LEXICAL`, `E_OWNERSHIP_BANG_UNSUPPORTED`, `E_PARSE_SYNTAX`, `E_PARSE_RANGE`, `E_PARSE_DEPTH`, `E_PARSE_NODES`, `E_POINTER_PROFILE`) with source byte offsets, without echoing source text. Invalid source exits 2 without modifying preexisting output files or creating a new artifact. Unlowered ownership bangs fail explicitly, while the separately checked bounded local pointer profile admits its constrained `ref!`/`deref!`/`unref!` operations.
 
 Restricted Forge CLI output-path preflight rejects symlinked ancestor directories, symlinked output files, and preexisting staging paths, including dangling symlinks; it also requires destination parent directories to exist. This is not a proof against adversarial concurrent filesystem races: production sandboxing must use OS-level capabilities and descriptor-relative atomic publication.
 
@@ -136,7 +177,7 @@ Native GCC/Clang checked-i64 primitives are additionally validated against indep
 
 A separate executed native scalar reproducibility suite compiles 48 deterministic signed-expression `.atto` fixtures twice each to separate output filenames, hashes both emitted C++ files for byte equality, verifies source paths are absent, then compiles and runs each guest with ASan/UBSan under GCC and Clang and compares output to a separately evaluated CMake integer oracle. This is independent of full Forge JIT/AOT or actor parity.
 
-Restricted scalar `.atto` source accepts `//` line comments and `/* ... */` non-nested block comments between tokens. Unterminated block comments fail lexically at the opening byte offset. Comments do not count against the 256-token limit but the 16 KiB source limit remains enforced. Native guest execution is tested with both kinds of comments.
+Restricted scalar `.atto` source accepts `//` line comments and nested `/* ... */` block comments between tokens, bounded to 128 open comment levels (129 is rejected), matching the canonical AttoLang lexical limit. Unterminated block comments fail lexically at the opening byte offset. Comments are entirely inert, including ownership-looking text, and do not count against the 256-token limit; the 16 KiB source limit remains enforced. Native guest execution of the full integration suite still requires exact-head CI evidence.
 
 The restricted native `.atto` scalar frontend accepts equivalent `int` return-signature variants: `fnc main(): int { ... }`, `fnc main() -> int { ... }`, `fnc main(): int -> { ... }`, `fnc int <- main() { ... }`, and `int <- main() { ... }`. Other return types remain outside this scalar slice. All variants compile and execute as native guests.
 
@@ -145,3 +186,35 @@ For restricted scalar parsing, the 24-level nesting budget measures actual paren
 For tooling and CI, `forge_scalar --check path/to/file.atto` performs bounded lexical/AST admission without creating or deleting output files; returns 0 on supported scalar source or 2 with sanitized diagnostics. This is not a full language type checker.
 
 For the restricted integer-only scalar frontend, all expressions have the i64 result type; `infer` return annotations are therefore accepted in the same colon, arrow, block-arrow, and prefix signatures as `int` and lower to the same native i64 implementation. This is not general language-wide type inference: strings, booleans, effects, and noninteger functions remain unsupported.
+
+<!-- shared-stdlib:begin -->
+## Shared core, alloc and std source
+
+Portable library code for this compiler is maintained once in
+[atto-lang/atto-common-source/stdlib](https://github.com/atto-lang/atto-common-source/tree/main/stdlib)
+and shared by every `atto-source.*` compiler. The target is that 50–80% of this
+repository's `core`, `alloc` and `std` code comes from there
+([plan](https://github.com/atto-lang/atto-common-source/blob/main/docs/STDLIB_SHARING_PLAN_V1.md)).
+
+* **Write new portable library code in atto-common-source, not here.** That covers
+  algorithms, data structures, policies, codecs and checked arithmetic written in Atto.
+  This repository keeps only compiler-specific code: compiler primitive bindings,
+  runtime adapters, backend-only exports (an `extension`) and workarounds for a
+  language feature this compiler lacks (a `variant_reason` naming the feature).
+* **Files listed in [`vendor/atto-stdlib/lock.json`](vendor/atto-stdlib/lock.json) are
+  pinned copies.** Fix them in atto-common-source, then update the pin. CI rejects
+  local edits to them.
+* Before adding a library file, check whether atto-common-source already has it.
+  Never copy a library file from another compiler. Move it to atto-common-source instead.
+
+```sh
+T=../atto-common-source/tools/atto-stdlib/Cargo.toml
+cargo run -q --manifest-path "$T" -- --compiler . sync --upstream ../atto-common-source --revision <common-commit>
+cargo run -q --manifest-path "$T" -- --compiler . check --upstream ../atto-common-source
+cargo run -q --manifest-path "$T" -- --compiler . ratio --list 20   # shared fraction and largest local files
+```
+
+Pinned at atto-common-source `f3a44e2a`: 38 shared units, 63.7% of library code lines.
+For extensions, variants and the lock format, see
+[shared core, alloc and std source](https://github.com/atto-lang/atto-common-source/blob/main/docs/SHARED_STDLIB.md).
+<!-- shared-stdlib:end -->

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <thread>
@@ -132,10 +133,96 @@ void test_restart_race() {
   box.close();
   must_reject([&] { box.send(fresh, value); });
 }
+
+void test_dequeue_abort_restart_conservation() {
+  // Each trial has one receiver-owned payload and two pending records,
+  // including an empty message. Poll and abort race over the next record.
+  // Dequeue is ownership transfer, NOT a physical retirement receipt.
+  unsigned cases = 0;
+  for (unsigned trial = 0; trial < 256; ++trial) {
+    Mailbox box(404, 3, 4);
+    auto old = box.ref();
+    const std::array<std::uint8_t, 2> first{11, 12}, second{21, 22};
+    const std::array<std::uint8_t, 1> fresh_bytes{31};
+    box.send(old, first);
+    box.send(old, second);
+    box.send(old, std::span<const std::uint8_t>{});
+    auto held = std::get<std::vector<std::uint8_t>>(box.poll(old));
+    require(held == std::vector<std::uint8_t>(first.begin(), first.end()), "first dequeue changed payload");
+    require(box.queued() == 2, "first dequeue did not reclaim record slot");
+    std::atomic<unsigned> ready{0};
+    auto gate = [&] {
+      ++ready;
+      while (ready.load() != 2) std::this_thread::yield();
+    };
+    Mailbox::PollOutcome result = Mailbox::PollStatus::OpenEmpty;
+    std::size_t discarded = 0;
+    std::thread receiver([&] { gate(); result = box.poll(old); });
+    std::thread stopper([&] { gate(); discarded = box.abort(); });
+    receiver.join(); stopper.join();
+    const auto* got = std::get_if<std::vector<std::uint8_t>>(&result);
+    if (got) {
+      require(*got == std::vector<std::uint8_t>(second.begin(), second.end()), "poll skipped pending FIFO");
+      require(discarded == 1, "abort failed to retire remaining empty record");
+    } else {
+      require(std::get<Mailbox::PollStatus>(result) == Mailbox::PollStatus::Closed &&
+              discarded == 2, "abort/poll conservation");
+    }
+    require(box.queued() == 0 && box.abort() == 0, "abort not idempotent");
+    require(!box.authorizes(old), "closed generation still authorized");
+    auto fresh = box.restart_drained();
+    require(fresh.generation == old.generation + 1, "restart generation");
+    require(box.try_send(fresh, fresh_bytes), "fresh mailbox did not recover capacity");
+    require(std::get<Mailbox::PollStatus>(box.poll(old)) == Mailbox::PollStatus::Stale,
+            "old poll reached successor");
+    require(box.queued() == 1, "old poll consumed successor data");
+    require(std::get<std::vector<std::uint8_t>>(box.poll(fresh)) ==
+            std::vector<std::uint8_t>(fresh_bytes.begin(), fresh_bytes.end()), "successor payload lost");
+    box.close();
+    require(held == std::vector<std::uint8_t>(first.begin(), first.end()), "retirement changed receiver-owned bytes");
+    if (got) require(*got == std::vector<std::uint8_t>(second.begin(), second.end()),
+                     "retirement changed second receiver-owned bytes");
+    ++cases;
+  }
+  require(cases == 256, "case census");
+  std::cout << "PASS Forge dequeue abort conservation=256 HOST_ONLY\n";
+}
+
+void test_detached_fanout() {
+  using Bytes = std::vector<std::uint8_t>;
+  for (std::size_t n : {1u, 2u, 7u, 4096u, 1048576u}) {
+    Mailbox a(1, 1, n), b(2, 1, n);
+    auto ar = a.ref(), br = b.ref();
+    Bytes expected(n);
+    for (std::size_t i = 0; i < n; ++i) expected[i] = static_cast<std::uint8_t>(i * 31 + 7);
+    {
+      Bytes sender(n + 2, 0xad);
+      std::copy(expected.begin(), expected.end(), sender.begin() + 1);
+      auto slice = std::span(sender).subspan(1, n);
+      a.send(ar, slice);
+      require(b.try_send(br, slice), "second recipient refused exact-fit slice");
+      require(!a.try_send(ar, slice), "full mailbox accepted duplicate");
+      std::fill(sender.begin(), sender.end(), 0x13);
+    }
+    auto first = a.receive();
+    require(first && *first == expected, "first copy changed with sender");
+    first->front() = 0x8b;
+    auto second = std::get<Bytes>(b.poll(br));
+    require(second == expected && first->data() != second.data(), "recipient alias or corrupt slice");
+    second.front() = 0x2b;
+    a.close();
+    b.close();
+    require(first->front() == 0x8b && second.front() == 0x2b, "retirement changed delivered bytes");
+  }
+  std::cout << "PASS Forge detached fanout sizes=5 HOST_ONLY\n";
+}
+
 } // namespace
 
 int main() {
   try {
+    test_detached_fanout();
+    test_dequeue_abort_restart_conservation();
     test_capacity_and_restart();
     test_parallel_producers();
     test_restart_race();

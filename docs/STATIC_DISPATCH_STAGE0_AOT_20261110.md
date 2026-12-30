@@ -4,6 +4,10 @@ Status: bounded real compiler/assembly gate, **not** language-wide dispatch pari
 
 ## Implemented source subset
 
+This gate uses the explicit `parse_direct`, `verify_direct` and
+`emit_direct_asm` APIs. Other Forge profiles retain their own entry,
+type, symbol, effect and resource policies.
+
 Forge's `compiler/call_native.cpp` parses up to 64 statically named
 functions with at most four `int` parameters. Every `Kind::Call` binds to
 one deterministic function index before publication. The compiler accepts
@@ -117,8 +121,8 @@ exit (Bash status 132); an unexpected return or unrelated failure is rejected.
 
 **Execution-budget parity:** The callable interpreter already deducts one unit
 of its 200,000-node budget before visiting each AST node. Generated x86-64
-AOT now uses `%r9` as a private per-entry fuel register: it initializes
-`%r9 = 200000`, then checks and decrements fuel before each emitted AST
+AOT now uses `%r12` as a private per-entry fuel register: it initializes
+`%r12 = 200000`, then checks and decrements fuel before each emitted AST
 node. All emitted calls are direct and take at most four SysV argument
 registers, so none uses or transfers the fuel register across a foreign
 ABI. Exhaustion traps through `.Lores_budget: ud2` without global mutable
@@ -155,4 +159,4 @@ codegen, or Rust/Wasm backend equivalence.
 
 ### Explicit trusted-host scalar entry ABI
 
-The default `emit-call-asm x86_64 file.atto` still rejects parameterized main and exports only `oresforge_entry()`. The opt-in `emit-call-asm-args x86_64 file.atto N` requires an exact declaration arity of 1–4 i64 values and exports only `oresforge_entry_i64_N`; it must be linked by a trusted host using the matching C prototype. `run-calls` binds its actual argument count. This does not authorize arbitrary untrusted native guest entry or broaden the language subset.
+The direct verifier uses the zero-argument entry by default. The general `emit-call-asm` command retains its checked ABI. The opt-in `emit-call-asm-args x86_64 file.atto N` requires an exact declaration arity of 1–4 i64 values and exports only `oresforge_entry_i64_N`; it must be linked by a trusted host using the matching C prototype. `run-calls` binds its actual argument count. This does not authorize arbitrary untrusted native guest entry or broaden the language subset.
