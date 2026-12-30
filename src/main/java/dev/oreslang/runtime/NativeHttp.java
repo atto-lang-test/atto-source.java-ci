@@ -969,7 +969,7 @@ public final class NativeHttp implements AutoCloseable {
         private void abort(int status, boolean cancelOwner, OresFuture<Void> expectedDeadline) {
             boolean send, alreadyClosed;
             synchronized (this) {
-                if (expectedDeadline != null && (deadline != expectedDeadline || terminal)) return;
+                if (expectedDeadline != null && deadline != expectedDeadline) return;
                 if (cancelOwner) cancelDeadlineLocked();
                 alreadyClosed = terminal;
                 // A reserved response that never reached the wire may still
@@ -1007,7 +1007,8 @@ public final class NativeHttp implements AutoCloseable {
                 // successful when the request has already been terminated.
                 HttpResponseWirePhase.requireLiveFinish(terminal);
                 terminal = true;
-                cancelDeadlineLocked();
+                // Fresh request actors still owe their physical retirement.
+                // Release revokes the deadline only after that debt is gone.
             }
             try { raw.close(); } finally { synchronized (this) { transportClosed = true; } release(); }
         }
