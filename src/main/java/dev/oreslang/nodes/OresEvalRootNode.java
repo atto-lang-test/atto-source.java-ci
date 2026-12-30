@@ -299,6 +299,24 @@ public final class OresEvalRootNode extends RootNode {
 
         private String kind() { return kind; }
 
+        /** copy!: a new array. The checker proves the elements Copy; mutable ones still fail closed. */
+        private NativeAttoSequence copyOfScalars() {
+            acquireRead();
+            try {
+                NativeAttoSequence result = new NativeAttoSequence(kind);
+                for (Object item : this) {
+                    if (item instanceof OresObject || item instanceof NativeAttoSequence
+                            || item instanceof OresKeyedMap<?, ?>) {
+                        throw new IllegalStateException("rt copy cannot alias mutable array elements");
+                    }
+                    result.add(item);
+                }
+                return result;
+            } finally {
+                releaseRead();
+            }
+        }
+
         private void acquireRead() {
             for (;;) {
                 int state = accessState.get();
@@ -2660,7 +2678,11 @@ public final class OresEvalRootNode extends RootNode {
                     case THROW -> {
                         if (function != null && function.trapped() && function.async()) {
                             Throwable failure = flow.failure();
-                            if (dev.oreslang.runtime.AsyncTrapAdmission.accepts(
+                            // A failed checked cast is raised by the evaluator itself, with
+                            // no cause and suppression disabled, so it hides nothing.
+                            boolean failedCast = failure instanceof OresCastError
+                                    && !cancellationUnwinding && activeCleanup.isEmpty();
+                            if (failedCast || dev.oreslang.runtime.AsyncTrapAdmission.accepts(
                                     failure, cancellationUnwinding, activeCleanup.isEmpty())) {
                                 done(trapErr(failure));
                             } else {
@@ -10674,6 +10696,9 @@ public final class OresEvalRootNode extends RootNode {
                         throw new SecurityException(
                                 "rt " + operation + " cannot duplicate or publish Atomic<int> "
                                         + "without proven shared-domain ownership");
+                    }
+                    if (operation.equals("copy") && value instanceof NativeAttoSequence sequence) {
+                        yield sequence.copyOfScalars();
                     }
                     if (operation.equals("copy") && value instanceof OresObject object) {
                         if (!withCopyEligibleClass(object.klass)) {

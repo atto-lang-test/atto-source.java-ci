@@ -29,7 +29,7 @@ final class RxFutureCancellationSelectLanguageTest {
                   val Channel<bool> stopped = Channel.new<bool>(1);
                   val SelectSet cases = SelectSet.new([
                     SelectCase.read(stopped),
-                    SelectCase.future(shared)
+                    SelectCase.future(share! shared)
                   ]);
 
                   writech stopped, true;
@@ -57,7 +57,7 @@ final class RxFutureCancellationSelectLanguageTest {
                   val Future<int> shared = compute();
                   val SelectSet cases = SelectSet.new([
                     SelectCase.read(stopped),
-                    SelectCase.future(shared)
+                    SelectCase.future(share! shared)
                   ]);
                   val Option<SelectResult> selected = select first from cases;
                   val SelectResult hit = selected.unwrap();

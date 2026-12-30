@@ -565,7 +565,7 @@ final class ReturnedDestructuringTest {
                   }
 
                   pub [Symbol.iterator](): Array<T> {
-                    return self.items;
+                    return copy! self.items;
                   }
                 end
 
