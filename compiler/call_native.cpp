@@ -131,7 +131,11 @@ class Parser {
       if(token_.text=="use" || token_.text=="namespace")
         fail(has_namespace?"FORGE_NAMESPACE_DUPLICATE: duplicate file header":
              "FORGE_NAMESPACE_HEADER_ORDER: namespace must precede declarations");
-      definition();
+      if (!index_root && !compact_chains_ && !matcher_profile_ && !has_namespace &&
+          token_.text=="define" && peek_next()=="class") {
+        if (names_.contains("main")) fail("duplicate main");
+        direct_class();
+      } else definition();
     }
     for (std::size_t i=0; i<module_.functions.size(); ++i) {
       if (module_.functions[i].name=="main") module_.entry=static_cast<int>(i);
@@ -314,6 +318,8 @@ class Parser {
       if (found==fields.end()) fail("unknown field");
       return found->second;
     };
+    struct Pending { std::size_t function, node; std::string name; std::size_t arity; };
+    std::vector<Pending> pending;
     auto methods = [&](const std::string& declaring, bool derived) {
       Table families;
       while (!take("end")) {
@@ -344,23 +350,114 @@ class Parser {
         current_->parameters=formals;
         current_->parameters.insert(current_->parameters.end(),params.begin(),params.end());
         expect(":"); expect(writes?"void":"int"); expect("{");
-        if (writes) { slot->second.write_index=field_ref(); expect("="); }
-        else expect("return");
-        auto atom = [&]() {
+        std::map<std::string,std::int64_t> locals;
+        auto scalar = [&]() {
           if (derived && token_.text=="self") fail("private inherited field");
           if (token_.text=="self") return add(Kind::Parameter,static_cast<std::int64_t>(field_ref()));
+          const auto local=locals.find(std::string(token_.text));
+          if (local!=locals.end()) { next(); return add(Kind::Constant,local->second); }
           const auto it=std::find(params.begin(),params.end(),token_.text);
           if (it!=params.end()) { next(); return add(Kind::Parameter,static_cast<std::int64_t>(fields.size())+(it-params.begin())); }
           return add(Kind::Constant,matcher_literal());
         };
-        int result=atom();
-        for (std::size_t n=1;take("+");++n) {
-          if (n>=32) fail("class expression budget exceeded");
-          result=add(Kind::Add,0,{}, {result,atom()});
+        auto shadowed = [&](const std::string& id) {
+          return locals.contains(id) || std::find(params.begin(),params.end(),id)!=params.end();
+        };
+        auto atom = [&]() {
+          if (writes || derived) return scalar();
+          const bool explicit_self=token_.text=="self";
+          if (!explicit_self && (token_.text.empty() || !name_start(token_.text) || peek_next()!="("))
+            return scalar();
+          if (explicit_self) { next(); expect("."); }
+          const auto id=name();
+          if (explicit_self && token_.text!="(") {
+            if (!fields.contains(id)) fail("unknown field");
+            return add(Kind::Parameter,static_cast<std::int64_t>(fields.at(id)));
+          }
+          if (!explicit_self && shadowed(id)) fail("unqualified method call is shadowed");
+          if (id=="init" || id=="receive" || id=="handle_state" || id=="constructor")
+            fail("reserved receiver operation");
+          expect("(");
+          std::vector<int> args;
+          for (std::size_t i=0;i<fields.size();++i)
+            args.push_back(add(Kind::Parameter,static_cast<std::int64_t>(i)));
+          if (!take(")")) {
+            do {
+              if (args.size()>=kInternalArgs) fail("wrong-arity");
+              args.push_back(scalar());
+            } while (take(","));
+            expect(")");
+          }
+          const auto arity=args.size()-fields.size();
+          const int call=add(Kind::Call,0,{},std::move(args));
+          pending.push_back({module_.functions.size()-1,static_cast<std::size_t>(call),id,arity});
+          return call;
+        };
+        auto sum = [&]() {
+          int value=atom();
+          for (std::size_t n=1;take("+");++n) {
+            if (n>=32) fail("class expression budget exceeded");
+            value=add(Kind::Add,0,{}, {value,atom()});
+          }
+          return value;
+        };
+        if (writes) {
+          slot->second.write_index=field_ref(); expect("=");
+          current_->result=sum(); expect(";"); expect("return"); expect(";");
+        } else {
+          // Nested blocks introduce literal locals. Keep both branches in
+          // checked IR so unreachable calls cannot bypass slot verification.
+          auto block = [&](auto&& recurse,unsigned depth) -> int {
+            if (depth>16) fail("receiver block depth");
+            const auto outer=locals;
+            int value=-1;
+            std::vector<int> effects;
+            while (token_.text!="}" && token_.text!="else" && token_.text!="fi") {
+              if (value>=0) fail("unreachable receiver statement");
+              if (take("return")) { value=sum(); expect(";"); }
+              else if (take("let")) {
+                expect("int"); auto id=name(); expect("=");
+                if (shadowed(id) || locals.size()>=32) fail("invalid receiver local");
+                locals.emplace(id,matcher_literal()); expect(";");
+              } else if (take("if")) {
+                const bool yes=take("true");
+                if (!yes) expect("false");
+                expect("do");
+                const int left=recurse(recurse,depth+1);
+                const int right=take("else")?recurse(recurse,depth+1):-1;
+                expect("fi");
+                if ((left<0)!=(right<0)) fail("partial receiver return");
+                if (left>=0) value=add(Kind::If,0,{}, {add(Kind::Boolean,yes),left,right});
+              } else if (depth==0 && take("for")) {
+                expect("("); expect("let"); expect("int"); const auto index=name();
+                if (shadowed(index)) fail("duplicate loop binding");
+                expect("="); expect("0"); expect(";"); expect(index); expect("<");
+                const auto count=matcher_literal();
+                if (count<1 || count>16) fail("receiver loop budget");
+                expect(";"); expect(index); expect("="); expect(index); expect("+");
+                expect("1"); expect(")"); expect("{");
+                const auto body=token_;
+                const auto cursor=at_;
+                for (std::int64_t i=0;i<count;++i) {
+                  token_=body; at_=cursor; locals[index]=i;
+                  const auto call=atom();
+                  if (current_->nodes.at(static_cast<std::size_t>(call)).kind!=Kind::Call)
+                    fail("receiver loop requires call");
+                  effects.push_back(call);
+                  expect(";"); expect("}");
+                }
+                locals.erase(index);
+              } else fail("unsupported receiver statement");
+            }
+            if (!effects.empty() && value<0) fail("missing receiver result");
+            for (auto it=effects.rbegin();it!=effects.rend();++it)
+              value=add(Kind::BindInt,0,{}, {*it,value});
+            locals=outer;
+            return value;
+          };
+          current_->result=block(block,0);
+          if (current_->result<0) fail("missing receiver result");
         }
-        current_->result=result;
-        expect(";");
-        if (writes) { expect("return"); expect(";"); }
         expect("}");
       }
       // The shared AOT corpus qualifies overloaded names by source arity.
@@ -382,6 +479,18 @@ class Parser {
     std::map<std::string,std::string> parents;
     tables.emplace(owner,methods(owner,false));
     check_contracts(owner,tables.at(owner));
+    // Resolve only after all declarations and singleton renaming. Do not
+    // freeze an inherited virtual call to the base implementation.
+    if (!pending.empty() && token_.text=="define") fail("open receiver calls need virtual slots");
+    for (const auto& call : pending) {
+      const auto& table=tables.at(owner);
+      const auto family=table.find(call.name);
+      if (family==table.end()) fail("unknown receiver method");
+      const auto slot=family->second.find(call.arity);
+      if (slot==family->second.end()) fail("wrong implicit call arity");
+      if (slot->second.mutating) fail("read-only self cannot invoke a writer");
+      module_.functions.at(call.function).nodes.at(call.node).name=slot->second.symbol;
+    }
     while (take("define")) {
       expect("class");
       const auto child=name();
