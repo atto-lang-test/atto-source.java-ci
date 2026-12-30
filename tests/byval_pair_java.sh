@@ -1,6 +1,11 @@
 #!/bin/sh
 # From repository root with a JDK supporting the project's Java 22 sources.
 set -eu
+case "${1-}" in
+    '') ;;
+    --native) command -v native-image >/dev/null ;;
+    *) echo "usage: $0 [--native]" >&2; exit 2 ;;
+esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/Build.java" <<'JAVA'
@@ -9,14 +14,58 @@ import java.nio.file.*;
 public class Build {
     public static void main(String[] args) throws Exception {
         String s = Files.readString(Path.of(args[0]));
+        s += """
+                fnc choose_x(u64 flag, rebind byval Point p, byval Point next): u64 {
+                    if flag eq 1 do
+                        set p <- next;
+                    fi
+                    return read_x(p);
+                }
+                fnc choose_y(u64 a, u64 b, rebind Point p, Point q): u64 {
+                    if a eq b do set p <- borrow! q; fi
+                    return p.y.n;
+                }
+                fnc replace_sum(rebind byval Point p, Point q): u64 {
+                    set p <- q;
+                    return sum(p);
+                }
+                """;
         String code = ByvalPairSource.compile(s);
+        String flat = s.substring(s.indexOf("define struct Point"))
+                .replace("Cell ", "u64 ").replace(".n", "");
+        if (!code.equals(ByvalPairSource.compile(flat)))
+            throw new AssertionError("different lowered code for flat pair");
+        String deep = s.replace("define struct Cell as", """
+                define struct L1 as u64 a; end
+                define struct L2 as L1 b; end
+                define struct L3 as L2 c; end
+                define struct Cell as""").replace("u64 n;", "L3 n;").replace(".n", ".n.c.b.a");
+        if (!code.equals(ByvalPairSource.compile(deep)))
+            throw new AssertionError("different lowered code at depth four");
         for (String variant : new String[]{s.replace("byval Point", "Point"),
                 s.replace("byval Point", "byval borrow! Point"),
                 s.replace("): u64", ") -> u64"), s.replace("read_y(p)", "read_y(borrow! p)")}) {
             if (variant.equals(s) || !code.equals(ByvalPairSource.compile(variant)))
                 throw new AssertionError("loan equivalence");
         }
-        for (String bad : new String[]{s.replace("u64 n;", "Point n;"),
+        for (String bad : new String[]{
+                deep.replace("define struct L1 as u64 a;", "define struct L0 as u64 z; end define struct L1 as L0 a;")
+                        .replace(".c.b.a", ".c.b.a.z"),
+                flat.replace("u64 y;", "u64 y; u64 z;"),
+                flat.replace("u64 y;", ""),
+                s.replace("rebind byval", "byval"),
+                s.replace("flag eq 1 do", "flag eq 1 then"),
+                s.replace("flag eq 1", "flag eq 18446744073709551616"),
+                s.replace("flag eq 1", "p eq 1"),
+                s.replace("set p <- next", "set p < - next"),
+                s.replace("set p <- next", "set p <- p"),
+                s.replace("set p <- next", "set next <- p"),
+                s.replace("set p <- next", "set p.x.n <- next"),
+                s.replace("u64 flag", "u64 p"),
+                s.replace("u64 a, u64 b", "u64 a, u64 a"),
+                s.replace("return sum(p)", "return choose_x(p)"),
+                s.replace("u64 flag", "u64 read_x").replace("flag eq 1", "read_x eq 1"),
+                s.replace("u64 n;", "Point n;"),
                 s.replace("Cell y;", "Cell x;"), s.replace("p.x.n", "p.x"),
                 s.replace("p.y.n", "p.y.z"), s.replace("byval Point", "mut byval Point"),
                 s.replace("byval Point", "byval mut Point"),
@@ -27,6 +76,7 @@ public class Build {
                 s.replace("read_y(p)", "sum(p)"), s.replace("p.x.n", "p"),
                 s.replace("return p.x.n;", "set p.x.n = 1; return p.x.n;"),
                 s + "fnc late(byval Point p): u64 { return p; }"}) {
+            if (bad.equals(s)) throw new AssertionError("ineffective mutation");
             try {
                 ByvalPairSource.compile(bad);
                 throw new AssertionError("accepted invalid input: " + bad);
@@ -48,6 +98,13 @@ public class Peer {
             AttoPair.atto_pair_sum(Long.MAX_VALUE,1) != Long.MIN_VALUE ||
             AttoPair.atto_pair_read_x(4,9) != 4 || AttoPair.atto_pair_read_y(4,9) != 9)
             throw new AssertionError();
+        if (AttoPair.atto_pair_choose_x(1,4,9,17,23) != 17 ||
+            AttoPair.atto_pair_choose_x(4294967297L,4,9,17,23) != 4 ||
+            AttoPair.atto_pair_choose_y(-1,-1,4,9,17,Long.MIN_VALUE) != Long.MIN_VALUE ||
+            AttoPair.atto_pair_choose_y(-1,4294967295L,4,9,17,23) != 9 ||
+            AttoPair.atto_pair_replace_sum(-1,1,17,23) != 40)
+            throw new AssertionError("local selection");
+        System.out.println("PASS flat and nested JVM rebind, both branches, full-width equality");
         try {
             AttoPair.atto_pair_sum(-1,1);
             throw new AssertionError("overflow wrapped");
@@ -67,5 +124,22 @@ java -cp "$tmp" Build tests/byval_pair_java.atto "$tmp/AttoPair.java"
 javac -proc:none -d "$tmp" "$tmp/AttoPair.java" "$tmp/Peer.java"
 javap -classpath "$tmp" -public -s AttoPair > "$tmp/descriptor"
 test "$(grep -Fc 'descriptor: (JJ)J' "$tmp/descriptor")" = 3
+for descriptor in '(JJJJ)J' '(JJJJJ)J' '(JJJJJJ)J'; do
+    test "$(grep -Fc "descriptor: $descriptor" "$tmp/descriptor")" = 1
+done
 java -Xint -cp "$tmp" Peer
 java -cp "$tmp" Peer
+
+if [ "${1-}" = --native ]; then
+    # Expose only the already generated application classes to image build.
+    # A successful host JVM run cannot satisfy this native assertion.
+    mkdir "$tmp/image"
+    cp "$tmp/AttoPair.class" "$tmp/Peer.class" "$tmp/image/"
+    (
+        cd "$tmp/image"
+        native-image --no-fallback -O1 -J-Xmx4g -cp . Peer pair-peer
+        test -x ./pair-peer
+        ./pair-peer
+        echo "PASS GraalVM Native Image byval peer"
+    )
+fi
