@@ -4,7 +4,7 @@
 -module(supervisor_retirement_tests).
 -behaviour(supervisor).
 -include_lib("eunit/include/eunit.hrl").
--export([init/1, start_worker/3, bench/0]).
+-export([init/1, start_worker/3, bench/0, bench_sustained/0]).
 
 init({Owner, Strategy, Intensity, Delay}) ->
     Specs = [#{id => Id, start => {?MODULE, start_worker, [Owner, Id, Delay]},
@@ -81,16 +81,29 @@ request(Pid, Expected) ->
 now_ns() -> erlang:monotonic_time(nanosecond).
 
 %% Run on a dedicated local VM. Exclude expected crash reports from timing.
-bench() ->
+bench() -> bench(50, 500, false).
+bench_sustained() -> bench(1000, 3000, true).
+
+bench(Warmup, Count, Sustained) ->
     Previous = maps:get(level, logger:get_primary_config()),
     ok = logger:set_primary_config(level, none),
     try
-        {ok, Sup} = supervisor:start_link(?MODULE, {self(), rest_for_one, 550, false}),
+        {ok, Sup} = supervisor:start_link(?MODULE, {self(), rest_for_one, Warmup + Count, false}),
         unlink(Sup),
         try
             A = started(a),
             B = started(b),
             C = started(c),
+            case Sustained of
+                false -> ok;
+                true ->
+                    lists:foreach(fun(I) -> request(C, I) end, lists:seq(1, 20000)),
+                    report(steady, lists:map(fun(I) ->
+                        Start = now_ns(),
+                        request(C, I),
+                        now_ns() - Start
+                    end, lists:seq(20001, 100000)))
+            end,
             {_, _, Samples} = lists:foldl(fun(I, {OldB, OldC, Acc}) ->
                 T0 = now_ns(),
                 request(A, 2 * I + 1),
@@ -106,8 +119,8 @@ bench() ->
                 request(NewC, 1),
                 T3 = now_ns(),
                 Times = {T1 - T0, T2 - T1, T3 - T1},
-                {NewB, NewC, case I < 50 of true -> Acc; false -> [Times | Acc] end}
-            end, {B, C, []}, lists:seq(0, 549)),
+                {NewB, NewC, case I < Warmup of true -> Acc; false -> [Times | Acc] end}
+            end, {B, C, []}, lists:seq(0, Warmup + Count - 1)),
             {Healthy, Neighbor, Recovery} = lists:unzip3(Samples),
             report(healthy, Healthy),
             report(neighbor, Neighbor),

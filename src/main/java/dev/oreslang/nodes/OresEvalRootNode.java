@@ -1284,8 +1284,9 @@ public final class OresEvalRootNode extends RootNode {
                         "actor '" + state.object().klass.name()
                                 + "' has no receive(ActorMail<T>) handler");
             }
-            if (methodContainsPotentialSuspension(receive)
-                    || receive.body().stream().anyMatch(this::containsSourceLoop)) {
+            // methodBodyMaySuspend includes synchronous loop backedges. Reuse
+            // that decision for this method identity across mailbox turns.
+            if (methodContainsPotentialSuspension(receive)) {
                 /*
                  * A synchronous receive method with a CPU-only loop also needs
                  * a heap-owned SourceTask: its loop backedges can then hand
@@ -8073,11 +8074,7 @@ public final class OresEvalRootNode extends RootNode {
             if (target instanceof Ast.MemberExpr member) {
                 Object receiver = eval(member.receiver(), env);
                 if (receiver instanceof OresObject object) {
-                    OwnedField targetField =
-                            object.owner.findField(
-                                    object.klass,
-                                    member.member(),
-                                    classVisitSet());
+                    OwnedField targetField = object.owner.findObjectField(object.klass, member.member());
                     if (targetField == null) {
                         throw new IllegalArgumentException(
                                 "unknown field " + member.member());
@@ -10902,8 +10899,7 @@ public final class OresEvalRootNode extends RootNode {
                         if (!object.fields.containsKey(target.member())) {
                             throw new IllegalArgumentException("unknown field " + target.member());
                         }
-                        OwnedField ownedField = object.owner.findField(
-                                object.klass, target.member(), classVisitSet());
+                        OwnedField ownedField = object.owner.findObjectField(object.klass, target.member());
                         if (ownedField == null) {
                             throw new IllegalArgumentException("unknown field " + target.member());
                         }
@@ -11574,6 +11570,48 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object member(Object receiver, String name, Env env) {
+            // Keep envelope and state reads in a small compilable method.
+            // Neither final receiver type can implement a built-in facade.
+            if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
+                return switch (name) {
+                    case "value" -> mail.value();
+                    case "recipient" -> mail.recipient();
+                    case "sender" -> mail.sender().isPresent()
+                            ? new OptionValue(true, mail.sender().orElseThrow())
+                            : new OptionValue(false, null);
+                    case "sequence" -> mail.sequence();
+                    default -> throw new IllegalArgumentException(
+                            "unknown ActorMail member " + name);
+                };
+            }
+            if (receiver instanceof OresObject object) {
+                if (object.fields.containsKey(name)) {
+                    OwnedField ownedField = object.owner.findObjectField(object.klass, name);
+                    if (ownedField != null) {
+                        object.owner.requireClassMemberVisible(
+                                ownedField.field().visibility(),
+                                ownedField.owner(),
+                                env == null ? null : env.accessClass(),
+                                "field",
+                                ownedField.field().name());
+                    }
+                    Object value = object.fields.get(name);
+                    if (value == UNINITIALIZED_FIELD) {
+                        throw new IllegalArgumentException(
+                                "field '" + object.klass.name() + "." + name
+                                        + "' is read before constructor initialization");
+                    }
+                    return value;
+                }
+                if (object.owner.hasInstanceMethodNamed(object.klass, name, classVisitSet())) {
+                    return new BoundMethod(object, name, env == null ? null : env.accessClass());
+                }
+                throw new IllegalArgumentException("unknown member " + object.klass.name() + "." + name);
+            }
+            return otherMember(receiver, name, env);
+        }
+
+        private Object otherMember(Object receiver, String name, Env env) {
             if (receiver instanceof String text && name.equals("length")) {
                 return (long) text.codePointCount(0, text.length());
             }
@@ -13145,18 +13183,6 @@ public final class OresEvalRootNode extends RootNode {
                             "unknown ActorOutput member " + name);
                 };
             }
-            if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
-                return switch (name) {
-                    case "value" -> mail.value();
-                    case "recipient" -> mail.recipient();
-                    case "sender" -> mail.sender().isPresent()
-                            ? new OptionValue(true, mail.sender().orElseThrow())
-                            : new OptionValue(false, null);
-                    case "sequence" -> mail.sequence();
-                    default -> throw new IllegalArgumentException(
-                            "unknown ActorMail member " + name);
-                };
-            }
             if (receiver instanceof OresFuture<?> future) {
                 return switch (name) {
                     case "map" -> (Invokable) args -> {
@@ -13321,31 +13347,6 @@ public final class OresEvalRootNode extends RootNode {
                     return new StaticFunctionValue(klass.owner(), klass.klass(), name, env == null ? null : env.accessClass());
                 }
                 throw new IllegalArgumentException("unknown static member " + klass.klass().name() + "." + name);
-            }
-            if (receiver instanceof OresObject object) {
-                if (object.fields.containsKey(name)) {
-                    OwnedField ownedField = object.owner.findField(
-                            object.klass, name, classVisitSet());
-                    if (ownedField != null) {
-                        object.owner.requireClassMemberVisible(
-                                ownedField.field().visibility(),
-                                ownedField.owner(),
-                                env == null ? null : env.accessClass(),
-                                "field",
-                                ownedField.field().name());
-                    }
-                    Object value = object.fields.get(name);
-                    if (value == UNINITIALIZED_FIELD) {
-                        throw new IllegalArgumentException(
-                                "field '" + object.klass.name() + "." + name
-                                        + "' is read before constructor initialization");
-                    }
-                    return value;
-                }
-                if (object.owner.hasInstanceMethodNamed(object.klass, name, classVisitSet())) {
-                    return new BoundMethod(object, name, env == null ? null : env.accessClass());
-                }
-                throw new IllegalArgumentException("unknown member " + object.klass.name() + "." + name);
             }
             if (receiver instanceof List<?> rawList) {
                 return switch (name) {
@@ -14627,6 +14628,15 @@ public final class OresEvalRootNode extends RootNode {
                         "private " + kind + " '" + owner.name() + "." + name
                                 + "' is accessible only from code declared in class " + owner.name());
             }
+        }
+
+        private OwnedField findObjectField(Ast.ClassDecl klass, String name) {
+            // Direct declarations win before any parent traversal. Allocate
+            // the cycle guard only when we actually have to walk parents.
+            for (Ast.FieldDecl field : klass.fields()) {
+                if (field.name().equals(name)) return new OwnedField(klass, field);
+            }
+            return klass.parents().isEmpty() ? null : findField(klass, name, classVisitSet());
         }
 
         private OwnedField findField(

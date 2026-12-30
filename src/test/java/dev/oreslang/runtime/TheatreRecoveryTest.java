@@ -67,8 +67,9 @@ final class TheatreRecoveryTest {
     void repeatedCrashToFirstUsefulReplies() throws Exception {
         // Same three ordered counters and workload as supervisor_retirement_tests:bench/0.
         // Timings include host discovery, message boundaries and reply validation.
-        int warmup = 50;
-        int samples = 500;
+        boolean sustained = Boolean.getBoolean("theatre.sustained");
+        int warmup = sustained ? 1000 : 50;
+        int samples = sustained ? 3000 : 500;
         long[] recovery = new long[samples];
         long[] healthy = new long[samples];
         long[] neighbor = new long[samples];
@@ -91,6 +92,18 @@ final class TheatreRecoveryTest {
             var a = current(children, "a");
             var b = current(children, "b");
             var c = current(children, "c");
+            if (sustained) {
+                // C will be replaced on the very first crash. Every new C must
+                // still start at zero despite the long-lived state of this one.
+                for (int i = 1; i <= 20_000; i++) assertEquals((long) i, request(c, 1L));
+                long[] steady = new long[80_000];
+                for (int i = 0; i < steady.length; i++) {
+                    long start = System.nanoTime();
+                    assertEquals(20_001L + i, request(c, 1L));
+                    steady[i] = System.nanoTime() - start;
+                }
+                report("steady", steady);
+            }
             for (int i = 0; i < warmup + samples; i++) {
                 long start = System.nanoTime();
                 assertEquals(2L * i + 1, request(a, 1L));
