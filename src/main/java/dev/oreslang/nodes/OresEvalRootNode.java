@@ -1344,7 +1344,7 @@ public final class OresEvalRootNode extends RootNode {
                         startSourceMethodTask(
                                 receive,
                                 state.object(),
-                                List.of(mail));
+                                List.of(mail), true);
                 context.actors().suspendCurrentUserMailboxUntil(completion);
                 return;
             }
@@ -3110,11 +3110,20 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.MethodDecl method,
                 OresObject receiver,
                 List<?> arguments) {
+            return startSourceMethodTask(method, receiver, arguments, false);
+        }
+
+        private OresFuture<Object> startSourceMethodTask(
+                Ast.MethodDecl method,
+                OresObject receiver,
+                List<?> arguments,
+                boolean receive) {
             SourceTask task = new SourceTask(method, receiver, arguments);
             chargeHeapCallFrame(task);
             OresFuture<Object> future;
             if (ActorRuntime.inActorExecution()) {
-                future = context.actors().startActorTask(task);
+                future = receive ? context.actors().startActorReceiveTask(task)
+                        : context.actors().startActorTask(task);
                 context.actors().ownCurrentActorFuture(future);
             } else {
                 OresScheduler current = OresScheduler.current();
@@ -16749,6 +16758,11 @@ public final class OresEvalRootNode extends RootNode {
 
         @Override public boolean serialReceive() {
             return object.klass.actorConcurrency().serialReceive();
+        }
+
+        @Override public boolean reentrantSourceReceive() {
+            return !serialReceive() && object.klass.fields().isEmpty()
+                    && object.klass.parents().isEmpty();
         }
 
         @Override public dev.oreslang.runtime.SealedScalarState sealedScalarState() { return object.sealed; }
