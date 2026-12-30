@@ -5103,6 +5103,45 @@ public final class Parser {
         }
     }
 
+    // Keep the physical request separate from the read loan and local assignment.
+    // Only the verified aggregate emitter may consume a direct formal today.
+    record LoanFormal(Ast.Param parameter, boolean direct, boolean rebindable, int end) {}
+
+    private static boolean loanModifier(List<Token> input, int at, String spelling) {
+        if (at + 2 >= input.size()) return false;
+        Token token = input.get(at);
+        if (token.type() != IDENT || !spelling.equals(token.lexeme())) return false;
+        Token.Type next = input.get(at + 1).type();
+        // Preserve nominal types named byval/rebind and name-first parameters.
+        if (next != IDENT && next != MUT) return false;
+        Token.Type after = input.get(at + 2).type();
+        return after != COMMA && after != RPAREN;
+    }
+
+    static LoanFormal readLoanFormal(List<Token> input, int start) {
+        int i = start;
+        boolean rebind = loanModifier(input, i, "rebind");
+        if (rebind) i++;
+        boolean direct = loanModifier(input, i, "byval");
+        if (direct) i++;
+        Token head = input.get(i);
+        if (head.type() == IDENT && head.lexeme().equals("borrow")
+                && i + 1 < input.size() && input.get(i + 1).type() == BANG) {
+            Token bang = input.get(i + 1);
+            if (head.line() != bang.line() || head.column() + 6 != bang.column()
+                    || i + 2 >= input.size() || (input.get(i + 2).line() == bang.line()
+                    && input.get(i + 2).column() <= bang.column() + 1))
+                throw new IllegalArgumentException("E_BYVAL_BORROW at line " + head.line());
+            i += 2;
+        }
+        if (i + 2 >= input.size() || input.get(i).type() != IDENT || input.get(i + 1).type() != IDENT
+                || (input.get(i + 2).type() != COMMA && input.get(i + 2).type() != RPAREN))
+            throw new IllegalArgumentException("E_BYVAL_MODE at line " + head.line());
+        Ast.TypeRef type = Ast.TypeRef.simple(input.get(i).lexeme());
+        Ast.Param loan = new Ast.Param(Ast.TypeRef.borrowed(type, false), input.get(i + 1).lexeme());
+        return new LoanFormal(loan, direct, rebind, i + 2);
+    }
+
     private List<Ast.Param> parseParametersUntil(Token.Type terminator) {
         return parseParametersUntil(terminator, java.util.Set.of());
     }
@@ -5123,6 +5162,11 @@ public final class Parser {
         if (check(terminator)) return List.of();
         List<Ast.Param> params = new ArrayList<>();
         do {
+            if (loanModifier(tokens, current, "byval") ||
+                    (loanModifier(tokens, current, "rebind") && loanModifier(tokens, current + 1, "byval"))) {
+                readLoanFormal(tokens, current);
+                throw error(peek(), "E_BYVAL_LAYOUT: direct formal requires verified aggregate lowering");
+            }
             // The parameter-specific structural sigil must not bypass
             // the retired lowercase collection type alias rejection.
             if (check(TILDE) && current + 2 < tokens.size()
