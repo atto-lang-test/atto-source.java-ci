@@ -5465,6 +5465,20 @@ public final class TypeChecker {
                                         + " cannot duplicate or share Atomic<int> before "
                                         + "shared-domain ownership and lifetime lowering");
                     }
+                    if (runtime.operation().equals("share")) {
+                        Type referent = deref(operand);
+                        if (referent instanceof Named named) {
+                            if (named.name().equals("Shared") && named.arguments().size() == 1
+                                    && findClass("Shared") == null && findTypeAlias("Shared") == null) {
+                                yield referent;
+                            }
+                            Ast.ClassDecl klass = findClass(named.name());
+                            if (!(operand instanceof Borrow) && withCopyEligibleClass(klass)) {
+                                requireFrozenSharedProfile();
+                                yield new Named("Shared", List.of(referent));
+                            }
+                        }
+                    }
                     // A copied primitive is a detached value, not a retained loan.
                     // Keep nominal/container capabilities intact: their deep-copy
                     // and lifetime contracts require separate proofs.
@@ -7936,6 +7950,19 @@ public final class TypeChecker {
                                     + "invoke it directly or wrap that call in an explicit lambda");
                 }
                 throw new IllegalArgumentException("unknown structural member '" + member.member() + "'");
+            }
+            if (deref(receiver) instanceof Named shared && shared.name().equals("Shared")
+                    && shared.arguments().size() == 1 && findClass("Shared") == null
+                    && shared.arguments().getFirst() instanceof Named payload) {
+                Ast.ClassDecl klass = findClass(payload.name());
+                if (!withCopyEligibleClass(klass)) {
+                    throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: unverified frozen payload");
+                }
+                ResolvedField field = findFieldTarget(klass, payload, member.member(), new LinkedHashSet<>());
+                if (field == null || field.field().visibility() != Ast.Visibility.PUBLIC) {
+                    throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: shared payload supports public immutable field reads only");
+                }
+                return classFieldType(field.owner(), field.field());
             }
             if (receiver instanceof Named named) {
                 Ast.ClassDecl klass = findClass(named.name());
@@ -11120,6 +11147,10 @@ public final class TypeChecker {
         }
         Type receiver = receiverDispatchType(
                 unwrapMutexGuard(deref(rawReceiver)));
+        if (writing && receiver instanceof Named named && named.name().equals("Shared")
+                && findClass("Shared") == null) {
+            throw new IllegalArgumentException("E_SHARED_MUTATION: cannot mutate a frozen shared payload");
+        }
         if (writing && receiver instanceof Record record && record.readOnly()) {
             throw new IllegalArgumentException(
                     "cannot mutate a read-only structural record value");
@@ -11248,6 +11279,10 @@ public final class TypeChecker {
         if (named.name().equals("Map")) {
             throw new IllegalArgumentException(
                     where + " cannot transfer affine Map<K,V> through actor mail in V1");
+        }
+        if (named.name().equals("Shared") && findClass("Shared") == null) {
+            throw new IllegalArgumentException("E_SHARE_DOMAIN: " + where
+                    + " cannot transfer a local frozen owner through actor mail in this profile");
         }
 
         if (named.name().equals("UdpSocket") || named.name().equals("UdpPacket")
@@ -16435,6 +16470,15 @@ public final class TypeChecker {
         throw new IllegalArgumentException("E_TYPE_QUERY_UNBOUND: " + binding);
     }
 
+    private void requireFrozenSharedProfile() {
+        if (preludeProfile == AutomaticPrelude.Profile.CORE) {
+            throw new IllegalArgumentException("E_ALLOC_PROFILE_REQUIRED: share! requires an allocator-enabled frozen owner profile");
+        }
+        if (findClass("Shared") != null || findTypeAlias("Shared") != null) {
+            throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: Shared intrinsic is shadowed by a local type");
+        }
+    }
+
     /**
      * Generic arity for compiler-owned core names is read from CoreTypeRegistry.
      * This is deliberately limited to explicit ordinary type arguments: array
@@ -17195,6 +17239,24 @@ public final class TypeChecker {
                     throw new IllegalArgumentException(ref.name() + "<void> is invalid");
                 }
                 yield new Named(ref.name().equals("Generator") ? "Iterator" : ref.name().equals("AsyncGenerator") ? "AsyncIterator" : ref.name(), List.of(element));
+            }
+            case "Shared" -> {
+                Ast.ClassDecl declared = findClass("Shared");
+                if (declared != null) {
+                    List<Ast.TypeRef> ordered = orderedNominalTypeArguments(
+                            ref, declared.genericParameters(), "class " + declared.name());
+                    yield new Named(qualifiedClassName(declared),
+                            ordered.stream().map(arg -> resolve(arg, generics, self)).toList());
+                }
+                requireFrozenSharedProfile();
+                if (ref.inferArguments() || ref.arguments().size() != 1) {
+                    throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: Shared requires one concrete immutable payload type");
+                }
+                Type element = resolve(ref.arguments().getFirst(), generics, self);
+                if (!(element instanceof Named named) || !withCopyEligibleClass(findClass(named.name()))) {
+                    throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: Shared payload requires a verified immutable scalar-field class");
+                }
+                yield new Named("Shared", List.of(element));
             }
             case "SharedMutex" -> {
                 if (ref.inferArguments() || ref.arguments().size() != 1) throw new IllegalArgumentException("SharedMutex requires exactly one explicit type argument");
