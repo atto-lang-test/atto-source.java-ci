@@ -102,6 +102,11 @@ final class ConditionalPurity {
         } else if (expr instanceof Ast.BinaryExpr b) {
             expression(b.left(), locals, restricted);
             expression(b.right(), locals, restricted);
+        } else if (expr instanceof Ast.ObjectExpr object) {
+            for (var field : object.fields()) {
+                if (field.spread()) throw reject("unproved aggregate spread");
+                expression(field.value(), locals, restricted);
+            }
         } else if (expr instanceof Ast.TypeTestExpr test && test.binding() == null) {
             expression(test.value(), locals, restricted);
         } else if (expr instanceof Ast.AwaitExpr await && !await.coreAdapter()
