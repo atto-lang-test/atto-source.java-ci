@@ -183,6 +183,56 @@ final class ActorTcpStopTest {
     }
 
     @Test
+    void guestTimersPublishOnTheVMControlCarrier() throws Exception {
+        String property = "ores.runtime.control.parallelism";
+        String previous = System.setProperty(property, "1");
+        try (Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false)
+                .arguments(OresLanguage.ID, CAPABILITIES).build()) {
+            OresContext runtime = runtime(context);
+            OresVM vm = runtime.vm();
+            assertEquals(1, vm.controlParallelism());
+            var controlCarrier = new CompletableFuture<Thread>();
+            var release = new CountDownLatch(1);
+            OresFuture<Void> occupied = vm.executeControl(() -> {
+                controlCarrier.complete(Thread.currentThread());
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(failure);
+                }
+            });
+            Thread carrier = controlCarrier.get(5, TimeUnit.SECONDS);
+            try {
+                long before = System.nanoTime();
+                OresFuture<Void> timer = runtime.guestTimers().afterNanos(TimeUnit.MILLISECONDS.toNanos(30));
+                var published = new CompletableFuture<Thread>();
+                timer.whenCompleteRuntime((ignored, failure) -> {
+                    if (failure != null) published.completeExceptionally(failure);
+                    else if (!OresVM.onNioWorker())
+                        published.completeExceptionally(new AssertionError("timer did not publish on the VM poll lease"));
+                    else published.complete(Thread.currentThread());
+                });
+                OresFuture<Void> cancelled = runtime.guestTimers().afterNanos(TimeUnit.MINUTES.toNanos(1));
+                assertTrue(cancelled.cancel(false));
+                assertFalse(timer.isDone());
+                release.countDown();
+                timer.get(5, TimeUnit.SECONDS);
+                assertTrue(System.nanoTime() - before >= TimeUnit.MILLISECONDS.toNanos(30));
+                assertSame(carrier, published.get(5, TimeUnit.SECONDS));
+                assertTrue(vm.nioReadiness().awaitIdle(5, TimeUnit.SECONDS));
+                assertTrue(cancelled.isCancelled());
+            } finally {
+                release.countDown();
+                occupied.get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+    }
+
+    @Test
     void cancellationCannotEraseOwnedWriteOrAnnounceDoneBeforeTransportCallback() throws Exception {
         try (Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false)
                 .arguments(OresLanguage.ID, CAPABILITIES).build()) {

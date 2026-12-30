@@ -58,7 +58,7 @@ public final class OresContext implements AutoCloseable {
     public AsyncNativeIo nativeIo() { return nativeIo; }
     // Guest-visible timers (process.sleep_async). Revoked before actor and
     // native I/O retirement so no clock callback outlives the context.
-    private final OresTimers guestTimers = new OresTimers();
+    private final OresTimers guestTimers;
     public OresTimers guestTimers() { return guestTimers; }
     /** Typed intrinsic only; returns guest-owned scalar data, never host handles. */
     public OresFuture<java.util.List<Object>> submitWorkflowGuest(Object payload) {
@@ -228,6 +228,7 @@ public final class OresContext implements AutoCloseable {
                     "Oreslang VM startup barrier was not established before context admission");
         }
 
+        guestTimers = new OresTimers(vm.nioReadiness());
         ActorRuntime actors = null;
         AsyncRuntime async = null;
         RuntimeGarbageCollector gc = null;
