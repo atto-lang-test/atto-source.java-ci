@@ -17,3 +17,15 @@ and duplicate or unknown supervisor selections are rejected.
 This measures a synchronous JVM fast path. It does not exercise Truffle,
 Native Image, overlapping receives or physical heap metering. The prior
 static compiler entry and checked exporter retain their own contracts.
+
+## Hosted child budget
+
+The launcher reads `ATTO_WORKERS_MAX_CHILDREN` before starting the group.
+An absent setting retains the profile's existing bounds. Accept one ASCII
+digit from 1 through 8. A malformed setting yields `E_SPAWN_POLICY` and
+excess children yield `E_SPAWN_QUOTA`, both with exit 1 before readiness.
+A serial counter consumes one slot across all turns. This policy cannot
+increase compiler limits or supply a missing supervisor.
+
+This is hosted behavior. Environment access, output and scheduling stay
+outside portable core and alloc. No guest environment capability is granted.
