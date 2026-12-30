@@ -1613,6 +1613,19 @@ public final class OwnershipChecker {
             checkBinding(binding, scope);
             return;
         }
+        if (stmt instanceof Ast.ExprStmt statement && statement.expression() instanceof Ast.CallExpr call
+                && call.callee() instanceof Ast.MemberExpr method && method.member().equals("close")
+                && method.receiver() instanceof Ast.NameExpr name) {
+            VarState state = scope.lookup(name.name());
+            if (state != null && state.linePlan) {
+                if (scope.locals.get(name.name()) != state || !call.arguments().isEmpty()
+                        || call.typeArgumentsPresent())
+                    throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: close in the plan's binding scope");
+                requireUsable(state, name.name(), false);
+                move(state, name.name());
+                return;
+            }
+        }
         if (stmt instanceof Ast.DestructureStmt destructure) {
             // Immediate tuple unpacking does not store references in an owned
             // container. Give each resulting binding its own scoped borrow lease.
@@ -1711,14 +1724,17 @@ public final class OwnershipChecker {
             return;
         }
         if (stmt instanceof Ast.BreakStmt) {
+            requireLinePlanExitSafe(scope, false);
             if (loopDepth == 0) throw error(E_SYNTAX, "'break' may only appear inside loop or for");
             return;
         }
         if (stmt instanceof Ast.ContinueStmt) {
+            requireLinePlanExitSafe(scope, false);
             if (loopDepth == 0) throw error(E_SYNTAX, "'continue' may only appear inside loop or for");
             return;
         }
         if (stmt instanceof Ast.ReturnStmt ret) {
+            requireLinePlanExitSafe(scope, true);
             if (discardingSelectReturn) {
                 // The returned expression is evaluated as a side effect only.
                 // It never escapes the selected arm or its actor's heap.
@@ -2354,7 +2370,82 @@ public final class OwnershipChecker {
         recordRuntimeParkingCall(unresolvedParkingTarget, scope, label);
     }
 
+    private static Ast.TypeRef lineResultRef() {
+        return new Ast.TypeRef("Result", List.of(
+                new Ast.TypeRef("Option", List.of(Ast.TypeRef.simple("String")), false),
+                Ast.TypeRef.simple("IoError")), false);
+    }
+
+    private static Ast.TypeRef lineSelectType(String name) {
+        return new Ast.TypeRef(name, List.of(lineResultRef()), false);
+    }
+
+    private boolean isLinePlanFactory(Ast.Expr expression, Scope scope) {
+        return expression instanceof Ast.CallExpr call
+                && call.callee() instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr factory
+                && factory.name().equals("SelectPlan") && member.member().equals("from_list")
+                && scope.lookup("SelectPlan") == null && !modules.contains("SelectPlan")
+                && !classes.containsKey("SelectPlan") && !ambiguousClasses.contains("SelectPlan")
+                && !functions.containsKey("SelectPlan") && !ambiguousFunctions.contains("SelectPlan")
+                && !interfaces.containsKey("SelectPlan") && !ambiguousInterfaces.contains("SelectPlan")
+                && !hasLocalTypeAliasNamed("SelectPlan")
+                && checkedProgram.imports().stream().noneMatch(i -> i.wildcard()
+                    || i.names().stream().anyMatch(n -> ImportRules.localName(i, n).equals("SelectPlan")));
+    }
+
+    private void bindLinePlan(Ast.BindingStmt binding, Scope scope) {
+        Ast.CallExpr call = (Ast.CallExpr) binding.initializer();
+        if (binding.kind() != Ast.BindingKind.VAL || binding.declaredType() != null
+                || call.arguments().size() != 1 || !(call.arguments().getFirst() instanceof Ast.ListExpr cases))
+            throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: requires an inferred fixed val plan");
+        List<VarState> sources = new ArrayList<>();
+        boolean stdin = false;
+        for (Ast.Expr item : cases.elements()) {
+            if (!(item instanceof Ast.CallExpr read) || read.arguments().size() != 1)
+                throw error(E_UNSUPPORTED, "E_LINE_SELECT_PLAN: invalid read descriptor");
+            Ast.Expr endpoint = read.arguments().getFirst();
+            if (endpoint instanceof Ast.NameExpr name) {
+                VarState owner = requireState(scope, name.name());
+                requireUsable(owner, name.name(), false);
+                if (owner.origin != Origin.LOCAL || owner.kind != ValueKind.MOVE_ONLY
+                        || owner.rebindable || owner.borrowSource != null || owner.aliasSource != null
+                        || owner.immutableBorrows != 0 || owner.mutableBorrowed || sources.contains(owner))
+                    throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: descriptor requires a distinct stable unborrowed local owner");
+                sources.add(owner);
+            } else if (endpoint instanceof Ast.MemberExpr input && input.member().equals("in")
+                    && input.receiver() instanceof Ast.NameExpr stdio && stdio.name().equals("stdio") && !stdin) {
+                if (scope.visibleStates().stream().anyMatch(plan -> plan.linePlan && plan.lineStdin && !plan.moved))
+                    throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: stdin retained by another plan");
+                stdin = true;
+            } else throw error(E_UNSUPPORTED, "E_LINE_SELECT_PLAN: invalid line endpoint");
+        }
+        VarState plan = new VarState(lineSelectType("SelectPlan"), false, false, ValueKind.MOVE_ONLY, Origin.LOCAL);
+        plan.linePlan = true;
+        plan.lineStdin = stdin;
+        plan.linePlanSources = List.copyOf(sources);
+        plan.linePlanLoopDepth = loopDepth;
+        scope.define(binding.name(), plan);
+    }
+
+    private static void requireNoLinePlanAlias(VarState state, Scope scope) {
+        if (state.linePlan || scope.visibleStates().stream().anyMatch(plan ->
+                plan.linePlan && !plan.moved && (plan.linePlanSources.contains(state)
+                        || plan.lineStdin && Set.of("stdio.in", "stdio.stdin").contains(state.type.name()))))
+            throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: open line plan or retained endpoint cannot escape or be used independently");
+    }
+
+    private void requireLinePlanExitSafe(Scope scope, boolean returning) {
+        if (scope.visibleStates().stream().anyMatch(plan -> plan.linePlan && !plan.moved
+                && (returning || loopDepth <= plan.linePlanLoopDepth)))
+            throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: close the plan before leaving its scope");
+    }
+
     private void checkBinding(Ast.BindingStmt binding, Scope scope) {
+        if (isLinePlanFactory(binding.initializer(), scope)) {
+            bindLinePlan(binding, scope);
+            return;
+        }
         Ast.Expr sourceExpression = binding.initializer();
         if (sourceExpression instanceof Ast.RuntimeCallExpr moved && moved.operation().equals("take")
                 && moved.arguments().size() == 1) sourceExpression = moved.arguments().getFirst();
@@ -2464,7 +2555,10 @@ public final class OwnershipChecker {
         }
 
         value = retainBorrowForBinding(value);
-        Ast.TypeRef storedType = binding.declaredType() == null ? value.type : binding.declaredType();
+        Ast.TypeRef storedType = binding.declaredType() == null
+                || (binding.declaredType().equals(Ast.TypeRef.simple("SelectResult"))
+                    && value.type.equals(lineSelectType("SelectResult")))
+                ? value.type : binding.declaredType();
         String shortAlias = validatedShortAliases.get(binding);
         String inferredAlias = binding.inferredTypeName() == null
                 ? shortAlias : binding.inferredTypeName();
@@ -2692,6 +2786,7 @@ public final class OwnershipChecker {
         }
         if (expr instanceof Ast.NameExpr name) {
             VarState state = scope.lookup(name.name());
+            if (state != null) requireNoLinePlanAlias(state, scope);
             if (state == null && name.name().equals("None")) {
                 return new ValueInfo(
                         new Ast.TypeRef("Option", List.of(Ast.TypeRef.inferred()), false),
@@ -2852,6 +2947,15 @@ public final class OwnershipChecker {
                             ownershipRoot(place.owner()));
                 }
                 case "take" -> {
+                    if (argument instanceof Ast.MemberExpr member
+                            && member.member().equals("value") && member.receiver() instanceof Ast.NameExpr name) {
+                        VarState result = scope.lookup(name.name());
+                        if (result != null && result.type.equals(lineSelectType("SelectResult"))) {
+                            requireUsable(result, name.name(), false);
+                            move(result, name.name());
+                            yield new ValueInfo(lineResultRef(), ValueKind.MOVE_ONLY, null);
+                        }
+                    }
                     if (hasUnprovenCollectionRead(argument, scope, 0)) {
                         throw error(E_MOVE_UNPROVEN, "rt take of projected move-only collection data requires invalidation proof");
                     }
@@ -3185,11 +3289,25 @@ public final class OwnershipChecker {
                 && ambient.name().equals("stdio")
                 && scope.lookup("stdio") == null
                 && java.util.Set.of("in", "out", "err", "stdin", "stdout", "stderr").contains(member.member())) {
+            if (Set.of("in", "stdin").contains(member.member())
+                    && scope.visibleStates().stream().anyMatch(plan -> plan.linePlan && !plan.moved && plan.lineStdin))
+                throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: stdin retained by open plan");
             // Ambient stdio streams are runtime capability handles, not owned
             // guest data: binding one copies the handle (authority is checked at use).
             return new ValueInfo(Ast.TypeRef.simple("stdio." + member.member()), ValueKind.COPY, null);
         }
         if (expr instanceof Ast.MemberExpr member) {
+            if (member.receiver() instanceof Ast.NameExpr name) {
+                VarState state = scope.lookup(name.name());
+                if (state != null && state.type.equals(lineSelectType("SelectResult"))) {
+                    requireUsable(state, name.name(), false);
+                    if (member.member().equals("index"))
+                        return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
+                    if (member.member().equals("operation"))
+                        return new ValueInfo(Ast.TypeRef.simple("String"), ValueKind.COPY, null);
+                    throw error(E_MOVE_UNPROVEN, "E_LINE_SELECT_PLAN: extract selected line with take! result.value");
+                }
+            }
             if (member.receiver() instanceof Ast.CallExpr call && call.callee() instanceof Ast.NameExpr named
                     && scope.lookup(named.name()) == null) {
                 Ast.FunctionDecl selector = findFunction(named.name(), call.arguments().size());
@@ -3714,6 +3832,20 @@ public final class OwnershipChecker {
             return new ValueInfo(result, kindOfType(result), null);
         }
         if (expr instanceof Ast.DynamicSelectExpr selected) {
+            if (selected.cases() instanceof Ast.NameExpr name) {
+                VarState state = scope.lookup(name.name());
+                if (state != null && state.linePlan) {
+                    requireUsable(state, name.name(), false);
+                    if (selected.mode() == Ast.WaitMode.BLOCKING && selected.explicitAwait())
+                        checkExplicitSuspension(scope, "select from line plan");
+                    else if (selected.mode() != Ast.WaitMode.IMMEDIATE)
+                        throw error(E_UNSUPPORTED, "E_LINE_SELECT_PLAN: use explicit await or try select");
+                    Ast.TypeRef result = lineSelectType("SelectResult");
+                    return new ValueInfo(selected.mode() == Ast.WaitMode.IMMEDIATE
+                            ? new Ast.TypeRef("Option", List.of(result), false) : result,
+                            ValueKind.MOVE_ONLY, null);
+                }
+            }
             if (selected.mode() == Ast.WaitMode.BLOCKING) {
                 checkExplicitSuspension(scope, "select from cases");
             } else if (selected.mode() == Ast.WaitMode.NONBLOCKING
@@ -3952,6 +4084,13 @@ public final class OwnershipChecker {
     }
 
     private ValueInfo checkCall(Ast.CallExpr call, Scope scope) {
+        if (isLinePlanFactory(call, scope))
+            throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: requires a fixed local plan binding");
+        if (call.callee() instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr name) {
+            VarState receiver = scope.lookup(name.name());
+            if (receiver != null) requireNoLinePlanAlias(receiver, scope);
+        }
         if (call.callee() instanceof Ast.MemberExpr member
                 && Set.of("get_ready", "cancel_task").contains(member.member())) {
             Ast.TypeRef receiverType = syntacticType(member.receiver(), scope);
@@ -7126,7 +7265,10 @@ public final class OwnershipChecker {
             if (name.name().equals(recursiveBinding)) return;
             if (!locals.contains(name.name())) {
                 VarState state = outer.lookup(name.name());
-                if (state != null) captures.add(name.name(), state, write);
+                if (state != null) {
+                    requireNoLinePlanAlias(state, outer);
+                    captures.add(name.name(), state, write);
+                }
             }
             return;
         }
@@ -8270,6 +8412,7 @@ public final class OwnershipChecker {
         VarState state = scope.lookup(name);
         if (state == null) throw error(E_UNKNOWN, "unknown owned binding '" + name + "'");
         state.debugName = name;
+        requireNoLinePlanAlias(state, scope);
         return state;
     }
 
@@ -8714,7 +8857,7 @@ public final class OwnershipChecker {
                     "ActorMail", "ActorOutput", "ActorOutputStream",
                     "TaskFuture", "TcpConnection", "HttpExchange", "HttpServer",
                     "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
-                    "SelectCase", "SelectSet", "SelectResult",
+                    "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
                     "Iterator", "AsyncIterator" -> true;
             default -> false;
         }) {
@@ -9966,6 +10109,9 @@ public final class OwnershipChecker {
         private boolean moved;
         private boolean taskResultTaken;
         private boolean taskResultReceipt;
+        private boolean linePlan, lineStdin;
+        private int linePlanLoopDepth;
+        private List<VarState> linePlanSources = List.of();
         private int immutableBorrows;
         private boolean mutableBorrowed;
         private VarState borrowSource;
@@ -10063,6 +10209,8 @@ public final class OwnershipChecker {
             if (closed) return;
             closed = true;
             for (VarState state : locals.values()) {
+                if (state.linePlan && !state.moved)
+                    throw error(E_LIFETIME, "E_LINE_SELECT_PLAN: close the plan before leaving its binding scope");
                 if (state.borrowSource != null && state.borrowLease) {
                     VarState root = state.borrowSource;
                     if (state.kind == ValueKind.MUT_BORROW) {

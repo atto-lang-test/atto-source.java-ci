@@ -2449,6 +2449,7 @@ public final class OresEvalRootNode extends RootNode {
             // never exposes the internal cancellation marker to catch/trap.
             private final ArrayDeque<SourceCleanupFrame> activeCleanup =
                     new ArrayDeque<>();
+            private final IdentityHashMap<Env, List<SourceLinePlan>> scopedLinePlans = new IdentityHashMap<>();
             private boolean cancellationUnwinding;
             private boolean drainingCancellationCleanup;
             private boolean cancellationCleanupNeedsAdvance;
@@ -3811,6 +3812,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (expr instanceof Ast.CallExpr call) {
                 if (bufferedStdioProof != null && bufferedStdioProof.site(program, call) != null) return true;
+                if (linePlanConstructor(call)) return true;
                 for (Ast.Expr argument : call.arguments()) {
                     if (expressionContainsPotentialSuspension(argument, seen)) return true;
                 }
@@ -4036,7 +4038,17 @@ public final class OresEvalRootNode extends RootNode {
             // disarms the heap-owned cancellation frame exactly once.
             runStatements(task, statements, env, defers, 0, (owner, flow) -> {
                 owner.disarmSourceCleanup(cleanup);
-                continuation.accept(owner, flow);
+                List<SourceLinePlan> plans = owner.scopedLinePlans.get(env);
+                SourceFlow result = flow;
+                if (plans != null) {
+                    for (SourceLinePlan plan : List.copyOf(plans).reversed()) {
+                        try { plan.close(); }
+                        catch (RuntimeException | Error failure) {
+                            result = mergeFinallyFlow(result, SourceFlow.throwing(failure));
+                        }
+                    }
+                }
+                continuation.accept(owner, result);
             });
         }
 
@@ -6131,6 +6143,14 @@ public final class OresEvalRootNode extends RootNode {
                                     return;
                                 }
                                 try {
+                                    if (cases instanceof SourceLinePlan plan) {
+                                        if (selected.mode() == Ast.WaitMode.IMMEDIATE) {
+                                            continuation.accept(t, plan.trySelect(runtimeSelectPolicy(selected.policy())), null);
+                                        } else if (selected.mode() == Ast.WaitMode.BLOCKING && selected.explicitAwait()) {
+                                            plan.select(t, runtimeSelectPolicy(selected.policy()), continuation);
+                                        } else throw new IllegalArgumentException("line plan requires explicit await or try select");
+                                        return;
+                                    }
                                     ChannelRuntime.SelectSet set =
                                             asSelectSet(cases);
                                     ChannelRuntime.SelectPolicy policy =
@@ -7609,11 +7629,43 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
+        private static boolean linePlanConstructor(Ast.CallExpr call) {
+            return call.callee() instanceof Ast.MemberExpr member && member.member().equals("from_list")
+                    && member.receiver() instanceof Ast.NameExpr root && root.name().equals("SelectPlan");
+        }
+
         private void evalSuspendableCall(
                 SourceTask task,
                 Ast.CallExpr call,
                 Env env,
                 SourceValueCont continuation) {
+            if (linePlanConstructor(call)
+                    && eval(((Ast.MemberExpr) call.callee()).receiver(), env) instanceof SelectPlanFactory factory
+                    && !factory.dynamic()) {
+                SourceLinePlan plan;
+                try {
+                    if (call.arguments().size() != 1 || !(call.arguments().getFirst() instanceof Ast.ListExpr cases)
+                            || cases.elements().isEmpty() || cases.elements().size() > ChannelRuntime.MAX_SELECT_CASES)
+                        throw new IllegalArgumentException("invalid checked line selection plan");
+                    ArrayList<Object> endpoints = new ArrayList<>();
+                    // The source checker has proved these literal descriptor
+                    // calls and stable operands. Evaluate each operand once.
+                    for (Ast.Expr expr : cases.elements()) {
+                        if (!(expr instanceof Ast.CallExpr read) || read.arguments().size() != 1
+                                || !(read.callee() instanceof Ast.MemberExpr member)
+                                || !member.member().equals("read")
+                                || !(eval(member.receiver(), env) instanceof SelectCaseFactory))
+                            throw new IllegalArgumentException("invalid checked line read descriptor");
+                        endpoints.add(eval(read.arguments().getFirst(), env));
+                    }
+                    plan = new SourceLinePlan(task, env, endpoints);
+                } catch (RuntimeException | Error failure) {
+                    continuation.accept(task, null, failure);
+                    return;
+                }
+                continuation.accept(task, plan, null);
+                return;
+            }
             var output = bufferedStdioProof == null ? null : bufferedStdioProof.site(program, call);
             if (output != null) {
                 evalSuspendableArguments(task, call.arguments(), env, (owner, args, failure) -> {
@@ -9942,8 +9994,10 @@ public final class OresEvalRootNode extends RootNode {
             boolean hasLines;
             SourceStdin.Reader input;
             SourceCleanupFrame cleanup;
+            final SourceLinePlan plan;
 
             PreparedSelection(Ast.SelectStmt selected, Env env) {
+                plan = null;
                 policy = runtimeSelectPolicy(selected.policy());
                 cursor = staticSelectCursor(selected);
                 for (var arm : selected.arms()) {
@@ -9980,19 +10034,31 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
 
+            PreparedSelection(SourceLinePlan plan, ChannelRuntime.SelectPolicy policy) {
+                this.plan = plan;
+                this.policy = policy;
+                cursor = plan.cursor;
+                inputIndex = plan.inputIndex;
+                tails.putAll(plan.tails);
+                for (int i = 0; i < plan.size; i++) cases.add(null);
+                hasLines = true;
+            }
+
             ChannelRuntime.SelectSet selectSet() {
                 return ChannelRuntime.SelectSet.forStaticSite(cases, cursor);
             }
 
             void start(SourceTask task, SourceValueCont winner) {
                 try {
-                    if (inputIndex >= 0) input = context.sourceStdin().beginRead(task);
+                    if (inputIndex >= 0) input = context.sourceStdin().beginRead(plan == null ? task : plan);
                     cleanup = task.registerSourceCleanup((owner, finished) -> {
-                        if (input != null) input.close();
+                        try { if (input != null) input.close(); }
+                        finally { if (plan != null) plan.active = false; }
                         finished.accept(owner, SourceFlow.normal());
                     });
                 } catch (RuntimeException | Error failure) {
-                    if (input != null) input.close();
+                    try { if (input != null) input.close(); }
+                    finally { if (plan != null) plan.active = false; }
                     winner.accept(task, null, failure);
                     return;
                 }
@@ -10006,10 +10072,8 @@ public final class OresEvalRootNode extends RootNode {
                         ? new OresFuture<Object>() : OresFuture.completed(value)));
             }
 
-            private void poll(SourceTask task, SourceValueCont winner) {
+            private ChannelRuntime.SelectResult pollOnce() {
                 var reserved = new java.util.HashMap<Integer, SourceTextTail.Reservation>();
-                ChannelRuntime.SelectResult chosen = null;
-                Throwable failure = null;
                 try {
                     if (input != null) {
                         var offer = input.poll();
@@ -10017,14 +10081,35 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     for (var entry : tails.entrySet()) {
                         try {
-                            var line = entry.getValue().poll();
+                            var line = plan == null ? entry.getValue().poll()
+                                    : entry.getValue().pollPlan(plan);
                             if (line != null) reserved.put(entry.getKey(), line);
                             offer(entry.getKey(), line);
                         } catch (java.io.IOException ex) {
                             offer(entry.getKey(), new ResultValue(false, new SourceTextTail.IoError(3, "Tail read failed")));
                         }
                     }
-                    chosen = selectSet().trySelect(policy).orElse(null);
+                    ChannelRuntime.SelectResult chosen = selectSet().trySelect(policy).orElse(null);
+                    if (chosen == null) return null;
+                    if (chosen.index() == inputIndex) {
+                        input.commit();
+                        chosen = new ChannelRuntime.SelectResult(chosen.index(), ChannelRuntime.SelectOperation.READ, chosen.value());
+                    }
+                    var line = reserved.get(chosen.index());
+                    if (line != null) {
+                        chosen = new ChannelRuntime.SelectResult(chosen.index(), ChannelRuntime.SelectOperation.READ,
+                                new ResultValue(true, new OptionValue(true, line.commit())));
+                    }
+                    return chosen;
+                } finally {
+                    reserved.values().forEach(SourceTextTail.Reservation::close);
+                }
+            }
+
+            private void poll(SourceTask task, SourceValueCont winner) {
+                ChannelRuntime.SelectResult chosen;
+                try {
+                    chosen = pollOnce();
                     if (chosen == null) {
                         task.suspend(context.vm().nextInputTick(), (owner, ignored, error) -> {
                             if (error == null) poll(owner, winner);
@@ -10032,24 +10117,161 @@ public final class OresEvalRootNode extends RootNode {
                         });
                         return;
                     }
-                    if (chosen.index() == inputIndex) input.commit();
-                    var line = reserved.get(chosen.index());
-                    if (line != null) {
-                        chosen = new ChannelRuntime.SelectResult(chosen.index(), ChannelRuntime.SelectOperation.READ,
-                                new ResultValue(true, new OptionValue(true, line.commit())));
-                    }
                 } catch (RuntimeException | Error error) {
-                    failure = error;
-                } finally {
-                    reserved.values().forEach(SourceTextTail.Reservation::close);
+                    finish(task, winner, null, error);
+                    return;
                 }
-                finish(task, winner, chosen, failure);
+                finish(task, winner, chosen, null);
             }
 
             private void finish(SourceTask task, SourceValueCont winner, ChannelRuntime.SelectResult chosen, Throwable error) {
-                if (input != null) input.close();
-                task.disarmSourceCleanup(cleanup);
+                try { if (input != null) input.close(); }
+                finally {
+                    if (plan != null) plan.active = false;
+                    task.disarmSourceCleanup(cleanup);
+                }
                 task.dispatchImmediateSourceCallback(() -> winner.accept(task, chosen, error));
+            }
+        }
+
+        /** Local immutable descriptor order and independent fair cursor. No
+         * read registration is retained between invocations. The plan keeps
+         * endpoint authority until close or lexical/cancellation retirement. */
+        private final class SourceLinePlan {
+            final SourceTask owner;
+            final Env env;
+            final Object domain;
+            final ChannelRuntime.StaticSiteCursor cursor = new ChannelRuntime.StaticSiteCursor();
+            final int size;
+            final Map<Integer, SourceTextTail> tails = new LinkedHashMap<>();
+            int inputIndex = -1;
+            boolean active, closed;
+            private final ArrayList<SourceTextTail> retained = new ArrayList<>();
+            private boolean retainedInput;
+            private final SourceCleanupFrame cleanup;
+
+            SourceLinePlan(SourceTask owner, Env env, List<Object> endpoints) {
+                this.owner = owner;
+                this.env = env;
+                domain = Objects.requireNonNull(OresScheduler.currentTaskDomain(), "line plan requires task domain");
+                size = endpoints.size();
+                for (int i = 0; i < size; i++) {
+                    Object value = endpoints.get(i);
+                    if (value instanceof StdinFacade stdin && stdin.context() == context) {
+                        context.requireCapability(IsolatePolicy.Capability.STDIN, "line select plan");
+                        if (inputIndex >= 0) throw new IllegalArgumentException("duplicate stdin endpoint");
+                        inputIndex = i;
+                    } else if (value instanceof OresObject object && object.owner.context == context
+                            && object.owner.codeUnitId.equals("@std/fs.atto")
+                            && object.klass.name().equals("TextTail")
+                            && object.fields.get("handle") instanceof SourceTextTail tail) {
+                        if (tails.containsValue(tail)) throw new IllegalArgumentException("duplicate tail endpoint");
+                        tails.put(i, tail);
+                    } else throw new IllegalArgumentException("line plan requires local text endpoints");
+                }
+                try {
+                    for (SourceTextTail tail : tails.values()) {
+                        tail.retainPlan(this);
+                        retained.add(tail);
+                    }
+                    if (inputIndex >= 0) {
+                        context.sourceStdin().beginStream(this);
+                        retainedInput = true;
+                    }
+                    cleanup = owner.registerSourceCleanup((task, completed) -> {
+                        try {
+                            retire();
+                            completed.accept(task, SourceFlow.normal());
+                        } catch (RuntimeException | Error failure) {
+                            completed.accept(task, SourceFlow.throwing(failure));
+                        }
+                    });
+                    owner.scopedLinePlans.computeIfAbsent(env, ignored -> new ArrayList<>()).add(this);
+                } catch (RuntimeException | Error failure) {
+                    releaseEndpoints();
+                    throw failure;
+                }
+            }
+
+            private void requireIdle() {
+                if (OresScheduler.currentTaskDomain() != domain || closed || active)
+                    throw new IllegalStateException("closed, busy, or foreign line select plan");
+            }
+
+            private void releaseEndpoints() {
+                if (retainedInput) {
+                    context.sourceStdin().endStream(this);
+                    retainedInput = false;
+                }
+                for (int i = retained.size() - 1; i >= 0; i--)
+                    retained.get(i).releasePlan(this);
+                retained.clear();
+                tails.clear();
+            }
+
+            private void retire() {
+                if (closed) return;
+                if (active) throw new IllegalStateException("line select plan invocation still active");
+                releaseEndpoints();
+                closed = true;
+                List<SourceLinePlan> plans = owner.scopedLinePlans.get(env);
+                if (plans != null) {
+                    plans.remove(this);
+                    if (plans.isEmpty()) owner.scopedLinePlans.remove(env);
+                }
+            }
+
+            void close() {
+                requireIdle();
+                retire();
+                owner.disarmSourceCleanup(cleanup);
+            }
+
+            void select(SourceTask task, ChannelRuntime.SelectPolicy policy, SourceValueCont continuation) {
+                requireIdle();
+                if (task != owner) throw new SecurityException("line plan belongs to another task");
+                PreparedSelection prepared = new PreparedSelection(this, policy);
+                active = true;
+                prepared.start(task, (resumed, value, failure) -> continuation.accept(resumed,
+                        failure == null ? new LineSelectionResult((ChannelRuntime.SelectResult) value) : null,
+                        failure));
+            }
+
+            OptionValue trySelect(ChannelRuntime.SelectPolicy policy) {
+                requireIdle();
+                PreparedSelection prepared = new PreparedSelection(this, policy);
+                active = true;
+                try {
+                    if (inputIndex >= 0) prepared.input = context.sourceStdin().beginRead(this);
+                    ChannelRuntime.SelectResult result = prepared.pollOnce();
+                    return result == null ? new OptionValue(false, null)
+                            : new OptionValue(true, new LineSelectionResult(result));
+                } finally {
+                    try { if (prepared.input != null) prepared.input.close(); }
+                    finally { active = false; }
+                }
+            }
+        }
+
+        private static final class LineSelectionResult {
+            private final int ordinal;
+            private Object value;
+            private boolean consumed;
+            LineSelectionResult(ChannelRuntime.SelectResult result) {
+                ordinal = result.index();
+                value = result.value();
+            }
+            long index() { requireLive(); return ordinal; }
+            String operation() { requireLive(); return "read"; }
+            private void requireLive() {
+                if (consumed) throw new IllegalStateException("selected line already transferred");
+            }
+            Object takeValue() {
+                requireLive();
+                Object result = value;
+                value = null;
+                consumed = true;
+                return result;
             }
         }
 
@@ -11762,6 +11984,12 @@ public final class OresEvalRootNode extends RootNode {
                     throw new IllegalArgumentException(
                             "rt " + runtime.operation() + " expects exactly one argument");
                 }
+                if (runtime.operation().equals("take")
+                        && runtime.arguments().getFirst() instanceof Ast.MemberExpr member
+                        && member.member().equals("value") && member.receiver() instanceof Ast.NameExpr name) {
+                    Object owner = eval(name, env);
+                    if (owner instanceof LineSelectionResult result) return result.takeValue();
+                }
                 Object value = eval(runtime.arguments().getFirst(), env);
                 if (runtime.operation().equals("workflow_request")) {
                     return submitWorkflowGuestIntrinsic(value, env);
@@ -11907,7 +12135,13 @@ public final class OresEvalRootNode extends RootNode {
                 return evalSelectValue(valueSelect, env);
             }
             if (expr instanceof Ast.DynamicSelectExpr selected) {
-                ChannelRuntime.SelectSet set = asSelectSet(eval(selected.cases(), env));
+                Object cases = eval(selected.cases(), env);
+                if (cases instanceof SourceLinePlan plan) {
+                    if (selected.mode() != Ast.WaitMode.IMMEDIATE)
+                        throw new IllegalStateException("line await requires a source continuation");
+                    return plan.trySelect(runtimeSelectPolicy(selected.policy()));
+                }
+                ChannelRuntime.SelectSet set = asSelectSet(cases);
                 ChannelRuntime.SelectPolicy policy = runtimeSelectPolicy(selected.policy());
                 if (selected.mode() == Ast.WaitMode.IMMEDIATE) {
                     java.util.Optional<ChannelRuntime.SelectResult> result =
@@ -13876,6 +14110,17 @@ public final class OresEvalRootNode extends RootNode {
                     throw new IllegalArgumentException("unknown select plan factory member " + name);
                 }
                 return (Invokable) factory::create;
+            }
+            if (receiver instanceof SourceLinePlan plan) {
+                if (!name.equals("close")) throw new IllegalArgumentException("unknown line plan member");
+                return (Invokable) args -> { requireZero(args, "SelectPlan.close"); plan.close(); return null; };
+            }
+            if (receiver instanceof LineSelectionResult line) {
+                return switch (name) {
+                    case "index" -> line.index();
+                    case "operation" -> line.operation();
+                    default -> throw new IllegalArgumentException("take! selected.value extracts the line exactly once");
+                };
             }
             if (receiver instanceof SelectResultValue selected) {
                 return switch (name) {

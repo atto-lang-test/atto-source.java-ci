@@ -4045,7 +4045,13 @@ public final class TypeChecker {
                     && findClass("Record") == null
                     && findInterface("Record") == null
                     && findTypeAlias("Record") == null;
-            Type declared = declaredAhead == null || inferBareRecordShape
+            boolean inferLineSelectResult = binding.declaredType() != null
+                    && binding.declaredType().equals(Ast.TypeRef.simple("SelectResult"))
+                    && declaredAhead instanceof Named declaredResult
+                    && declaredResult.name().equals("SelectResult") && declaredResult.arguments().isEmpty()
+                    && isLineSelectType(actual, "SelectResult")
+                    && findClass("SelectResult") == null && findTypeAlias("SelectResult") == null;
+            Type declared = declaredAhead == null || inferBareRecordShape || inferLineSelectResult
                     ? actual
                     : overlayReadonlyCapabilities(actual, declaredAhead);
             requireAssignable(actual, declared, "initializer for " + binding.name());
@@ -6474,6 +6480,55 @@ public final class TypeChecker {
                 return new Named("SelectSet", List.of());
             }
 
+            if (call.callee() instanceof Ast.MemberExpr lineFactory
+                    && lineFactory.receiver() instanceof Ast.NameExpr factory
+                    && factory.name().equals("SelectPlan") && lineFactory.member().equals("from_list")
+                    && canonicalStdoutRoot(factory.name(), env)) {
+                if (!currentMaySuspend || currentFunction == null || !currentFunction.suspends()
+                        || currentClassOwner != null || currentActorKind != Ast.ActorKind.NONE
+                        || call.typeArgumentsPresent() || call.arguments().size() != 1
+                        || !(call.arguments().getFirst() instanceof Ast.ListExpr cases)
+                        || cases.elements().isEmpty() || cases.elements().size() > dev.oreslang.runtime.ChannelRuntime.MAX_SELECT_CASES) {
+                    throw new IllegalArgumentException("E_LINE_SELECT_PLAN: expected a nonempty literal line case list in a suspending source function");
+                }
+                Set<String> endpoints = new HashSet<>();
+                for (Ast.Expr item : cases.elements()) {
+                    if (!(item instanceof Ast.CallExpr read) || read.typeArgumentsPresent()
+                            || read.arguments().size() != 1
+                            || !(read.callee() instanceof Ast.MemberExpr member)
+                            || !(member.receiver() instanceof Ast.NameExpr caseFactory)
+                            || !caseFactory.name().equals("SelectCase") || !member.member().equals("read")
+                            || !canonicalStdoutRoot(caseFactory.name(), env)) {
+                        throw new IllegalArgumentException("E_LINE_SELECT_PLAN: line plan cases must be direct SelectCase.read calls");
+                    }
+                    Ast.Expr endpoint = read.arguments().getFirst();
+                    Type source = typeOf(endpoint, env, generics, self);
+                    String key;
+                    if (source instanceof Named named && named.arguments().isEmpty()
+                            && named.name().equals("fs.TextTail") && endpoint instanceof Ast.NameExpr tail) {
+                        key = tail.name();
+                    } else if (source instanceof Named named && named.arguments().isEmpty()
+                            && named.name().equals("stdio.stdin")
+                            && endpoint instanceof Ast.MemberExpr input
+                            && input.receiver() instanceof Ast.NameExpr stdio && stdio.name().equals("stdio")
+                            && input.member().equals("in") && canonicalStdoutRoot(stdio.name(), env)) {
+                        key = "$stdin";
+                    } else {
+                        throw new IllegalArgumentException("E_LINE_SELECT_PLAN: requires an owned named TextTail or stdio.in");
+                    }
+                    if (!endpoints.add(key))
+                        throw new IllegalArgumentException("E_LINE_SELECT_PLAN: duplicate line endpoint");
+                }
+                return new Named("SelectPlan", List.of(lineResultType()));
+            }
+            if (call.callee() instanceof Ast.MemberExpr lineClose && lineClose.member().equals("close")
+                    && lineClose.receiver() instanceof Ast.NameExpr plan
+                    && env.lookup(plan.name()) != null
+                    && isLineSelectType(env.lookup(plan.name()).type, "SelectPlan")) {
+                if (call.typeArgumentsPresent() || !call.arguments().isEmpty())
+                    throw new IllegalArgumentException("E_LINE_SELECT_PLAN: close takes no arguments");
+                return Primitive.VOID;
+            }
             if (call.callee() instanceof Ast.MemberExpr planCall
                     && planCall.receiver() instanceof Ast.NameExpr factory
                     && (factory.name().equals("SelectPlan")
@@ -8176,7 +8231,8 @@ public final class TypeChecker {
                 return switch (member.member()) {
                     case "index" -> Primitive.INT;
                     case "operation" -> Primitive.STRING;
-                    case "value" -> Unknown.INSTANCE;
+                    case "value" -> isLineSelectType(selected, "SelectResult")
+                            ? selected.arguments().getFirst() : Unknown.INSTANCE;
                     default -> throw new IllegalArgumentException(
                             "unknown SelectResult member '" + member.member() + "'");
                 };
@@ -9046,9 +9102,18 @@ public final class TypeChecker {
             // Dynamic select accepts a SelectSet directly or a runtime
             // list/map of SelectCase values. The exact case element type may
             // remain Unknown until collection generic constraints are richer.
-            requireSelectCaseInput(
-                    typeOf(selected.cases(), env, generics, self),
-                    true, "select from");
+            Type cases = typeOf(selected.cases(), env, generics, self);
+            if (isLineSelectType(cases, "SelectPlan")) {
+                if (!(selected.cases() instanceof Ast.NameExpr) || !currentMaySuspend
+                        || selected.mode() == Ast.WaitMode.NONBLOCKING
+                        || selected.mode() == Ast.WaitMode.BLOCKING && !selected.explicitAwait())
+                    throw new IllegalArgumentException("E_LINE_SELECT_PLAN: use await select or try select from a local line plan");
+                Type result = new Named("SelectResult", List.of(lineResultType()));
+                return selected.mode() == Ast.WaitMode.IMMEDIATE ? new Named("Option", List.of(result)) : result;
+            }
+            if (selected.explicitAwait())
+                throw new IllegalArgumentException("E_SELECT_PLAN_AWAIT: explicit dynamic await requires a supported typed plan");
+            requireSelectCaseInput(cases, true, "select from");
             Type result = new Named("SelectResult", List.of());
             Type optional = new Named("Option", List.of(result));
             return switch (selected.mode()) {
@@ -9595,6 +9660,11 @@ public final class TypeChecker {
                     + " without an explicit conversion");
         }
         armEnv.defineStrictSourceType(arm.bindingName(), Ast.TypeRef.simple(width));
+    }
+
+    private static boolean isLineSelectType(Type type, String name) {
+        return type instanceof Named named && named.name().equals(name)
+                && named.arguments().equals(List.of(lineResultType()));
     }
 
     private static Type lineResultType() {

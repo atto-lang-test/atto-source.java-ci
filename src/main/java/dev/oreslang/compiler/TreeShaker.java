@@ -1068,7 +1068,7 @@ public final class TreeShaker {
                 return new Ast.DynamicSelectExpr(
                         selected.mode(),
                         selected.policy(),
-                        rewriteExpression(selected.cases(), module, locals));
+                        rewriteExpression(selected.cases(), module, locals), selected.explicitAwait());
             }
             if (expression instanceof Ast.SelectExpr selected) {
                 List<Ast.SelectArm> arms = new ArrayList<>();

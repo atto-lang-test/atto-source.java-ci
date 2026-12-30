@@ -26,7 +26,7 @@
   {"name":"dev.oreslang.ast.Ast$DestructureBinding","allRecordComponents":true,"methods":[{"name":"kind","parameterTypes":[]},{"name":"mutableReferent","parameterTypes":[]},{"name":"name","parameterTypes":[]},{"name":"rest","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$DestructureStmt","allRecordComponents":true,"methods":[{"name":"bindings","parameterTypes":[]},{"name":"initializer","parameterTypes":[]},{"name":"kind","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$DoWhileStmt","allRecordComponents":true,"methods":[{"name":"body","parameterTypes":[]},{"name":"condition","parameterTypes":[]}]},
-  {"name":"dev.oreslang.ast.Ast$DynamicSelectExpr","allRecordComponents":true,"methods":[{"name":"cases","parameterTypes":[]},{"name":"mode","parameterTypes":[]},{"name":"policy","parameterTypes":[]}]},
+  {"name":"dev.oreslang.ast.Ast$DynamicSelectExpr","allRecordComponents":true,"methods":[{"name":"cases","parameterTypes":[]},{"name":"explicitAwait","parameterTypes":[]},{"name":"mode","parameterTypes":[]},{"name":"policy","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$EffectSpec","allRecordComponents":true,"methods":[{"name":"panicsTypes","parameterTypes":[]},{"name":"raisesTypes","parameterTypes":[]},{"name":"throwsTypes","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$EnumCase","allRecordComponents":true,"methods":[{"name":"name","parameterTypes":[]},{"name":"payload","parameterTypes":[]},{"name":"tag","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$EnumDecl","allRecordComponents":true,"methods":[{"name":"cases","parameterTypes":[]},{"name":"name","parameterTypes":[]}]},

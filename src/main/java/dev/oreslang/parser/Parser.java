@@ -11253,6 +11253,11 @@ public final class Parser {
             }
             boolean typedSelect = check(SELECT) && checkNext(LT);
             Ast.Expr operand = parseUnary();
+            if (operand instanceof Ast.DynamicSelectExpr selected
+                    && selected.mode() == Ast.WaitMode.BLOCKING) {
+                return new Ast.DynamicSelectExpr(Ast.WaitMode.BLOCKING,
+                        selected.policy(), selected.cases(), true);
+            }
             if (typedSelect && operand instanceof Ast.SelectExpr selected) {
                 // Fuse only the immediately awaited selection. The winning arm
                 // runs on this continuation, and may itself suspend.

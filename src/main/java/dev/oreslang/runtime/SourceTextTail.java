@@ -32,6 +32,7 @@ public final class SourceTextTail implements AutoCloseable {
     private int start, scan, end;
     private List<String> initial = List.of();
     private Reservation active;
+    private Object planOwner;
     private boolean closed;
 
     private SourceTextTail(OresContext context, Path path, Object key, FileChannel file) {
@@ -133,6 +134,29 @@ public final class SourceTextTail implements AutoCloseable {
 
     /** Poll once on a carrier. Null means no complete line as of this snapshot. */
     public synchronized Reservation poll() throws IOException {
+        if (planOwner != null) throw new IllegalStateException("Tail is retained by a select plan");
+        return pollOwned();
+    }
+
+    /** Inert plan authority, separate from the reversible line reservation. */
+    public synchronized void retainPlan(Object owner) {
+        requireOpen();
+        if (planOwner != null || active != null) throw new IllegalStateException("Tail is already in use");
+        planOwner = java.util.Objects.requireNonNull(owner);
+    }
+
+    public synchronized void releasePlan(Object owner) {
+        if (closed && planOwner == null) return;
+        if (planOwner != owner || active != null) throw new IllegalStateException("Invalid tail plan release");
+        planOwner = null;
+    }
+
+    public synchronized Reservation pollPlan(Object owner) throws IOException {
+        if (planOwner != owner || owner == null) throw new IllegalStateException("Invalid tail plan owner");
+        return pollOwned();
+    }
+
+    private Reservation pollOwned() throws IOException {
         requireOpen();
         if (active != null) throw new IllegalStateException("Tail has an outstanding read");
         long limit = length();
@@ -166,7 +190,7 @@ public final class SourceTextTail implements AutoCloseable {
     }
 
     public synchronized boolean retire() throws IOException {
-        if (closed || active != null) return false;
+        if (closed || active != null || planOwner != null) return false;
         close();
         return true;
     }
@@ -175,6 +199,7 @@ public final class SourceTextTail implements AutoCloseable {
         if (closed) return;
         closed = true;
         active = null;
+        planOwner = null;
         initial = List.of();
         try { file.close(); }
         finally { context.nativeIo().unregister(this); }

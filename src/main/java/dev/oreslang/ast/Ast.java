@@ -2868,8 +2868,14 @@ public final class Ast {
     public record DynamicSelectExpr(
             WaitMode mode,
             SelectPolicy policy,
-            Expr cases) implements Expr {
+            Expr cases,
+            boolean explicitAwait) implements Expr {
+        public DynamicSelectExpr(WaitMode mode, SelectPolicy policy, Expr cases) {
+            this(mode, policy, cases, false);
+        }
         public DynamicSelectExpr {
+            if (explicitAwait && mode != WaitMode.BLOCKING)
+                throw new IllegalArgumentException("awaited dynamic select requires blocking mode");
             if (cases == null) throw new IllegalArgumentException("dynamic select requires a case collection");
         }
     }
