@@ -201,7 +201,11 @@ public final class ListAot {
         throw new IllegalArgumentException("E_LIST_EXIT");
     }
 
-    static Output lower(Ast.Program p, IdentityHashMap<Ast.Expr, Parser.CompBody> sites) {
+    static Output compileSource(String source) {
+        return Parser.lowerListProgram(source, ListAot::lower);
+    }
+
+    private static Output lower(Ast.Program p, IdentityHashMap<Ast.Expr, Parser.CompBody> sites) {
         require(p.namespace() == null && p.imports().isEmpty() && p.exports().isEmpty()
                 && p.modules().size() == 1 && !sites.isEmpty(), "E_LIST_PROGRAM");
         var module = p.modules().getFirst();
@@ -252,7 +256,7 @@ public final class ListAot {
 
     public static void main(String[] args) throws Exception {
         if (args.length != 2) throw new IllegalArgumentException("usage: ListAot SOURCE.atto NEW_DIRECTORY");
-        Output out = Parser.lowerListProgram(Files.readString(Path.of(args[0])));
+        Output out = compileSource(Files.readString(Path.of(args[0])));
         Path dir = Files.createDirectory(Path.of(args[1]));
         Files.writeString(dir.resolve("Guest.java"), out.javaSource());
         Files.writeString(dir.resolve("guest.ll"), out.llvm());

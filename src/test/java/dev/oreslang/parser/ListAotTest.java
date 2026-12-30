@@ -7,7 +7,7 @@ import java.util.Map;
 public final class ListAotTest {
     private static void reject(String source, String code) {
         try {
-            Parser.lowerListProgram(source);
+            ListAot.compileSource(source);
             throw new AssertionError("admitted " + source);
         } catch (IllegalArgumentException e) {
             if (!e.getMessage().contains(code)) throw new AssertionError(source, e);
@@ -37,6 +37,19 @@ public final class ListAotTest {
         reject(prefix + "for x in xs, ".repeat(17) + "-> x" + suffix, "E_LIST_WORK");
         reject(prefix + "for x in xs, -> x; val int leak = x" + suffix, "E_LIST_SCOPE");
         reject(prefix + "for x in xs, -> x; val List<int> alias = r" + suffix, "E_LIST_DESTINATION");
+        String longHead = "pub fnc main(): int { val List<int> xs = [1, 2]; val List<int> r = ";
+        String body = "for x in xs, when x > 1, -> x * 2";
+        var shortForm = ListAot.compileSource(prefix + body + suffix);
+        for (String form : new String[]{"std.comprehension! " + body, "std.comprehension(" + body + ")"}) {
+            if (!shortForm.equals(ListAot.compileSource(longHead + form + suffix)))
+                throw new AssertionError("aliases emitted different code");
+        }
+        reject(longHead + "std.comp(for x in xs, -> x)" + suffix, "expected expression");
+        reject(longHead + "list!for x in xs, -> x" + suffix, "E_COMP_BOUNDARY");
+        reject(longHead + "list! for x in xs, -> -> x" + suffix, "E_LIST_EXPRESSION");
+        reject(longHead + "list! for x in xs, -> x, when true" + suffix, "E_COMP_FINAL");
+        reject(longHead + "list! for x in xs, -> x, -> x" + suffix, "E_COMP_FINAL");
+        reject(longHead + "list! for x in xs, when x > 0, -> x return 42; }", "expected ';'");
         try (var paths = Files.list(cases)) {
             for (Path path : paths.sorted().toList()) {
                 String file = path.getFileName().toString();

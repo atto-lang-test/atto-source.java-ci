@@ -11992,10 +11992,11 @@ public final class Parser {
     // program containing unresolved comprehension sites to ordinary backends.
     private java.util.IdentityHashMap<Ast.Expr, CompBody> listSites;
 
-    static ListAot.Output lowerListProgram(String source) {
+    static <T> T lowerListProgram(String source,
+            java.util.function.BiFunction<Ast.Program, java.util.IdentityHashMap<Ast.Expr, CompBody>, T> lower) {
         Parser p = strictParser(source);
         p.listSites = new java.util.IdentityHashMap<>();
-        return ListAot.lower(p.parseProgram(), p.listSites);
+        return lower.apply(p.parseProgram(), p.listSites);
     }
 
     private Ast.Expr checkedCompRequired() {
