@@ -9779,6 +9779,10 @@ public final class TypeChecker {
                             + "but physical GPU dispatch is not enabled on this backend; "
                             + "no implicit CPU fallback");
         }
+        if (!currentMaySuspend && !task.typedDefaultSelectI64() && !task.typedCountedSelectI64()) {
+            throw new IllegalArgumentException(
+                    "E_EFFECT: task scope exit can suspend while retiring unfinished children; declare the enclosing callable susp");
+        }
         if (currentActorKind == Ast.ActorKind.UNTRUSTED) {
             // Untrusted logical Tasks require the actor's timed/fuel quota
             // cohort; a tracked TaskHandle cannot bypass that admission.
