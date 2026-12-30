@@ -538,6 +538,7 @@ public final class OwnershipChecker {
     }
 
     private void validate(Ast.Program program) {
+        NamedLifetimeSelectorProfile.check(program);
         if (preludeSpoof != null) throw preludeSpoof;
         for (Ast.ModuleDecl module : program.modules()) {
             for (Ast.Decl decl : module.declarations()) {
@@ -3097,6 +3098,13 @@ public final class OwnershipChecker {
             return new ValueInfo(Ast.TypeRef.simple("stdio." + member.member()), ValueKind.COPY, null);
         }
         if (expr instanceof Ast.MemberExpr member) {
+            if (member.receiver() instanceof Ast.CallExpr call && call.callee() instanceof Ast.NameExpr named
+                    && scope.lookup(named.name()) == null) {
+                Ast.FunctionDecl selector = findFunction(named.name(), call.arguments().size());
+                if (selector != null && selector.namedLifetimes() != null) {
+                    return checkNamedLifetimeProjection(member, call, selector, scope);
+                }
+            }
             if (Set.of("sort", "sort_desc").contains(member.member())) {
                 Ast.TypeRef type = receiverType(member.receiver(), scope);
                 if (type != null) {
@@ -4297,6 +4305,8 @@ public final class OwnershipChecker {
             Ast.FunctionDecl fn = findFunction(
                     name.name(), syntacticCallArgumentTypes(call.arguments(), scope).size());
             if (fn != null) {
+                if (fn.namedLifetimes() != null)
+                    throw error(E_LIFETIME, "named lifetime selector must be immediately projected to an immutable scalar");
                 CallSignature signature = specializeCall(
                         fn.genericParameters(), fn.genericParameters(),
                         fn.parameters(), fn.returnType(), call, scope, Map.of(), fn.genericSpecs());
@@ -4333,6 +4343,8 @@ public final class OwnershipChecker {
                 fn = linkedGenericFunction(namespace.name() + "." + qualified.member(), call, scope);
             }
             if (fn != null) {
+                if (fn.namedLifetimes() != null)
+                    throw error(E_LIFETIME, "named lifetime selector must be immediately projected to an immutable scalar");
                 CallSignature signature = specializeCall(
                         fn.genericParameters(), fn.genericParameters(),
                         fn.parameters(), fn.returnType(), call, scope, Map.of(), fn.genericSpecs());
@@ -6383,6 +6395,58 @@ public final class OwnershipChecker {
         }
     }
 
+    private ValueInfo checkNamedLifetimeProjection(Ast.MemberExpr projection, Ast.CallExpr call,
+                                                   Ast.FunctionDecl selector, Scope scope) {
+        if (!(currentParkingCallable instanceof Ast.FunctionDecl caller) || caller.suspends() || caller.async()
+                || caller.generator() || caller.kind() != Ast.CallableKind.FNC
+                || caller.actorKind() != Ast.ActorKind.NONE || lambdaBodyDepth != 0
+                || call.typeArgumentsPresent() || call.origin() != Ast.CallOrigin.DIRECT
+                || call.arguments().size() != selector.parameters().size()) {
+            throw error(E_LIFETIME, "named lifetime selector projection requires an ordinary synchronous fnc");
+        }
+        Ast.TypeRef target = selector.returnType().borrowedTarget();
+        if (!NamedLifetimeSelectorProfile.readonlyIntField(findClass(target.name()), projection.member()))
+            throw error(E_LIFETIME, "named lifetime selector may expose only an immutable int field");
+        List<VarState> held = new ArrayList<>();
+        try {
+            for (int i = 0; i < selector.parameters().size(); i++) {
+                Ast.Param formal = selector.parameters().get(i);
+                Ast.Expr actual = call.arguments().get(i);
+                if (NamedLifetimeSelectorProfile.scalar(formal.type(), "bool")) {
+                    if (!(actual instanceof Ast.NameExpr || actual instanceof Ast.LiteralExpr)
+                            || !NamedLifetimeSelectorProfile.scalar(checkExpr(actual, scope, false).type, "bool")) {
+                        throw error(E_LIFETIME, "selector condition must be a bare boolean value");
+                    }
+                    continue;
+                }
+                if (!(actual instanceof Ast.NameExpr name))
+                    throw error(E_LIFETIME, "named lifetime loan requires a stable named local owner");
+                VarState state = scope.lookup(name.name());
+                if (state == null || state.origin != Origin.LOCAL || state.kind != ValueKind.MOVE_ONLY
+                        || state.aliasSource != null || state.borrowSource != null || state.rebindable
+                        || !state.aggregateSources.isEmpty() || !formal.type().borrowedTarget().equals(state.type)) {
+                    throw error(E_LIFETIME, "named lifetime loan requires a stable owned local of the declared class");
+                }
+                requireUsable(state, name.name(), false);
+                beginPersistentBorrow(state, false);
+                held.add(ownershipRoot(state));
+            }
+            // Every possible origin is constrained by the declared result
+            // region; every actual owner remains borrowed through this scalar
+            // read. No returned reference enters ValueInfo.
+            if (borrowMirAudit != null) borrowMirAudit.unsupported("named lifetime result origin set");
+            if (loanV3 != null && loanV3.active()) loanV3.unsupported();
+            return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
+        } finally {
+            for (int i = held.size() - 1; i >= 0; i--) {
+                VarState root = held.get(i);
+                if (root.immutableBorrows <= 0) throw new IllegalStateException("missing named lifetime loan");
+                root.immutableBorrows--;
+                shadowEvent("END_BORROW", root);
+            }
+        }
+    }
+
     private void requireKnownReceiverBorrow(ValueInfo receiver) {
         // Returned loans currently have no call-site lifetime summary. A
         // method/field/index receiver must not hide its owner from later
@@ -6437,6 +6501,16 @@ public final class OwnershipChecker {
     }
 
     private void validateReturnedBorrow(Ast.Expr expression, ValueInfo returned) {
+        if (currentParkingCallable instanceof Ast.FunctionDecl fn && fn.namedLifetimes() != null) {
+            VarState root = returned.borrowSource == null ? null : ownershipRoot(returned.borrowSource);
+            Ast.NamedLifetimeContract contract = fn.namedLifetimes();
+            if (!isBorrowValue(returned) || root == null || !isIncomingBorrow(root)
+                    || root.kind != ValueKind.IMM_BORROW || !(expression instanceof Ast.NameExpr named)
+                    || !named.name().equals(root.debugName)
+                    || !contract.resultLifetime().equals(contract.parameterLifetimes().get(root.debugName))) {
+                throw error(E_LIFETIME, "returned loan has no incoming origin with the declared result lifetime");
+            }
+        }
         if (!isBorrowValue(returned)) return;
 
         VarState source = returned.borrowSource == null

@@ -184,7 +184,7 @@ public final class BorrowReportV1 {
         }
 
         String lower(Ast.FunctionDecl fn, String gitSha, String sourceSha, long functionId) {
-            if (fn.kind() != Ast.CallableKind.FNC || fn.actorKind() != Ast.ActorKind.NONE
+            if (fn.namedLifetimes() != null || fn.kind() != Ast.CallableKind.FNC || fn.actorKind() != Ast.ActorKind.NONE
                     || fn.async() || fn.generator() || fn.structural()
                     || fn.nonLexical() || fn.trapped() || !fn.effects().isEmpty()
                     || !fn.genericParameters().isEmpty()) {

@@ -1,6 +1,7 @@
 package dev.oreslang.ast;
 
 import java.util.List;
+import java.util.Map;
 import java.util.HashSet;
 
 public final class Ast {
@@ -526,6 +527,23 @@ public final class Ast {
         }
     }
 
+    /** Compile-time region constraints of a named-lifetime callable. */
+    public record NamedLifetimeContract(List<String> binders, Map<String, String> parameterLifetimes,
+                                        String resultLifetime) {
+        public NamedLifetimeContract {
+            binders = List.copyOf(binders);
+            parameterLifetimes = Map.copyOf(parameterLifetimes);
+            java.util.Objects.requireNonNull(resultLifetime, "result lifetime");
+            if (binders.isEmpty() || new HashSet<>(binders).size() != binders.size()
+                    || binders.stream().anyMatch(name -> !name.matches("[A-Za-z_][A-Za-z0-9_]*")
+                            || name.equals("_") || name.equals("static"))
+                    || !binders.contains(resultLifetime)
+                    || !binders.containsAll(parameterLifetimes.values())) {
+                throw new IllegalArgumentException("E_LIFETIME: invalid or unbound lifetime contract");
+            }
+        }
+    }
+
     public record FunctionDecl(
             String name,
             CallableKind kind,
@@ -543,7 +561,19 @@ public final class Ast {
             List<Annotation> annotations,
             List<Stmt> body,
             List<GenericParameter> genericSpecs,
-            EffectSpec effects) implements Decl {
+            EffectSpec effects,
+            NamedLifetimeContract namedLifetimes) implements Decl {
+        public FunctionDecl(String name, CallableKind kind, Visibility visibility, boolean async,
+                            boolean suspends, boolean generator, boolean structural,
+                            boolean nonLexical, boolean trapped, ActorKind actorKind,
+                            List<String> genericParameters, List<Param> parameters,
+                            TypeRef returnType, List<Annotation> annotations,
+                            List<Stmt> body, List<GenericParameter> genericSpecs, EffectSpec effects) {
+            this(name, kind, visibility, async, suspends, generator, structural, nonLexical,
+                    trapped, actorKind, genericParameters, parameters, returnType, annotations,
+                    body, genericSpecs, effects, null);
+        }
+
         /** Keep the existing generic-default-aware AST constructor ABI. */
         public FunctionDecl(String name, CallableKind kind, Visibility visibility, boolean async,
                             boolean suspends, boolean generator, boolean structural,

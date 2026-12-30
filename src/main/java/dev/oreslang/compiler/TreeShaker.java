@@ -621,7 +621,7 @@ public final class TreeShaker {
                         function.returnType(),
                         function.annotations(),
                         rewriteStatements(function.body(), module, locals),
-                        function.genericSpecs());
+                        function.genericSpecs(), function.effects(), function.namedLifetimes());
             }
             if (declaration instanceof Ast.FieldDecl field) {
                 Ast.Expr initializer = rewriteExpression(field.initializer(), module, Map.of());

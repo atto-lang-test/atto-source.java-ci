@@ -199,7 +199,7 @@ final class ForeignModuleQualifier {
                 node.annotations(),
                 node.body(),
                 genericSpecs,
-                effects);
+                effects, node.namedLifetimes());
     }
 
     private Ast.FieldDecl rewriteFieldDecl(Ast.FieldDecl node, Set<String> scope) {

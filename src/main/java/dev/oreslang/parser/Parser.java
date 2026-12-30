@@ -192,6 +192,7 @@ public final class Parser {
     // available: preserving ordinary CallExpr beats inventing guest authority.
     private final java.util.Set<String> shadowedOfTypes = new java.util.HashSet<>();
     private int current;
+    private boolean parsingNamedLifetimeSignature;
     // Exact token index of the standalone subject's closing single bar.
     private int delimitedSubjectEnd = -1;
     private final java.util.Map<String, Ast.Pattern> storedPatterns = new java.util.LinkedHashMap<>();
@@ -470,7 +471,7 @@ public final class Parser {
             String hidden = fn.name() + "$omit";
             declarations.add(new Ast.FunctionDecl(hidden, fn.kind(), Ast.Visibility.PRIVATE, false, false, false,
                     fn.structural(), fn.nonLexical(), fn.trapped(), fn.actorKind(), fn.genericParameters(),
-                    fn.parameters(), fn.returnType(), fn.annotations(), fn.body(), fn.genericSpecs(), fn.effects()));
+                    fn.parameters(), fn.returnType(), fn.annotations(), fn.body(), fn.genericSpecs(), fn.effects(), fn.namedLifetimes()));
             int total = fn.parameters().size();
             for (int provided = required; provided <= total; provided++) {
                 List<Ast.Param> params = new ArrayList<>();
@@ -497,7 +498,7 @@ public final class Parser {
                         ? new Ast.ExprStmt(call) : new Ast.ReturnStmt(call);
                 declarations.add(new Ast.FunctionDecl(fn.name(), fn.kind(), fn.visibility(), false, false, false,
                         fn.structural(), fn.nonLexical(), fn.trapped(), fn.actorKind(), fn.genericParameters(),
-                        params, fn.returnType(), List.of(), List.of(forward), fn.genericSpecs(), fn.effects()));
+                        params, fn.returnType(), List.of(), List.of(forward), fn.genericSpecs(), fn.effects(), fn.namedLifetimes()));
             }
         }
         return new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations);
@@ -2319,10 +2320,12 @@ public final class Parser {
         }
         Ast.TypeRef prefixReturnType = parseReturnFirstTypeIfPresent(actorKind == Ast.ActorKind.NONE);
         String name = consumeCallableName("expected callable name");
-        List<Ast.GenericParameter> specs = parseGenericParameterSpecs();
+        List<String> lifetimeBinders = parseNamedLifetimeBindersIfPresent();
+        List<Ast.GenericParameter> specs = lifetimeBinders.isEmpty() ? parseGenericParameterSpecs() : List.of();
         List<String> generics = specs.stream().map(Ast.GenericParameter::name).toList();
 
         if (match(EQUAL)) {
+            if (!lifetimeBinders.isEmpty()) throw error(previous(), "E_LIFETIME: lifetime selector requires a typed parameter list");
             if (prefixReturnType != null) {
                 throw error(previous(), "return-first declarations require a parameter list and callable body");
             }
@@ -2340,6 +2343,7 @@ public final class Parser {
         }
 
         consume(LPAREN, "expected '(' after callable name or '=' for lambda-style declaration");
+        parsingNamedLifetimeSignature = !lifetimeBinders.isEmpty();
         java.util.Set<String> structuralNames = structuralAnnotationNames(annotations);
         List<Ast.Param> params = applyStructuralAnnotations(parseParametersUntil(RPAREN, structuralNames), annotations);
         consume(RPAREN, "expected ')' after parameters");
@@ -2347,6 +2351,27 @@ public final class Parser {
         Ast.TypeRef returnType = prefixReturnType == null
                 ? parseReturnType(annotations)
                 : validateReturnFirstType(prefixReturnType, annotations);
+        parsingNamedLifetimeSignature = false;
+        Ast.NamedLifetimeContract lifetimeContract = null;
+        if (!lifetimeBinders.isEmpty()) {
+            if (prefixReturnType != null) throw error(previous(), "E_LIFETIME: lifetime selector requires a result annotation after its parameters");
+            java.util.Map<String, String> regions = new java.util.LinkedHashMap<>();
+            List<Ast.Param> normalized = new ArrayList<>();
+            for (Ast.Param param : params) {
+                if (param.type() != null && param.type().equals(Ast.TypeRef.simple("bool"))) {
+                    normalized.add(param);
+                    continue;
+                }
+                String region = namedBorrowRegion(param.type(), lifetimeBinders);
+                regions.put(param.name(), region);
+                normalized.add(new Ast.Param(Ast.TypeRef.borrowed(param.type().arguments().getFirst(), false),
+                        param.name(), param.structural(), param.mutable(), param.consuming()));
+            }
+            String resultRegion = namedBorrowRegion(returnType, lifetimeBinders);
+            returnType = Ast.TypeRef.borrowed(returnType.arguments().getFirst(), false);
+            params = List.copyOf(normalized);
+            lifetimeContract = new Ast.NamedLifetimeContract(lifetimeBinders, regions, resultRegion);
+        }
         Ast.EffectSpec effects = parseCheckedEffects();
         // Canonical capability clause `using io, suspend, ...` before the body:
         // a declaration of the authorities used. Isolate policy still grants
@@ -2379,7 +2404,7 @@ public final class Parser {
                     : parseFreeCallableBody(arrowReturn && actorKind == Ast.ActorKind.NONE);
         }
         return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, params,
-                returnType, annotations, body, specs, effects), modifiers);
+                returnType, annotations, body, specs, effects, lifetimeContract), modifiers);
     }
 
     /**
@@ -5272,6 +5297,42 @@ public final class Parser {
         return a.name().equals(b.name()) && a.arguments().equals(b.arguments()) && a.inferArguments() == b.inferArguments();
     }
 
+    private List<String> parseNamedLifetimeBindersIfPresent() {
+        if (!check(LT) || current + 2 >= tokens.size() || tokens.get(current + 1).type() != IDENT
+                || !Set.of("lt", "lifetime").contains(tokens.get(current + 1).lexeme())
+                || tokens.get(current + 2).type() != BANG) return List.of();
+        advance();
+        List<String> binders = new ArrayList<>();
+        do {
+            Token head = consume(IDENT, "E_LIFETIME: expected lt! binder");
+            if (!Set.of("lt", "lifetime").contains(head.lexeme()))
+                throw error(head, "E_LIFETIME: mixed type and lifetime binders are not admitted");
+            Token bang = consume(BANG, "E_LIFETIME: expected attached ! in lifetime binder");
+            if (!adjacent(head, bang) || adjacent(bang, peek()))
+                throw error(bang, "E_LIFETIME: use attached lt! followed by a lifetime identifier");
+            Token identifier = consume(IDENT, "E_LIFETIME: expected lifetime identifier");
+            String name = identifier.lexeme();
+            if (!name.matches("[A-Za-z_][A-Za-z0-9_]*") || name.equals("_") || name.equals("static")
+                    || binders.contains(name) || binders.size() == 2)
+                throw error(identifier, "E_LIFETIME: invalid, duplicate or unsupported lifetime binder");
+            binders.add(name);
+        } while (match(COMMA));
+        consume(GT, "E_LIFETIME: expected '>' after lifetime binders");
+        return List.copyOf(binders);
+    }
+
+    private String namedBorrowRegion(Ast.TypeRef type, List<String> binders) {
+        if (type == null || !type.name().equals("Borrow") || type.inferArguments()
+                || type.arguments().size() != 2 || !type.arguments().getFirst().arguments().isEmpty())
+            throw error(previous(), "E_LIFETIME: expected Borrow<PlainClass, lt=name>");
+        Ast.TypeRef region = type.arguments().getLast();
+        if (!region.isNamedParameter() || !region.namedParameterName().equals("lt")
+                || !region.namedParameterValue().arguments().isEmpty()
+                || !binders.contains(region.namedParameterValue().name()))
+            throw error(previous(), "E_LIFETIME: expected a bound named lifetime argument lt=name");
+        return region.namedParameterValue().name();
+    }
+
     private List<Ast.GenericParameter> parseGenericParameterSpecs() {
         if (!match(LT)) return List.of();
         List<Ast.GenericParameter> specs = new ArrayList<>();
@@ -5767,6 +5828,10 @@ public final class Parser {
                 do {
                     if (check(IDENT) && checkNext(EQUAL)) {
                         String parameterName = advance().lexeme();
+                        if (parameterName.equals("lt") && (name.equals("Borrow") || name.equals("BorrowMut"))
+                                && !parsingNamedLifetimeSignature) {
+                            throw error(previous(), "E_LIFETIME: named borrow lifetime requires an admitted callable binder");
+                        }
                         consume(EQUAL, "expected '=' after named type parameter");
                         seenNamedTypeArgument = true;
                         args.add(Ast.TypeRef.namedParameter(parameterName, parseMetaValue()));

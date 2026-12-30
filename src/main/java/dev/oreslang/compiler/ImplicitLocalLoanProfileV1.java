@@ -77,7 +77,7 @@ final class ImplicitLocalLoanProfileV1 {
                     fn.async(), fn.suspends(), fn.generator(), fn.structural(), fn.nonLexical(),
                     fn.trapped(), fn.actorKind(), fn.genericParameters(), fn.parameters(),
                     fn.returnType(), fn.annotations(), block(fn.body(), new HashMap<>(), 0),
-                    fn.genericSpecs(), fn.effects()));
+                    fn.genericSpecs(), fn.effects(), fn.namedLifetimes()));
         }
         return new Ast.Program(program.namespace(), program.imports(),
                 List.of(new Ast.ModuleDecl(root.name(), root.annotations(), root.contracts(),

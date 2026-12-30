@@ -623,7 +623,9 @@ public final class TypeChecker {
             throw new IllegalArgumentException("prelude profile cannot be null");
         }
         rejectUnloweredCheckedEffects(program);
+        NamedLifetimeSelectorProfile.check(program);
         program = AnnotationExpander.expand(program);
+        NamedLifetimeSelectorProfile.check(program);
         // Expansion can synthesize declarations; recheck before type or
         // structural projection can discard newly introduced effect rows.
         rejectUnloweredSealedActorState(program);
@@ -702,7 +704,9 @@ public final class TypeChecker {
                     "local nominal snapshot requires a fully linked import environment");
         }
         rejectUnloweredCheckedEffects(program);
+        NamedLifetimeSelectorProfile.check(program);
         program = AnnotationExpander.expand(program);
+        NamedLifetimeSelectorProfile.check(program);
         rejectUnloweredCheckedEffects(program);
         ReturnCleanupChecker.check(program);
         TypeChecker checker = new TypeChecker();
@@ -913,7 +917,9 @@ public final class TypeChecker {
             }
             rejectUnloweredCheckedInterfaceEffects(linked);
         }
+        NamedLifetimeSelectorProfile.check(program);
         program = AnnotationExpander.expand(program);
+        NamedLifetimeSelectorProfile.check(program);
         // Expansion can synthesize declarations; recheck before type or
         // structural projection can discard newly introduced effect rows.
         rejectUnloweredSealedActorState(program);
@@ -1041,7 +1047,7 @@ public final class TypeChecker {
                         fn.suspends(), fn.generator(), fn.structural(), fn.nonLexical(),
                         fn.trapped(), fn.actorKind(), fn.genericParameters(), fn.parameters(),
                         fn.returnType(), fn.annotations(), fn.body(), fn.genericSpecs(),
-                        fn.effects());
+                        fn.effects(), fn.namedLifetimes());
             }
             if (fn == null || !checker.importedFunctions.containsKey(local)
                     || fn.visibility() != Ast.Visibility.PUBLIC
