@@ -1,5 +1,5 @@
 #!/bin/sh
-# Optional first argument is the external lifecycle check.sh from platform conformance.
+# Pass optional paths to external lifecycle or counter suites.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 build=$(mktemp -d)
@@ -15,7 +15,7 @@ compile "$root/compiler/actor_source.cpp" "$root/compiler/supervised_scalar_main
 compile -c "$root/runtime/scalar_actor.cpp" -o "$build/actor.o"
 compile -c "$root/runtime/supervised_scalar.cpp" -o "$build/host.o"
 adapter="$root/verification/supervised_scalar.sh"
-if [ "$#" = 1 ]; then sh "$1" "$adapter"; fi
+for suite in "$@"; do sh "$suite" "$adapter"; done
 cat > "$build/test.atto" <<'ATTO'
 define serial actor Minus as
   receive(ActorMail<int> incoming): void {
@@ -78,3 +78,30 @@ test "$code" = 1
 test ! -s "$build/out"
 printf 'E_SPAWN_QUOTA\n' | cmp - "$build/events"
 echo 'PASS supervised Forge checked signed chain, 9 parser denials, quota rollback'
+
+# Exercise the lifetime fuel boundary with one initialization and 64 turns.
+counter="$root/verification/supervised_counter.atto"
+make_counter() {
+    sed '/worker.send(4)/,$d' "$counter"
+    i=1
+    while [ "$i" -le "$1" ]; do
+        printf 'worker.send(1); val r%s = (await worker.outputs.next()).value.unwrap(); stdio.stdout.write(r%s.value);\n' "$i" "$i"
+        i=$((i + 1))
+    done
+    sed -n '/stop worker;/,$p' "$counter"
+}
+make_counter 64 > "$build/max.atto"
+"$adapter" "$build/max.atto" > "$build/out" 2> "$build/events" || { cat "$build/events" >&2; exit 1; }
+awk 'BEGIN {for (i=4; i<=67; i++) printf "%d", i}' | cmp - "$build/out"
+awk 'BEGIN {print "ready Serial"; for (i=0; i<64; i++) print "sent\noutput"; print "done"}' | cmp - "$build/events"
+make_counter 65 > "$build/test.atto"
+reject 's/Counter/Counter/' E_TURN_LIMIT
+cp "$counter" "$build/test.atto"
+reject 's/send(35)/send(9223372036854775801)/' E_OVERFLOW
+reject 's/second.value/first.value/' E_REPLY_BINDING
+reject 's/critical-write/critical-read/' 'unexpected token'
+reject 's/critical-write/critical - write/' E_CRITICAL_MODE
+reject 's/define serial/define/' E_SERIAL_REQUIRED
+reject 's/send(35)/send(-1)/' E_LITERAL
+reject 's/stop worker/stop other/' 'unexpected token'
+echo 'PASS supervised counter 64 turns, 65th denial, sealed state and overflow guards'

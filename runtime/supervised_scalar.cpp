@@ -28,10 +28,10 @@ struct Child {
         gate.release_after_quiescence(permit);
     }
 
-    void start(Actor::FramedInitializer init, Actor::FramedHandler handle) {
+    void start(Actor::FramedInitializer init, Actor::FramedHandler handle, unsigned turns = 1) {
         const auto lease = gate.begin_init(permit);
         try {
-            actor = std::make_unique<Actor>(permit.generation(), 1, 1, init, handle, 2);
+            actor = std::make_unique<Actor>(permit.generation(), 1, 1, init, handle, turns + 1);
             if (actor->run_one().status != Actor::Turn::Initialized)
                 throw std::logic_error("E_ACTOR_INIT");
         } catch (...) {
@@ -54,7 +54,6 @@ struct Child {
         events << "sent\n";
         const auto result = actor->run_one();
         if (result.status != Actor::Turn::Executed) throw std::logic_error("E_ACTOR_TURN");
-        actor->stop();
         return result.value;
     }
 };
@@ -62,6 +61,32 @@ struct Child {
 void balanced(const Gate& gate) {
     if (gate.usage() != Gate::Charge{}) throw std::logic_error("E_ACTOR_BALANCE");
 }
+}
+
+int run_supervised_counter(Actor::FramedInitializer init, Actor::FramedHandler handle,
+                           std::initializer_list<std::int64_t> inputs) {
+    if (!inputs.size() || inputs.size() > 64) return 2;
+    Gate workers(charge);
+    try {
+        Child child(workers);
+        child.start(init, handle, static_cast<unsigned>(inputs.size()));
+        std::cerr << "ready Serial\n";
+        for (const auto input : inputs) {
+            const auto value = child.request(input, std::cerr);
+            std::cout << value << std::flush;
+            if (!std::cout) throw std::runtime_error("E_ACTOR_OUTPUT");
+            std::cerr << "output\n";
+        }
+        child.actor->stop();
+        if (!child.actor->done() || child.actor->queued()) throw std::logic_error("E_ACTOR_PENDING");
+    } catch (const std::exception& ex) {
+        balanced(workers);
+        std::cerr << ex.what() << '\n';
+        return 1;
+    }
+    balanced(workers);
+    std::cerr << "done\n";
+    return std::cerr ? 0 : 2;
 }
 
 int run_supervised_scalar(Actor::FramedInitializer init, Actor::FramedHandler handle,
@@ -78,8 +103,10 @@ int run_supervised_scalar(Actor::FramedInitializer init, Actor::FramedHandler ha
             children[i]->start(init, handle);
             events << (serial ? "ready Serial\n" : "ready Concurrent\n");
         }
-        for (unsigned i = 0; i < count; ++i)
+        for (unsigned i = 0; i < count; ++i) {
             input = children[i]->request(input, events);
+            children[i]->actor->stop();
+        }
         events << "output\n";
         for (unsigned i = 0; i < count; ++i) {
             const auto& actor = *children[i]->actor;
