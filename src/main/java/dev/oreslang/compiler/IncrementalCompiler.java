@@ -1019,8 +1019,10 @@ public final class IncrementalCompiler {
                                 : typeRef(contract.receives()))
                         .append(" sends=")
                         .append(contract.sends() == null ? "<undeclared>"
-                                : typeRef(contract.sends()))
-                        .append('\n');
+                                : typeRef(contract.sends()));
+                if (contract.emits() != null)
+                    abi.append(" emits=").append(typeRef(contract.emits()));
+                abi.append('\n');
                 Ast.ActorConcurrency policy = klass.actorConcurrency();
                 abi.append(" actor-policy=")
                         .append(policy.transport()).append(':')

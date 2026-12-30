@@ -714,14 +714,18 @@ public final class Ast {
 
     /**
      * Explicit actor application-message contracts. Null means the clause was
-     * omitted, NOT that it permits arbitrary messages. Supervisor CONTROL
-     * messages are outside both contracts.
+     * omitted, NOT that it permits arbitrary messages. Pipeline output events
+     * are distinct from ordinary sends. Supervisor CONTROL messages are outside
+     * all three contracts.
      */
-    public record ActorMessageContract(TypeRef receives, TypeRef sends) {
-        public static ActorMessageContract unspecified() {
-            return new ActorMessageContract(null, null);
+    public record ActorMessageContract(TypeRef receives, TypeRef emits, TypeRef sends) {
+        public ActorMessageContract(TypeRef receives, TypeRef sends) {
+            this(receives, null, sends);
         }
-        public boolean declared() { return receives != null || sends != null; }
+        public static ActorMessageContract unspecified() {
+            return new ActorMessageContract(null, null, null);
+        }
+        public boolean declared() { return receives != null || emits != null || sends != null; }
     }
 
     public record ClassDecl(
@@ -744,7 +748,7 @@ public final class Ast {
             annotations = List.copyOf(annotations);
             actorMessageContract = java.util.Objects.requireNonNull(actorMessageContract);
             if (actorKind == ActorKind.NONE && actorMessageContract.declared())
-                throw new IllegalArgumentException("ordinary classes cannot declare receives/sends");
+                throw new IllegalArgumentException("ordinary classes cannot declare receives/emits/sends");
             if (actorKind == ActorKind.NONE && actorConcurrency.transport() != ActorTransport.GENERIC)
                 throw new IllegalArgumentException("ordinary classes cannot carry actor transport policy");
             genericParameters = List.copyOf(genericParameters);

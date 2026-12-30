@@ -2526,6 +2526,19 @@ public final class TypeChecker {
                 throw new IllegalArgumentException("E_ACTOR_RECEIVES: " + failure.getMessage(), failure);
             }
         }
+        if (protocol.emits() != null) {
+            if (unaryHttp)
+                throw new IllegalArgumentException("E_ACTOR_EMITS: unary HTTP responses cannot declare pipeline output");
+            try {
+                Type output = resolve(protocol.emits(), Set.copyOf(klass.genericParameters()),
+                        nominalClassType(klass));
+                requireResolvedActorPipePayload(output);
+                validateActorCallableBoundaryType(output, klass.actorKind(), false,
+                        "emits contract of actor '" + klass.name() + "'");
+            } catch (IllegalArgumentException failure) {
+                throw new IllegalArgumentException("E_ACTOR_EMITS: " + failure.getMessage(), failure);
+            }
+        }
         if (!unaryHttp && protocol.sends() != null && !provablySendsNothing(klass)) {
             // Direct calls are already checked against the receiver's
             // ActorRef<ActorClass>, but a complete sends effect must also
@@ -2541,6 +2554,9 @@ public final class TypeChecker {
         lexicalClassOrigin = klass;
         try {
             checkClassBody(module, klass);
+            if (protocol.emits() != null)
+                throw new IllegalArgumentException(
+                        "E_PIPE_BACKEND_UNSUPPORTED: declared emits requires executable typed actor output lowering");
         } finally {
             lexicalClassOrigin = previousLexicalClass;
         }
@@ -5749,6 +5765,27 @@ public final class TypeChecker {
                 }
             }
 
+            if (call.callee() instanceof Ast.NameExpr name && name.name().equals("emit")
+                    && env.lookup(name.name()) == null
+                    && currentActorKind != Ast.ActorKind.NONE && currentInstanceMethodOwner != null
+                    && currentInstanceMethodOwner.actorMessageContract().emits() != null) {
+                if (!currentMaySuspend)
+                    throw new IllegalArgumentException("E_ACTOR_EMITS: emit requires a suspending actor context");
+                if (call.typeArgumentsPresent() || call.arguments().size() != 1
+                        || call.arguments().getFirst() instanceof Ast.SpreadExpr
+                        || DirectNamedCallV1.hasNamed(call))
+                    throw new IllegalArgumentException("E_ACTOR_EMITS: emit expects one direct value");
+                Type expected = resolve(currentInstanceMethodOwner.actorMessageContract().emits(),
+                        generics, self);
+                Type actual = typeOf(call.arguments().getFirst(), env, generics, self);
+                validateActorCallableBoundaryType(actual, currentActorKind, false, "emit value");
+                requireAssignable(actual, expected, "E_ACTOR_EMITS: emit value");
+                requireAssignable(expected, actual, "E_ACTOR_EMITS: declared output must exactly match emission");
+                // Ordinary self.send has a different non-parking output protocol.
+                // A validated pipeline value cannot yet be published through it.
+                throw new IllegalArgumentException(
+                        "E_PIPE_BACKEND_UNSUPPORTED: actor emit needs bounded suspending pipeline transport");
+            }
             if (DirectNamedCallV1.hasNamed(call)) {
                 return checkDirectNamedCallV1(call, env, generics, self);
             }
@@ -10955,6 +10992,31 @@ public final class TypeChecker {
                     "pipe " + side + " actor '" + actor.name()
                     + "' must explicitly implement StreamOperator<I,O>");
         return ports;
+    }
+
+    // General imported-name resolution can preserve opaque Named values.
+    // Port declarations must instead identify a proven type, even while
+    // executable mixed-endpoint wiring is unavailable.
+    private void requireResolvedActorPipePayload(Type type) {
+        if (type instanceof Named named) {
+            String name = named.name();
+            if (findClass(name) == null && findInterface(name) == null
+                    && CoreTypeRegistry.lookup(name).isEmpty()
+                    && !name.equals("ActorRef")
+                    && (nominalEnums == null || !nominalEnums.enums().containsKey(name)
+                        && nominalEnums.caseOrNull(name) == null)) {
+                throw new IllegalArgumentException("unresolved actor pipe payload type '" + name + "'");
+            }
+            named.arguments().forEach(this::requireResolvedActorPipePayload);
+        } else if (type instanceof ListType list) {
+            requireResolvedActorPipePayload(list.element());
+        } else if (type instanceof Tuple tuple) {
+            tuple.elements().forEach(this::requireResolvedActorPipePayload);
+        } else if (type instanceof Union union) {
+            union.options().forEach(this::requireResolvedActorPipePayload);
+        } else if (type instanceof Record record) {
+            record.members().values().forEach(this::requireResolvedActorPipePayload);
+        }
     }
 
     private Type actorMailboxPayloadType(Named actorRef) {

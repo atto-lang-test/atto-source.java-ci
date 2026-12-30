@@ -3445,17 +3445,23 @@ public final class Parser {
             ActorPrefix prefix, boolean isAbstract) {
         String name = consumeTypeDeclarationName("expected actor name");
         List<String> generics = parseGenericParameters();
-        // 'receives' and 'sends' are contextual actor-header keywords. Do
-        // not steal existing method, local or field identifiers in unrelated
-        // syntax; declaration order is arbitrary but duplicates are errors.
+        // Actor-header keywords are contextual, not reserved in other
+        // declarations. Pipeline emits has its own type, separate from sends.
         Ast.TypeRef receives = null;
+        Ast.TypeRef emits = null;
         Ast.TypeRef sends = null;
-        while (isContextualIdentifier("receives") || isContextualIdentifier("sends")) {
+        while (isContextualIdentifier("receives") || isContextualIdentifier("emits")
+                || isContextualIdentifier("sends")) {
             Token clause = advance();
             Ast.TypeRef declared = parseTypeRef();
             if (clause.lexeme().equals("receives")) {
                 if (receives != null) throw error(clause, "E_ACTOR_CONTRACT: duplicate actor receives clause");
                 receives = declared;
+            } else if (clause.lexeme().equals("emits")) {
+                if (emits != null) throw error(clause, "E_ACTOR_CONTRACT: duplicate actor emits clause");
+                if (declared.name().equals("void"))
+                    throw error(clause, "E_ACTOR_EMITS: emits void does not declare a data port");
+                emits = declared;
             } else {
                 if (sends != null) throw error(clause, "E_ACTOR_CONTRACT: duplicate actor sends clause");
                 if (declared.name().equals("void"))
@@ -3490,6 +3496,8 @@ public final class Parser {
         if (check(AS) && current + 2 < tokens.size()
                 && tokens.get(current + 1).type() == IDENT
                 && tokens.get(current + 2).type() == SEMICOLON) {
+            if (receives != null || emits != null || sends != null)
+                throw error(peek(), "E_ACTOR_CONTRACT: typed actor header requires a class body");
             if (!generics.isEmpty() || !parents.isEmpty() || !interfaces.isEmpty()
                     || actorKind != Ast.ActorKind.SHARED
                     || prefix.transport() != Ast.ActorTransport.GENERIC || prefix.serial()) {
@@ -3814,7 +3822,7 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, new Ast.ActorMessageContract(receives, sends));
+                sealedStateFields, new Ast.ActorMessageContract(receives, emits, sends));
     }
 
     private void validateActorFieldModifiers(Modifiers modifiers) {

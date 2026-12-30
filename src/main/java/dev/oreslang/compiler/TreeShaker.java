@@ -1274,6 +1274,7 @@ public final class TreeShaker {
                 // immutable public/behavioral ABI. They must keep their nominal
                 // dependencies reachable even when no body mentions them.
                 scanType(klass.actorMessageContract().receives());
+                scanType(klass.actorMessageContract().emits());
                 scanType(klass.actorMessageContract().sends());
                 for (Ast.ProtectedStateField field : klass.sealedStateFields()) {
                     scanType(field.type());
