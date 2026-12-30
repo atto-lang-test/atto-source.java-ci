@@ -50,7 +50,7 @@ The example uses zero solely as a local validation failure. A nonzero integer pr
 ### Named linear results and scoped grants
 
 In result.atto, the guarded call consumes pending and binds a single result.
-The next statement must match it with `match take! attempt over`. The match
+After any explicit local transfers, consume the live result with `match take! attempt over`. The match
 can be the implicit callable tail or use return or caret. The compiler rejects
 aliases, early exits, use as an owner, and reuse of either consumed name.
 Both arms must settle their respective owners. The typed IR records the
@@ -99,3 +99,21 @@ to copy. These rules do not authorize copying resources.
 The graph JSON keeps failure.source for one field and emits an ordered
 failure.sources array for multiple fields. The typed IR stores one slot per
 field. The same scalar projection lowering applies to each slot.
+
+### Typed local transfers
+
+The forward.atto pilot permits an explicit result type on the guarded binding
+or on any transfer. The checker compares the machine, successor state,
+predecessor state and nominal error type with the selected edge. Without an
+annotation the same type is inferred. Built-in guards use NonZeroGuardError.
+
+    const TransitionResult<Order<Paid>, Order<Pending>, PaymentError> attempt = Order.pay(take! pending, receipt);
+    const forwarded = take! attempt;
+    return match take! forwarded over
+
+Each transfer invalidates its input and reserves the new name in both arms.
+The IR keeps the original binding and the ordered transfer destinations.
+Only the last name can be matched. Transfers do not advance actor revisions
+or allocate guest storage. The local pilot permits up to 256 transfers and
+requires a final exhaustive match. It does not support returning a result
+across a function boundary, storing it in a collection or awaiting with it live.

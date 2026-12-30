@@ -93,7 +93,35 @@ for sample in (multi,swapped,same):
     positive.append((sample,lambda row: row[1] if row[1] else row[0]))
 positive.append((code_result,2))
 positive.append((same.replace("Declined(reason, amount)", "Declined(amount, reason)"),lambda row: row[1] if row[1] else row[2]))
+forward = Path(__file__).with_name("forward.atto").read_text(encoding="utf-8")
+signature = "TransitionResult<Order<Paid>, Order<Pending>, PaymentError>"
+typed_move = forward.replace("const forwarded", "const "+signature+" forwarded")
+chain = forward.replace("return match take! forwarded", "const last = take! forwarded; return match take! last")
+for sample in (forward, typed_move, chain, forward.replace(signature+" ","")):
+    positive.append((sample,lambda row: row[1] if row[1] else row[0]))
+positive.append((result.replace("const attempt", "const "+signature.replace("PaymentError","NonZeroGuardError")+" attempt"),lambda row: row[0] if row[1] else row[1]))
 def invalid_sources():
+    for old,new,code in [
+        ("Order<Paid>", "Other<Paid>", "RESULT_MACHINE"),
+        ("Order<Paid>", "Order<Cancelled>", "RESULT_SUCCESSOR"),
+        ("Order<Pending>", "Order<Paid>", "RESULT_ORIGINAL"),
+        ("PaymentError>", "NonZeroGuardError>", "RESULT_ERROR"),
+        ("take! attempt", "take! pending", "RESULT_BINDING"),
+        ("take! attempt", "attempt", "UNHANDLED_FAILURE"),
+        ("take! attempt", "rt take attempt", "USE_TAKE_BANG"),
+        ("take! forwarded", "take! attempt", "RESULT_BINDING"),
+        ("const forwarded", "const receipt", "DUPLICATE_BINDING"),
+        ("const forwarded", "const attempt", "DUPLICATE_BINDING"),
+        ("paid.receipt", "forwarded.receipt", "MOVED"),
+        ("take! original", "take! forwarded", "MOVED"),
+        ("original, failure", "original, forwarded", "DUPLICATE_BINDING"),
+        ("return match", "return forwarded; match", "UNHANDLED_FAILURE"),
+    ]:
+        require(old in forward,old)
+        yield forward.replace(old,new,1),code
+    yield typed_move.replace("PaymentError> forwarded", "Other> forwarded"),"RESULT_ERROR"
+    yield chain.replace("take! last","take! forwarded"),"RESULT_BINDING"
+
     for old,new,code in [
         ("Declined(reason, amount)", "Declined(amount, reason)", "ERROR_PAYLOAD_TYPE"),
         ("Declined(reason, amount)", "Declined(reason, reason)", "ERROR_PAYLOAD_TYPE"),

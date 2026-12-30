@@ -61,10 +61,21 @@ int main(int argc,char** argv) {
   const auto& slots=parsed.transition.value().error.slots;
   require(slots.size()==2 && slots[0].parameter==2 && slots[1].parameter==0);
   require(slots[0].field.name.text=="code" && slots[1].field.name.text=="requested");
+  const auto forward=read_regular_source((directory/"forward.atto").string().c_str(),65536,"limit");
+  const auto moved=atto::state_machine_v1::ProgramParser(forward).parse();
+  const auto& transfers=moved.transition.value().transfers;
+  require(transfers.size()==1 && transfers.front().text=="forwarded");
+  require(moved.owners.size()==parsed.owners.size() && moved.else_owners.size()==parsed.else_owners.size());
   for (const auto receipt : {0,42,-1}) {
     std::array<std::int64_t,3> values{17,receipt,99};
     MachineSessionV1 declined(box,ref,multi,values);
     const auto operation=receipt ? "pay" : "cancel";
+    MachineSessionV1 forwarded(box,ref,forward,values);
+    const auto token2=forwarded.issue(operation);
+    require(!declined.advance(ref,token2,operation));
+    require(forwarded.advance(ref,token2,operation));
+    require(!forwarded.advance(ref,token2,operation));
+    require(forwarded.result()==(receipt ? receipt : 17));
     auto grant=declined.issue(operation);
     declined.revoke(grant);
     require(!declined.advance(ref,grant,operation) && !declined.result());
