@@ -969,7 +969,8 @@ public final class IncrementalCompiler {
                     .append(" concurrency=").append(klass.actorConcurrency().transport())
                     .append('/').append(klass.actorConcurrency().requestConcurrency())
                     .append('/').append(klass.actorConcurrency().messageConcurrency())
-                    .append('/').append(klass.actorConcurrency().serialReceive());
+                    .append('/').append(klass.actorConcurrency().serialReceive())
+                    .append('/').append(klass.actorConcurrency().unaryHttp());
             appendAnnotations(abi, klass.annotations());
             appendGenerics(abi, klass.genericParameters());
             abi.append(" extends ");
@@ -994,7 +995,7 @@ public final class IncrementalCompiler {
                         .append(policy.transport()).append(':')
                         .append(policy.requestConcurrency()).append(':')
                         .append(policy.messageConcurrency()).append(':')
-                        .append(policy.serialReceive()).append('\n');
+                        .append(policy.serialReceive()).append(':').append(policy.unaryHttp()).append('\n');
                 for (Ast.ProtectedStateField state : klass.sealedStateFields()) {
                     abi.append(" sealed-state=")
                             .append(state.name()).append(':')

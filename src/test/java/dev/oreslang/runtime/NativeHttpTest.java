@@ -64,6 +64,74 @@ class NativeHttpTest {
         }
     }
 
+    @Test void typedUnaryReceiveReturnsOneResponseAndSurvivesMalformedPeer() throws Exception {
+        run("""
+            define unary http actor Echo receives HttpRequest sends HttpResponse as
+              susp receive(ActorMail<HttpRequest> mail): HttpResponse {
+                val body = await mail.value.body_text();
+                return http.response(200, "text/plain; charset=utf-8", body);
+              }
+            end
+            pub susp fnc main(): void {
+              val server = http.listen("127.0.0.1", 0, 16, 4096, 5000);
+              val handler = http.handler("Echo").pooled(1);
+              stdio.println(server.port);
+              loop {
+                val request = await server.accept();
+                if request.target eq "/stop" do
+                  await request.respond(200, "text/plain", "stop");
+                  break;
+                fi
+                handler.dispatch(borrow! request);
+              }
+              await server.shutdown(1000);
+              return;
+            }
+            """, port -> {
+                try (HttpClient client = HttpClient.newHttpClient()) {
+                    var uri = URI.create("http://127.0.0.1:" + port + "/echo");
+                    var replies = new java.util.ArrayList<CompletableFuture<HttpResponse<String>>>();
+                    for (int i = 0; i < 8; i++) {
+                        replies.add(client.sendAsync(HttpRequest.newBuilder(uri)
+                                .POST(HttpRequest.BodyPublishers.ofString("echo café 😀 " + i)).build(),
+                                HttpResponse.BodyHandlers.ofString()));
+                    }
+                    for (int i = 0; i < replies.size(); ++i) {
+                        var reply = replies.get(i).get(8, TimeUnit.SECONDS);
+                        assertEquals(200, reply.statusCode());
+                        assertEquals("echo café 😀 " + i, reply.body());
+                    }
+                    assertEquals(400, client.send(HttpRequest.newBuilder(uri)
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[]{(byte) 0xff})).build(),
+                            HttpResponse.BodyHandlers.ofString()).statusCode());
+                    assertEquals("again", request(port, "POST", "/echo", "again").body());
+                }
+                assertEquals("stop", request(port, "GET", "/stop", "").body());
+            });
+    }
+
+    @Test void suspendingDispatcherDoesNotAuthorizeOrdinaryReceiverLoan() {
+        String actor = """
+                define class Dispatcher as
+                  pub susp dispatch(take! HttpExchange mut request): void {
+                    await request.respond(200, "text/plain", "ok");
+                    return;
+                  }
+                end
+                """;
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(actor));
+        var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(actor + """
+                pub susp fnc main(): void {
+                  val server = http.listen("127.0.0.1", 0, 1, 1024, 1000);
+                  val request = await server.accept();
+                  val dispatcher = new Dispatcher();
+                  dispatcher.dispatch(take! request);
+                  return;
+                }
+                """));
+        assertTrue(failure.getMessage().contains("E_LOAN_SUSPEND"), failure::getMessage);
+    }
+
     @Test void guestDispatchSharesAReadonlyConfigurationSnapshot() throws Exception {
         run("""
             pub define class Dispatcher as
@@ -73,13 +141,13 @@ class NativeHttpTest {
                 self.server = server;
                 self.responses = arr["original"];
               }
-              pub dispatch(self, take! HttpExchange mut request) -> void {
+              pub susp dispatch(take! HttpExchange mut request) -> void {
                 if request.target == "/stop" do
-                  request.respond(200, "text/plain", "stop");
-                  self.server.shutdown(1000);
+                  await request.respond(200, "text/plain", "stop");
+                  await self.server.shutdown(1000);
                   return;
                 fi
-                request.respond(200, "text/plain", self.responses.get(0));
+                await request.respond(200, "text/plain", self.responses.get(0));
                 return;
               }
               pub update(mut self) -> void { self.responses.set(0, "changed"); return; }

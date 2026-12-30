@@ -3591,6 +3591,8 @@ public final class ActorRuntime implements AutoCloseable {
     public interface ActorCodeExecutor {
         SharedCodeImageStore.CodeImage codeImage();
 
+        default boolean servesUnaryHttp(String actorTypeName) { return false; }
+
         ActorOwnedGuestState initializeActor(
                 String actorTypeName,
                 ActorContext<Object> context) throws Exception;
@@ -8108,10 +8110,23 @@ public final class ActorRuntime implements AutoCloseable {
             ActorCodeExecutor executor,
             String actorTypeName,
             SupervisorStrategy.SourceSlot directorSourceSlot) {
+        return spawnCodeActor(kind, policy, executor, actorTypeName, directorSourceSlot, false);
+    }
+
+    ActorRef<Object> spawnHttpCodeActor(ActorKind kind, ActorCodeExecutor executor, String actorTypeName) {
+        return spawnCodeActor(kind, defaultSpawnPolicy(), executor, actorTypeName, null, true);
+    }
+
+    private ActorRef<Object> spawnCodeActor(ActorKind kind, IsolatePolicy policy,
+            ActorCodeExecutor executor, String actorTypeName,
+            SupervisorStrategy.SourceSlot directorSourceSlot, boolean httpBinding) {
         Objects.requireNonNull(executor, "executor");
         if (actorTypeName == null || actorTypeName.isBlank()) {
             throw new IllegalArgumentException(
                     "source actor type name cannot be blank");
+        }
+        if (!httpBinding && executor.servesUnaryHttp(actorTypeName)) {
+            throw new SecurityException("unary HTTP actors require a transport-owned handler binding");
         }
         SharedCodeImageStore.CodeImage image =
                 Objects.requireNonNull(executor.codeImage(), "executor codeImage");
@@ -10463,9 +10478,9 @@ public final class ActorRuntime implements AutoCloseable {
             throw new IllegalArgumentException(
                     "typed Map values cannot cross actor boundaries until isolated transport is supported");
         }
-        if (value instanceof HttpResponseDraft) {
+        if (value instanceof HttpResponseDraft || value instanceof NativeHttp.HttpRequestView) {
             throw new SecurityException(
-                    "HTTP response drafts are single-use, request-scoped capabilities; "
+                    "HTTP request views and response drafts are request-scoped capabilities; "
                     + "they cannot cross actor mailboxes");
         }
         if (value == null || isScalar(value)
@@ -11887,6 +11902,12 @@ public final class ActorRuntime implements AutoCloseable {
                         "restored source actor state");
                 if (!ref.id().equals(restored.ownerActorId())) {
                     throw new SecurityException("restored source actor state names a different owner");
+                }
+                boolean restoredReentrant = kind != ActorKind.UNTRUSTED && !restored.serialReceive()
+                        && restored.reentrantSourceReceive();
+                if (restored.serialReceive() != receiveAdmission.isSerialReceive()
+                        || restoredReentrant != reentrantSourceReceives) {
+                    throw new SecurityException("source upgrade changes the receive admission contract");
                 }
             } catch (VirtualMachineError | ThreadDeath fatal) {
                 closeSourceStateQuietly(restored);

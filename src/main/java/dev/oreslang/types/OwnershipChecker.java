@@ -823,6 +823,12 @@ public final class OwnershipChecker {
      * types, generics, structural and already-borrowed parameters keep their
      * declared ownership.
      */
+    /** A dispatcher may use a checked inferred read-only self or explicit read-only self. */
+    static boolean readonlyDispatcherReceiver(Ast.MethodDecl method) {
+        return !AnnotationExpander.isGeneratedFromJsonSetter(method)
+                && !assignsSelfField(method.body());
+    }
+
     /** True when any statement/expression in {@code node} assigns `self.<field>`. */
     static boolean assignsSelfField(Object node) {
         if (node instanceof Ast.AssignExpr assign
@@ -2157,6 +2163,17 @@ public final class OwnershipChecker {
         }
     }
 
+    private boolean isSnapshotDispatcherSelf(VarState state) {
+        // Only HttpServer.serve can invoke this suspended method: ordinary
+        // suspending class calls retain their existing E_LOAN_SUSPEND fence.
+        // The runtime bridge authenticates an immutable, owned configuration
+        // snapshot before invoking the method. Other aliases still cannot park.
+        return lambdaBodyDepth == 0 && state.origin == Origin.PARAM
+                && state.kind == ValueKind.IMM_BORROW
+                && currentParkingCallable instanceof Ast.MethodDecl method
+                && method.suspends() && TypeChecker.isHttpDispatchMethod(method);
+    }
+
     private String suspensionLoanViolation(Scope scope, String operation) {
         if (scope.hasTemporaryReadLoan()) {
             return "cannot " + operation + " while a temporary invocation borrow is live";
@@ -2168,7 +2185,8 @@ public final class OwnershipChecker {
         // execution lease. Ordinary user borrows (including aliases of self)
         // still cannot cross suspension.
         if (scope.visibleStates().stream().anyMatch(state -> !state.moved
-                && !("self".equals(state.debugName) && isActorConfinedBorrow(state) && state.immutableBorrows == 0 && !state.mutableBorrowed)
+                && !("self".equals(state.debugName) && (isActorConfinedBorrow(state)
+                        || isSnapshotDispatcherSelf(state)) && state.immutableBorrows == 0 && !state.mutableBorrowed)
                 && (state.kind == ValueKind.IMM_BORROW || state.kind == ValueKind.MUT_BORROW
                     || state.immutableBorrows > 0 || state.mutableBorrowed
                     || (!state.captureFreeCallbackSignature && containsBorrowType(state.type))))) {
@@ -8287,7 +8305,7 @@ public final class OwnershipChecker {
                     "Fnc", "Function",
                     "ActorMail", "ActorOutput", "ActorOutputStream",
                     "TcpConnection", "HttpExchange", "HttpServer",
-                    "HttpHandler", "HttpResponse", "HttpResponseDraft",
+                    "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
                     "SelectCase", "SelectSet", "SelectResult",
                     "Iterator", "AsyncIterator" -> true;
             default -> false;

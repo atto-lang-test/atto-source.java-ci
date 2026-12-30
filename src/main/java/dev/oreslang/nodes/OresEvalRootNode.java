@@ -992,6 +992,9 @@ public final class OresEvalRootNode extends RootNode {
             String control = canonicalSharedControl(actorTypeName)
                     + "|java.kind=" + klass.actorKind()
                     + (klass.actorConcurrency().serialReceive() ? "|java.serial" : "")
+                    + (klass.actorConcurrency().unaryHttp() ? "|java.unaryHttp" : "")
+                    + (klass.fields().isEmpty() && klass.parents().isEmpty()
+                            && !klass.actorConcurrency().serialReceive() ? "|java.reentrant" : "")
                     + (teardown != null ? "|java.tear_down" : "");
             String descriptor = canonicalStateDescriptor(actorTypeName, klass);
             return new ActorRuntime.SourceUpgradeIdentity(
@@ -1233,7 +1236,7 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
-            requireSupportedActorExecutionPolicy(klass);
+            requireSupportedActorExecutionPolicy(klass, klass.actorConcurrency().unaryHttp());
             ActorRuntime.ActorKind expectedKind = switch (klass.actorKind()) {
                 case NONE -> throw new IllegalArgumentException(
                         "source spawn target '" + actorTypeName + "' is not an actor");
@@ -1320,6 +1323,11 @@ public final class OresEvalRootNode extends RootNode {
                         "source actor mailbox dispatch does not match actor-owned state");
             }
 
+            if (state.object().klass.actorConcurrency().unaryHttp()) {
+                receiveUnaryHttp(state, mail);
+                return;
+            }
+
             Ast.MethodDecl receive =
                     findMethod(
                             state.object().klass,
@@ -1361,6 +1369,54 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         @Override
+        public boolean servesUnaryHttp(String actorTypeName) {
+            return requireLocalActorClass(actorTypeName).actorConcurrency().unaryHttp();
+        }
+
+        private void receiveUnaryHttp(SourceActorState state, ActorRuntime.ActorInboxMail<Object> mail) {
+            if (!(mail.value() instanceof String token)) {
+                throw new SecurityException("unary HTTP receive requires a transport receipt");
+            }
+            Ast.MethodDecl receive = findMethod(state.object().klass, CallableSelector.instance("receive", 1));
+            if (receive == null) throw new IllegalStateException("unary HTTP receive is missing");
+            NativeHttp.UnaryExchange exchange = context.http().claimUnary(token, state.actorTypeName());
+            if (exchange == null) return;
+            var typedMail = new ActorRuntime.ActorInboxMail<Object>(
+                    mail.recipient(), mail.sender(), mail.sequence(), exchange.request());
+            SourceTask source = new SourceTask(receive, state.object(), List.of(typedMail));
+            chargeHeapCallFrame(source);
+            OresFuture<Object> completion = context.actors().startActorReceiveTask(
+                    new OresScheduler.CleanupAwareTask<>() {
+                        private boolean responding;
+
+                        @Override public OresScheduler.Step<Object> resume(OresScheduler.Resume resume)
+                                throws Exception {
+                            if (responding) {
+                                if (resume.failure() != null && !OresScheduler.cancellationCleanupTurn()) {
+                                    throw new IllegalStateException("unary HTTP response failed", resume.failure());
+                                }
+                                if (resume.failure() == null && exchange.dedicatedActor()) {
+                                    context.actors().endCurrentActor();
+                                }
+                                return OresScheduler.done(null);
+                            }
+                            if (resume.initial()) exchange.enter();
+                            var step = source.resume(resume);
+                            if (!(step instanceof OresScheduler.Done<?> done)
+                                    || OresScheduler.cancellationCleanupTurn()) return step;
+                            if (!(done.value() instanceof HttpResponseDraft response)) {
+                                throw new IllegalStateException("unary HTTP receive must return HttpResponse");
+                            }
+                            // Source lexical unwinding and successful return precede irreversible wire output.
+                            responding = true;
+                            return OresScheduler.await(exchange.respond(response));
+                        }
+                    });
+            context.actors().ownCurrentActorFuture(completion);
+            context.actors().suspendCurrentUserMailboxUntil(exchange.mailboxCompletion(completion));
+        }
+
+        @Override
         public void tearDownActor(
                 String actorTypeName,
                 ActorRuntime.ActorOwnedGuestState rawState,
@@ -1391,8 +1447,12 @@ public final class OresEvalRootNode extends RootNode {
          * points. No actor with unsupported parallel state access may start.
          */
         private void requireSupportedActorExecutionPolicy(Ast.ClassDecl actor) {
+            requireSupportedActorExecutionPolicy(actor, false);
+        }
+
+        private void requireSupportedActorExecutionPolicy(Ast.ClassDecl actor, boolean unaryHttpBinding) {
             Ast.ActorConcurrency policy = actor.actorConcurrency();
-            if (policy.transport() != Ast.ActorTransport.GENERIC) {
+            if (policy.transport() != Ast.ActorTransport.GENERIC && !unaryHttpBinding) {
                 throw new SecurityException(
                         "actor " + actor.name() + " uses a " + policy.transport()
                                 + " transport, but generic ActorRef spawning does not bind "
@@ -1621,6 +1681,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Invocation methodInvocation(OresObject receiver, Ast.MethodDecl method, List<?> args) {
+            requireSnapshotDispatchReceiver(receiver, method);
             return new Invocation(this, InvocationKind.METHOD, receiver, method, objectArguments(args));
         }
 
@@ -3113,11 +3174,18 @@ public final class OresEvalRootNode extends RootNode {
             return startSourceMethodTask(method, receiver, arguments, false);
         }
 
+        private static void requireSnapshotDispatchReceiver(OresObject receiver, Ast.MethodDecl method) {
+            if (method.suspends() && TypeChecker.isHttpDispatchMethod(method) && !receiver.httpDispatchSnapshot) {
+                throw new SecurityException("suspending HTTP dispatcher requires a runtime-owned readonly snapshot");
+            }
+        }
+
         private OresFuture<Object> startSourceMethodTask(
                 Ast.MethodDecl method,
                 OresObject receiver,
                 List<?> arguments,
                 boolean receive) {
+            requireSnapshotDispatchReceiver(receiver, method);
             SourceTask task = new SourceTask(method, receiver, arguments);
             chargeHeapCallFrame(task);
             OresFuture<Object> future;
@@ -11697,7 +11765,7 @@ public final class OresEvalRootNode extends RootNode {
             Ast.MethodDecl method = target.owner.findMethod(target.klass, CallableSelector.instance(name, 1));
             if (method == null || !TypeChecker.isHttpDispatchMethod(method))
                 throw new IllegalArgumentException(
-                        "HTTP dispatcher requires a public synchronous method with readonly self and take! HttpExchange returning void");
+                        "HTTP dispatcher requires a public non-async method with readonly self and take! HttpExchange returning void");
             OresObject snapshot = (OresObject) new HttpDispatchSnapshot(server).freeze(target, 0);
             return server.serve(laneCount, exchange ->
                     snapshot.owner.startSourceMethodTask(method, snapshot, List.of(exchange)));
@@ -11747,7 +11815,8 @@ public final class OresEvalRootNode extends RootNode {
                     for (var field : object.fields.entrySet()) {
                         fields.put(field.getKey(), freeze(field.getValue(), depth + 1));
                     }
-                    copy = new OresObject(object.owner, object.klass, java.util.Collections.unmodifiableMap(fields));
+                    copy = new OresObject(object.owner, object.klass,
+                            java.util.Collections.unmodifiableMap(fields), true);
                 } else if (value instanceof NativeAttoSequence sequence) {
                     sequence.acquireRead();
                     try {
@@ -12541,6 +12610,20 @@ public final class OresEvalRootNode extends RootNode {
                         return server.shutdown(((Number) args.get(0)).intValue());
                     };
                     default -> throw new IllegalArgumentException("unknown HTTP server member " + name);
+                };
+            }
+            if (receiver instanceof NativeHttp.HttpRequestView request) {
+                return switch (name) {
+                    case "method" -> request.method();
+                    case "target" -> request.target();
+                    case "request_id" -> request.requestId();
+                    case "header" -> (Invokable) args -> request.header(requireStringArg(args, "request.header"));
+                    case "query" -> (Invokable) args -> request.query(requireStringArg(args, "request.query"));
+                    case "body_text" -> (Invokable) args -> {
+                        requireZero(args, "request.body_text");
+                        return request.bodyText();
+                    };
+                    default -> throw new IllegalArgumentException("unknown unary HTTP request member " + name);
                 };
             }
             if (receiver instanceof NativeHttp.Exchange exchange) {
@@ -15391,6 +15474,8 @@ public final class OresEvalRootNode extends RootNode {
             if (name.equals("Generator") || name.equals("Iterator")) return value instanceof GeneratorRuntime.Generator<?>;
             if (name.equals("AsyncGenerator") || name.equals("AsyncIterator")) return value instanceof GeneratorRuntime.AsyncGenerator<?>;
             if (name.equals("IteratorResult")) return value instanceof GeneratorRuntime.Step<?>;
+            if (name.equals("HttpRequest")) return value instanceof NativeHttp.HttpRequestView;
+            if (name.equals("HttpResponse")) return value instanceof HttpResponseDraft;
             if (name.equals("HttpClientResponse"))
                 return value instanceof OutboundHttpRequest.Response;
             if (name.equals("HttpClientBody"))
@@ -16784,11 +16869,18 @@ public final class OresEvalRootNode extends RootNode {
         private final Ast.ClassDecl klass;
         private final Map<String,Object> fields;
         private dev.oreslang.runtime.SealedScalarState sealed;
+        /** Minted only by HttpDispatchSnapshot after recursively freezing configuration. */
+        private final boolean httpDispatchSnapshot;
         private OresObject(Evaluator owner, Ast.ClassDecl klass, Map<String,Object> fields) {
+            this(owner, klass, fields, false);
+        }
+        private OresObject(Evaluator owner, Ast.ClassDecl klass, Map<String,Object> fields,
+                           boolean httpDispatchSnapshot) {
             this.owner = owner;
             this.allocationActorDomain = ActorRuntime.currentActorExecutionDomain();
             this.klass = klass;
             this.fields = fields;
+            this.httpDispatchSnapshot = httpDispatchSnapshot;
         }
         private boolean inAllocationDomain(OresContext context) {
             return owner.context == context && allocationActorDomain == ActorRuntime.currentActorExecutionDomain();
