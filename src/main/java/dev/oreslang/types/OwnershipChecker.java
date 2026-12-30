@@ -1277,8 +1277,26 @@ public final class OwnershipChecker {
         VarState bound = scope.locals.get(binding.name());
         boolean fieldView = bound != null && bound.inferredFieldView;
         if (fieldView && binding.initializer() instanceof Ast.CallExpr call) {
-            operand = call.arguments().getFirst();
-            if (operand instanceof Ast.RuntimeCallExpr explicit) operand = explicit.arguments().getFirst();
+            if (call.callee() instanceof Ast.MemberExpr method && call.arguments().isEmpty()) {
+                operand = method.receiver();
+            } else if (call.callee() instanceof Ast.NameExpr name) {
+                Ast.FunctionDecl fn = findFunction(name.name(), call.arguments().size());
+                if (fn != null && fn.namedLifetimes() != null) {
+                    // A retained origin need not be the first parameter.
+                    operand = null;
+                    for (Ast.Expr actual : call.arguments()) {
+                        if (actual instanceof Ast.NameExpr local && scope.lookup(local.name()) == bound.borrowSource) {
+                            operand = actual;
+                            break;
+                        }
+                    }
+                    if (operand == null) return;
+                } else {
+                    if (call.arguments().size() != 1) return;
+                    operand = call.arguments().getFirst();
+                    if (operand instanceof Ast.RuntimeCallExpr explicit) operand = explicit.arguments().getFirst();
+                }
+            } else return;
         } else if (binding.initializer() instanceof Ast.RuntimeCallExpr rt
                 && rt.operation().equals("borrow") && rt.arguments().size() == 1) {
             operand = rt.arguments().getFirst();
@@ -2444,9 +2462,8 @@ public final class OwnershipChecker {
             value = checkLambda(lambda, scope, binding.name(), binding.declaredType());
         } else {
             value = checkExpr(binding.initializer(), scope, true);
-            if (isBorrowValue(value) && value.borrowSource == null
-                    && binding.initializer() instanceof Ast.CallExpr call) {
-                value = inferredFieldView(call, scope, value);
+            if (isBorrowValue(value) && binding.initializer() instanceof Ast.CallExpr call) {
+                if (value.borrowSource == null) value = inferredFieldView(call, scope, value);
                 inferredFieldView = value.borrowSource != null;
             }
         }
@@ -4755,7 +4772,7 @@ public final class OwnershipChecker {
                     name.name(), syntacticCallArgumentTypes(call.arguments(), scope).size());
             if (fn != null) {
                 if (fn.namedLifetimes() != null)
-                    throw error(E_LIFETIME, "named lifetime selector must be immediately projected to an immutable scalar");
+                    return checkNamedLifetimeProjection(null, call, fn, scope);
                 CallSignature signature = specializeCall(
                         fn.genericParameters(), fn.genericParameters(),
                         fn.parameters(), fn.returnType(), call, scope, Map.of(), fn.genericSpecs());
@@ -6987,9 +7004,15 @@ public final class OwnershipChecker {
                 || call.arguments().size() != selector.parameters().size()) {
             throw error(E_LIFETIME, "named lifetime selector projection requires an ordinary synchronous fnc");
         }
-        Ast.TypeRef target = selector.returnType().borrowedTarget();
-        if (!NamedLifetimeSelectorProfile.readonlyIntField(findClass(target.name()), projection.member()))
-            throw error(E_LIFETIME, "named lifetime selector may expose only an immutable int field");
+        Ast.TypeRef target = selector.genericParameters().isEmpty() ? selector.returnType().borrowedTarget() : null;
+        String returnedName = null;
+        VarState returnedOwner = null;
+        if (projection == null) {
+            if (selector.body().size() != 1 || !(selector.body().getFirst() instanceof Ast.ReturnStmt returned)
+                    || !(returned.value() instanceof Ast.NameExpr name))
+                throw error(E_LIFETIME, "a retained selector result requires one proven origin");
+            returnedName = name.name();
+        }
         List<VarState> held = new ArrayList<>();
         try {
             for (int i = 0; i < selector.parameters().size(); i++) {
@@ -7007,18 +7030,28 @@ public final class OwnershipChecker {
                 VarState state = scope.lookup(name.name());
                 if (state == null || state.origin != Origin.LOCAL || state.kind != ValueKind.MOVE_ONLY
                         || state.aliasSource != null || state.borrowSource != null || state.rebindable
-                        || !state.aggregateSources.isEmpty() || !formal.type().borrowedTarget().equals(state.type)) {
+                        || !state.aggregateSources.isEmpty() || state.type == null
+                        || !state.type.arguments().isEmpty()
+                        || !NamedLifetimeSelectorProfile.plainClass(findClass(state.type.name()))
+                        || (target != null && !target.equals(state.type))) {
                     throw error(E_LIFETIME, "named lifetime loan requires a stable owned local of the declared class");
                 }
+                target = state.type;
+                if (formal.name().equals(returnedName)) returnedOwner = state;
                 requireUsable(state, name.name(), false);
                 beginPersistentBorrow(state, false);
                 held.add(ownershipRoot(state));
             }
-            // Every possible origin is constrained by the declared result
-            // region; every actual owner remains borrowed through this scalar
-            // read. No returned reference enters ValueInfo.
+            if (target == null) throw error(E_LIFETIME, "unbound lifetime selector type");
+            if (projection != null && !NamedLifetimeSelectorProfile.readonlyIntField(findClass(target.name()), projection.member()))
+                throw error(E_LIFETIME, "expected a readonly scalar projection");
+            // The binding acquires any surviving direct loan after call cleanup.
             if (borrowMirAudit != null) borrowMirAudit.unsupported("named lifetime result origin set");
             if (loanV3 != null && loanV3.active()) loanV3.unsupported();
+            if (projection == null) {
+                if (returnedOwner == null) throw error(E_LIFETIME, "selector result has no owned input");
+                return new ValueInfo(Ast.TypeRef.borrowed(target, false), ValueKind.IMM_BORROW, returnedOwner);
+            }
             return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
         } finally {
             for (int i = held.size() - 1; i >= 0; i--) {
@@ -7069,8 +7102,33 @@ public final class OwnershipChecker {
      * Unknown provenance still fails in retainBorrowForBinding. */
     private ValueInfo inferredFieldView(Ast.CallExpr call, Scope scope, ValueInfo result) {
         if (result.type == null || !result.type.isBorrow() || result.type.mutableBorrow()
-                || call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
-                || !(call.callee() instanceof Ast.NameExpr name) || scope.lookup(name.name()) != null
+                || call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()) return result;
+        if (call.callee() instanceof Ast.MemberExpr member && call.arguments().isEmpty()
+                && member.receiver() instanceof Ast.NameExpr receiver) {
+            VarState source = scope.lookup(receiver.name());
+            if (source == null || source.type == null || source.origin != Origin.LOCAL
+                    || source.kind != ValueKind.MOVE_ONLY || source.aliasSource != null
+                    || source.borrowSource != null || !source.type.arguments().isEmpty()) return result;
+            Ast.ClassDecl cls = findClass(source.type.name());
+            if (cls == null || cls.actorKind() != Ast.ActorKind.NONE || !cls.parents().isEmpty()
+                    || !cls.interfaces().isEmpty() || !cls.genericParameters().isEmpty()) return result;
+            ResolvedMethod binding = findMethodTarget(cls, source.type, member.member(), 0, new LinkedHashSet<>());
+            if (binding == null || binding.owner() != cls) return result;
+            Ast.MethodDecl method = binding.method();
+            if (method.isStatic() || method.async() || method.suspends() || method.critical()
+                    || method.structural() || !method.genericParameters().isEmpty()
+                    || !method.parameters().isEmpty() || !method.effects().isEmpty()
+                    || !result.type.equals(method.returnType()) || method.body().size() != 1
+                    || !(method.body().getFirst() instanceof Ast.ReturnStmt returned)
+                    || !(returned.value() instanceof Ast.RuntimeCallExpr loan) || !loan.operation().equals("borrow")
+                    || loan.arguments().size() != 1 || !(loan.arguments().getFirst() instanceof Ast.MemberExpr field)
+                    || !isName(field.receiver(), "self")) return result;
+            requireUsable(source, receiver.name(), false);
+            validateBorrow(source, false);
+            if (borrowMirAudit != null) borrowMirAudit.unsupported("method receiver field result origin");
+            return new ValueInfo(result.type, ValueKind.IMM_BORROW, source);
+        }
+        if (!(call.callee() instanceof Ast.NameExpr name) || scope.lookup(name.name()) != null
                 || call.arguments().size() != 1) return result;
         Ast.FunctionDecl fn = findFunction(name.name(), 1);
         if (fn == null || fn.kind() != Ast.CallableKind.FNC || fn.namedLifetimes() != null

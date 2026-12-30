@@ -90,12 +90,54 @@ final class NamedLifetimeSelectorTest {
         }
     }
 
+    @Test void mixedTypeAndRegionBindersTrackSeparateInstantiations() throws Exception {
+        String data = """
+                define class Left as pub let int value = 17; end
+                define class Right as pub let int value = 25; end
+                """;
+        String identity = "fnc id<T, lt! a>(Borrow<T, lt=a> x): Borrow<T, lt=a> { return x; }";
+        String main = "pub fnc main(): int { val x = new Left(); val y = new Right(); ";
+        for (String selector : new String[] {identity, identity.replace("lt!", "lifetime!")}) {
+            executes(data + selector + main + "val a = id(x); val b = id(y); return a.value + b.value; }", 42);
+            rejects(data + selector + main + "val a = id(x); val z = take! x; return a.value; }", "E_BORROW");
+            rejects(data + selector + main + "val a = id(x); set x.value <- 1; return a.value; }", "E_BORROW");
+            executes(data + selector + main + "val a = id(x); val n = a.value; val z = take! x; return n + y.value; }", 42);
+        }
+    }
+
+    @Test void onlyTheReturnedOriginRemainsBorrowedAfterTheCall() throws Exception {
+        String right = LEFT.replace("lt=a> {", "lt=b> {").replace("return left;", "return right;");
+        executes(RECORD + right + ROOT + "val v = prefer(true, x, y); val a = take! x; return v.value + a.value; }", 42);
+        rejects(RECORD + right + ROOT + "val v = prefer(true, x, y); val b = take! y; return v.value; }", "E_BORROW");
+    }
+
+    @Test void aReadOfARebindableFieldCannotAuthorizeMutation() throws Exception {
+        String mutable = RECORD.replace("pub val", "pub let");
+        executes(mutable + SELECT + CONTROL, 42);
+        rejects(mutable + LEFT + ROOT + "val v = prefer(true, x, y); set v.value <- 9; return v.value; }", "E_MUTABILITY");
+    }
+
+    @Test void aReceiverLoanRetainsItsOwnerThroughLastUse() throws Exception {
+        String source = RECORD + """
+                define class Holder as
+                  pub let Item child;
+                  pub view(): Borrow<Item> { return self.child; }
+                end
+                pub fnc main(): int {
+                  val owner = new Holder(new Item(21));
+                  val v = owner.view();
+                """;
+        executes(source + "val n = v.value; val moved = take! owner; return n + moved.child.value; }", 42);
+        rejects(source + "val moved = take! owner; return v.value; }", "E_BORROW");
+    }
+
     @Test void selectionDoesNotPermitRetainedLoansTemporaryOrMovedOwners() {
         rejects(RECORD + SELECT + ROOT + "val escaped = prefer(true, x, y); return escaped.value; }", "E_LIFETIME");
         rejects(RECORD + SELECT + ROOT + "return prefer(true, new Item(17), y).value; }", "E_LIFETIME");
         rejects(RECORD + SELECT + ROOT + "val moved = take! x; return prefer(true, x, y).value; }", "E_MOVED");
         rejects(RECORD + SELECT + ROOT + "const view = borrow! x; return prefer(true, view, y).value; }", "E_LIFETIME");
         rejects(RECORD + SELECT + ROOT + "prefer(true, x, y).value = 9; return 0; }", "E_LIFETIME");
-        rejects(RECORD.replace("pub val", "pub let") + SELECT + CONTROL, "E_LIFETIME");
+        rejects(RECORD.replace("pub val", "pub let") + SELECT + ROOT
+                + "prefer(false, x, y).value = 9; return 0; }", "E_LIFETIME");
     }
 }

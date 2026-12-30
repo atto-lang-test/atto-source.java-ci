@@ -17352,7 +17352,13 @@ public final class TypeChecker {
             Type actual = expandedCallArgumentType(
                     expanded.get(i), contextual, env, callerGenerics, callerSelf);
             inferredArgumentTypes.add(actual);
-            inferGenericBindings(patterns.get(i), actual, bindings, fixedBindings, label);
+            // Infer T from a stable nominal argument to a shared Borrow<T>.
+            // Keep actual unchanged for assignability and capability checks.
+            Type pattern = patterns.get(i);
+            if (pattern instanceof Borrow loan && !loan.mutable() && loan.target() instanceof Generic
+                    && actual instanceof Named && expanded.get(i).expression() instanceof Ast.NameExpr)
+                pattern = loan.target();
+            inferGenericBindings(pattern, actual, bindings, fixedBindings, label);
         }
         GenericCallArguments.applyDefaults(
                 genericNames, genericSpecs, bindings, inferenceHoles,

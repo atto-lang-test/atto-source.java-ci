@@ -12,7 +12,7 @@ import java.util.Map;
  * Closed ordinary-object readonly selection. The named lifetime contract is
  * not a runtime type parameter. Every possible return origin must be a named
  * incoming loan constrained by the result region. Only a direct immediate
- * immutable scalar projection can use the result; no returned view is stored.
+ * scalar projection or a fixed binding with one proven origin can use the result.
  */
 final class NamedLifetimeSelectorProfile {
     private NamedLifetimeSelectorProfile() { }
@@ -57,9 +57,10 @@ final class NamedLifetimeSelectorProfile {
                 && cls.genericParameters().isEmpty() && cls.parents().isEmpty() && cls.interfaces().isEmpty()
                 && cls.annotations().isEmpty() && cls.methods().isEmpty() && cls.constructor() == null
                 && !cls.fields().isEmpty() && cls.fields().stream().allMatch(field ->
-                        field.visibility() == Ast.Visibility.PUBLIC && field.bindingKind() != Ast.BindingKind.LET
+                        field.visibility() == Ast.Visibility.PUBLIC
                                 && (scalar(field.type(), "int") || scalar(field.type(), "bool"))
-                                && field.annotations().isEmpty() && field.initializer() == null);
+                                && field.annotations().isEmpty() && (field.initializer() == null
+                                    || field.initializer() instanceof Ast.LiteralExpr));
     }
 
     private static void checkSelector(Ast.FunctionDecl fn, Map<String, Ast.ClassDecl> classes) {
@@ -67,15 +68,19 @@ final class NamedLifetimeSelectorProfile {
         if (fn.visibility() != Ast.Visibility.PRIVATE || fn.kind() != Ast.CallableKind.FNC
                 || fn.actorKind() != Ast.ActorKind.NONE || fn.async() || fn.suspends() || fn.generator()
                 || fn.structural() || fn.nonLexical() || fn.trapped() || !fn.effects().isEmpty()
-                || !fn.annotations().isEmpty() || !fn.genericParameters().isEmpty()
+                || !fn.annotations().isEmpty() || fn.genericParameters().size() > 1
+                || fn.genericSpecs().stream().anyMatch(spec -> spec.defaultType() != null)
                 || contract.binders().size() > 2 || fn.returnType() == null
                 || !fn.returnType().isBorrow() || fn.returnType().mutableBorrow()) {
             throw reject("named lifetime selector must be a private synchronous fnc returning a shared loan");
         }
         Ast.TypeRef target = fn.returnType().borrowedTarget();
-        if (!target.arguments().isEmpty() || !plainClass(classes.get(target.name()))
+        boolean generic = !fn.genericParameters().isEmpty();
+        if (!target.arguments().isEmpty() || (generic
+                ? !fn.genericParameters().contains(target.name()) || classes.containsKey(target.name())
+                : !plainClass(classes.get(target.name())))
                 || classes.containsKey("int") || classes.containsKey("bool")) {
-            throw reject("named lifetime selector requires a plain class with immutable scalar fields");
+            throw reject("named lifetime selector requires a plain class with scalar fields");
         }
         Map<String, Ast.Param> parameters = new HashMap<>();
         for (Ast.Param param : fn.parameters()) {
@@ -139,13 +144,24 @@ final class NamedLifetimeSelectorProfile {
                     && selector(member.receiver(), selectors) != null) {
                 throw reject("cannot mutate a named lifetime selector result");
             }
+            if (node instanceof Ast.BindingStmt local && local.kind() == Ast.BindingKind.VAL
+                    && local.declaredType() == null && selector(local.initializer(), selectors) != null) {
+                Ast.CallExpr call = (Ast.CallExpr) local.initializer();
+                Ast.FunctionDecl fn = selector(call, selectors);
+                if (fn.body().size() != 1 || call.typeArgumentsPresent()
+                        || call.origin() != Ast.CallOrigin.DIRECT || call.arguments().size() != fn.parameters().size())
+                    throw reject("retained lifetime selector needs a single direct origin");
+                work.addAll(call.arguments());
+                continue;
+            }
             if (node instanceof Ast.MemberExpr member && selector(member.receiver(), selectors) != null) {
                 Ast.CallExpr call = (Ast.CallExpr) member.receiver();
                 Ast.FunctionDecl fn = selector(call, selectors);
                 if (call.typeArgumentsPresent() || call.origin() != Ast.CallOrigin.DIRECT
                         || call.arguments().size() != fn.parameters().size()
-                        || !readonlyIntField(classes.get(fn.returnType().borrowedTarget().name()), member.member())) {
-                    throw reject("named lifetime selector requires an immediate immutable int field projection");
+                        || (fn.genericParameters().isEmpty()
+                            && !readonlyIntField(classes.get(fn.returnType().borrowedTarget().name()), member.member()))) {
+                    throw reject("named lifetime selector requires an immediate readonly int field projection");
                 }
                 work.addAll(call.arguments());
                 continue;
