@@ -209,9 +209,9 @@ public final class OresVM implements AutoCloseable {
         }
         this.rootScheduler = initializedRoot;
         this.controlScheduler = initializedControl;
-        // Construction owns no selector or reactor thread. The first accepted
-        // readiness watch starts the VM-owned reactor lazily.
-        this.nioReadiness = new NioReadinessGroup();
+        // The first readiness watch opens a selector lazily. The existing
+        // CONTROL carrier pool owns the poll lease and wakes it between turns.
+        this.nioReadiness = new NioReadinessGroup(controlExecutor);
         try {
             startup();
         } catch (RuntimeException | Error failure) {

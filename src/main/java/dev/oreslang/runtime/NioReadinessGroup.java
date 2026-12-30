@@ -21,24 +21,27 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * VM-owned, one-shot NIO readiness domain.
  *
- * <p>The group is deliberately lazy: construction opens no selector and starts
- * no reactor thread. The first accepted watch creates one daemon platform
- * thread. Reactor code only settles OresFuture values; it never runs guest code,
+ * <p>The group is deliberately lazy: construction opens no selector. The
+ * production VM polls on its existing CONTROL carriers. Reactor code only
+ * settles OresFuture values; it never runs guest code,
  * actor turns, or CONTROL callbacks inline.</p>
  *
  * <p>Each channel may own at most one outstanding readiness watch. Admission
  * and the cross-thread command queue are bounded. Cancellation revokes the
  * watch before ordinary Future cancellation callbacks are delivered, and close
- * fences new work before waking and joining the selector loop.</p>
+ * fences new work before waking the selector and awaiting physical retirement.</p>
  */
-final class NioReadinessGroup implements AutoCloseable {
+final class NioReadinessGroup implements AutoCloseable, LocalityCarrierPool.CarrierPoller {
     private static final int DEFAULT_MAX_PENDING = 4_096;
     private static final int DEFAULT_COMMAND_CAPACITY = 4_096;
     private static final int MAX_COMMANDS_PER_POLL = 64;
+    private static final int MAX_READY_KEYS_PER_POLL = 64;
 
     private final Object lifecycle = new Object();
     private final int maxPending;
     private final int commandCapacity;
+    private final LocalityCarrierPool carriers;
+    private final boolean ownsCarriers;
     private final IdentityHashMap<SelectableChannel, Watch> watches =
             new IdentityHashMap<>();
     private final ArrayDeque<Runnable> commands = new ArrayDeque<>();
@@ -46,7 +49,6 @@ final class NioReadinessGroup implements AutoCloseable {
     private final AtomicInteger liveReactors = new AtomicInteger();
 
     private Selector selector;
-    private Thread reactor;
     private int pending;
     private boolean started;
     private boolean closed;
@@ -59,14 +61,28 @@ final class NioReadinessGroup implements AutoCloseable {
     }
 
     NioReadinessGroup(int maxPending, int commandCapacity) {
+        this(maxPending, commandCapacity, new LocalityCarrierPool(1, Math.max(1, commandCapacity),
+                runnable -> Thread.ofPlatform().daemon(true).name("ores-nio-host-carrier").unstarted(runnable)), true);
+    }
+
+    NioReadinessGroup(LocalityCarrierPool carriers) {
+        this(DEFAULT_MAX_PENDING, DEFAULT_COMMAND_CAPACITY, Objects.requireNonNull(carriers), false);
+    }
+
+    private NioReadinessGroup(int maxPending, int commandCapacity, LocalityCarrierPool carriers, boolean ownsCarriers) {
         if (maxPending < 1 || commandCapacity < 1) {
             throw new IllegalArgumentException("NIO readiness bounds must be positive");
         }
         this.maxPending = maxPending;
         this.commandCapacity = commandCapacity;
+        this.carriers = carriers;
+        this.ownsCarriers = ownsCarriers;
+        carriers.installPoller(this);
     }
 
     int reactorCount() {
+        // Count the live selector domain; the polling lease may move among
+        // existing carriers and never creates an additional VM thread.
         return liveReactors.get();
     }
 
@@ -150,26 +166,23 @@ final class NioReadinessGroup implements AutoCloseable {
             wake = claimCommandWakeLocked();
         }
         wakeup(wake);
+        carriers.signalPoller();
         return watch.future;
     }
 
     private void ensureStartedLocked() throws IOException {
         if (started) return;
         Selector opened = Selector.open();
-        Thread thread = Thread.ofPlatform()
-                .daemon(true)
-                .name("ores-nio-reactor-0")
-                .unstarted(() -> OresVM.runAsNioWorker(this::runLoop));
         selector = opened;
-        reactor = thread;
         started = true;
+        liveReactors.incrementAndGet();
         try {
-            thread.start();
+            if (ownsCarriers) carriers.prestartAll();
         } catch (RuntimeException | Error failure) {
             started = false;
-            reactor = null;
             selector = null;
             closed = true;
+            liveReactors.decrementAndGet();
             stopped.countDown();
             try {
                 opened.close();
@@ -237,6 +250,7 @@ final class NioReadinessGroup implements AutoCloseable {
             retire(watch);
         }
         wakeup(wake);
+        carriers.signalPoller();
     }
 
     private void cancelOnReactor(Watch watch) {
@@ -245,64 +259,73 @@ final class NioReadinessGroup implements AutoCloseable {
         retire(watch);
     }
 
-    private void runLoop() {
-        liveReactors.incrementAndGet();
+    @Override
+    public boolean hasWork() {
+        synchronized (lifecycle) {
+            return started && stopped.getCount() != 0 &&
+                    (closed || pending != 0 || !commands.isEmpty());
+        }
+    }
+
+    @Override
+    public void wake() {
+        Selector active;
+        synchronized (lifecycle) { active = selector; }
+        wakeup(active);
+    }
+
+    /** One bounded poll on a carrier. The pool's polling lease excludes peers. */
+    @Override
+    public void poll(boolean mayWait) {
+        OresVM.runAsNioWorker(() -> pollOnCarrier(mayWait));
+    }
+
+    private void pollOnCarrier(boolean mayWait) {
+        if (!hasWork()) return;
         Throwable terminal = null;
         try {
-            while (true) {
-                drainCommands();
-                // Registration may have performed selectNow() to purge a
-                // cancelled key, which can also discover unrelated readiness.
-                // Consume that readiness before ever blocking again.
-                processSelected();
-                final boolean queued;
-                synchronized (lifecycle) {
-                    if (closed) break;
-                    queued = !commands.isEmpty();
-                    // Same monitor as command publication: a command is either
-                    // observed here or its producer claims the sticky wake.
-                    selectArmed = !queued;
-                }
-
-                // Bound command work so a continuous producer cannot starve
-                // ready sockets. Never block with published commands waiting.
-                try {
-                    if (queued) selector.selectNow();
-                    else selector.select();
-                } finally {
-                    synchronized (lifecycle) {
-                        selectArmed = false;
-                    }
-                }
-                processSelected();
-            }
-        } catch (ClosedSelectorException ignored) {
+            drainCommands();
+            processSelected();
+            final boolean block;
+            final boolean closing;
             synchronized (lifecycle) {
-                if (!closed) terminal = ignored;
+                closing = closed;
+                block = !closing && mayWait && pending != 0 && commands.isEmpty()
+                        && selector.selectedKeys().isEmpty();
+                selectArmed = block;
             }
+            if (closing) {
+                finishCarrierPolling(null);
+                return;
+            }
+            try {
+                if (block) selector.select(10);
+                else selector.selectNow();
+            } finally {
+                synchronized (lifecycle) { selectArmed = false; }
+            }
+            processSelected();
         } catch (IOException | RuntimeException | Error failure) {
             terminal = failure;
-        } finally {
-            if (terminal != null) {
-                failAllFromReactor(terminal);
-            } else {
-                retireAllFromReactor();
-            }
-            Selector owned = selector;
-            if (owned != null) {
-                try {
-                    owned.close();
-                } catch (IOException closeFailure) {
-                    if (terminal == null) terminal = closeFailure;
-                    else terminal.addSuppressed(closeFailure);
-                }
-            }
-            liveReactors.decrementAndGet();
-            stopped.countDown();
         }
-
+        if (terminal != null || isClosed()) finishCarrierPolling(terminal);
         if (terminal instanceof VirtualMachineError fatal) throw fatal;
         if (terminal instanceof ThreadDeath fatal) throw fatal;
+    }
+
+    private void finishCarrierPolling(Throwable terminal) {
+        if (stopped.getCount() == 0) return;
+        if (terminal != null) failAllFromReactor(terminal);
+        else retireAllFromReactor();
+        try {
+            selector.close();
+        } catch (IOException failure) {
+            if (terminal != null) terminal.addSuppressed(failure);
+        } finally {
+            liveReactors.decrementAndGet();
+            stopped.countDown();
+            if (ownsCarriers) carriers.shutdown();
+        }
     }
 
     private void drainCommands() {
@@ -318,7 +341,7 @@ final class NioReadinessGroup implements AutoCloseable {
 
     private void processSelected() {
         Iterator<SelectionKey> keys = selector.selectedKeys().iterator();
-        while (keys.hasNext()) {
+        for (int count = 0; count < MAX_READY_KEYS_PER_POLL && keys.hasNext(); count++) {
             SelectionKey key = keys.next();
             keys.remove();
             Object attachment = key.attachment();
@@ -438,13 +461,21 @@ final class NioReadinessGroup implements AutoCloseable {
             }
         }
 
-        if (neverStarted) stopped.countDown();
+        if (neverStarted) {
+            stopped.countDown();
+            if (ownsCarriers) carriers.shutdown();
+        }
         wakeup(wake);
+        if (!neverStarted) carriers.signalPoller();
     }
 
     boolean awaitStopped(long timeout, TimeUnit unit) throws InterruptedException {
         Objects.requireNonNull(unit, "unit");
-        return stopped.await(timeout, unit);
+        long started = System.nanoTime();
+        if (!stopped.await(timeout, unit)) return false;
+        if (!ownsCarriers) return true;
+        long remaining = unit.toNanos(timeout) - (System.nanoTime() - started);
+        return carriers.awaitTermination(Math.max(0, remaining), TimeUnit.NANOSECONDS);
     }
 
     private final class Watch {
