@@ -8740,12 +8740,9 @@ public final class ActorRuntime implements AutoCloseable {
                 rootSupervisionControl.reserve(id, generation);
                 rootControlReserved = true;
                 if (selectedControl != null) {
-                    try {
-                        selectedControl.reserve(id, generation);
-                        selectedControlReserved = true;
-                    } catch (RejectedExecutionException exhausted) {
-                        throw new IllegalStateException("E_SPAWN_QUOTA: workers CONTROL full", exhausted);
-                    }
+                    if (!selectedControl.tryReserve(id, generation))
+                        throw new IllegalStateException("E_SPAWN_QUOTA: workers CONTROL full");
+                    selectedControlReserved = true;
                 }
                 cell = new ActorCell<>(
                         ref,

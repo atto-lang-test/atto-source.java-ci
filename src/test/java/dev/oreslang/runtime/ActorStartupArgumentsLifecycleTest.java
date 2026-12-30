@@ -61,7 +61,9 @@ final class ActorStartupArgumentsLifecycleTest {
     }
 
     @Test void selectedSupervisorOwnsTheExactIncarnationAndRespectsMailboxCeilings() throws Exception {
-        try (var store = new SharedCodeImageStore(); var runtime = new ActorRuntime()) {
+        var policy = IsolatePolicy.developer();
+        var ceiling = new IsolatePolicy(policy.capabilities(), policy.maxHeapBytes(), 1, policy.maxWallTime());
+        try (var store = new SharedCodeImageStore(); var runtime = new ActorRuntime(ceiling)) {
             var image = store.publish("workers-identity", Parser.parse("define actor Worker as end"));
             var executor = new ActorRuntime.ActorCodeExecutor() {
                 @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
@@ -80,6 +82,14 @@ final class ActorStartupArgumentsLifecycleTest {
             var worker = runtime.spawnWorkersCodeActor(ActorRuntime.ActorKind.SHARED,
                     executor, "Worker", List.of(), 1);
             worker.getReady().get(5, TimeUnit.SECONDS);
+            var denial = assertThrows(IllegalStateException.class, () -> runtime.spawnWorkersCodeActor(
+                    ActorRuntime.ActorKind.SHARED, executor, "Worker", List.of(), 1));
+            assertTrue(denial.getMessage().contains("E_SPAWN_QUOTA"));
+            assertTrue(TrapFailurePolicy.isTrappable(denial, UnsupportedOperationException.class));
+            assertFalse(TrapFailurePolicy.isTrappable(new java.util.concurrent.RejectedExecutionException(),
+                    UnsupportedOperationException.class));
+            assertEquals(1, runtime.rootSupervisionStats().reserved());
+            assertEquals(1, runtime.workersSupervisionStats().orElseThrow().reserved());
             var observations = runtime.observe(grant, 10);
             assertEquals(2, observations.supervisors().size());
             assertEquals(1, observations.actors().size());
