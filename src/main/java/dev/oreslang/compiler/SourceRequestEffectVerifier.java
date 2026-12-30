@@ -75,6 +75,14 @@ final class SourceRequestEffectVerifier {
 
     private void scan(String unit, Object node) {
         if (node == null) return;
+        if (node instanceof Ast.RuntimeCallExpr guard
+                && dev.oreslang.runtime.SealedScalarState.isGuard(guard.operation())
+                && units.get(unit).requestEffects() != null && units.get(unit).requestEffects().site(guard) != null) {
+            // Closed plans admit only checked captures. Guarded source calls
+            // contribute their resolved target to this same traversal.
+            checkCall(unit, guard);
+            return;
+        }
         if (node instanceof Ast.CallExpr call) checkCall(unit, call);
         if (node instanceof Ast.NewExpr created) checkCall(unit, created);
         if (node instanceof Ast.AwaitExpr || node instanceof Ast.TaskExpr || node instanceof Ast.ChannelOpExpr

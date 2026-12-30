@@ -4950,13 +4950,16 @@ public final class TypeChecker {
                 fact = expr instanceof Ast.CallExpr call ? classifyRequestCall(call, env)
                         : expr instanceof Ast.NewExpr created ? classifyRequestConstructor(created, result) : null;
             } catch (IllegalArgumentException unresolved) { fact = unknownRequestEffect("unresolved checked effect surface"); }
-            if (fact != null) {
-                RequestCallFact previous = requestCallFacts.putIfAbsent(expr, fact);
-                if (previous != null && !previous.equals(fact)) requestCallFacts.put(expr,
-                        unknownRequestEffect("ambiguous checked call effect"));
-            }
+            if (fact != null) recordRequestEffect(expr, fact);
         }
         return result;
+    }
+
+    private void recordRequestEffect(Ast.Expr expr, RequestCallFact fact) {
+        if (!linkedRequestEffects) return;
+        RequestCallFact previous = requestCallFacts.putIfAbsent(expr, fact);
+        if (previous != null && !previous.equals(fact)) requestCallFacts.put(expr,
+                unknownRequestEffect("ambiguous checked call effect"));
     }
 
     private Type typeOfImpl(Ast.Expr expr, Env env, Set<String> generics, Type self) {
@@ -5684,7 +5687,9 @@ public final class TypeChecker {
                                     || record.fields().stream().anyMatch(f -> f.initializer() != null))
                                 throw new IllegalArgumentException("state snapshot requires a plain generated constructor");
                         }
-                        return typeOf(projection.value(), scoped, generics, self);
+                        Type checked = typeOf(projection.value(), scoped, generics, self);
+                        recordRequestEffect(runtime, safeRequestEffect("closed Copy projection"));
+                        return checked;
                     }
                     var guarded = dev.oreslang.runtime.GuardedStateCalls.site(currentInstanceMethodOwner, runtime);
                     if (guarded != null) {
@@ -5726,6 +5731,11 @@ public final class TypeChecker {
                         Type result = typeOf(call, scoped, generics, self);
                         if (containsUnknown(result) || containsChannelBorrow(result, new LinkedHashSet<>(), Map.of()))
                             throw new IllegalArgumentException("guarded state call requires an independently owned result");
+                        // The guarded call uses the synthesized, typed state loan.
+                        // Preserve its target on the original script node so a
+                        // changed imported helper is rechecked on every link.
+                        recordRequestEffect(runtime, requestCallFacts.getOrDefault(call,
+                                unknownRequestEffect("missing guarded target")));
                         return result;
                     }
                     var plan = dev.oreslang.runtime.SealedOwnedState.plan(currentInstanceMethodOwner, runtime);
@@ -5741,6 +5751,7 @@ public final class TypeChecker {
                             throw new IllegalArgumentException("sealed state capture requires resolved type");
                         requireAssignable(actual, expected, "sealed state capture");
                     }
+                    recordRequestEffect(runtime, safeRequestEffect("checked slot transfer"));
                     return resolve(plan.result(), generics, self);
                 }
                 String result = dev.oreslang.runtime.SealedScalarState.resultType(currentInstanceMethodOwner, runtime, name -> {
