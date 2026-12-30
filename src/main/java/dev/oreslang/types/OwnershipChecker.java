@@ -5842,9 +5842,12 @@ public final class OwnershipChecker {
                     // the mailbox is already sealed, the actor stays alive until
                     // cleanup finishes, and no later receive turn can overlap it.
                     // Preserve self as a non-escapable borrow inside this one closure.
-                    closure.define(
-                            capture.name,
-                            new VarState(source.type, false, source.kind, Origin.CAPTURE));
+                    VarState capturedSelf = new VarState(source.type, false, source.kind, Origin.CAPTURE);
+                    // Preserve the actual actor parameter as the loan root.
+                    // Dropping it loses both receiver provenance and the
+                    // prohibition on moving self out of the final turn.
+                    capturedSelf.borrowSource = source;
+                    closure.define(capture.name, capturedSelf);
                     continue;
                 }
                 throw error(E_BORROW, "closure cannot capture borrowed value '" + capture.name + "'; capture its owner by value or pass the borrow as a lambda parameter");
