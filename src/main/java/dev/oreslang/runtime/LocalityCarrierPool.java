@@ -41,6 +41,12 @@ import java.util.concurrent.locks.LockSupport;
  * re-queueing work for itself cannot starve shared submissions.</p>
  */
 final class LocalityCarrierPool extends AbstractExecutorService {
+    /** Bounded host polling performed by an ordinary carrier between turns. */
+    interface CarrierPoller {
+        boolean hasWork();
+        void poll(boolean mayWait);
+        void wake();
+    }
     /** Runtime-owned wrapper with a non-guest retirement path on queue discard. */
     interface DiscardableTurn extends Runnable {
         void discard();
@@ -101,6 +107,8 @@ final class LocalityCarrierPool extends AbstractExecutorService {
     private final AtomicInteger parkedCount = new AtomicInteger();
     private final AtomicInteger wakeCursor = new AtomicInteger();
     private final AtomicInteger liveWorkers = new AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicBoolean polling = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile CarrierPoller poller;
     private final CountDownLatch terminated;
     // The carrier latch alone does not fence shutdownNow's host retirement callbacks.
     private final CountDownLatch fullyTerminated = new CountDownLatch(1);
@@ -194,6 +202,44 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         return workers.length;
     }
 
+    void installPoller(CarrierPoller newPoller) {
+        Objects.requireNonNull(newPoller, "poller");
+        synchronized (startLock) {
+            if (startClosed || poller != null) throw new IllegalStateException("carrier poller already started or installed");
+            poller = newPoller;
+        }
+    }
+
+    /** Notify a carrier after publishing a readiness command. */
+    void signalPoller() {
+        wakePoller();
+        wakeIdle(null);
+    }
+
+    private void wakePoller() {
+        CarrierPoller current = poller;
+        if (current != null && polling.get()) current.wake();
+    }
+
+    private boolean pollReady(boolean mayWait) {
+        CarrierPoller current = poller;
+        if (current == null || !current.hasWork() || !polling.compareAndSet(false, true)) return false;
+        try {
+            // Work may have been published between acquiring the polling
+            // lease and entering the selector. Never block past a queued turn.
+            current.poll(mayWait && !hasQueued());
+            return true;
+        } finally {
+            polling.set(false);
+        }
+    }
+
+    private boolean hasQueued() {
+        if (!shared.isEmpty()) return true;
+        for (Worker worker : workers) if (!worker.local.isEmpty()) return true;
+        return false;
+    }
+
     /** Carriers started and not yet exited. */
     int liveCarriers() {
         return liveWorkers.get();
@@ -252,6 +298,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         // Wakes are intentionally outside the admission critical section.
         if (placed != null && placed.parked) LockSupport.unpark(placed.thread);
         wakeIdle(placed);
+        wakePoller();
     }
 
     // One coalesced retry deadline for line sources without selectable fds.
@@ -298,6 +345,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
     }
 
     private void wakeAll(boolean interrupt) {
+        wakePoller();
         for (Worker worker : workers) {
             Thread thread = worker.thread;
             if (thread == null) continue;
@@ -438,6 +486,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                     Runnable task = next();
                     if (task == null) {
                         if (runState.get() != RUNNING && !hasAnyQueued()) break;
+                        if (pollReady(!hasAnyQueued())) continue;
                         idle();
                         continue;
                     }
@@ -447,6 +496,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                     } catch (Throwable failure) {
                         report(failure);
                     }
+                    if (tick == 0 && runState.get() == RUNNING) pollReady(false);
                 }
             } finally {
                 synchronized (admissionLock) {
@@ -555,9 +605,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         }
 
         private boolean hasAnyQueued() {
-            if (!shared.isEmpty()) return true;
-            for (Worker worker : workers) if (!worker.local.isEmpty()) return true;
-            return false;
+            return hasQueued();
         }
 
         private void idle() {
@@ -573,6 +621,8 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                     if (wait == 0 || remaining < wait) wait = remaining;
                 }
                 if (runState.get() != RUNNING) return;
+                CarrierPoller current = poller;
+                if (current != null && current.hasWork() && !polling.get()) return;
                 // A pending interrupt makes park return at once; while the
                 // pool runs, an interrupt left by a task must not cause a spin.
                 Thread.interrupted();

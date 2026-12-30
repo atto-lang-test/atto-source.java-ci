@@ -197,6 +197,7 @@ public final class TypeChecker {
     private final IdentityHashMap<Ast.CallExpr, CheckedDispatchPlansV1.Plan> checkedDispatchPlans =
             new IdentityHashMap<>();
     // Source width evidence is bound to the actual checked call identity.
+    private final IdentityHashMap<Ast.CallExpr, Ast.FunctionDecl> checkedLifetimeSelectors = new IdentityHashMap<>();
     // An exact fresh receiver or a compiler-owned closed nominal graph
     // proves a method slot's source return width.
     private boolean closedAotNominals;
@@ -4358,7 +4359,7 @@ public final class TypeChecker {
                 CheckedDispatchPlansV1.Plan plan = checkedDispatchPlans.get(call);
                 Ast.TypeRef returned = strictDirectCallReturnRef(call, env);
                 if (plan != null && plan.kind() == AotDispatchPlannerV1.CallKind.FREE_FUNCTION
-                        && plan.function() != null && plan.function().returnType().equals(returned)
+                        && plan.function() != null && returned != null && returned.equals(plan.function().returnType())
                         && call.callee() instanceof Ast.NameExpr name
                         && findFunction(name.name(), call.arguments().size()) == plan.function()
                         && actual instanceof Borrow borrow && !borrow.mutable()
@@ -4394,7 +4395,20 @@ public final class TypeChecker {
             env.lookup(binding.name()).strictTupleWidths = Map.copyOf(tupleWidths);
             if (strictAttoEquality) {
                 Ast.TypeRef sourceType = binding.declaredType();
+                if (sourceType == null && binding.kind() == Ast.BindingKind.VAL
+                        && binding.initializer() instanceof Ast.RuntimeCallExpr op
+                        && (op.operation().equals("borrow") || op.operation().equals("take"))
+                        && op.arguments().size() == 1 && op.arguments().getFirst() instanceof Ast.NameExpr place) {
+                    Ast.ClassDecl owner = exactNewClass(place, env);
+                    if (NamedLifetimeSelectorProfile.plainClass(owner)) {
+                        Ast.TypeRef nominal = Ast.TypeRef.simple(owner.name());
+                        sourceType = op.operation().equals("take") ? nominal : Ast.TypeRef.borrowed(nominal, false);
+                    }
+                }
                 if (sourceType == null) sourceType = inferredChannelSource;
+                if (sourceType == null && binding.kind() == Ast.BindingKind.VAL
+                        && binding.initializer() instanceof Ast.CallExpr call)
+                    sourceType = strictNominalResult(call, env);
                 if (sourceType == null) sourceType = inferredBorrowSource;
                 if (sourceType == null && closedAotNominals) sourceType = closedAotNominalSource(actual);
                 if (sourceType == null) {
@@ -4524,6 +4538,19 @@ public final class TypeChecker {
                 throw new IllegalArgumentException("lexical telemetry span cannot escape via return");
             }
             requireReadonlyCapabilityPreserved(actual, expectedReturn, "return value");
+            if (actual instanceof Borrow loan && loan.target().equals(expectedReturn)
+                    && !assignable(actual, expectedReturn)) {
+                throw new IllegalArgumentException(
+                        "Atto ownership error: E_BORROW: cannot return a borrowed value as an owned result");
+            }
+            if (expectedReturn instanceof Named view && view.name().equals("Borrow")
+                    && view.arguments().size() == 1 && findClass("Borrow") == null
+                    && !typeAliases.containsKey("Borrow") && !assignable(actual, expectedReturn)
+                    && (actual.equals(view.arguments().getFirst())
+                        || actual instanceof Borrow loan && loan.target().equals(view.arguments().getFirst()))) {
+                throw new IllegalArgumentException("Atto ownership error: E_LIFETIME: "
+                        + "borrowed result requires a verified input or receiver lifetime");
+            }
             requireAssignable(actual, expectedReturn, "return value");
             if (strictAttoEquality && ret.value() != null && strictCallableReturnSource != null) {
                 requireStrictNumericSourceAssignment(
@@ -5583,7 +5610,7 @@ public final class TypeChecker {
                 if (operand instanceof Borrow existing) {
                     // Shared loans cannot be escalated into exclusive loans.
                     if (!existing.mutable())
-                        throw new IllegalArgumentException("cannot mutably reborrow a shared borrow");
+                        throw new IllegalArgumentException("Atto ownership error: E_BORROW: cannot mutably reborrow a shared borrow");
                     return new Borrow(existing.target(), true);
                 }
                 return new Borrow(operand, true);
@@ -6412,6 +6439,9 @@ public final class TypeChecker {
                             label, target.genericSpecs(),
                             GenericCallArguments.bind(
                                     target.genericParameters(), call.typeArguments(), label).inferenceHoles());
+                    if (strictAttoEquality && target.namedLifetimes() != null && result instanceof Borrow
+                            && target.name().equals(calleeSourceName(call)) && CheckedDispatchPlansV1.fixedSourceArity(call))
+                        checkedLifetimeSelectors.put(call, target);
                     channelPayloadGenerics.recordCall(currentGenericCaller, target, acceptedCallBindings, label);
                     if (strictAttoEquality) {
                         checkStrictNumericCallArguments(target, call.arguments(), env);
@@ -15496,6 +15526,45 @@ public final class TypeChecker {
         return widths;
     }
 
+    // Propagate the checked referent's declaration through shared results.
+    // Never recover a source width from an erased host integer or from a
+    // method name alone. The ownership pass checks every possible root.
+    private Ast.TypeRef strictNominalResult(Ast.CallExpr call, Env env) {
+        CheckedDispatchPlansV1.Plan plan = checkedDispatchPlans.get(call);
+        if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()) return null;
+        Ast.FunctionDecl target = plan != null ? plan.function() : checkedLifetimeSelectors.get(call);
+        Ast.TypeRef returned;
+        if (target != null && call.callee() instanceof Ast.NameExpr name
+                && env.lookup(name.name()) == null && !lexicalMethodOwnsCallName(call, env, name.name())
+                && findFunction(name.name(), call.arguments().size()) == target) {
+            Ast.FunctionDecl fn = target;
+            returned = fn.returnType();
+            if (!fn.genericParameters().isEmpty()) {
+                if (fn.namedLifetimes() == null || fn.genericParameters().size() != 1) return null;
+                Ast.ClassDecl exact = null;
+                for (int i = 0; i < fn.parameters().size(); i++) {
+                    if (!fn.parameters().get(i).type().isBorrow()) continue;
+                    Ast.ClassDecl next = exactNewClass(call.arguments().get(i), env);
+                    if (!NamedLifetimeSelectorProfile.plainClass(next) || exact != null && exact != next) return null;
+                    exact = next;
+                }
+                if (exact == null) return null;
+                return Ast.TypeRef.borrowed(Ast.TypeRef.simple(exact.name()), false);
+            }
+        } else if (plan != null && plan.method() != null && plan.receiverClass() != null
+                && call.callee() instanceof Ast.MemberExpr method
+                && exactNewClass(method.receiver(), env) == plan.receiverClass()
+                && plan.method().genericParameters().isEmpty()) {
+            returned = plan.method().returnType();
+        } else return null;
+        if (returned == null) return null;
+        if (returned.isBorrow()) return returned.mutableBorrow() ? null : returned;
+        if (target == null || target.async() || target.generator() || target.trapped()
+                || !returned.arguments().isEmpty() || returned.inferArguments()
+                || typeAliases.containsKey(returned.name()) || ambiguousTypeAliases.contains(returned.name())) return null;
+        return NamedLifetimeSelectorProfile.plainClass(findClass(returned.name())) ? returned : null;
+    }
+
     /**
      * A closed nominal graph cannot produce an overriding instance of a
      * different class. Retain the resolved concrete class identity of an
@@ -15524,6 +15593,7 @@ public final class TypeChecker {
             }
             return declared;
         }
+        if (expr instanceof Ast.CallExpr call) return strictNominalResult(call, env);
         if (expr instanceof Ast.NewExpr object) return object.type();
         if (expr instanceof Ast.CastExpr cast) return cast.targetType();
         if (expr instanceof Ast.MemberExpr member) {
@@ -15553,8 +15623,13 @@ public final class TypeChecker {
             // as its referent. The ownership pass independently checks whether
             // this loan, projection, and any subsequent mutation are legal.
             if (receiver != null && receiver.isBorrow()) {
-                receiver = receiver.borrowedTarget();
-                if (!receiver.arguments().isEmpty() || findClass(receiver.name()) == null) return null;
+                Ast.TypeRef ref = receiver.borrowedTarget();
+                if (!ref.arguments().isEmpty() || ref.inferArguments() || typeAliases.containsKey(ref.name()) || ambiguousTypeAliases.contains(ref.name()))
+                    return null;
+                Ast.ClassDecl cls = findClass(ref.name());
+                if (cls == null || cls.actorKind() != Ast.ActorKind.NONE || !cls.parents().isEmpty()
+                        || !cls.genericParameters().isEmpty() || (!closedAotNominals && !cls.interfaces().isEmpty())) return null;
+                receiver = ref;
             }
             // Exact declared structural fields carry their original source
             // widths. Never reconstruct a width from erased runtime INT.
@@ -15829,7 +15904,7 @@ public final class TypeChecker {
     }
 
     // Restricted first executable slice: strict source, resolved local root fnc,
-    // Copy int/bool finite products, no generic/actor/virtual/async target.
+    // Copy products and local nominal inputs, no generic/actor/virtual/async target.
     private Type checkDirectNamedCallV1(Ast.CallExpr call, Env env, Set<String> generics, Type self) {
         if (!strictAttoEquality || currentFunction == null || currentClassOwner != null
                 || currentActorKind != Ast.ActorKind.NONE
@@ -15847,6 +15922,13 @@ public final class TypeChecker {
             if (!DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env))) return false;
             checkedPuns.add(named);
             return true;
+        }, formal -> {
+            Ast.TypeRef ref = formal.type();
+            if (ref == null || ref.isBorrow() || !ref.arguments().isEmpty() || ref.inferArguments()
+                    || typeAliases.containsKey(ref.name()) || ambiguousTypeAliases.contains(ref.name())) return false;
+            Ast.ClassDecl cls = findClass(ref.name());
+            return NamedLifetimeSelectorProfile.plainClass(cls)
+                    && Parser.ROOT_MODULE.equals(classOwners.get(cls));
         });
         List<Ast.Expr> values = DirectNamedCallV1.sourceArguments(call);
         List<Ast.Param> params = DirectNamedCallV1.sourceParameters(target, binding);
@@ -17460,7 +17542,13 @@ public final class TypeChecker {
             Type actual = expandedCallArgumentType(
                     expanded.get(i), contextual, env, callerGenerics, callerSelf);
             inferredArgumentTypes.add(actual);
-            inferGenericBindings(patterns.get(i), actual, bindings, fixedBindings, label);
+            // Infer T from a stable nominal argument to a shared Borrow<T>.
+            // Keep actual unchanged for assignability and capability checks.
+            Type pattern = patterns.get(i);
+            if (pattern instanceof Borrow loan && !loan.mutable() && loan.target() instanceof Generic
+                    && actual instanceof Named && expanded.get(i).expression() instanceof Ast.NameExpr)
+                pattern = loan.target();
+            inferGenericBindings(pattern, actual, bindings, fixedBindings, label);
         }
         GenericCallArguments.applyDefaults(
                 genericNames, genericSpecs, bindings, inferenceHoles,

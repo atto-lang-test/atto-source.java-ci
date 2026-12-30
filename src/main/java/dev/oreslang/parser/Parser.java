@@ -2342,8 +2342,8 @@ public final class Parser {
         }
         Ast.TypeRef prefixReturnType = parseReturnFirstTypeIfPresent(actorKind == Ast.ActorKind.NONE);
         String name = consumeCallableName("expected callable name");
-        List<String> lifetimeBinders = parseNamedLifetimeBindersIfPresent();
-        List<Ast.GenericParameter> specs = lifetimeBinders.isEmpty() ? parseGenericParameterSpecs() : List.of();
+        List<String> lifetimeBinders = new ArrayList<>();
+        List<Ast.GenericParameter> specs = parseGenericParameterSpecs(lifetimeBinders);
         List<String> generics = specs.stream().map(Ast.GenericParameter::name).toList();
 
         if (match(EQUAL)) {
@@ -4477,6 +4477,18 @@ public final class Parser {
             annotations = new ArrayList<>(annotations);
             annotations.add(new Ast.Annotation("$ReadonlySelf", List.of()));
         }
+        // Elide the lifetime of a direct readonly field of self. The
+        // ownership pass still proves the actual receiver and its scope.
+        if (!mods.isStatic && !mods.async && !mods.suspends && !mods.isAbstract
+                && !mutableReceiver && !structural.enabled() && generics.isEmpty()
+                && params.isEmpty() && returnType != null && returnType.name().equals("Borrow")
+                && !returnType.inferArguments() && returnType.arguments().size() == 1
+                && body.size() == 1 && body.getFirst() instanceof Ast.ReturnStmt returned
+                && returned.value() instanceof Ast.MemberExpr field
+                && field.receiver() instanceof Ast.NameExpr self && self.name().equals("self")) {
+            returnType = Ast.TypeRef.borrowed(returnType.arguments().getFirst(), false);
+            body = List.of(new Ast.ReturnStmt(new Ast.RuntimeCallExpr("borrow", List.of(field))));
+        }
         return new Ast.MethodDecl(name, mods.visibility, mods.isStatic, mods.isAbstract || implicitAbstract, mods.async, mods.suspends, structural.enabled(),
                 receiverType, generics, params, returnType, annotations, body, effects);
     }
@@ -5356,36 +5368,14 @@ public final class Parser {
         return a.name().equals(b.name()) && a.arguments().equals(b.arguments()) && a.inferArguments() == b.inferArguments();
     }
 
-    private List<String> parseNamedLifetimeBindersIfPresent() {
-        if (!check(LT) || current + 2 >= tokens.size() || tokens.get(current + 1).type() != IDENT
-                || !Set.of("lt", "lifetime").contains(tokens.get(current + 1).lexeme())
-                || tokens.get(current + 2).type() != BANG) return List.of();
-        advance();
-        List<String> binders = new ArrayList<>();
-        do {
-            Token head = consume(IDENT, "E_LIFETIME: expected lt! binder");
-            if (!Set.of("lt", "lifetime").contains(head.lexeme()))
-                throw error(head, "E_LIFETIME: mixed type and lifetime binders are not admitted");
-            Token bang = consume(BANG, "E_LIFETIME: expected attached ! in lifetime binder");
-            if (!adjacent(head, bang) || !bang.asciiWhitespaceAfterBang())
-                throw error(bang, "E_LIFETIME: attached lt! or lifetime! requires immediate ASCII whitespace");
-            Token identifier = consume(IDENT, "E_LIFETIME: expected lifetime identifier");
-            String name = identifier.lexeme();
-            if (!name.matches("[A-Za-z_][A-Za-z0-9_]*") || name.equals("_") || name.equals("static")
-                    || binders.contains(name) || binders.size() == 2)
-                throw error(identifier, "E_LIFETIME: invalid, duplicate or unsupported lifetime binder");
-            binders.add(name);
-        } while (match(COMMA));
-        consume(GT, "E_LIFETIME: expected '>' after lifetime binders");
-        return List.copyOf(binders);
-    }
-
     private String namedBorrowRegion(Ast.TypeRef type, List<String> binders) {
         if (type == null || !type.name().equals("Borrow") || type.inferArguments()
                 || type.arguments().size() != 2 || !type.arguments().getFirst().arguments().isEmpty())
             throw error(previous(), "E_LIFETIME: expected Borrow<PlainClass, lt=name>");
         Ast.TypeRef region = type.arguments().getLast();
-        if (!region.isNamedParameter() || !region.namedParameterName().equals("lt")
+        if (!region.isNamedParameter())
+            throw error(previous(), "E_SYNTAX: a lifetime argument must use lt=name");
+        if (!region.namedParameterName().equals("lt")
                 || !region.namedParameterValue().arguments().isEmpty()
                 || !binders.contains(region.namedParameterValue().name()))
             throw error(previous(), "E_LIFETIME: expected a bound named lifetime argument lt=name");
@@ -5393,10 +5383,29 @@ public final class Parser {
     }
 
     private List<Ast.GenericParameter> parseGenericParameterSpecs() {
+        return parseGenericParameterSpecs(new ArrayList<>());
+    }
+
+    // Type and lifetime variables inhabit separate namespaces. A lifetime
+    // never increases the number of type arguments supplied at a call.
+    private List<Ast.GenericParameter> parseGenericParameterSpecs(List<String> lifetimes) {
         if (!match(LT)) return List.of();
         List<Ast.GenericParameter> specs = new ArrayList<>();
         java.util.Set<String> declared = new java.util.HashSet<>();
         do {
+            if (check(IDENT) && Set.of("lt", "lifetime").contains(peek().lexeme()) && checkNext(BANG)) {
+                Token head = advance();
+                Token bang = advance();
+                if (!adjacent(head, bang) || !bang.asciiWhitespaceAfterBang())
+                    throw error(bang, "E_LIFETIME: attached lt! or lifetime! requires immediate ASCII whitespace");
+                Token identifier = consume(IDENT, "E_LIFETIME: expected lifetime identifier");
+                String region = identifier.lexeme();
+                if (!region.matches("[A-Za-z_][A-Za-z0-9_]*") || region.equals("_") || region.equals("static")
+                        || lifetimes.contains(region) || lifetimes.size() == 2)
+                    throw error(identifier, "E_LIFETIME: invalid, duplicate or unsupported lifetime binder");
+                lifetimes.add(region);
+                continue;
+            }
             String name = consume(IDENT, "expected generic parameter name").lexeme();
             if (name.equals("_") || !declared.add(name)) {
                 throw error(previous(), "invalid or duplicate generic parameter '" + name + "'");
@@ -5892,6 +5901,10 @@ public final class Parser {
                             throw error(previous(), "E_LIFETIME: named borrow lifetime requires an admitted callable binder");
                         }
                         consume(EQUAL, "expected '=' after named type parameter");
+                        if (parsingNamedLifetimeSignature && parameterName.equals("lt") && check(STATIC)
+                                && (name.equals("Borrow") || name.equals("BorrowMut"))) {
+                            throw error(peek(), "E_LIFETIME: the static lifetime requires independently verified storage");
+                        }
                         seenNamedTypeArgument = true;
                         args.add(Ast.TypeRef.namedParameter(parameterName, parseMetaValue()));
                     } else {
@@ -7649,11 +7662,9 @@ public final class Parser {
                 // ownership checks own write authority. No transfer is implied.
                 value = rhs;
             } else {
-                // Binding transfer has its own checked intrinsic Copy lane.
-                // A transfer arrow neither requests nor implies a deep copy.
-                // Affine/nominal local transfer remains separately gated.
-                value = rhs instanceof Ast.LiteralExpr literal
-                        && (literal.value() instanceof Long || literal.value() instanceof Boolean)
+                // Fresh operator results have no binding to retire. For
+                // other sources prove the transfer without requesting a copy.
+                value = isFreshUpdateValue(rhs)
                         ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
             }
         } else {
@@ -7663,6 +7674,23 @@ public final class Parser {
         if (wrapped) consume(RPAREN, "expected ')' after explicit update");
         return new Ast.AssignExpr(target, value);
     }
+
+    private static boolean isFreshUpdateValue(Ast.Expr value) {
+        return switch (value) {
+            case Ast.LiteralExpr literal ->
+                    literal.value() instanceof Long || literal.value() instanceof Boolean
+                            || literal.value() instanceof String;
+            // Only operators that compute a new scalar or string. An operator
+            // that can yield one of its operands must stay on the copy lane.
+            case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.operator());
+            case Ast.UnaryExpr unary -> java.util.Set.of("-", "!", "~").contains(unary.operator());
+            default -> false;
+        };
+    }
+
+    private static final java.util.Set<String> FRESH_UPDATE_OPERATORS = java.util.Set.of(
+            "+", "-", "*", "/", "<<<", ">>>", "&", "|", "^^",
+            "<", "<=", ">", ">=", "eq", "neq", "&&", "||");
 
     // The place of an explicit update: a local (`set x ...`), a field of an
     // explicit receiver (`set self.f ...`, `set obj.f.g ...`). Field writes

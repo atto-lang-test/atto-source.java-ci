@@ -61,13 +61,13 @@ class BorrowReportV1Test {
     }
 
     @Test
-    void inferredOwnedPlainFormalReportsTheSameConsumptionAsTheChecker() {
+    void declaredConsumingFormalReportsTheSameConsumptionAsTheChecker() {
         String report = BorrowReportV1.report(CLASS
                 + "fnc consume(take! C x): int { return x.x; }\n"
-                + "fnc forward(C x): int { return consume(take! x); }\n"
-                + "fnc forwardAgain(C x): int { return forward(x); }\n"
-                + "pub fnc main(): int { val x = new C(); return forwardAgain(x) + x.x; }\n",
-                "inferred-owned.atto", SHA);
+                + "fnc forward(take! C x): int { return consume(take! x); }\n"
+                + "fnc forwardAgain(take! C x): int { return forward(take! x); }\n"
+                + "pub fnc main(): int { val x = new C(); return forwardAgain(take! x) + x.x; }\n",
+                "declared-owned.atto", SHA);
         for (String function : new String[] {"forward", "forwardAgain"}) {
             String forwarding = line(report, function);
             assertTrue(forwarding.contains("\"local\":{\"verdict\":\"accept\",\"code\":null}"), forwarding);
@@ -83,12 +83,12 @@ class BorrowReportV1Test {
     }
 
     @Test
-    void sameSpelledPlainFormalsKeepTheirOwnEffectiveOwnershipContracts() {
+    void sameNamedFormalsKeepTheirOwnDeclaredOwnershipContracts() {
         String report = BorrowReportV1.report(CLASS
                 + "fnc consume(take! C x): int { return x.x; }\n"
-                + "fnc forward(C x): int { return consume(take! x); }\n"
+                + "fnc forward(take! C x): int { return consume(take! x); }\n"
                 + "fnc read(C x): int { return x.x; }\n"
-                + "pub fnc main(): int { val x = new C(); val n = read(x); return n + forward(x); }\n",
+                + "pub fnc main(): int { val x = new C(); val n = read(x); return n + forward(take! x); }\n",
                 "mixed-formals.atto", SHA);
         String read = line(report, "read");
         assertTrue(read.contains("{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Shared\"}"), read);
@@ -137,4 +137,31 @@ class BorrowReportV1Test {
         assertTrue(module.contains("\"verdict\":\"reject\""), module);
         assertTrue(module.contains("rejected before ownership analysis"), module);
     }
+
+    @Test
+    void freshScalarDataIsLentForTheWholeCallAndRetiredOnce() {
+        String report = BorrowReportV1.report(CLASS
+                + "fnc make(): C { return new C(); }\n"
+                + "fnc sum(C a, C b): int { return a.x + b.x; }\n"
+                + "pub fnc main(): int { return sum(make(), new C()); }\n", "fresh.atto", SHA);
+        String factory = line(report, "make");
+        assertTrue(factory.contains("{\"op\":\"Init\",\"owner\":1,\"copy\":false"), factory);
+        assertTrue(factory.contains("{\"op\":\"Drop\",\"owner\":1}"), factory);
+        String main = line(report, "main");
+        assertFalse(main.contains("mirUnavailable"), main);
+        assertTrue(main.contains("\"local\":{\"verdict\":\"accept\",\"code\":null}"), main);
+        int next = 0;
+        for (String op : new String[] {
+            "\"op\":\"Init\",\"owner\":1", "\"op\":\"Borrow\",\"owner\":1",
+            "\"op\":\"Init\",\"owner\":2", "\"op\":\"Borrow\",\"owner\":2",
+            "\"op\":\"EndBorrow\",\"loan\":1", "\"op\":\"EndBorrow\",\"loan\":2",
+            "\"op\":\"Drop\",\"owner\":2", "\"op\":\"Drop\",\"owner\":1", "\"op\":\"Return\""
+        }) {
+            int offset = main.indexOf(op, next);
+            assertTrue(offset >= next, main);
+            assertEquals(offset, main.lastIndexOf(op), main);
+            next = offset + op.length();
+        }
+    }
+
 }

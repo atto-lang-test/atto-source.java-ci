@@ -2743,6 +2743,7 @@ public final class OresEvalRootNode extends RootNode {
             private CountedGuestPlan countedGuestPlan;
             /** Independent Task launch authority is one-shot even if a scheduler mis-dispatches it. */
             private boolean taskLaunchConsumed;
+            private boolean typedActorParameters;
 
             // Direct suspends calls share this Task's continuation and identity.
             // Bound same-turn nesting before a real await; no host stack overflow.
@@ -2928,6 +2929,9 @@ public final class OresEvalRootNode extends RootNode {
                     validateTaskLaunchAuthority();
                 }
 
+                if (!resume.initial() && typedActorParameters) {
+                    OresScheduler.verifyActorSourceParameters(arguments);
+                }
                 if (resume.initial()) {
                     Env params;
                     if (blockBody != null) {
@@ -2964,10 +2968,14 @@ public final class OresEvalRootNode extends RootNode {
                                 function != null
                                         ? function.parameters()
                                         : method.parameters();
+                        typedActorParameters = typedActorScalarParameters(parameters)
+                                && ActorRuntime.inActorExecution();
+                        List<?> boundArguments = typedActorParameters
+                                ? OresScheduler.bindActorSourceParameters(arguments) : arguments;
                         bindCallableArguments(
                                 params,
                                 parameters,
-                                arguments,
+                                boundArguments,
                                 function != null
                                         ? "function " + function.name()
                                         : "method " + method.name());
@@ -3178,6 +3186,21 @@ public final class OresEvalRootNode extends RootNode {
                     throw new OresScheduler.CleanupIncompleteError("STOP barrier resumed without authenticated cancellation");
                 });
                 return true;
+            }
+
+            // Only for a fresh blocking channel operation created by this turn.
+            // A shared await or a returned nb Future has a different owner.
+            private void suspendChannelOperation(OresFuture<?> operation, SourceValueCont continuation) {
+                SourceCleanupFrame cleanup = registerSourceCleanup((owner, finished) -> {
+                    operation.cancel(false);
+                    owner.suspend(ChannelRuntime.selectionDrained(operation), (t, ignored, failure) ->
+                            finished.accept(t, failure == null ? SourceFlow.normal()
+                                    : SourceFlow.throwing(OresFuture.unwrap(failure))));
+                });
+                suspend(operation, (owner, value, failure) -> {
+                    owner.disarmSourceCleanup(cleanup);
+                    continuation.accept(owner, value, failure);
+                });
             }
 
             private void suspend(
@@ -6509,7 +6532,7 @@ public final class OresEvalRootNode extends RootNode {
                         task.dispatchImmediateSourceCallback(() -> winner.accept(task, chosen, null));
                         return;
                     }
-                    task.suspend(future, winner);
+                    task.suspendChannelOperation(future, winner);
                     return;
                 }
 
@@ -6578,7 +6601,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 null);
                                         return;
                                     }
-                                    t.suspend(
+                                    t.suspendChannelOperation(
                                             future,
                                             (t2, value, failure2) ->
                                                     continuation.accept(
@@ -7684,7 +7707,7 @@ public final class OresEvalRootNode extends RootNode {
                                     continuation.accept(t, null, failure);
                                 }
                             } else {
-                                t.suspend(
+                                t.suspendChannelOperation(
                                         future,
                                         (t2, value, failure) ->
                                                 continuation.accept(
@@ -7802,7 +7825,7 @@ public final class OresEvalRootNode extends RootNode {
                                                     failure);
                                         }
                                     } else {
-                                        t2.suspend(
+                                        t2.suspendChannelOperation(
                                                 future,
                                                 (t3, ignored, failure) ->
                                                         continuation.accept(
@@ -9981,6 +10004,12 @@ public final class OresEvalRootNode extends RootNode {
                     failure, OresPanic.class);
         }
 
+        private static boolean typedActorScalarParameters(List<Ast.Param> parameters) {
+            return !parameters.isEmpty() && parameters.stream().allMatch(param ->
+                    !param.structural() && param.type().arguments().isEmpty()
+                    && (param.type().name().equals("int") || param.type().name().equals("bool")));
+        }
+
         private Object callFunctionBodyUnchecked(Ast.FunctionDecl fn, List<?> args) {
             if (guardedCallActive()) {
                 verifyGuardedFunction(fn);
@@ -9995,6 +10024,14 @@ public final class OresEvalRootNode extends RootNode {
                 return returnSourceTaskResult(future, fn.async());
             }
 
+            if (typedActorScalarParameters(fn.parameters()) && ActorRuntime.inActorExecution()) {
+                return ActorRuntime.withScalarCallArguments(args,
+                        decoded -> executeSynchronousFunctionBody(fn, decoded));
+            }
+            return executeSynchronousFunctionBody(fn, args);
+        }
+
+        private Object executeSynchronousFunctionBody(Ast.FunctionDecl fn, List<?> args) {
             Env env = new Env(null, fn.nonLexical(), null, null, declarationModules.get(fn));
             env.guardBudget = GUARDED_CALL.get();
             bindSyncReadonlyShapeArguments(env, fn.parameters(), args, "function " + fn.name());

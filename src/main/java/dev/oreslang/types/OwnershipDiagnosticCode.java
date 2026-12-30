@@ -46,6 +46,8 @@ public enum OwnershipDiagnosticCode {
     E_SHARED_MUTATION(false),
     /** A caller must explicitly loan an owned place to a writable parameter. */
     E_BORROW_MUT_REQUIRED(false),
+    /** No checked owner for a projected call argument. */
+    E_BORROW_AMBIGUOUS(false),
 
     // ---- Java-local (not canonical ownership families) --------------------
     /** MutexGuard linearity: must be bound once, released, never discarded or formatted. */

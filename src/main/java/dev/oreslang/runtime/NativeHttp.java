@@ -24,9 +24,9 @@ public final class NativeHttp implements AutoCloseable {
     private final Set<Server> servers = ConcurrentHashMap.newKeySet();
     private final Map<String, Exchange> transfers = new ConcurrentHashMap<>();
     private final ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
-    private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, r -> {
-        Thread t = new Thread(r, "ores-http-deadlines"); t.setDaemon(true); return t;
-    });
+    // Standalone loopback fixtures have no VM. Production exchanges use the
+    // VM's existing carrier timer wheel.
+    private final OresTimers fixtureTimers;
     private volatile boolean closed;
     private final Set<Handler> pools = ConcurrentHashMap.newKeySet();
 
@@ -58,8 +58,7 @@ public final class NativeHttp implements AutoCloseable {
         this.compiledRoot = compiledRoot;
         this.actorRuntime = context == null ? Objects.requireNonNull(actorRuntime) : null;
         this.hostOwner = context == null ? new Object() : context;
-        timers.setRemoveOnCancelPolicy(true);
-        timers.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        fixtureTimers = context == null ? new OresTimers() : null;
     }
 
     /** Lazily resolve production ActorRuntime after OresContext initialization. */
@@ -914,10 +913,7 @@ public final class NativeHttp implements AutoCloseable {
                     if (stopped) { admission.release(); reject(raw, 503); return; }
                     active.add(state); accepted.incrementAndGet();
                     peakActive = Math.max(peakActive, active.size());
-                    State timed = state;
-                    long schedulePerf = CorePerf.start();
-                    state.deadline = timers.schedule(() -> timed.abort(504), deadlineMillis, TimeUnit.MILLISECONDS);
-                    CorePerf.end(CorePerf.HTTP_TIMER_SCHEDULE, schedulePerf);
+                    state.armDeadline(deadlineMillis);
                     Exchange exchange = new Exchange(state, hostOwner, 0);
                     state.queuedNanos = System.nanoTime();
                     OresFuture<Object> next = acceptWaiters.pollFirst();
@@ -1039,7 +1035,7 @@ public final class NativeHttp implements AutoCloseable {
         String operationId = "";
         int pipelineId = -1, contractId = -1;
         final Map<String, List<String>> params = new LinkedHashMap<>();
-        ScheduledFuture<?> deadline;
+        OresFuture<Void> deadline;
         ActorRuntime.ActorRef<?> actor;
         Handler.Worker poolWorker;
         // Only a fresh handler spawned for this exchange is request-owned.
@@ -1075,11 +1071,34 @@ public final class NativeHttp implements AutoCloseable {
         void noteHeadersSent() {
             synchronized (this) { wirePhase.markSent(); }
         }
+        synchronized void armDeadline(int millis) {
+            long perf = CorePerf.start();
+            long delay = TimeUnit.MILLISECONDS.toNanos(millis);
+            OresFuture<Void> timer = fixtureTimers != null ? fixtureTimers.afterNanos(delay)
+                    : context.vm().nioReadiness().afterNanos(delay);
+            deadline = timer;
+            timer.whenCompleteRuntime((ignored, failure) -> {
+                if (timer.isCancelled()) return;
+                // A carrier timer only publishes host transport work. Legacy
+                // HttpExchange cleanup can block until the transport is replaced.
+                HttpResponseCleanupDispatcher.dispatch(io, () ->
+                        abort(failure == null ? 504 : 503, true, timer));
+            });
+            CorePerf.end(CorePerf.HTTP_TIMER_SCHEDULE, perf);
+        }
+        private void cancelDeadlineLocked() {
+            OresFuture<Void> timer = deadline;
+            deadline = null;
+            if (timer != null) timer.cancel(false);
+        }
         void abort(int status) { abort(status, true); }
-        void abort(int status, boolean cancelOwner) {
+        void abort(int status, boolean cancelOwner) { abort(status, cancelOwner, null); }
+        private void abort(int status, boolean cancelOwner, OresFuture<Void> expectedDeadline) {
             boolean send, alreadyClosed;
             Runnable cancelHandler;
             synchronized (this) {
+                if (expectedDeadline != null && deadline != expectedDeadline) return;
+                if (cancelOwner) cancelDeadlineLocked();
                 alreadyClosed = terminal;
                 // A reserved response that never reached the wire may still
                 // fail precommit. Once an emission attempt starts, never
@@ -1119,6 +1138,8 @@ public final class NativeHttp implements AutoCloseable {
                 // successful when the request has already been terminated.
                 HttpResponseWirePhase.requireLiveFinish(terminal);
                 terminal = true;
+                // Fresh request actors still owe their physical retirement.
+                // Release revokes the deadline only after that debt is gone.
             }
             try { raw.close(); } finally { synchronized (this) { transportClosed = true; } release(); }
         }
@@ -1134,7 +1155,7 @@ public final class NativeHttp implements AutoCloseable {
                 }
                 if (ticket != null) { transfers.remove(ticket); ticket = null; }
                 dispatchReceipt = null;
-                if (deadline != null) deadline.cancel(false);
+                cancelDeadlineLocked();
             }
             boolean retired;
             synchronized (server) {
@@ -1592,6 +1613,7 @@ public final class NativeHttp implements AutoCloseable {
         for (Server server : List.copyOf(servers)) server.close();
         for (Handler pool : pools) pool.stopPool();
         pools.clear();
-        timers.shutdownNow(); io.shutdownNow(); transfers.clear();
+        if (fixtureTimers != null) fixtureTimers.close();
+        io.shutdownNow(); transfers.clear();
     }
 }

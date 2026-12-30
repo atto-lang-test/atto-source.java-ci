@@ -37,6 +37,51 @@ final class StrictNamedLifetimeWidthTest {
                   return a + b;
                 }
                 """;
+        runFor42(source);
+    }
+
+    @Test void lexicalEffectsPrecedeFormalPlacement() throws Exception {
+        runFor42("""
+                define class Counter as pub let int value = 0; end
+                fnc step(mut Counter counter, int digit): int {
+                    set counter.value <- counter.value * 10 + digit;
+                    return counter.value;
+                }
+                fnc combine(int first, int second): int { return first * 2 + second; }
+                pub fnc main(): int {
+                    val c = new Counter();
+                    return combine(second: step(borrow! c, 2), first = step(borrow! c, 0));
+                }
+                """);
+    }
+
+    @Test void lexicalLoansRemainLiveUntilAllOperandsAreEvaluated() {
+        String source = """
+                define class Box as pub let int value = 21; end
+                fnc inspect(take! Box first, Box second): int { return first.value + second.value; }
+                pub fnc main(): int {
+                    val x = new Box();
+                    return inspect(second: x, first: take! x);
+                }
+                """;
+        rejects(source, "E_BORROW");
+        rejects(source.replace("take! Box first, Box second", "Box first, take! Box second")
+                .replace("second: x, first: take! x", "second: take! x, first: x"), "E_MOVED");
+    }
+
+    @Test void malformedLifetimeSyntaxIsDistinctFromUnprovenStorage() {
+        rejects(SELECTOR.replace("lt=a", "a"), "E_SYNTAX");
+        rejects(SELECTOR.replace("lt! a", "'a"), "E_SYNTAX");
+        rejects(SELECTOR.replace("-> Borrow<Item, lt=a>", "-> Borrow<Item, lt=static>"), "E_LIFETIME");
+    }
+
+    private static void rejects(String source, String code) {
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheckStrictAtto(source));
+        assertTrue(error.getMessage().contains(code), error::getMessage);
+    }
+
+    private void runFor42(String source) throws Exception {
         Path path = directory.resolve("main.atto");
         Files.writeString(path, source);
         var policy = IsolatePolicy.developer();
