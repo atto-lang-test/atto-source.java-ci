@@ -24,9 +24,9 @@ public final class NativeHttp implements AutoCloseable {
     private final Set<Server> servers = ConcurrentHashMap.newKeySet();
     private final Map<String, Exchange> transfers = new ConcurrentHashMap<>();
     private final ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
-    // Standalone loopback fixtures have no VM. Production exchanges use the
-    // VM's existing carrier timer wheel.
-    private final OresTimers fixtureTimers;
+    // Source-compiled guests borrow the VM carrier timer wheel; only the
+    // standalone loopback host fixture has no VM.
+    private final OresTimers localTimers;
     private volatile boolean closed;
     private final Set<Handler> pools = ConcurrentHashMap.newKeySet();
 
@@ -46,25 +46,36 @@ public final class NativeHttp implements AutoCloseable {
 
     /** Trusted source-compiled process root, with immutable directional
      * listener grants supplied by its launcher. No Truffle context needed. */
-    NativeHttp(ActorRuntime actors, RuntimePermissions permissions, OresScheduler root) {
+    NativeHttp(ActorRuntime actors, RuntimePermissions permissions, OresVM vm) {
         this(null, Objects.requireNonNull(actors), Objects.requireNonNull(permissions),
-                Objects.requireNonNull(root));
+                Objects.requireNonNull(vm));
     }
 
     private NativeHttp(OresContext context, ActorRuntime actorRuntime,
-                       RuntimePermissions compiledPermissions, OresScheduler compiledRoot) {
+                       RuntimePermissions compiledPermissions, OresVM compiledVm) {
         this.context = context;
         this.compiledPermissions = compiledPermissions;
-        this.compiledRoot = compiledRoot;
+        this.compiledRoot = compiledVm == null ? null : compiledVm.rootScheduler();
         this.actorRuntime = context == null ? Objects.requireNonNull(actorRuntime) : null;
         this.hostOwner = context == null ? new Object() : context;
-        fixtureTimers = context == null ? new OresTimers() : null;
+        localTimers = context != null ? null : compiledVm != null
+                ? new OresTimers(compiledVm.nioReadiness()) : new OresTimers();
     }
 
     /** Lazily resolve production ActorRuntime after OresContext initialization. */
     private ActorRuntime actors() {
         return Objects.requireNonNull(context == null ? actorRuntime : context.actors(),
                 "NativeHttp actor runtime not initialized");
+    }
+
+    /** Compiler-only sleep step, revoked by the originating task runner on cancellation/STOP. */
+    public <T> OresScheduler.Step<T> actorSleep(long millis) {
+        if (compiledRoot == null || ActorRuntime.currentActorRuntime() != actors()
+                || !ActorRuntime.inActorExecution() || OresScheduler.currentExecutionContext() == null)
+            throw new SecurityException("compiled sleep requires its authenticated actor scheduler");
+        if (millis < 0 || millis > 86_400_000L)
+            throw new IllegalArgumentException("sleep milliseconds must be 0..86400000");
+        return OresScheduler.sleepNanos(localTimers, TimeUnit.MILLISECONDS.toNanos(millis));
     }
 
     public synchronized Server listen(String host, int port, int capacity, int bodyLimit, int deadlineMillis) {
@@ -1074,7 +1085,7 @@ public final class NativeHttp implements AutoCloseable {
         synchronized void armDeadline(int millis) {
             long perf = CorePerf.start();
             long delay = TimeUnit.MILLISECONDS.toNanos(millis);
-            OresFuture<Void> timer = fixtureTimers != null ? fixtureTimers.afterNanos(delay)
+            OresFuture<Void> timer = localTimers != null ? localTimers.afterNanos(delay)
                     : context.vm().nioReadiness().afterNanos(delay);
             deadline = timer;
             timer.whenCompleteRuntime((ignored, failure) -> {
@@ -1613,7 +1624,7 @@ public final class NativeHttp implements AutoCloseable {
         for (Server server : List.copyOf(servers)) server.close();
         for (Handler pool : pools) pool.stopPool();
         pools.clear();
-        if (fixtureTimers != null) fixtureTimers.close();
+        if (localTimers != null) localTimers.close();
         io.shutdownNow(); transfers.clear();
     }
 }

@@ -486,6 +486,15 @@ public final class HttpReceiveAotCompiler {
 
         Kind suspend(Ast.AwaitExpr await) {
             if (await.coreAdapter()) throw unsupported("only direct source await");
+            if (receiving && await.expression() instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
+                    && call.origin() == Ast.CallOrigin.DIRECT && call.callee() instanceof Ast.NameExpr name
+                    && name.name().equals("sleep") && !locals.containsKey(name.name()) && !mail.equals(name.name())
+                    && !shadowsBuiltin(owner, name.name()) && call.arguments().size() == 1) {
+                String millis = scalar(call.arguments().getFirst(), Kind.INT, 0);
+                statement("pc = " + (++nextPc) + "; return http.actorSleep(" + millis + ");");
+                statement("case " + nextPc + ":");
+                return Kind.VOID;
+            }
             Expr value = expression(await.expression(), 0);
             if (!(value.kind == Kind.BODY || value.kind == Kind.RESPONSE)) throw unsupported("unsupported await value");
             statement("{ var future = " + value.java + ";");

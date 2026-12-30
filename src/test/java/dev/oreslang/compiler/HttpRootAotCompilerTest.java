@@ -27,6 +27,7 @@ final class HttpRootAotCompilerTest {
             define actor SharedEcho as
               susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
+                await sleep(1ms);
                 request.set_header("X-Actor-Mode", "shared");
                 await request.respond(200, "text/plain", "shared");
                 return;
@@ -83,6 +84,7 @@ final class HttpRootAotCompilerTest {
         var generated = HttpRootAotCompiler.compile(entry, Map.of(), output);
         assertEquals(2, generated.actorTypes());
         assertTrue(generated.labels() > 10);
+        assertTrue(generated.javaSources().values().stream().anyMatch(code -> code.contains("http.actorSleep(1L)")));
         for (String java : generated.javaSources().values()) {
             assertFalse(java.contains("OresEvalRootNode"));
             assertFalse(java.contains("Parser"));
