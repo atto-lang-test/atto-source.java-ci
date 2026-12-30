@@ -44,7 +44,20 @@ class MachineSessionV1 final {
     source::validate_utf8(source_text);
     auto ir=atto::state_machine_v1::ProgramParser(source_text).parse();
     if (args.size()!=ir.parameters.size()) throw std::invalid_argument("session arity");
-    if (ir.condition!=atto::state_machine_v1::no_owner && args[ir.condition]!=0) {
+    if (!ir.decisions.empty()) {
+      auto index=ir.decisions.size()-1;
+      for (;;) {
+        auto& node=ir.decisions.at(index);
+        if (node.condition==atto::state_machine_v1::no_owner) {
+          ir.owners=std::move(node.owners);
+          ir.result_parameter=node.result;
+          ir.transition=std::move(node.transition);
+          break;
+        }
+        index=args[node.condition]==0 ? node.zero : node.nonzero;
+      }
+      ir.decisions.clear();
+    } else if (ir.condition!=atto::state_machine_v1::no_owner && args[ir.condition]!=0) {
       ir.owners=std::move(ir.else_owners);
       ir.result_parameter=ir.else_result;
     }

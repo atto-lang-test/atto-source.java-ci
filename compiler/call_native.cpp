@@ -32,6 +32,7 @@ constexpr std::size_t kMaxMatcherNodesPerFunction = 512;
 constexpr std::size_t kMaxDepth = 128;
 constexpr std::size_t kMaxStackDepth = 128;
 constexpr std::size_t kEntryArgs = 4;
+constexpr std::size_t kReceiverChoices = 8;
 constexpr std::size_t kInternalArgs = 8;
 constexpr std::size_t kMaxEvalSteps = 200000;
 using atto::forge::scalar::unicode_at;
@@ -112,7 +113,8 @@ class Parser {
   Module parse(bool index_root=false,bool cfg_versions=false) {
     retain_index_names_=index_root;
     index_cfg_versions_=cfg_versions;
-    if (!index_root && !compact_chains_ && token_.text=="define" && peek_next()=="class")
+    if (!index_root && !compact_chains_ && token_.text=="define" &&
+        (peek_next()=="class" || peek_next()=="interface"))
       direct_class();
     bool has_namespace=false;
     if(take("use")) {
@@ -182,7 +184,7 @@ class Parser {
   [[noreturn]] void fail(const char* message) const {
     throw std::runtime_error(std::string(message)+" at byte "+std::to_string(token_.offset));
   }
-  // Closed scalar class profile. One root with direct children, no aliases or escapes.
+  // Closed scalar class profile. One root, parent-first classes, no aliases or escapes.
   // Field values precede explicit arguments in declaration order. Each write
   // replaces just one field binding, preserving prior state for other receivers.
   void direct_class() {
@@ -192,7 +194,7 @@ class Parser {
       for (const auto* word : {"Box","class","define","as","let","mut","self",
               "pub","fnc","main","return","new","int","void","bool","const",
               "static","actor","if","then","else","for","while","method",
-              "extends","implements","private","final","abstract","override","sealed"})
+              "extends","implements","interface","private","final","abstract","override","sealed"})
         if (id==word) fail("reserved class profile identifier");
       return id;
     };
@@ -202,8 +204,73 @@ class Parser {
       module_.functions.push_back({symbol,{},{}});
       current_=&module_.functions.back();
     };
-    expect("define"); expect("class");
+    struct Slot {
+      std::string symbol;
+      bool visible;
+      // The contract describes receiver access, never a concrete field offset.
+      bool mutating;
+      std::optional<std::size_t> write_index;
+    };
+    using Table=std::map<std::string,std::map<std::size_t,Slot>>;
+    // Interface slots describe integer queries and mutating void commands.
+    // Keep them distinct from allocation targets and concrete method bodies.
+    std::map<std::string,Table> interfaces;
+    std::size_t requirements=0;
+    expect("define");
+    while (take("interface")) {
+      const auto id=name();
+      if (interfaces.size()>=kMaxFunctions) fail("interface budget exceeded");
+      if (!interfaces.try_emplace(id).second) fail("duplicate interface");
+      expect("as");
+      while (!take("end")) {
+        if (++requirements>kMaxFunctions) fail("interface slot budget exceeded");
+        take("pub");
+        const auto member=name();
+        expect("(");
+        const bool writes=take("mut");
+        if (writes) { expect("self"); expect(")"); expect("("); }
+        std::set<std::string> params;
+        if (!take(")")) {
+          do {
+            if (params.size()>=kInternalArgs) fail("method parameter budget exceeded");
+            expect("int");
+            if (!params.insert(name()).second) fail("duplicate parameter");
+          } while (take(","));
+          expect(")");
+        }
+        expect(":"); expect(writes?"void":"int"); expect(";");
+        if (!interfaces.at(id)[member].emplace(params.size(),Slot{"",true,writes,std::nullopt}).second)
+          fail("duplicate-slot");
+      }
+      expect("define");
+    }
+    std::map<std::string,std::set<std::string>> contracts;
+    auto implements=[&](const std::string& id) {
+      if (interfaces.contains(id)) fail("duplicate nominal type");
+      auto& entries=contracts[id];
+      if (take("implements")) {
+        do {
+          const auto contract=name();
+          if (!interfaces.contains(contract)) fail("unknown interface");
+          if (!entries.insert(contract).second) fail("duplicate implements");
+        } while (take(","));
+      }
+    };
+    auto check_contracts=[&](const std::string& id,const Table& effective) {
+      for (const auto& contract : contracts.at(id))
+        for (const auto& [member,slots] : interfaces.at(contract))
+          for (const auto& requirement : slots) {
+            const auto family=effective.find(member);
+            if (family==effective.end() || !family->second.contains(requirement.first))
+              fail("missing interface slot");
+            const auto& impl=family->second.at(requirement.first);
+            if (!impl.visible || impl.mutating!=requirement.second.mutating)
+              fail("incompatible interface slot");
+          }
+    };
+    expect("class");
     const auto owner=name();
+    implements(owner);
     expect("as");
     std::map<std::string,std::size_t> fields;
     std::vector<std::int64_t> initial;
@@ -224,12 +291,6 @@ class Parser {
       if (found==fields.end()) fail("unknown field");
       return found->second;
     };
-    struct Slot {
-      std::string symbol;
-      bool visible;
-      std::optional<std::size_t> write_index;
-    };
-    using Table=std::map<std::string,std::map<std::size_t,Slot>>;
     auto methods = [&](const std::string& declaring, bool derived) {
       Table families;
       while (!take("end")) {
@@ -253,7 +314,7 @@ class Parser {
           expect(")");
         }
         const auto symbol=declaring+"."+member+"$arity"+std::to_string(params.size());
-        auto [slot,inserted]=families[member].emplace(params.size(),Slot{symbol,visible,std::nullopt});
+        auto [slot,inserted]=families[member].emplace(params.size(),Slot{symbol,visible,writes,std::nullopt});
         if (!inserted)
           fail("duplicate-slot");
         function(symbol);
@@ -295,16 +356,22 @@ class Parser {
     // The static receiver admits a slot. Only its implementation can change.
     // No child may extend the layout or access the root's private fields.
     std::map<std::string,Table> tables;
-    const auto& root=tables.emplace(owner,methods(owner,false)).first->second;
+    std::map<std::string,std::string> parents;
+    tables.emplace(owner,methods(owner,false));
+    check_contracts(owner,tables.at(owner));
     while (take("define")) {
       expect("class");
       const auto child=name();
       if (tables.contains(child)) fail("duplicate class");
       if (tables.size()>=kMaxFunctions) fail("class count budget exceeded");
       expect("extends");
-      if (name()!=owner) fail("unsupported base class");
+      const auto parent=name();
+      // Only completed classes can be parents, so ancestry is acyclic.
+      if (!tables.contains(parent)) fail("unsupported base class");
+      parents.emplace(child,parent);
+      implements(child);
       expect("as");
-      auto effective=root;
+      auto effective=tables.at(parent);
       for (const auto& [member,overloads] : methods(child,true)) {
         auto& family=effective[member];
         for (const auto& [arity,replacement] : overloads) {
@@ -317,6 +384,7 @@ class Parser {
           family.insert_or_assign(arity,replacement);
         }
       }
+      check_contracts(child,effective);
       tables.emplace(child,std::move(effective));
     }
     expect("pub"); expect("fnc"); expect("main"); expect("(");
@@ -329,9 +397,8 @@ class Parser {
     struct Receiver {
       bool writable;
       const Table& declared;
-      const Table& first;
-      const Table& second;
-      std::int64_t key;
+      std::vector<const Table*> choices;
+      std::vector<std::int64_t> keys;
       std::vector<int> values;
     };
     std::map<std::string,Receiver> locals;
@@ -347,24 +414,30 @@ class Parser {
       auto allocation=[&]() -> const Table& {
         expect("new");
         const auto concrete=name();
-        if (!tables.contains(declared) || !tables.contains(concrete) ||
-            (declared!=owner && declared!=concrete)) fail("incompatible receiver");
+        if (!tables.contains(concrete)) fail("incompatible receiver");
+        auto ancestor=concrete;
+        while (ancestor!=declared && !contracts.at(ancestor).contains(declared)) {
+          if (ancestor==owner) fail("incompatible receiver");
+          ancestor=parents.at(ancestor);
+        }
         expect("("); expect(")");
         return tables.at(concrete);
       };
-      const bool choice=!selector.empty() && take(selector);
-      std::int64_t key=0;
-      if (choice) {
+      std::vector<const Table*> choices;
+      std::vector<std::int64_t> keys;
+      while (!selector.empty() && take(selector)) {
+        if (keys.size()>=kReceiverChoices-1) fail("receiver choice budget exceeded");
         if (!take("eq")) expect("==");
-        key=matcher_literal();
+        keys.push_back(matcher_literal());
         expect("?");
+        choices.push_back(&allocation());
+        expect(":");
       }
-      const auto& first=allocation();
-      if (choice) expect(":");
-      const auto& second=choice?allocation():first;
+      choices.push_back(&allocation());
       expect(";");
       auto [entry,inserted]=locals.emplace(local,
-          Receiver{writable,tables.at(declared),first,second,key,{}});
+          Receiver{writable,interfaces.contains(declared)?interfaces.at(declared):tables.at(declared),
+                   std::move(choices),std::move(keys),{}});
       if (!inserted) fail("duplicate receiver");
       for (const auto value : initial) {
         states.push_back(add(Kind::Constant,value));
@@ -393,28 +466,37 @@ class Parser {
       const auto slot=family->second.find(args.size()-fields.size());
       if (slot==family->second.end()) fail("wrong-arity");
       if (!slot->second.visible) fail("private-access");
-      const auto& target=receiver.first.at(member).at(slot->first);
-      const auto& other=receiver.second.at(member).at(slot->first);
-      if (target.write_index!=other.write_index) fail("inconsistent receiver mutation");
+      std::vector<const Slot*> targets;
+      for (const auto* table : receiver.choices) {
+        const auto& impl=table->at(member).at(slot->first);
+        if (impl.write_index.has_value()!=slot->second.mutating ||
+            (!targets.empty() && impl.write_index!=targets.front()->write_index))
+          fail("inconsistent receiver mutation");
+        targets.push_back(&impl);
+      }
+      const auto& target=*targets.front();
       if (target.write_index && !receiver.writable) fail("immutable receiver");
       if (target.write_index.has_value()!=statement) fail("unsupported method result context");
       int call;
-      if (target.symbol==other.symbol) {
+      if (std::all_of(targets.begin(),targets.end(),
+                      [&](const Slot* impl){return impl->symbol==target.symbol;})) {
         call=add(Kind::Call,0,target.symbol,std::move(args));
       } else {
-        // Only immutable entry comparisons and pure literal/field arguments
-        // are admitted. Keep the two lazy call trees independently owned.
-        const int input=add(Kind::Parameter,0);
-        const int key=add(Kind::Constant,receiver.key);
-        const int condition=add(Kind::Equal,0,{}, {input,key});
-        std::vector<int> copies;
-        for (const int id : args) {
-          const auto& leaf=current_->nodes.at(static_cast<std::size_t>(id));
-          copies.push_back(add(leaf.kind,leaf.value));
+        // Each lazy call owns its literal and field leaves. Fold from the
+        // fallback backwards so repeated keys retain first-match semantics.
+        call=add(Kind::Call,0,targets.back()->symbol,args);
+        for (std::size_t i=receiver.keys.size();i-->0;) {
+          std::vector<int> copies;
+          for (const int id : args) {
+            const auto& leaf=current_->nodes.at(static_cast<std::size_t>(id));
+            copies.push_back(add(leaf.kind,leaf.value));
+          }
+          const int yes=add(Kind::Call,0,targets[i]->symbol,std::move(copies));
+          const int input=add(Kind::Parameter,0);
+          const int key=add(Kind::Constant,receiver.keys[i]);
+          const int condition=add(Kind::Equal,0,{}, {input,key});
+          call=add(Kind::If,0,{}, {condition,yes,call});
         }
-        const int yes=add(Kind::Call,0,target.symbol,std::move(args));
-        const int no=add(Kind::Call,0,other.symbol,std::move(copies));
-        call=add(Kind::If,0,{}, {condition,yes,no});
       }
       if (target.write_index) receiver.values.at(*target.write_index)=call;
       return call;
@@ -2015,6 +2097,7 @@ const char* argument_reg(std::size_t i) {
 struct Native {
   const Module& program;
   bool partitioned=false;
+  bool direct_fuel=false;
   explicit Native(const Module& module,bool split=false) : program(module),partitioned(split) {}
   std::string symbol(std::size_t index) const {
     if(!partitioned)return ".Lores_fn_"+std::to_string(index);
@@ -2037,7 +2120,7 @@ struct Native {
   std::string parameter_slot(int id) const {
     return "-"+std::to_string(8u*(static_cast<std::size_t>(id)+1u))+"(%rbp)";
   }
-  // Restrict table lowering to two verified method calls with identical,
+  // Restrict table lowering to verified method calls with identical,
   // positional, side-effect-free inputs. Other branches stay lazy.
   bool closed_pair(const Function& fn,const Node& a,const Node& b) const {
     if (partitioned || a.kind!=Kind::Call || b.kind!=Kind::Call ||
@@ -2054,8 +2137,41 @@ struct Native {
     }
     return true;
   }
-  void emit_node(const Function& fn,int index,int selector_slot=-1,int alternate=-1) {
+  bool emit_dispatch(const Function& fn,int index) {
+    const auto node=[&](int id) -> const Node& {return fn.nodes.at(static_cast<std::size_t>(id));};
+    const Node* branch=&node(index);
+    const int first=branch->children[1];
+    if (node(first).kind!=Kind::Call) return false;
+    std::vector<int> conditions,callees;
+    while (branch->kind==Kind::If) {
+      const auto& test=node(branch->children[0]);
+      const auto& arm=node(branch->children[1]);
+      if (conditions.size()>=kReceiverChoices-1 || test.kind!=Kind::Equal ||
+          node(test.children[0]).kind!=Kind::Parameter || node(test.children[0]).value!=0 ||
+          node(test.children[1]).kind!=Kind::Constant || !closed_pair(fn,node(first),arm))
+        return false;
+      conditions.push_back(branch->children[0]);
+      callees.push_back(arm.callee);
+      branch=&node(branch->children[2]);
+    }
+    if (!closed_pair(fn,node(first),*branch)) return false;
+    callees.push_back(branch->callee);
+    // Save only compiler-generated in-range indices across argument setup.
+    const auto tag=label++;
+    for (std::size_t i=0;i<conditions.size();++i) {
+      emit_node(fn,conditions[i]);
+      out<<"  testq %rax, %rax\n  movq $"<<i<<", "<<value_slot(index)
+         <<"\n  jne .Lores_selected_"<<tag<<"\n";
+    }
+    out<<"  movq $"<<conditions.size()<<", "<<value_slot(index)
+       <<"\n.Lores_selected_"<<tag<<":\n";
+    emit_node(fn,first,index,&callees);
+    return true;
+  }
+  void emit_node(const Function& fn,int index,int selector_slot=-1,
+                 const std::vector<int>* callees=nullptr) {
     const auto& n=fn.nodes.at(static_cast<std::size_t>(index));
+    if(direct_fuel)out<<"  testq %r12, %r12\n  je .Lores_budget\n  decq %r12\n";
     if(n.kind==Kind::Constant||n.kind==Kind::Boolean) {
       out<<"  movabsq $"<<n.value<<", %rax\n";
     } else if(n.kind==Kind::Parameter||n.kind==Kind::BoolParameter) {
@@ -2151,13 +2267,9 @@ struct Native {
       emit_node(fn,n.children[1]);
       out<<".Lores_cond_return_"<<tag<<":\n";
     } else if(n.kind==Kind::If||n.kind==Kind::BoolIf||n.kind==Kind::Ternary||n.kind==Kind::OptionIf) {
-      const auto tag=label++;
-      emit_node(fn,n.children[0]);
-      const auto& yes=fn.nodes.at(static_cast<std::size_t>(n.children[1]));
-      const auto& no=fn.nodes.at(static_cast<std::size_t>(n.children[2]));
-      if (n.kind==Kind::If && closed_pair(fn,yes,no)) {
-        emit_node(fn,n.children[1],n.children[0],no.callee);
-      } else {
+      if (n.kind!=Kind::If || !emit_dispatch(fn,index)) {
+        const auto tag=label++;
+        emit_node(fn,n.children[0]);
         out<<"  cmpq $0, %rax\n  je .Lores_else_"<<tag<<"\n";
         emit_node(fn,n.children[1]);
         out<<"  jmp .Lores_end_"<<tag<<"\n"
@@ -2187,14 +2299,14 @@ struct Native {
         load_actual(i,argument_reg(i));
       out<<"  movq -72(%rbp), %r8\n  addq $1, %r8\n";
       const auto primary=symbol(static_cast<std::size_t>(n.callee));
-      if (alternate<0) {
+      if (!callees) {
         out<<"  call "<<primary<<"\n";
       } else {
         const auto table=".Lores_vslot_"+std::to_string(label++);
-        out<<"  .pushsection .rodata\n  .p2align 2\n"<<table<<":\n"
-           <<"  .long "<<symbol(static_cast<std::size_t>(alternate))<<" - "<<table<<"\n"
-           <<"  .long "<<primary<<" - "<<table<<"\n  .popsection\n"
-           <<"  cmpq $0, "<<value_slot(selector_slot)<<"\n  setne %al\n  movzbq %al, %rax\n"
+        out<<"  .pushsection .rodata\n  .p2align 2\n"<<table<<":\n";
+        for (const int callee : *callees)
+          out<<"  .long "<<symbol(static_cast<std::size_t>(callee))<<" - "<<table<<"\n";
+        out<<"  .popsection\n  movq "<<value_slot(selector_slot)<<", %rax\n"
            <<"  leaq "<<table<<"(%rip), %r11\n  movslq (%r11,%rax,4), %rax\n"
            <<"  addq %r11, %rax\n  call *%rax\n";
       }
@@ -2922,6 +3034,67 @@ std::string emit_asm(const Module& m,Arch arch) {
     throw std::runtime_error("native callable backend currently supports x86_64 only");
   verify(m);
   return Native{m}.build();
+}
+void verify_direct(const Module& m,std::size_t arity) {
+  const auto valid=[](std::string_view name) {
+    const auto alpha=[](char c){return c=='_'||(c>='a'&&c<='z')||(c>='A'&&c<='Z');};
+    if(name.empty()||!alpha(name.front()))return false;
+    for(char c:name)if(!alpha(c)&&!digit(c))return false;
+    for(auto word:{"bool","init","fnc","define","pub","int","return","if","then","else",
+                   "http","serial","true","false"})if(name==word)return false;
+    return true;
+  };
+  if(arity>kEntryArgs||m.functions.size()>kMaxFunctions)
+    throw std::runtime_error("direct profile budget exceeded");
+  for(const auto& fn:m.functions){
+    if(fn.parameters.size()>kEntryArgs||fn.nodes.size()>kMaxNodesPerFunction)
+      throw std::runtime_error("direct function budget exceeded");
+    if(!valid(fn.name))throw std::runtime_error("duplicate or invalid function");
+    std::set<std::string> params;
+    for(const auto& p:fn.parameters)if(!valid(p)||!params.insert(p).second)
+      throw std::runtime_error("invalid or duplicate callable parameter");
+    if(fn.returns_bool||fn.returns_scalar_result||fn.returns_scalar_option||
+       std::any_of(fn.boolean_parameters.begin(),fn.boolean_parameters.end(),[](bool b){return b;}))
+      throw std::runtime_error("direct profile requires integer functions");
+    for(const auto& n:fn.nodes){
+      switch(n.kind){
+        case Kind::Constant:case Kind::Parameter:break;
+        case Kind::Add:case Kind::Sub:case Kind::Mul:case Kind::Less:case Kind::LessEqual:
+        case Kind::Greater:case Kind::GreaterEqual:case Kind::Equal:case Kind::NotEqual:
+        case Kind::If:case Kind::Call:
+          if(n.value!=0)throw std::runtime_error("unexpected callable numeric payload");
+          break;
+        default:throw std::runtime_error("unsupported direct profile node");
+      }
+      if(!n.trailing_immediates.empty()||!n.actual_labels.empty()||!n.formal_sources.empty())
+        throw std::runtime_error("direct profile requires positional calls");
+    }
+  }
+  verify(m);
+  if(m.functions.at(static_cast<std::size_t>(m.entry)).parameters.size()!=arity)
+    throw std::runtime_error(arity?"callable entry arity mismatch":"callable entry must have zero parameters");
+}
+Module parse_direct(std::string_view source,std::size_t arity) {
+  auto m=parse(source);
+  verify_direct(m,arity);
+  return m;
+}
+std::string emit_direct_asm(const Module& m,Arch arch,std::size_t arity) {
+  if(arch!=Arch::X86_64)throw std::runtime_error("direct profile requires x86_64");
+  verify_direct(m,arity);
+  Native native{m};
+  native.direct_fuel=true;
+  const std::string entry=arity?"oresforge_entry_i64_"+std::to_string(arity):"oresforge_entry";
+  // Save the host's callee-saved register and align the stack. Private
+  // functions share the counter. r8 tracks depth and r9 carries errors.
+  native.out<<".text\n.globl "<<entry<<"\n.type "<<entry<<", @function\n"<<entry
+            <<":\n  pushq %r12\n  movq $"<<kMaxEvalSteps<<", %r12\n  xorl %r8d, %r8d\n"
+            <<"  call "<<native.symbol(static_cast<std::size_t>(m.entry))
+            <<"\n  popq %r12\n  testq %r9, %r9\n  jne .Lores_legacy_fault\n  ret\n"
+            <<".size "<<entry<<", .-"<<entry<<"\n.Lores_budget:\n  ud2\n";
+  for(std::size_t i=0;i<m.functions.size();++i)native.emit_function(i);
+  native.emit_tail();
+  return native.out.str();
 }
 static std::string qualified_provider_name(std::string_view package,
     std::string_view version,std::string_view ns,std::string_view decl,Arch arch,bool portable=false) {

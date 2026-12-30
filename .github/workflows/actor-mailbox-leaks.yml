@@ -1,0 +1,30 @@
+name: Detached actor mailbox leak check
+on:
+  pull_request:
+    paths:
+      - 'runtime/actor.*'
+      - 'runtime/TenantIsolationAdmission.hpp'
+      - 'verification/actor_mailbox_concurrency.cpp'
+      - '.github/workflows/actor-mailbox-leaks.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  leak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: |
+          set -euo pipefail
+          export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
+          export UBSAN_OPTIONS=halt_on_error=1
+          export LSAN_OPTIONS=exitcode=23
+          echo 'int main(){volatile char *p=new char[128]; *p=1;}' | g++ -x c++ -O0 -fsanitize=address -o control -
+          ./control > control.log 2>&1 && exit 1 || test "$?" = 23
+          grep 'LeakSanitizer: detected memory leaks' control.log
+          g++ -std=c++20 -pthread -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -I. verification/actor_mailbox_concurrency.cpp runtime/actor.cpp -o mailbox
+          ./mailbox

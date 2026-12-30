@@ -1,5 +1,6 @@
 """Generate an independent arbitrary-precision oracle and exercise the C/C++ helper."""
 import itertools
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -41,6 +42,15 @@ def vectors(random_count=512):
 
 
 def generate(tmp, count=512):
+    if compiler := os.environ.get("ATTO_WIDE_COMPILER"):
+        from checked_wide_cli import generate_cli
+        generate_cli(tmp, compiler)
+    else:
+        emitter = tmp / 'emit'
+        subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', ROOT,
+                        ROOT/'verification/checked_wide_emit.cpp', '-o', emitter], check=True)
+        with (tmp/'wide_emitted.h').open('w') as header:
+            subprocess.run([emitter], stdout=header, check=True)
     rows = list(vectors(count))
     (tmp/'wide_vectors.h').write_text('static const uint32_t rows[][28] = {\n' +
         ''.join('{' + ','.join(map(str,v)) + '},\n' for v in rows) + '};\n')

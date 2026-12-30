@@ -72,6 +72,39 @@ add_custom_target(attoc-forge-cli-test
           -P "${CMAKE_CURRENT_SOURCE_DIR}/verification/cli_alias_v1.cmake"
   DEPENDS attoc-forge-cli VERBATIM)
 if(BUILD_TESTING)
+  # Real source -> verified Forge callable IR -> direct native x86_64 call
+  # admission. Separate from arbitrary nominal/trait/actor dispatch.
+  add_executable(oresforge_static_dispatch_aot_verifier
+    verification/static_dispatch_aot_test.cpp)
+  target_link_libraries(oresforge_static_dispatch_aot_verifier PRIVATE oresforge_core)
+  target_compile_features(oresforge_static_dispatch_aot_verifier PRIVATE cxx_std_20)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(oresforge_static_dispatch_aot_verifier PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME oresforge_static_dispatch_aot_source_and_ir
+    COMMAND oresforge_static_dispatch_aot_verifier
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/static-dispatch/direct-42.atto")
+  set_tests_properties(oresforge_static_dispatch_aot_source_and_ir
+    PROPERTIES TIMEOUT 20)
+
+  # Real .atto -> callable IR -> x86_64 SysV assembly -> linked/executed
+  # native guests at O0 and O2. Linux-only signal assertions are deliberate.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
+     CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_test(NAME oresforge_static_dispatch_aot_compiled_native_guests
+      COMMAND "${CMAKE_COMMAND}"
+        "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DVERIFIER=$<TARGET_FILE:oresforge_static_dispatch_aot_verifier>"
+        "-DCXX=${CMAKE_CXX_COMPILER}"
+        "-DHOST_ARCH=${CMAKE_SYSTEM_PROCESSOR}"
+        "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/static-dispatch-native-guests"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/verification/static_dispatch_native_guests.cmake")
+    set_tests_properties(oresforge_static_dispatch_aot_compiled_native_guests
+      PROPERTIES TIMEOUT 180)
+  endif()
+
   add_executable(oresforge_decimal_separator_parity tests/bootstrap_decimal_separator_parity.cpp)
   target_link_libraries(oresforge_decimal_separator_parity PRIVATE oresforge_core)
   target_include_directories(oresforge_decimal_separator_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
