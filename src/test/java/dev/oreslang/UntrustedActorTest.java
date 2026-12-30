@@ -117,7 +117,7 @@ final class UntrustedActorTest {
         for (String[] each : new String[][] {
                 {"import fnc run from './plugin.atto';", "run()"},
                 {"import fnc run as go from './plugin.atto';", "go()"},
-                {"import default as plugin from pkg '@acme/bar/baz';", "plugin.run()"}}) {
+                {"import default as plugin from pkg '@acme.bar.baz';", "plugin.run()"}}) {
             Ast.Program program = Parser.parse(each[0] + "\npub untrusted actor fnc worker() : void {\n  "
                     + each[1] + ";\n  return;\n}\n");
             assertTrue(assertThrows(SecurityException.class,
