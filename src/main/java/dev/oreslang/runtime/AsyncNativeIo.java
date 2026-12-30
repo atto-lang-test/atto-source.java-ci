@@ -201,6 +201,8 @@ public final class AsyncNativeIo implements AutoCloseable {
         };
     }
 
+    int peakDataWorkers() { return workers.getLargestPoolSize(); }
+
     int outstandingActorOperations(ActorRuntime.ActorId id) {
         // Called under ActorCell.lifecycleLock. NEVER acquire the AsyncNativeIo
         // monitor here: rejected Futures can deliver host callbacks while the

@@ -30,6 +30,20 @@ final class ActorIoPressureTest {
     private static final int NEIGHBORS = 2048;
     private static final int CRASHES = 32;
     private static final String LANES = "ores.runtime.actor.shared.parallelism";
+    private static final String COMPLETIONS = "ores.runtime.nio.completion-threads";
+
+    private static void probe(ActorRef<Object> actor, int prior, int pending) throws Exception {
+        long[] ns = new long[500];
+        for (int i = 0; i < ns.length + 50; i++) {
+            long start = System.nanoTime();
+            actor.send(1L);
+            assertEquals(prior + i + 1L, next(actor));
+            if (i >= 50) ns[i - 50] = System.nanoTime() - start;
+        }
+        Arrays.sort(ns);
+        System.out.printf("IO_SIBLING readers=%d n=500 p50_ns=%d p95_ns=%d p99_ns=%d%n",
+                pending, ns[249], ns[474], ns[494]);
+    }
 
     private static Object next(ActorRef<Object> actor) throws Exception {
         return actor.outputs().next().get(5, TimeUnit.SECONDS).value().value();
@@ -54,6 +68,12 @@ final class ActorIoPressureTest {
                 define actor Reader as
                   receive(ActorMail<String> mail): void {
                     val socket = await network.connect("127.0.0.1", %d);
+                    if mail.value == "marker"; do
+                      await socket.write_text("!");
+                      await socket.close();
+                      self.end();
+                      return;
+                    fi
                     if mail.value == "idle"; do
                       self.send("connected");
                       self.end();
@@ -74,7 +94,9 @@ final class ActorIoPressureTest {
 
     @Test void restartStormAndFullMailboxesWhileTcpReadsAreSilent() throws Exception {
         String previous = System.getProperty(LANES);
+        String previousCompletions = System.getProperty(COMPLETIONS);
         System.setProperty(LANES, "1");
+        System.setProperty(COMPLETIONS, "2");
         try (var listener = AsynchronousServerSocketChannel.open().bind(new InetSocketAddress(HOST, 0))) {
             int port = ((InetSocketAddress) listener.getLocalAddress()).getPort();
             var base = IsolatePolicy.developer().withCapabilities(IsolatePolicy.Capability.NETWORK);
@@ -102,6 +124,8 @@ final class ActorIoPressureTest {
                 var peers = new ArrayList<AsynchronousSocketChannel>();
                 var readers = new ArrayList<ActorRef<Object>>();
                 try {
+                    var sibling = runtime.spawnCodeActor(SHARED, policy, count, "Counter");
+                    probe(sibling, 0, 0);
                     for (int i = 0; i < SILENT; i++) {
                         var ref = i == 0 ? fresh(children, "reader", null)
                                 : runtime.spawnCodeActor(SHARED, policy, read, "Reader");
@@ -113,6 +137,20 @@ final class ActorIoPressureTest {
                         for (int k = 0; k < policy.maxMailboxMessages(); k++) assertTrue(ref.trySend("old"));
                         assertFalse(ref.trySend("overflow"));
                     }
+                    for (var reader : readers) assertEquals(1, language.nativeIo().outstandingActorOperations(reader.id()));
+                    var marker = runtime.spawnCodeActor(SHARED, policy, read, "Reader");
+                    var incomingMarker = listener.accept();
+                    var signal = ByteBuffer.allocate(1);
+                    long markerStart = System.nanoTime();
+                    marker.send("marker");
+                    try (var peer = incomingMarker.get(5, TimeUnit.SECONDS)) {
+                        assertEquals(1, peer.read(signal).get(5, TimeUnit.SECONDS));
+                        assertEquals('!', signal.get(0));
+                    }
+                    long markerNs = System.nanoTime() - markerStart;
+                    assertTrue(markerNs < TimeUnit.SECONDS.toNanos(5), "marker deadline missed");
+                    assertTrue(marker.awaitTermination(5, TimeUnit.SECONDS));
+                    probe(sibling, 550, SILENT);
                     var neighbors = new ArrayList<ActorRef<Object>>();
                     for (int i = 0; i < NEIGHBORS; i++) {
                         neighbors.add(runtime.spawnCodeActor(SHARED, policy, count, "Counter"));
@@ -178,6 +216,9 @@ final class ActorIoPressureTest {
                     }
                     for (var neighbor : neighbors) neighbor.cancel();
                     for (var neighbor : neighbors) assertTrue(neighbor.awaitTermination(5, TimeUnit.SECONDS));
+                    probe(sibling, 1100, 0);
+                    sibling.cancel();
+                    assertTrue(sibling.awaitTermination(5, TimeUnit.SECONDS));
 
                     // An actor may end between connect and the next operation.
                     // There is then no in-flight TCP Future to cancel.
@@ -188,6 +229,11 @@ final class ActorIoPressureTest {
                     assertEquals("connected", next(idle));
                     assertTrue(idle.awaitTermination(5, TimeUnit.SECONDS));
                     assertEquals(-1, peers.getLast().read(ByteBuffer.allocate(1)).get(5, TimeUnit.SECONDS));
+                    int created = language.vm().nioCompletionThreadsCreated();
+                    assertTrue(created > 0 && created <= 2, "NIO completion budget exceeded: " + created);
+                    assertEquals(0, language.nativeIo().peakDataWorkers(), "TCP fell back to data workers");
+                    System.out.printf("IO_MARKER latency_ns=%d completion_threads=%d legacy_peak=0%n",
+                            markerNs, created);
                     Arrays.sort(ns);
                     System.out.printf("IO_PRESSURE java readers=%d neighbors=%d crashes=%d elapsed_ns=%d "
                             + "batch_p50_ns=%d batch_p95_ns=%d batch_max_ns=%d%n",
@@ -201,6 +247,8 @@ final class ActorIoPressureTest {
                 assertTrue(root.awaitTermination(5, TimeUnit.SECONDS));
             }
         } finally {
+            if (previousCompletions == null) System.clearProperty(COMPLETIONS);
+            else System.setProperty(COMPLETIONS, previousCompletions);
             if (previous == null) System.clearProperty(LANES);
             else System.setProperty(LANES, previous);
         }

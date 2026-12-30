@@ -99,6 +99,10 @@ CRLF, UTF-8, buffered lines, concurrent read refusal and authorization.
 TCP reads and fill their four-slot mailboxes. The loopback peers remain
 silent until all of these checks pass.
 
+* A fresh guest connects and sends a marker within five seconds. The VM
+  may create at most two completion threads over the entire test and must
+  never start a legacy data worker. The separate loopback peer runs in the
+  test host's asynchronous channel group.
 * 2,048 independent guest counters reply once each over 32 batches.
   Each batch also crashes a supervised guest and validates the first
   result from its replacement.
@@ -113,6 +117,10 @@ readers. Each must route correctly and retire. Finally, a guest ends with
 an idle connected socket and its peer must see EOF. The test failed on the
 original stalled read. Binding only pending operations still left the idle
 connection open. Run with `mvn -Dores.runtime.carriers=native -Dtest=ActorIoPressureTest test`.
+The same sibling also handles 50 warm-up requests and 500 timed replies
+in each phase, before, during and after the stall. The fixed phase order
+includes JVM warm-up effects. Use these timings to check progress and
+inspect the tail, not to infer a causal speedup from stalled I/O.
 The reported batch interval starts at the crash trigger and includes 64
 neighbor replies and replacement validation. It is a diagnostic, with
 no latency pass threshold.
