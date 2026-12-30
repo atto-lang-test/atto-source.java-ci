@@ -2429,12 +2429,15 @@ public final class TypeChecker {
     private static boolean provablySendsNothing(Ast.ClassDecl klass) {
         if (!klass.parents().isEmpty()) return false;
         for (Ast.MethodDecl method : klass.methods()) {
-            if (!sendsNothing(method.body())) return false;
+            String requestMail = klass.actorConcurrency().serialReceive() && method.name().equals("receive")
+                    && method.parameters().size() == 1 && klass.actorMessageContract().receives() != null
+                    ? method.parameters().getFirst().name() : null;
+            if (!sendsNothing(method.body(), requestMail)) return false;
         }
         return true;
     }
 
-    private static boolean sendsNothing(Object node) {
+    private static boolean sendsNothing(Object node, String requestMail) {
         if (node instanceof Ast.ChannelOpExpr || node instanceof Ast.RuntimeCallExpr runtime
                 && runtime.operation().equals("spawn")) return false;
         if (node instanceof Ast.CallExpr call) {
@@ -2442,10 +2445,16 @@ public final class TypeChecker {
             boolean stdio = member.receiver() instanceof Ast.NameExpr owner && owner.name().equals("stdio")
                     || member.receiver() instanceof Ast.MemberExpr stream
                         && stream.receiver() instanceof Ast.NameExpr root && root.name().equals("stdio");
-            if (!stdio) return false;
+            boolean reply = requestMail != null && member.member().equals("respond_with")
+                    && member.receiver() instanceof Ast.NameExpr name && name.name().equals(requestMail);
+            boolean settlement = requestMail != null && member.member().equals("unwrap")
+                    && member.receiver() instanceof Ast.CallExpr inner
+                    && inner.callee() instanceof Ast.MemberExpr stage && stage.member().equals("respond_with")
+                    && stage.receiver() instanceof Ast.NameExpr name && name.name().equals(requestMail);
+            if (!stdio && !reply && !settlement) return false;
         }
         if (node instanceof java.util.Collection<?> items) {
-            for (Object item : items) if (!sendsNothing(item)) return false;
+            for (Object item : items) if (!sendsNothing(item, requestMail)) return false;
             return true;
         }
         // java.lang.Record: in this package `Record` is the structural Types.Record.
@@ -2454,7 +2463,7 @@ public final class TypeChecker {
                 Class<?> type = component.getType();
                 if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
                 try {
-                    if (!sendsNothing(component.getAccessor().invoke(record))) return false;
+                    if (!sendsNothing(component.getAccessor().invoke(record), requestMail)) return false;
                 } catch (ReflectiveOperationException ignored) {
                     return false;
                 }
@@ -3390,7 +3399,13 @@ public final class TypeChecker {
                         if (!mail.arguments().getFirst().equals(new Named("HttpRequest", List.of())))
                             throw new IllegalArgumentException("unary HTTP receive requires ActorMail<HttpRequest>");
                     } else {
-                        validateActorCallableBoundaryType(mail.arguments().getFirst(), klass.actorKind(), false,
+                        Type received = mail.arguments().getFirst();
+                        List<Type> cases = received instanceof Union u ? u.options() : List.of(received);
+                        boolean requestProtocol = cases.stream().anyMatch(t -> scalarUnaryRequestReply(t) != null);
+                        if (requestProtocol) {
+                            Named actorRef = new Named("ActorRef", List.of(nominalClassType(klass)));
+                            for (Type option : cases) checkedUnaryRequestActorReply(actorRef, option);
+                        } else validateActorCallableBoundaryType(received, klass.actorKind(), false,
                                 "mailbox payload of actor '" + klass.name() + ".receive'");
                     }
                 }
@@ -3430,7 +3445,11 @@ public final class TypeChecker {
             Ast.TypeRef previousStrictReturnSource = strictCallableReturnSource;
             strictCallableReturnSource = strictAttoEquality ? method.returnType() : null;
             currentMaySuspend = method.async() || method.suspends();
+            Set<Ast.CallExpr> previousReplySites = checkedReplySites;
             try {
+                checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+                if (actorReceiveHook && method.parameters().size() == 1 && containsReplyStage(method.body()))
+                    countReplyStages(method.body(), method.parameters().getFirst().name(), checkedReplySites);
                 currentGenericCaller = method;
                 try {
                     checkBlock(method.body(), env, generics, returns, callableSelf);
@@ -3438,6 +3457,7 @@ public final class TypeChecker {
                     currentGenericCaller = null;
                 }
             } finally {
+                checkedReplySites = previousReplySites;
                 strictCallableReturnSource = previousStrictReturnSource;
                 currentActorKind = previousActorKind;
                 currentClassOwner = previousClassOwner;
@@ -3457,6 +3477,10 @@ public final class TypeChecker {
             if (interfaceRef.name().equals("Newable")) {
                 validateNewableFactory(klass, interfaceRef, classGenerics, self);
                 continue; // Static factory witness is not an instance shape.
+            }
+            if (builtinUnaryRequestMarker(interfaceRef)) {
+                scalarUnaryRequestReply(nominalClassType(klass));
+                continue;
             }
             if (interfaceRef.name().equals("StreamOperator")) {
                 streamPortsForClass(klass, nominalClassType(klass));
@@ -3667,6 +3691,14 @@ public final class TypeChecker {
             if (localClass == lexicalClassOrigin || isExplicitActorParent(localClass)
                     || localClass.actorKind() != Ast.ActorKind.NONE || isPreludeClass(localClass)) return;
             if (linkedClassNames.containsKey(localClass)) return;
+            // An explicitly declared receive family grants only the exact nominal
+            // request layout, just as an immutable enum receives contract does.
+            Ast.TypeRef receives = lexicalClassOrigin.actorMessageContract().receives();
+            if (receives != null && lexicalClassOrigin.actorKind() == Ast.ActorKind.SHARED
+                    && lexicalClassOrigin.actorConcurrency().serialReceive()
+                    && (receives.isUnion() ? receives.arguments() : List.of(receives)).stream()
+                            .anyMatch(member -> findClass(member.name()) == localClass)
+                    && scalarUnaryRequestReply(nominalClassType(localClass)) != null) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file type '" + name
@@ -7168,6 +7200,17 @@ public final class TypeChecker {
                     };
                 }
 
+                if (receiver instanceof Named mail && mail.name().equals("ActorMail")
+                        && member.member().equals("respond_with")) {
+                    if (!(member.receiver() instanceof Ast.NameExpr variable) || call.typeArgumentsPresent()
+                            || call.arguments().size() != 1 || narrowedRequestReply == null
+                            || !variable.name().equals(narrowedRequestMail) || !checkedReplySites.contains(call)) {
+                        throw new IllegalArgumentException("E_TYPED_REQUEST: respond_with requires the matched invocation's direct mail receiver");
+                    }
+                    requireAssignable(typeOf(call.arguments().getFirst(), env, generics, self),
+                            narrowedRequestReply, "typed request response");
+                    return new Named("Result", List.of(Primitive.VOID, new Named("ReplyError", List.of())));
+                }
                 if (receiver instanceof Named actorRef
                         && actorRef.name().equals("ActorRef")) {
                     Ast.ClassDecl actorClass = actorClassForRef(actorRef);
@@ -7177,6 +7220,13 @@ public final class TypeChecker {
                                         + " does not accept call-site type arguments");
                     }
                     return switch (member.member()) {
+                        case "request" -> {
+                            if (call.arguments().size() != 1) throw new IllegalArgumentException("E_TYPED_REQUEST: one owned message required");
+                            Type message = typeOf(call.arguments().getFirst(), env, generics, self);
+                            Type response = checkedUnaryRequestActorReply(actorRef, message);
+                            yield new Named("Future", List.of(new Named("Result", List.of(response,
+                                    new Named("RequestError", List.of())))));
+                        }
                         case "send", "try_send", "send_async" -> {
                             if (call.arguments().size() != 1) {
                                 throw new IllegalArgumentException(
@@ -8098,7 +8148,7 @@ public final class TypeChecker {
                             List.of(checkedActorOutputType(targetActor)));
                     case "id" -> new Named("ActorId", List.of());
                     case "kind" -> new Named("ActorKind", List.of());
-                    case "send", "try_send", "send_async", "stop", "cancel", "kill" ->
+                    case "send", "try_send", "send_async", "request", "stop", "cancel", "kill" ->
                             throw new IllegalArgumentException(
                                     "ActorRef." + member.member()
                                             + " is direct-call-only; invoke it with (...)");
@@ -11147,6 +11197,129 @@ public final class TypeChecker {
         }
     }
 
+    private boolean builtinUnaryRequestMarker(Ast.TypeRef marker) {
+        return marker.name().equals("UnaryRequest") && findClass("UnaryRequest") == null
+                && findInterface("UnaryRequest") == null && findTypeAlias("UnaryRequest") == null;
+    }
+
+    /** Initial trusted local request transfer profile: an exact, closed nominal record of Copy fields. */
+    private Type scalarUnaryRequestReply(Type payload) {
+        if (!(payload instanceof Named named) || !named.arguments().isEmpty()) return null;
+        Ast.ClassDecl declaration = findClass(named.name());
+        if (declaration == null) return null;
+        Ast.TypeRef marker = declaration.interfaces().stream().filter(this::builtinUnaryRequestMarker)
+                .findFirst().orElse(null);
+        if (marker == null) return null;
+        if (marker.arguments().size() != 1 || marker.inferArguments()
+                || declaration.actorKind() != Ast.ActorKind.NONE || declaration.isAbstract()
+                || !declaration.parents().isEmpty() || !declaration.genericParameters().isEmpty()
+                || !declaration.methods().isEmpty() || declaration.constructor() != null
+                || declaration.interfaces().size() != 1) {
+            throw new IllegalArgumentException("E_TYPED_REQUEST: expected a concrete leaf request with one UnaryRequest<R> marker");
+        }
+        Type result = resolve(marker.arguments().getFirst(), Set.of(), named);
+        if (!requestScalar(result)) throw new IllegalArgumentException("E_TYPED_REQUEST: unsupported non-scalar reply layout");
+        for (Ast.FieldDecl field : declaration.fields()) {
+            if (field.bindingKind() != Ast.BindingKind.VAL
+                    || field.visibility() != Ast.Visibility.PUBLIC
+                    || !requestScalar(resolve(field.type(), Set.of(), named))) {
+                throw new IllegalArgumentException("E_TYPED_REQUEST: request fields must be fixed public int/bool/String");
+            }
+        }
+        return result;
+    }
+
+    private static boolean requestScalar(Type value) {
+        return value == Primitive.INT || value == Primitive.BOOL || value == Primitive.STRING;
+    }
+
+    private Type checkedUnaryRequestActorReply(Named actorRef, Type payload) {
+        Ast.ClassDecl actor = actorClassForRef(actorRef);
+        for (String errorType : List.of("RequestError", "ReplyError")) {
+            if (findClass(errorType) != null || findInterface(errorType) != null || findTypeAlias(errorType) != null)
+                throw new IllegalArgumentException("E_TYPED_REQUEST: reserved runtime reply error type is shadowed");
+        }
+        if (actor.actorKind() != Ast.ActorKind.SHARED || !actor.actorConcurrency().serialReceive()
+                || actor.actorConcurrency().transport() != Ast.ActorTransport.GENERIC
+                || actor.actorMessageContract().receives() == null || actor.actorMessageContract().sends() == null
+                || !actor.parents().isEmpty() || !actor.genericParameters().isEmpty()) {
+            throw new IllegalArgumentException("E_TYPED_REQUEST: requires a local trusted serial actor with explicit receives/sends");
+        }
+        Ast.MethodDecl receive = actor.methods().stream().filter(m -> m.name().equals("receive")
+                && m.parameters().size() == 1).findFirst().orElseThrow();
+        if (receive.suspends() || receive.async())
+            throw new IllegalArgumentException("E_TYPED_REQUEST: suspending receive is not yet admitted by this request profile");
+        Type result = scalarUnaryRequestReply(payload);
+        if (result == null) throw new IllegalArgumentException("E_TYPED_REQUEST: message needs a checked UnaryRequest<R> marker");
+        requireAssignable(payload, actorMailboxPayloadType(actorRef), "typed request message");
+        Type sends = resolve(actor.actorMessageContract().sends(), Set.of(), nominalClassType(actor));
+        requireAssignable(result, sends, "typed request declared reply");
+        return result;
+    }
+
+    private Type narrowedRequestReply;
+    private String narrowedRequestMail;
+    private Set<Ast.CallExpr> checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** Only direct statement settlement is admitted. Structural recursion counts
+     * stages along every possible branch, and excludes escape via callback/loop. */
+    private int countReplyStages(List<Ast.Stmt> body, String mail, Set<Ast.CallExpr> sites) {
+        int count = 0;
+        for (Ast.Stmt statement : body) {
+            if (statement instanceof Ast.ExprStmt expression && expression.expression() instanceof Ast.CallExpr unwrap
+                    && unwrap.callee() instanceof Ast.MemberExpr outer && outer.member().equals("unwrap")
+                    && outer.receiver() instanceof Ast.CallExpr reply && reply.callee() instanceof Ast.MemberExpr stage
+                    && stage.member().equals("respond_with") && stage.receiver() instanceof Ast.NameExpr name
+                    && name.name().equals(mail) && unwrap.arguments().isEmpty() && reply.arguments().size() == 1) {
+                if (containsReplyStage(reply.arguments())) throw new IllegalArgumentException("E_TYPED_REQUEST: nested response stage");
+                sites.add(reply);
+                count++;
+            } else if (statement instanceof Ast.IfStmt conditional) {
+                int most = countReplyStages(conditional.elseBody(), mail, sites);
+                for (Ast.IfBranch arm : conditional.branches()) {
+                    if (containsReplyStage(arm.condition())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in condition");
+                    most = Math.max(most, countReplyStages(arm.body(), mail, sites));
+                }
+                count += most;
+            } else if (statement instanceof Ast.MatchStmt matched) {
+                int most = 0;
+                if (containsReplyStage(matched.subject())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in match subject");
+                for (Ast.MatchArm arm : matched.arms()) {
+                    if (containsReplyStage(arm.guard())) throw new IllegalArgumentException("E_TYPED_REQUEST: response in guard");
+                    most = Math.max(most, countReplyStages(arm.body(), mail, sites));
+                }
+                count += most;
+            } else if (containsReplyStage(statement)) {
+                throw new IllegalArgumentException("E_TYPED_REQUEST: reply must be a direct checked statement, outside loops/callbacks");
+            }
+            if (count > 1) throw new IllegalArgumentException("E_TYPED_REQUEST: more than one reply on a possible receive path");
+        }
+        return count;
+    }
+
+    private boolean containsReplyStage(Object node) {
+        if (node instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                && member.member().equals("respond_with")) return true;
+        if (node instanceof java.util.Collection<?> values) return values.stream().anyMatch(this::containsReplyStage);
+        if (node instanceof java.lang.Record record) {
+            for (var component : record.getClass().getRecordComponents()) {
+                try { if (containsReplyStage(component.getAccessor().invoke(record))) return true; }
+                catch (ReflectiveOperationException failure) { throw new IllegalStateException("cannot verify request stage", failure); }
+            }
+        }
+        return false;
+    }
+
+
+    private boolean isDirectMailMatch(Ast.Expr subject, Env env) {
+        if (!(currentGenericCaller instanceof Ast.MethodDecl receive) || !receive.name().equals("receive")
+                || currentActorKind == Ast.ActorKind.NONE || receive.parameters().size() != 1) return false;
+        return subject instanceof Ast.MemberExpr member && member.member().equals("value")
+                && member.receiver() instanceof Ast.NameExpr name
+                && name.name().equals(receive.parameters().getFirst().name())
+                && env.lookup(name.name()) != null;
+    }
+
     private Type actorMailboxPayloadType(Named actorRef) {
         if (actorRef.arguments().size() != 1) {
             throw new IllegalArgumentException(
@@ -12385,7 +12558,20 @@ public final class TypeChecker {
             if (arm.guard() != null) {
                 requireAssignable(typeOfCondition(arm.guard(), armEnv, generics, self), Primitive.BOOL, "match guard");
             }
-            checkBlock(arm.body(), armEnv, generics, expectedReturn, self);
+            Type previousReply = narrowedRequestReply;
+            String previousMail = narrowedRequestMail;
+            if (isDirectMailMatch(matched.subject(), env) && arm.pattern() instanceof Ast.TypePattern pattern
+                    && !pattern.type().isComplement() && pattern.binding() != null && arm.guard() == null) {
+                Type request = resolve(pattern.type(), generics, self);
+                Type response = scalarUnaryRequestReply(request);
+                if (response != null) {
+                    Named actor = new Named("ActorRef", List.of(nominalClassType(currentClassOwner)));
+                    narrowedRequestReply = checkedUnaryRequestActorReply(actor, request);
+                    narrowedRequestMail = ((Ast.NameExpr)((Ast.MemberExpr) matched.subject()).receiver()).name();
+                }
+            }
+            try { checkBlock(arm.body(), armEnv, generics, expectedReturn, self); }
+            finally { narrowedRequestReply = previousReply; narrowedRequestMail = previousMail; }
 
             // Match is ordered. Overlap is valid, but an earlier unguarded arm
             // that completely contains a later pattern makes that arm dead.

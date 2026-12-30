@@ -1353,6 +1353,15 @@ public final class OresEvalRootNode extends RootNode {
                         "actor '" + state.object().klass.name()
                                 + "' has no receive(ActorMail<T>) handler");
             }
+            if (mail.sourceReply() != null) {
+                if (!state.object().klass.actorConcurrency().serialReceive()
+                        || methodContainsPotentialSuspension(receive)
+                        || receive.body().stream().anyMatch(this::containsSourceLoop))
+                    throw new IllegalStateException("E_TYPED_REQUEST: request receive requires checked synchronous serial turn");
+                Object payload = unpackSourceRequest(receive, mail.value());
+                mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), payload,
+                        mail.sourceReply());
+            }
             if (methodContainsPotentialSuspension(receive)
                     || receive.body().stream().anyMatch(this::containsSourceLoop)) {
                 /*
@@ -1382,6 +1391,72 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalStateException(
                         "actor receive must complete with void");
             }
+        }
+
+        private static Ast.TypeRef sourceRequestReplyType(Ast.ClassDecl klass) {
+            if (klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract() || !klass.parents().isEmpty()
+                    || !klass.genericParameters().isEmpty() || klass.interfaces().size() != 1
+                    || !klass.methods().isEmpty() || klass.constructor() != null)
+                throw new IllegalArgumentException("E_TYPED_REQUEST: closed nominal request required");
+            Ast.TypeRef marker = klass.interfaces().getFirst();
+            if (!marker.name().equals("UnaryRequest") || marker.arguments().size() != 1 || marker.inferArguments())
+                throw new IllegalArgumentException("E_TYPED_REQUEST: missing nominal request marker");
+            return marker.arguments().getFirst();
+        }
+
+        private static boolean checkedRequestScalar(Ast.TypeRef type, Object value) {
+            if (type == null || type.isBorrow() || !type.arguments().isEmpty()) return false;
+            return switch (type.name()) {
+                case "int" -> value instanceof Long;
+                case "bool", "Bool" -> value instanceof Boolean;
+                case "String", "string" -> value instanceof String;
+                default -> false;
+            };
+        }
+
+        private Object packSourceRequest(Object value) {
+            if (!(value instanceof OresObject request) || !request.inAllocationDomain(context))
+                throw new IllegalArgumentException("E_TYPED_REQUEST: request must be a local nominal owner");
+            Ast.ClassDecl klass = request.klass;
+            sourceRequestReplyType(klass);
+            String module = request.owner.classModules.get(klass);
+            if (module == null || request.fields.size() != klass.fields().size())
+                throw new IllegalArgumentException("E_TYPED_REQUEST: invalid request layout");
+            ArrayList<Object> fields = new ArrayList<>();
+            for (Ast.FieldDecl field : klass.fields()) {
+                Object item = request.fields.get(field.name());
+                if (field.bindingKind() != Ast.BindingKind.VAL || field.visibility() != Ast.Visibility.PUBLIC
+                        || !checkedRequestScalar(field.type(), item))
+                    throw new IllegalArgumentException("E_TYPED_REQUEST: invalid scalar request field");
+                fields.add(item);
+            }
+            return List.of(request.owner.codeUnitId, module, klass.name(), fields);
+        }
+
+        private Object unpackSourceRequest(Ast.MethodDecl receive, Object packet) {
+            if (!(packet instanceof List<?> parts) || parts.size() != 4 || !Objects.equals(parts.get(0), codeUnitId)
+                    || !(parts.get(1) instanceof String module) || !(parts.get(2) instanceof String name)
+                    || !(parts.get(3) instanceof List<?> fields))
+                throw new IllegalArgumentException("E_TYPED_REQUEST: request packet is not a local typed layout");
+            Ast.ClassDecl klass = findClass(module + "." + name);
+            if (klass == null || !Objects.equals(module, classModules.get(klass)))
+                throw new IllegalArgumentException("E_TYPED_REQUEST: unknown nominal request layout");
+            sourceRequestReplyType(klass);
+            Ast.TypeRef envelope = receive.parameters().getFirst().type();
+            Ast.TypeRef expected = envelope.arguments().getFirst();
+            List<Ast.TypeRef> alternatives = expected.isUnion() ? expected.arguments() : List.of(expected);
+            if (alternatives.stream().noneMatch(type -> findClass(type.name()) == klass)
+                    || fields.size() != klass.fields().size())
+                throw new IllegalArgumentException("E_TYPED_REQUEST: request not admitted by receiver layout");
+            Map<String,Object> owned = new LinkedHashMap<>();
+            for (int i = 0; i < fields.size(); i++) {
+                Ast.FieldDecl field = klass.fields().get(i);
+                if (field.bindingKind() != Ast.BindingKind.VAL || field.visibility() != Ast.Visibility.PUBLIC
+                        || !checkedRequestScalar(field.type(), fields.get(i)))
+                    throw new IllegalArgumentException("E_TYPED_REQUEST: corrupt request field");
+                owned.put(field.name(), fields.get(i));
+            }
+            return new OresObject(this, klass, owned);
         }
 
         @Override
@@ -14268,6 +14343,17 @@ public final class OresEvalRootNode extends RootNode {
                         return context.actors().ownCurrentActorFuture(
                                 typedRef.sendAsync(args.getFirst()));
                     };
+                    case "request" -> (Invokable) args -> {
+                        requireOne(args, "ActorRef.request");
+                        var pending = context.actors().sourceRequest(typedRef, packSourceRequest(args.getFirst()));
+                        OresFuture<Object> delivered = OresFuture.fromCallback(completion ->
+                                pending.whenCompleteRuntime((outcome, failure) -> {
+                                    if (failure != null) completion.reject(failure);
+                                    else completion.resolve(new ResultValue(outcome.ok(), outcome.ok()
+                                            ? outcome.value() : outcome.error()));
+                                }), () -> pending.cancel(false));
+                        return context.actors().ownCurrentActorFuture(delivered);
+                    };
                     case "stop" -> (Invokable) args -> {
                         requireZero(args, "ActorRef.stop");
                         actorRef.stop();
@@ -14308,6 +14394,15 @@ public final class OresEvalRootNode extends RootNode {
             if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
                 return switch (name) {
                     case "value" -> mail.value();
+                    case "respond_with" -> (Invokable) args -> {
+                        requireOne(args, "ActorMail.respond_with");
+                        if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request)
+                                || !checkedRequestScalar(sourceRequestReplyType(request.klass), args.getFirst()))
+                            throw new IllegalArgumentException("E_TYPED_REQUEST: reply layout mismatch");
+                        boolean staged = context.actors().stageSourceReply(mail, args.getFirst());
+                        return new ResultValue(staged, staged ? null : new ActorRuntime.SourceRequestError(false,
+                                "Reply already staged or unavailable"));
+                    };
                     case "recipient" -> mail.recipient();
                     case "sender" -> mail.sender().isPresent()
                             ? new OptionValue(true, mail.sender().orElseThrow())

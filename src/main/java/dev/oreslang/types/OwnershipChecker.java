@@ -1955,6 +1955,7 @@ public final class OwnershipChecker {
             ValueInfo subject = checkExpr(matched.subject(), scope, recoverableWrite);
             VarState source = recoverableWrite ? null
                     : matched.subject() instanceof Ast.NameExpr name ? scope.lookup(name.name()) : null;
+            VarState requestMail = directRequestMail(matched.subject(), scope);
             Map<VarState, StateSnapshot> base = stateSnapshot(scope);
             List<Map<VarState, StateSnapshot>> exits = new ArrayList<>();
             Map<VarState, StateSnapshot> nextArm = base;
@@ -1964,7 +1965,16 @@ public final class OwnershipChecker {
                 // Later arms must conservatively inherit either false path.
                 restoreState(nextArm);
                 Scope armScope = new Scope(scope);
-                definePatternAliases(arm.pattern(), subject.type, source, armScope);
+                if (requestMail != null) {
+                    if (!(arm.pattern() instanceof Ast.TypePattern typed) || typed.type().isComplement()
+                            || typed.binding() == null || arm.guard() != null)
+                        throw error(E_BORROW, "typed request: use unguarded nominal readonly request arms");
+                    beginPersistentBorrow(requestMail, false);
+                    VarState view = new VarState(loanType(typed.type(), false), false, ValueKind.IMM_BORROW, Origin.LOCAL);
+                    view.borrowSource = ownershipRoot(requestMail);
+                    view.borrowLease = true;
+                    armScope.define(typed.binding(), view);
+                } else definePatternAliases(arm.pattern(), subject.type, source, armScope);
                 Map<VarState, StateSnapshot> afterGuard = nextArm;
                 if (arm.guard() != null) {
                     checkExpr(arm.guard(), armScope, false);
@@ -3466,6 +3476,12 @@ public final class OwnershipChecker {
                 if (!valid || fieldType == null) {
                     throw error(E_UNKNOWN, "unknown built-in actor envelope field '" + member.member() + "'");
                 }
+                if (member.member().equals("value") && concreteReceiver.name().equals("ActorMail")
+                        && isRequestPayload(fieldType)) {
+                    if (consuming) throw error(E_BORROW, "typed request: mailbox request value is a readonly loan");
+                    return new ValueInfo(loanType(fieldType, false), ValueKind.IMM_BORROW,
+                            ownershipRoot(scope.lookup(envelopeName.name())));
+                }
                 return new ValueInfo(
                         fieldType,
                         member.member().equals("value")
@@ -4103,6 +4119,38 @@ public final class OwnershipChecker {
         for (Set<VarState> observer : tryTaskResultObservers) observer.add(root);
     }
 
+    private Ast.TypeRef requestReply(Ast.TypeRef type) {
+        if (type == null || type.isBorrow() || type.isUnion() || !type.arguments().isEmpty()) return null;
+        Ast.ClassDecl klass = findClass(type.name());
+        if (klass == null) return null;
+        for (Ast.TypeRef marker : klass.interfaces()) {
+            if (marker.name().equals("UnaryRequest") && marker.arguments().size() == 1
+                    && !marker.inferArguments() && findClass("UnaryRequest") == null
+                    && !hasLocalTypeAliasNamed("UnaryRequest") && !interfaces.containsKey("UnaryRequest"))
+                return marker.arguments().getFirst();
+        }
+        return null;
+    }
+
+    private boolean isRequestPayload(Ast.TypeRef type) {
+        return type != null && (type.isUnion() ? type.arguments().stream().allMatch(this::isRequestPayload)
+                : requestReply(type) != null);
+    }
+
+    private VarState directRequestMail(Ast.Expr subject, Scope scope) {
+        if (!(subject instanceof Ast.MemberExpr member) || !member.member().equals("value")
+                || !(member.receiver() instanceof Ast.NameExpr name)) return null;
+        VarState mail = scope.lookup(name.name());
+        if (mail == null || !isBuiltinActorEnvelopeValue(mail) || !mail.type.name().equals("ActorMail")
+                || !isRequestPayload(mail.type.arguments().getFirst())) return null;
+        if (mail.origin != Origin.PARAM || currentInstanceMethodOwner == null
+                || currentInstanceMethodOwner.actorKind() == Ast.ActorKind.NONE
+                || !(currentParkingCallable instanceof Ast.MethodDecl receive) || !receive.name().equals("receive")
+                || receive.parameters().size() != 1 || !receive.parameters().getFirst().name().equals(name.name()))
+            throw error(E_BORROW, "typed request: direct current receive parameter required");
+        return mail;
+    }
+
     private ValueInfo checkCall(Ast.CallExpr call, Scope scope) {
         if (isLinePlanFactory(call, scope))
             throw error(E_LIFETIME, "line selection plan: requires a fixed local plan binding");
@@ -4110,6 +4158,32 @@ public final class OwnershipChecker {
                 && member.receiver() instanceof Ast.NameExpr name) {
             VarState receiver = scope.lookup(name.name());
             if (receiver != null) requireNoLinePlanAlias(receiver, scope);
+        }
+        if (call.callee() instanceof Ast.MemberExpr member && call.arguments().size() == 1) {
+            Ast.TypeRef owner = syntacticType(member.receiver(), scope);
+            if (member.member().equals("request") && isVerifiedActorReference(owner)) {
+                checkExpr(member.receiver(), scope, false);
+                if (call.arguments().getFirst() instanceof Ast.NameExpr)
+                    throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
+                ValueInfo message = checkExpr(call.arguments().getFirst(), scope, true);
+                if (isBorrowValue(message) || containsBorrowType(message.type))
+                    throw error(E_BORROW, "typed request: request requires the owned message");
+                Ast.TypeRef reply = requestReply(message.type);
+                if (reply == null) throw error(E_UNSUPPORTED, "typed request: required nominal request marker");
+                Ast.TypeRef result = new Ast.TypeRef("Result", List.of(reply, Ast.TypeRef.simple("RequestError")), false);
+                return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
+            }
+            if (member.member().equals("respond_with") && owner != null && owner.name().equals("ActorMail")
+                    && owner.arguments().size() == 1 && isRequestPayload(owner.arguments().getFirst())) {
+                if (!(member.receiver() instanceof Ast.NameExpr name) || directRequestMail(
+                        new Ast.MemberExpr(name, "value"), scope) == null)
+                    throw error(E_BORROW, "typed request: requires exact current mail parameter");
+                ValueInfo response = checkExpr(call.arguments().getFirst(), scope, true);
+                if (isBorrowValue(response) || containsBorrowType(response.type))
+                    throw error(E_BORROW, "typed request: reply must be owned or Copy");
+                return new ValueInfo(new Ast.TypeRef("Result", List.of(Ast.TypeRef.simple("void"),
+                        Ast.TypeRef.simple("ReplyError")), false), ValueKind.MOVE_ONLY, null);
+            }
         }
         if (call.callee() instanceof Ast.MemberExpr member
                 && Set.of("get_ready", "cancel_task").contains(member.member())) {

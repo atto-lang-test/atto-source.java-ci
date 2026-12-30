@@ -3103,17 +3103,23 @@ public final class ActorRuntime implements AutoCloseable {
             Runnable continuation,
             ActorId sender,
             long sequence,
-            TraceParent traceParent) implements AutoCloseable {
+            TraceParent traceParent,
+            SourceReplyReceipt sourceReply) implements AutoCloseable {
         private static MessageEnvelope message(
                 Object value,
                 Runnable release,
                 ActorId sender,
                 long sequence,
                 TraceParent traceParent) {
+            return message(value, release, sender, sequence, traceParent, null);
+        }
+
+        private static MessageEnvelope message(Object value, Runnable release, ActorId sender,
+                long sequence, TraceParent traceParent, SourceReplyReceipt sourceReply) {
             if (sequence < 0) {
                 throw new IllegalArgumentException("actor mailbox sequence cannot be negative");
             }
-            return new MessageEnvelope(value, release, null, sender, sequence, traceParent);
+            return new MessageEnvelope(value, release, null, sender, sequence, traceParent, sourceReply);
         }
 
         private static MessageEnvelope continuation(Runnable continuation) {
@@ -3123,7 +3129,7 @@ public final class ActorRuntime implements AutoCloseable {
                     Objects.requireNonNull(continuation, "continuation"),
                     null,
                     -1L,
-                    null);
+                    null, null);
         }
 
         private boolean isContinuation() {
@@ -3133,6 +3139,7 @@ public final class ActorRuntime implements AutoCloseable {
         @Override
         public void close() {
             if (release != null) release.run();
+            if (sourceReply != null) sourceReply.failReply("Request did not complete successfully");
             // An aborted/STOP-drained continuation must release its actor-local
             // receipt, not merely the mailbox slot. A running callback can
             // retire only after its own finally executes.
@@ -3296,11 +3303,75 @@ public final class ActorRuntime implements AutoCloseable {
      * substrate for the future source-level ActorMail<T> type and is distinct
      * from the ActorGroup Mailman ActorMail record.</p>
      */
+    public record SourceRequestError(boolean send, String message) { }
+
+    public record SourceRequestOutcome(boolean ok, Object value, SourceRequestError error) { }
+
+    /** Runtime-private correlation retained by the mailbox envelope and exact DATA invocation. */
+    public static final class SourceReplyReceipt {
+        private final OresFuture<SourceRequestOutcome> result = new OresFuture<>();
+        private boolean staged, settled;
+        private Object value;
+
+        private synchronized boolean stage(Object reply) {
+            if (settled || staged || result.isDone()) return false;
+            value = Objects.requireNonNull(reply, "source reply");
+            staged = true;
+            return true;
+        }
+
+        private synchronized SourceRequestOutcome claim(boolean commit, boolean send, String diagnostic) {
+            if (settled) return null;
+            settled = true;
+            SourceRequestOutcome outcome = commit && staged
+                    ? new SourceRequestOutcome(true, value, null)
+                    : new SourceRequestOutcome(false, null, new SourceRequestError(send, diagnostic));
+            value = null;
+            return outcome;
+        }
+
+        private void publish(SourceRequestOutcome outcome) {
+            if (outcome != null) result.completeFromRuntime(outcome);
+        }
+        private void failReply(String diagnostic) { publish(claim(false, false, diagnostic)); }
+        private void failSend(String diagnostic) { publish(claim(false, true, diagnostic)); }
+    }
+
+    public OresFuture<SourceRequestOutcome> sourceRequest(ActorRef<Object> ref, Object packet) {
+        SourceReplyReceipt receipt = new SourceReplyReceipt();
+        try {
+            if (currentActor.get() != null && currentActor.get().ref == ref)
+                throw new IllegalStateException("serial self-request cannot complete");
+            sendWithHotRoutePermit(ref, packet, null, receipt);
+        } catch (RuntimeException failure) {
+            receipt.failSend("Request admission failed");
+        }
+        return ownCurrentActorFuture(receipt.result);
+    }
+
+    public boolean stageSourceReply(ActorInboxMail<?> mail, Object value) {
+        requireCallerRuntimeAffinity("stage source typed actor reply");
+        ActorCell<?> cell = currentActor.get();
+        if (cell == null || mail.sourceReply() == null
+                || !(value instanceof Long || value instanceof Boolean || value instanceof String)) return false;
+        synchronized (cell.lifecycleLock) {
+            if (cell.stopped.get() || cell.finalized || cell.activeMail == null
+                    || cell.activeMail.sourceReply() != mail.sourceReply()
+                    || cell.activeMail.sequence() != mail.sequence()
+                    || !cell.ref.id().equals(mail.recipient())) return false;
+            return mail.sourceReply().stage(value);
+        }
+    }
+
     public record ActorInboxMail<M>(
             ActorId recipient,
             Optional<ActorId> sender,
             long sequence,
-            M value) {
+            M value,
+            SourceReplyReceipt sourceReply) {
+        public ActorInboxMail(ActorId recipient, Optional<ActorId> sender, long sequence, M value) {
+            this(recipient, sender, sequence, value, null);
+        }
         public ActorInboxMail {
             Objects.requireNonNull(recipient, "recipient");
             sender = sender == null ? Optional.empty() : sender;
@@ -9283,6 +9354,12 @@ public final class ActorRuntime implements AutoCloseable {
     private <M> void sendWithHotRoutePermit(
             ActorRef<M> ref, M message,
             ActorPhysicalHotRouteIngressFence.Permit routePermit) {
+        sendWithHotRoutePermit(ref, message, routePermit, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <M> void sendWithHotRoutePermit(ActorRef<M> ref, M message,
+            ActorPhysicalHotRouteIngressFence.Permit routePermit, SourceReplyReceipt sourceReply) {
         requireCallerRuntimeAffinity("send messages");
         if (currentActorKind() == ActorKind.UNTRUSTED) {
             throw new SecurityException("untrusted actors cannot send actor messages");
@@ -9296,6 +9373,9 @@ public final class ActorRuntime implements AutoCloseable {
         ActorCell<M> cell = (ActorCell<M>) actors.get(ref.id());
         if (cell == null || cell.ref != ref || cell.stopped.get()) throw terminated(ref);
         synchronized (cell.lifecycleLock) {
+            if (sourceReply != null && (cell.kind != ActorKind.SHARED || cell.codeExecutor == null
+                    || cell.reentrantSourceReceives))
+                throw new IllegalArgumentException("source request requires a trusted serial source actor");
             cell.hotRouteIngress.require(routePermit);
             if (cell.stopped.get() || cell.finalized) throw terminated(ref);
             if (cell.sealing) throw new ActorSealedException(ref.id());
@@ -9413,7 +9493,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 exhausted);
                     }
                     envelope = MessageEnvelope.message(
-                            prepared, release, sender, sequence, mailTrace);
+                            prepared, release, sender, sequence, mailTrace, sourceReply);
                     if (!cell.mailbox.tryWrite(envelope)) {
                         throw new IllegalStateException(
                                 "actor mailbox credit/capacity invariant violated for " + ref.id());
@@ -13798,7 +13878,7 @@ public final class ActorRuntime implements AutoCloseable {
                                     ref.id(),
                                     Optional.ofNullable(activeEnvelope.sender()),
                                     activeEnvelope.sequence(),
-                                    (M) activeEnvelope.value());
+                                    (M) activeEnvelope.value(), activeEnvelope.sourceReply());
                             synchronized (lifecycleLock) {
                                 if (activeReceivePermit != null) {
                                     throw new IllegalStateException(
@@ -13896,6 +13976,18 @@ public final class ActorRuntime implements AutoCloseable {
                                 // Trusted host code swallowed the overflow; a poisoned
                                 // invocation still fails the incarnation.
                                 throw receiveStack.overflowFailure();
+                            }
+                            if (mail.sourceReply() != null) {
+                                // The admitted source request profile is a synchronous serial turn.
+                                // Do not publish a staged reply from a suspended, failed or stopped turn.
+                                SourceRequestOutcome outcome;
+                                synchronized (lifecycleLock) {
+                                    boolean commit = !sourceReceiveSuspended && !stopped.get() && !finalized;
+                                    outcome = mail.sourceReply().claim(commit, false, commit
+                                            ? "Handler completed without a reply" : "Request turn did not commit");
+                                }
+                                // No completion callback runs under lifecycleLock.
+                                mail.sourceReply().publish(outcome);
                             }
                         }
                         if (codeExecutor == null
