@@ -9,6 +9,9 @@
 #include "atto/decimal_i64.hpp"
 #include "atto/exact_quantity_scale.hpp"
 #include <algorithm>
+#include <initializer_list>
+#include <map>
+#include <set>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -35,11 +38,29 @@ struct Node {
 inline constexpr char E_BANG_KEYWORD_WHITESPACE[] = "E_BANG_KEYWORD_WHITESPACE";
 inline constexpr char E_REMOVED_RT_FAIL[] = "E_REMOVED_RT_FAIL";
 enum class ParseError {
-  none, lexical, ownership_bang_unsupported, suspension_unsupported, pointer_profile, syntax, literal_out_of_range, depth_limit, node_limit, telemetry, verify_unproven, verify_unsupported, unit_name, unit_duplicate, unit_dimension, unit_scale, unit_limit, unit_erasure, unit_attachment, unit_inexact, unit_range, refinement_empty, refinement_binding, refinement_precondition, refinement_return, refinement_duplicate, refinement_postcondition, refinement_contract, refinement_export, refinement_body, refinement_call, refinement_cast, i32_range, new_required, lock_unsupported, task_unsupported, task_return_type, pair_key_type, pair_scope, pair_escape, pair_projection, pair_key_unsupported, missing_initializer, entry_scope, entry_escape, entry_projection, source_bidi, bool_operand, duplicate_local, immutable_reassignment, unbound_local, spawn_options_unsupported, stdout_profile_unsupported, io_direction_unsupported, unsupported_continuous_pipe, unsafe_unsupported, removed_rt_fail, bang_keyword_whitespace
+  none, lexical, ownership_bang_unsupported, suspension_unsupported, pointer_profile, syntax, literal_out_of_range, depth_limit, node_limit, telemetry, verify_unproven, verify_unsupported, unit_name, unit_duplicate, unit_dimension, unit_scale, unit_limit, unit_erasure, unit_attachment, unit_inexact, unit_range, refinement_empty, refinement_binding, refinement_precondition, refinement_return, refinement_duplicate, refinement_postcondition, refinement_contract, refinement_export, refinement_body, refinement_call, refinement_cast, i32_range, new_required, lock_unsupported, task_unsupported, task_return_type, pair_key_type, pair_scope, pair_escape, pair_projection, pair_key_unsupported, missing_initializer, entry_scope, entry_escape, entry_projection, source_bidi, bool_operand, duplicate_local, immutable_reassignment, unbound_local, spawn_options_unsupported, stdout_profile_unsupported, io_direction_unsupported, unsupported_continuous_pipe, unsafe_unsupported, removed_rt_fail, bang_keyword_whitespace,
+  protocol_cfg_unsupported,
+  protocol_header_mismatch,
+  protocol_state,
+  protocol_affine_handle,
+  protocol_terminal_incomplete,
+  protocol_reply_required,
+  protocol_reply_mismatch,
+  protocol_illegal_message_state,
+  protocol_runtime_unsupported
 };
 // Stable sanitized diagnostics; never echo user source bytes.
 [[nodiscard]] constexpr std::string_view parse_error_name(ParseError error) noexcept {
   switch (error) {
+    case ParseError::protocol_cfg_unsupported: return "E_PROTOCOL_CFG_UNSUPPORTED";
+    case ParseError::protocol_header_mismatch: return "E_PROTOCOL_HEADER_MISMATCH";
+    case ParseError::protocol_state: return "E_PROTOCOL_STATE";
+    case ParseError::protocol_affine_handle: return "E_PROTOCOL_AFFINE_HANDLE";
+    case ParseError::protocol_terminal_incomplete: return "E_PROTOCOL_TERMINAL_INCOMPLETE";
+    case ParseError::protocol_reply_required: return "E_PROTOCOL_REPLY_REQUIRED";
+    case ParseError::protocol_reply_mismatch: return "E_PROTOCOL_REPLY_MISMATCH";
+    case ParseError::protocol_illegal_message_state: return "E_PROTOCOL_ILLEGAL_MESSAGE_STATE";
+    case ParseError::protocol_runtime_unsupported: return "E_PROTOCOL_RUNTIME_UNSUPPORTED";
     case ParseError::none: return "NONE";
     case ParseError::lexical: return "E_PARSE_LEXICAL";
     case ParseError::source_bidi: return "E_SOURCE_BIDI";
@@ -3377,6 +3398,138 @@ class Parser {
     out_.root = *root;
     return true;
   }
+  // Session checking is diagnostic-only. The scalar profile never emits an actor.
+  ParseError session_denial() {
+    using E = ParseError;
+    using Word = std::string_view;
+    auto take_token = [&](Word value) {
+      if (current().kind == Kind::end || current().kind == Kind::quoted || text() != value)
+        return false;
+      ++pos_;
+      return true;
+    };
+    auto sequence = [&](std::initializer_list<Word> words) {
+      for (auto w : words) if (!take_token(w)) return false;
+      return true;
+    };
+    auto id = [&]() -> Word {
+      if (current().kind != Kind::name || text().size() > 80) return {};
+      Word value = text();
+      ++pos_;
+      return value;
+    };
+    const auto cfg = E::protocol_cfg_unsupported;
+    pos_ = 2;
+    Word protocol = id();
+    if (protocol.empty()) return cfg;
+    std::set<Word> sends, receives, states, terminals, requests, replies;
+    auto inventory = [&](std::set<Word>& names) {
+      do {
+        Word name = id();
+        if (name.empty() || !names.insert(name).second || names.size() > 256) return false;
+      } while (take_token(","));
+      return true;
+    };
+    bool header = take_token("sends");
+    if (header && (!inventory(sends) || !take_token("receives") || !inventory(receives)))
+      return E::protocol_header_mismatch;
+    if (!sequence({"as", "initial"})) return cfg;
+    Word initial = id();
+    struct Edge { Word target, reply; };
+    std::map<std::pair<Word, Word>, Edge> edges;
+    while (!take_token("end")) {
+      bool legacy = take_token("terminal");
+      if (!take_token("state")) return cfg;
+      Word state = id();
+      if (state.empty() || !states.insert(state).second || states.size() > 64) return E::protocol_state;
+      if (legacy) { terminals.insert(state); continue; }
+      if (!take_token("as")) return cfg;
+      if (take_token("terminal")) {
+        if (!take_token("end")) return E::protocol_state;
+        terminals.insert(state);
+        continue;
+      }
+      if (text() != "on") return E::protocol_state;
+      while (take_token("on")) {
+        Word request = id();
+        if (request.empty() || !take_token("->")) return cfg;
+        Word target = id();
+        if (target.empty() || !take_token("replies")) return cfg;
+        Word reply = id();
+        if (reply.empty() || !edges.emplace(std::make_pair(state, request), Edge{target, reply}).second
+            || edges.size() > 256) return E::protocol_state;
+        requests.insert(request);
+        replies.insert(reply);
+      }
+      if (!take_token("end")) return E::protocol_state;
+    }
+    if (!states.count(initial) || terminals.count(initial) || terminals.empty()) return E::protocol_state;
+    for (const auto& entry : edges)
+      if (!states.count(entry.second.target)) return E::protocol_state;
+    if (header && (sends != requests || receives != replies)) return E::protocol_header_mismatch;
+    if (!sequence({"define", "actor"})) return cfg;
+    Word actor = id();
+    if (actor.empty() || !sequence({"implements", protocol, "as", "end", "pub", "fnc", "main", "(", ")"})
+        || (!take_token(":") && !take_token("->")) || !sequence({"int", "{"})) return cfg;
+
+    std::set<Word> used;
+    std::map<Word, Word> live;
+    std::map<Word, Edge> pending;
+    auto fresh = [&](Word value) {
+      return !value.empty() && value != "_" && used.size() < 4096 && used.insert(value).second;
+    };
+    while (!take_token("return")) {
+      if (!take_token("val")) {
+        Word owner = id();
+        if (!used.count(owner) || !sequence({".", "complete_protocol", "(", ")", ";"})) return cfg;
+        auto h = live.find(owner);
+        if (h == live.end()) return E::protocol_affine_handle;
+        if (!terminals.count(h->second)) return E::protocol_terminal_incomplete;
+        live.erase(h);
+        continue;
+      }
+      if (take_token("(")) {
+        if (!take_token("_") && !fresh(id())) return E::protocol_affine_handle;
+        Word annotation;
+        if (take_token(":")) { annotation = id(); if (annotation.empty()) return cfg; }
+        if (!take_token(",")) return cfg;
+        Word next_handle = id();
+        if (!fresh(next_handle)) return E::protocol_affine_handle;
+        if (!sequence({")", "=", "await"})) return cfg;
+        auto ticket = pending.find(id());
+        if (ticket == pending.end() || !take_token("?")) return E::protocol_reply_required;
+        if (!take_token(";")) return cfg;
+        if (!annotation.empty() && annotation != ticket->second.reply) return E::protocol_reply_mismatch;
+        live.emplace(next_handle, ticket->second.target);
+        pending.erase(ticket);
+        continue;
+      }
+      Word binding = id();
+      if (!fresh(binding)) return E::protocol_affine_handle;
+      if (!take_token("=")) return cfg;
+      if (take_token("await")) {
+        if (!sequence({"spawn", actor, "(", ")", ";"})) return cfg;
+        live.emplace(binding, initial);
+        continue;
+      }
+      Word owner = id();
+      if (!sequence({".", "call", "("})) return cfg;
+      Word request = id();
+      if (request.empty() || !sequence({"(", ")", ")", ";"})) return cfg;
+      auto h = live.find(owner);
+      if (h == live.end()) return E::protocol_affine_handle;
+      auto edge = edges.find({h->second, request});
+      if (edge == edges.end()) return E::protocol_illegal_message_state;
+      pending.emplace(binding, edge->second);
+      live.erase(h);
+    }
+    if (!pending.empty()) return E::protocol_reply_required;
+    if (!live.empty()) return E::protocol_terminal_incomplete;
+    if (current().kind != Kind::integer) return cfg;
+    ++pos_;
+    if (!sequence({";", "}"}) || current().kind != Kind::end) return cfg;
+    return E::protocol_runtime_unsupported;
+  }
 public:
   Parser(std::string_view source, Lexed lexed, bool strict = false)
       : source_(source), tokens_(std::move(lexed.tokens)), strict_(strict) {
@@ -3409,6 +3562,11 @@ public:
         out_.error_offset = tokens_[i].offset;
         return;
       }
+    }
+    if (!strict_ && is(0, Kind::name, "define") && is(1, Kind::name, "protocol")) {
+      out_.error = session_denial();
+      out_.error_offset = current().offset;
+      return;
     }
     // Neither this restricted scalar profile nor its verified variant can
     // construct an actor. Reject executable spawn heads before scalar IR,
