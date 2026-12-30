@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 /**
  * L3 borrow report ({@code atto-borrow-backend-report-v1}) for the master
@@ -28,8 +29,8 @@ import java.util.function.Predicate;
  * </ul>
  * Anything outside the profile yields {@code mirUnavailable} with a reason,
  * never a partial graph. The lowering is derived from the type-checked AST
- * using the checker's own Copy classifier. It is an independent translation,
- * not an event stream from the checker, so a disagreement can be either a
+ * using the checker's own Copy and effective formal classifiers. It is an
+ * independent translation, not an event stream from the checker, so a disagreement can be either a
  * checker defect or a lowering defect.
  *
  * <p>This class only observes. Compilation, diagnostics and emitted code are
@@ -43,7 +44,8 @@ public final class BorrowReportV1 {
     private static final int MAX_BLOCKS = 1024;
 
     /** Result of the check-only production lane. */
-    record Checked(List<String> order, String failure, Predicate<Ast.TypeRef> isCopy) { }
+    record Checked(List<String> order, String failure, Predicate<Ast.TypeRef> isCopy,
+                   UnaryOperator<Ast.Param> effectiveParam) { }
 
     private BorrowReportV1() { }
 
@@ -99,7 +101,7 @@ public final class BorrowReportV1 {
             String local = failing ? localReject(checked.failure()) : "{\"verdict\":\"accept\",\"code\":null}";
             String mir;
             try {
-                mir = "\"mir\":" + new Lowering(checked.isCopy(), functions, classes,
+                mir = "\"mir\":" + new Lowering(checked.isCopy(), checked.effectiveParam(), functions, classes,
                         typed.shortInferredAliases()).lower(fn, compilerGitSha, sha, functionId);
             } catch (Unsupported u) {
                 mir = "\"mirUnavailable\":" + json(u.getMessage());
@@ -119,6 +121,7 @@ public final class BorrowReportV1 {
     /** Structured lowering of one function to canonical MIR. */
     private static final class Lowering {
         private final Predicate<Ast.TypeRef> isCopy;
+        private final UnaryOperator<Ast.Param> effectiveParam;
         private final Map<String, Ast.FunctionDecl> functions;
         private final Map<String, Ast.ClassDecl> classes;
         /** Static type of each named local, when known (method receivers). */
@@ -139,9 +142,11 @@ public final class BorrowReportV1 {
         private int nextLoan = 1;
         private boolean returnsCopy;
 
-        Lowering(Predicate<Ast.TypeRef> isCopy, Map<String, Ast.FunctionDecl> functions,
-                 Map<String, Ast.ClassDecl> classes, Map<Ast.BindingStmt, String> aliases) {
+        Lowering(Predicate<Ast.TypeRef> isCopy, UnaryOperator<Ast.Param> effectiveParam,
+                 Map<String, Ast.FunctionDecl> functions, Map<String, Ast.ClassDecl> classes,
+                 Map<Ast.BindingStmt, String> aliases) {
             this.isCopy = isCopy;
+            this.effectiveParam = effectiveParam;
             this.functions = functions;
             this.classes = classes;
             this.aliases = aliases;
@@ -157,7 +162,8 @@ public final class BorrowReportV1 {
             List<Ast.Stmt> body = fn.body();
             newBlock();
             returnsCopy = fn.returnType() != null && !fn.returnType().isBorrow() && isCopy.test(fn.returnType());
-            for (Ast.Param p : fn.parameters()) {
+            for (Ast.Param declared : fn.parameters()) {
+                Ast.Param p = effectiveParam.apply(declared);
                 if (p.structural() || p.type() == null) {
                     throw new Unsupported("structural or untyped parameter");
                 }
@@ -167,13 +173,11 @@ public final class BorrowReportV1 {
                     borrowedParameter(p.name(), p.type().mutableBorrow());
                     continue;
                 }
-                boolean c = isCopy.test(p.type());
-                if (!c && !p.consuming()) {
-                    // A non-take! move-only formal is an implicit shared borrow.
-                    borrowedParameter(p.name(), false);
-                    continue;
-                }
-                define(p.name(), c);
+                // A plain nominal formal can remain owned under the current
+                // compiler compatibility profile, for example if its body
+                // consumes it or passes it to an owned formal transitively.
+                // Only the effective loan type establishes a borrowed parameter.
+                define(p.name(), isCopy.test(p.type()));
             }
             // Parameters' loans are scoped to the whole body.
             Set<String> parameterLoans = new HashSet<>(loans.keySet());
@@ -431,13 +435,13 @@ public final class BorrowReportV1 {
         private List<Integer> arguments(List<Ast.Param> formals, List<Ast.Expr> actuals) {
             List<Integer> temporary = new ArrayList<>();
             for (int i = 0; i < actuals.size(); i++) {
-                Ast.Param p = formals.get(i);
+                Ast.Param p = effectiveParam.apply(formals.get(i));
                 Ast.Expr a = actuals.get(i);
                 if (p.type() == null || p.structural()) {
                     throw new Unsupported("structural or untyped formal");
                 }
                 if (p.type().isBorrow()) {
-                    // Explicit &C / &mut C formal: a temporary loan for the call,
+                    // Effective loan formal: a temporary loan for the call,
                     // or a reborrow through an existing borrow local.
                     boolean mutable = p.type().mutableBorrow();
                     Ast.Expr target = a instanceof Ast.RuntimeCallExpr rt && rt.operation().equals("borrow")
@@ -451,25 +455,19 @@ public final class BorrowReportV1 {
                     continue;
                 }
                 if (a instanceof Ast.NameExpr y && loans.containsKey(y.name())) {
-                    // Passing a borrow local on to a borrowing formal is a use of the loan.
-                    if (p.consuming() || isCopy.test(p.type())) throw new Unsupported("borrow local consumed");
-                    throughLoan(y.name(), false);
-                    continue;
+                    throw new Unsupported("borrow local consumed by an owned formal");
                 }
                 if (a instanceof Ast.RuntimeCallExpr rt && rt.arguments().size() == 1
                         && rt.arguments().getFirst() instanceof Ast.NameExpr y) {
-                    if (rt.operation().equals("take") && p.consuming()) {
+                    if (rt.operation().equals("take") && !isCopy.test(p.type())) {
                         consume(owner(y.name()));
-                    } else if (rt.operation().equals("borrow") && !p.consuming()) {
-                        temporary.add(borrow(owner(y.name())));
                     } else {
                         throw new Unsupported("argument marker does not match its formal");
                     }
                 } else if (a instanceof Ast.NameExpr y && !loans.containsKey(y.name())) {
                     int owner = owner(y.name());
                     if (copy.get(owner)) read(owner);
-                    else if (p.consuming()) consume(owner);
-                    else temporary.add(borrow(owner)); // implicit borrow! of an argument
+                    else consume(owner);
                 } else {
                     copyOperands(a, isCopy.test(p.type()));
                 }
@@ -718,7 +716,7 @@ public final class BorrowReportV1 {
         return "{\"schema\":\"" + SCHEMA + "\",\"backend\":\"java\",\"compilerGitSha\":" + json(sha)
                 + ",\"sourcePath\":" + json(path) + ",\"case\":null,\"function\":" + json(function)
                 + ",\"local\":" + local + "," + mir + ",\"note\":" + json("atto-source.java BorrowReportV1 "
-                + PROFILE + "; AST lowering with the checker's Copy classifier (not an independent census)") + "}\n";
+                + PROFILE + "; AST lowering with the checker's Copy and effective formal classifiers (not an independent census)") + "}\n";
     }
 
     static String json(String s) {

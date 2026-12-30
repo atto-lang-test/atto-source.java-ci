@@ -198,8 +198,9 @@ public final class OwnershipChecker {
     /**
      * Check-only lane for {@link BorrowReportV1}: runs the unchanged production
      * checks (no Task capability admission is published) and returns the
-     * checker's own Copy classifier, the function checking order and the first
-     * ownership error, so the report attributes the verdict to a function.
+     * checker's Copy classifier and effective formal classifier, the function
+     * checking order and the first ownership error. The report can attribute
+     * the verdict and ownership contract to the same callable.
      */
     static BorrowReportV1.Checked checkForBorrowReportV1(
             Ast.Program program, Map<Ast.BindingStmt, String> validatedShortAliases) {
@@ -212,7 +213,7 @@ public final class OwnershipChecker {
             failure = String.valueOf(e.getMessage());
         }
         return new BorrowReportV1.Checked(
-                List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType);
+                List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType, checker::effectiveParam);
     }
 
     /** Called only after TypeChecker has proved which short forms create aliases. */

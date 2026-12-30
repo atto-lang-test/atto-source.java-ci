@@ -61,6 +61,44 @@ class BorrowReportV1Test {
     }
 
     @Test
+    void inferredOwnedPlainFormalReportsTheSameConsumptionAsTheChecker() {
+        String report = BorrowReportV1.report(CLASS
+                + "fnc consume(take! C x): int { return x.x; }\n"
+                + "fnc forward(C x): int { return consume(take! x); }\n"
+                + "fnc forwardAgain(C x): int { return forward(x); }\n"
+                + "pub fnc main(): int { val x = new C(); return forwardAgain(x) + x.x; }\n",
+                "inferred-owned.atto", SHA);
+        for (String function : new String[] {"forward", "forwardAgain"}) {
+            String forwarding = line(report, function);
+            assertTrue(forwarding.contains("\"local\":{\"verdict\":\"accept\",\"code\":null}"), forwarding);
+            assertTrue(forwarding.contains("{\"op\":\"Init\",\"owner\":1,\"copy\":false,\"send\":false}"), forwarding);
+            assertTrue(forwarding.contains("{\"op\":\"Drop\",\"owner\":1}"), forwarding);
+            assertFalse(forwarding.contains("mirUnavailable"), forwarding);
+        }
+        String main = line(report, "main");
+        assertTrue(main.contains("\"local\":{\"verdict\":\"reject\",\"code\":\"E_MOVED\""), main);
+        assertTrue(main.contains("{\"op\":\"Drop\",\"owner\":1}"), main);
+        assertFalse(main.contains("\"op\":\"Borrow\""), main);
+        assertTrue(main.indexOf("{\"op\":\"Drop\",\"owner\":1}") < main.indexOf("{\"op\":\"Read\",\"owner\":1}"), main);
+    }
+
+    @Test
+    void sameSpelledPlainFormalsKeepTheirOwnEffectiveOwnershipContracts() {
+        String report = BorrowReportV1.report(CLASS
+                + "fnc consume(take! C x): int { return x.x; }\n"
+                + "fnc forward(C x): int { return consume(take! x); }\n"
+                + "fnc read(C x): int { return x.x; }\n"
+                + "pub fnc main(): int { val x = new C(); val n = read(x); return n + forward(x); }\n",
+                "mixed-formals.atto", SHA);
+        String read = line(report, "read");
+        assertTrue(read.contains("{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Shared\"}"), read);
+        String main = line(report, "main");
+        assertTrue(main.contains("\"local\":{\"verdict\":\"accept\",\"code\":null}"), main);
+        assertTrue(main.contains("{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Shared\"}"), main);
+        assertTrue(main.contains("{\"op\":\"Drop\",\"owner\":1}"), main);
+    }
+
+    @Test
     void branchesAreStructuredBlocksWithScopeEndReleases() {
         String report = BorrowReportV1.report(CLASS
                 + "pub fnc main(): int { val int n = 1; if n > 0 then val c = new C(); "
