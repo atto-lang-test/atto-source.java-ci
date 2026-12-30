@@ -1779,6 +1779,18 @@ public final class Ast {
     public record Imaginary(double coefficient) { }
     public record NameExpr(String name) implements Expr { }
     public record BinaryExpr(String operator, Expr left, Expr right) implements Expr { }
+
+    /** Internal scalar operations produced after quantity checking and unit erasure. */
+    public static final class VerifiedI64 {
+        public static final String ADD = "$verified_i64_add";
+        public static final String SUBTRACT = "$verified_i64_subtract";
+        public static final String MULTIPLY = "$verified_i64_multiply";
+        public static final String DIVIDE = "$verified_i64_divide";
+        public static final String CHECK_I32 = "$verified_check_i32";
+        public static final String CHECK_REFINEMENT = "$verified_check_refinement";
+
+        private VerifiedI64() { }
+    }
     public record UnaryExpr(String operator, Expr operand) implements Expr { }
     public record AssignExpr(Expr target, Expr value) implements Expr { }
     public record ConditionalExpr(Expr condition, Expr whenTrue, Expr whenFalse) implements Expr { }
@@ -1944,12 +1956,18 @@ public final class Ast {
      * at the original lexical position; only a checked call plan may map it
      * to a formal ABI slot. It is not independently executable.
      */
-    public record NamedArgExpr(String name, Expr value) implements Expr {
+    public record NamedArgExpr(String name, Expr value, boolean pun) implements Expr {
+        public NamedArgExpr(String name, Expr value) {
+            this(name, value, false);
+        }
         public NamedArgExpr {
             if (name == null || name.isBlank()) {
                 throw new IllegalArgumentException("named argument name cannot be blank");
             }
             java.util.Objects.requireNonNull(value, "named argument value");
+            if (pun && (!(value instanceof NameExpr lexical) || !name.equals(lexical.name()))) {
+                throw new IllegalArgumentException("named argument pun requires its unresolved lexical name");
+            }
         }
     }
 

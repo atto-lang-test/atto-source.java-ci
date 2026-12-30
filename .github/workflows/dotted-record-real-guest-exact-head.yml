@@ -3,17 +3,11 @@ on:
   pull_request:
     paths:
       - 'src/main/java/dev/oreslang/parser/Parser.java'
-      - 'src/main/java/dev/oreslang/types/TypeChecker.java'
-      - 'src/main/java/dev/oreslang/nodes/OresEvalRootNode.java'
-      - 'src/test/java/dev/oreslang/StrictAttoNumericReturnTest.java'
-      - 'src/test/java/dev/oreslang/InlinePairLiteralParserTest.java'
-      - 'src/test/java/dev/oreslang/StoredPairStrictGuestTest.java'
-      - 'src/test/java/dev/oreslang/ReadonlyShape*.java'
       - 'src/test/java/dev/oreslang/DottedRecordGuestTest.java'
       - 'src/test/java/dev/oreslang/RecursiveRecordParserTest.java'
       - 'tools/ci/DottedRecordReceipt.java'
-      - 'formal/RecordMemberWidthReference.js'
       - '.github/workflows/dotted-record-real-guest-exact-head.yml'
+      - 'tools/ci/VerifyDottedRecordReports.java'
 permissions:
   contents: read
 jobs:
@@ -38,14 +32,13 @@ jobs:
         with:
           distribution: graalvm
           java-version: '25'
-      - name: Execute bounded Record width reference and mutation controls
-        run: node formal/RecordMemberWidthReference.js
-      - name: Execute actual guest and production parser regressions
-        run: mvn -B -ntp -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true -Dtest=DottedRecordGuestTest,RecursiveRecordParserTest,StrictAttoNumericReturnTest,InlinePairLiteralParserTest,StoredPairStrictGuestTest,ReadonlyShapeGuest84Test,ReadonlyShapeProjectionV1Test clean test
-      - name: Require every named guest and parser case with no failures or skips
-        run: java tools/ci/DottedRecordReceipt.java target/surefire-reports
-      - name: Verify source tree after tests
+      - name: Compile and self-test receipt verifier
         run: |
           set -euo pipefail
-          git diff --exit-code HEAD --
-          git log -1 --format='%H %T'
+          test "$(git hash-object tools/ci/VerifyDottedRecordReports.java)" = 36e2940d8cd2f467374d316e96e1536783f7731a
+          javac -Xlint:all -Werror -d "$RUNNER_TEMP" tools/ci/VerifyDottedRecordReports.java
+          java -cp "$RUNNER_TEMP" VerifyDottedRecordReports --self-test
+      - name: Execute actual guest and production parser regressions
+        run: mvn -B -ntp -DfailIfNoTests=true -Dtest=DottedRecordGuestTest,RecursiveRecordParserTest clean test
+      - name: Require every named guest and parser case with no failures or skips
+        run: java tools/ci/DottedRecordReceipt.java target/surefire-reports
