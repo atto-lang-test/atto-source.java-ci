@@ -25,6 +25,7 @@ struct TransitionResult {
   std::size_t original, successor;
   Name operation;
   ErrorPayload error;
+  std::vector<Name> transfers;
 };
 struct TypedProgram {
   Machine graph;
@@ -81,9 +82,36 @@ class ProgramParser {
   }
   std::size_t live = no_owner;
 
+  struct ResultType { Name next, original, error; };
+  std::optional<ResultType> annotation(Parser& input) const {
+    Parser look=input;
+    if (!look.take("TransitionResult") || !look.take("<")) return {};
+    auto state=[&] {
+      const auto machine=look.identifier();
+      if (machine.text!=ir.graph.name.text) reject("RESULT_MACHINE",machine.offset);
+      look.expect("<");
+      auto name=look.identifier();
+      look.expect(">");
+      return name;
+    };
+    auto next=state(); look.expect(",");
+    auto original=state(); look.expect(",");
+    auto error=look.identifier(); look.expect(">");
+    input=look;
+    return ResultType{next,original,error};
+  }
+  void check_result(const ResultType& type) const {
+    const auto& result=*ir.transition;
+    if (type.next.text!=ir.graph.states.at(operations.at(result.operation.text)).name.text)
+      reject("RESULT_SUCCESSOR",type.next.offset);
+    if (type.original.text!=ir.graph.states.at(ir.owners.at(result.original).state).name.text)
+      reject("RESULT_ORIGINAL",type.original.offset);
+    if (type.error.text!=result.error.type.text) reject("RESULT_ERROR",type.error.offset);
+  }
   bool guarded_binding() const {
     Parser look=p;
     if (!look.take("const")) return false;
+    if (annotation(look)) return true;
     look.identifier();
     return look.take("=") && look.take(ir.graph.name.text) &&
            look.take(".") && guards.contains(std::string(look.token));
@@ -243,11 +271,12 @@ public:
     bindings_until_exit(true);
     if (guarded_binding()) {
       p.expect("const");
+      const auto type=annotation(p);
       const auto result=p.identifier();
       if (arguments.contains(result.text) || bindings.contains(result.text))
         reject("DUPLICATE_BINDING",result.offset);
       p.expect("=");
-      transition_match(result);
+      transition_match(result,type);
       p.expect("}");
       if (!p.token.empty()) reject("TRAILING",p.start);
       return std::move(ir);
@@ -331,7 +360,8 @@ private:
     finish_path(Mode::Value);
     p.expect("}");
   }
-  void transition_match(std::optional<Name> result=std::nullopt) {
+  void transition_match(std::optional<Name> result=std::nullopt,
+                        std::optional<ResultType> type=std::nullopt) {
     if (live==no_owner) reject("UNKNOWN_OWNER",p.start);
     // Stage a successor on a separate path. Never publish it to the failure arm.
     auto success=*this;
@@ -355,18 +385,39 @@ private:
     } else {
       error.slots.push_back({{{"int",op.offset},{"rejected_value",op.offset}},success.ir.condition});
     }
-    ir.transition=TransitionResult{result,live,success.live,op,error};
+    ir.transition=TransitionResult{result,live,success.live,op,error,{}};
+    if (type) check_result(*type);
     if (result) {
-      // No intervening statement may drop, copy or otherwise observe the result.
+      // The only permitted intervening statements transfer the entire result.
       success.p.expect(";");
+      auto current_result=*result;
+      auto reserve=[&](const Name& name) {
+        success.bindings.emplace(name.text,no_owner);
+        bindings.emplace(name.text,no_owner);
+      };
+      reserve(current_result);
+      while (success.p.take("const")) {
+        if (ir.transition->transfers.size()>=256) reject("LIMIT",success.p.start);
+        if (auto t=annotation(success.p)) check_result(*t);
+        const auto dest=success.p.identifier();
+        if (bindings.contains(dest.text) || arguments.contains(dest.text))
+          reject("DUPLICATE_BINDING",dest.offset);
+        success.p.expect("=");
+        if (success.p.token!="take" && success.p.token!="rt")
+          reject("UNHANDLED_FAILURE",success.p.start);
+        success.transfer_prefix();
+        const auto from=success.p.identifier();
+        if (from.text!=current_result.text) reject("RESULT_BINDING",from.offset);
+        success.p.expect(";");
+        reserve(dest);
+        ir.transition->transfers.push_back(dest);
+        current_result=dest;
+      }
       success.return_marker();
       if (!success.p.take("match")) reject("UNHANDLED_FAILURE",success.p.start);
       success.transfer_prefix();
       const auto used=success.p.identifier();
-      if (used.text!=result->text) reject("RESULT_BINDING",used.offset);
-      // Reserve the consumed name in both arms, without minting another owner.
-      success.bindings.emplace(result->text,no_owner);
-      bindings.emplace(result->text,no_owner);
+      if (used.text!=current_result.text) reject("RESULT_BINDING",used.offset);
     }
     success.p.expect("over");
     success.arm_binding(false);
