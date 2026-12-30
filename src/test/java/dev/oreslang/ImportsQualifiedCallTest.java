@@ -5,6 +5,7 @@ import dev.oreslang.runtime.ExecutionProfile;
 import dev.oreslang.runtime.IsolatePolicy;
 import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.types.TypeChecker;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -79,7 +80,38 @@ final class ImportsQualifiedCallTest {
                   return;
                 }
                 """);
-        assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(entry));
+        // The linked signature cannot suspend, so an unrelated loan may stay
+        // live exactly as it may across a call within one file.
+        LinkedProgramRunner.validate(entry);
+    }
+
+    @Test
+    void linkedDirectImportHonoursDeclaredLoansAndMoves() throws Exception {
+        Files.writeString(temp.resolve("lib.atto"), """
+                pub fnc total(borrow Array<int> values): int { return values.get(0) + values.get(1); }
+                pub fnc consume(Array<int> values): int { val kept = take! values; return kept.get(0); }
+                """);
+        Path entry = temp.resolve("main.atto");
+        String program = """
+                import fnc total, consume from "./lib";
+                pub fnc main(): void {
+                  let mut Array<int> items = new Array<int>();
+                  items.add(20);
+                  items.add(22);
+                  %s
+                  return;
+                }
+                """;
+        Files.writeString(entry, program.formatted("stdio.stdout.write(total(borrow! items) + items.size);"));
+        assertEquals("44", run(entry));
+        for (String unsafe : List.of(
+                "consume(take! items); items.add(1);",
+                "consume(borrow! items);",
+                "val view = borrow! items; consume(take! items); view.get(0);")) {
+            Files.writeString(entry, program.formatted(unsafe));
+            assertThrows(IllegalArgumentException.class,
+                    () -> LinkedProgramRunner.validate(entry), unsafe);
+        }
     }
 
     @Test

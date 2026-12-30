@@ -97,6 +97,10 @@ public final class OwnershipChecker {
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<String> modules = new HashSet<>();
     private final Set<String> importedFncs = new HashSet<>();
+    private final Map<String, Ast.FunctionDecl> linkedImportedFunctions = new HashMap<>();
+    /** By identity: a local parameter that looks the same must not lend its inferred loan. */
+    private final Set<Ast.Param> foreignParams =
+            java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<String> ambiguousFunctions = new HashSet<>();
     private final Set<String> ambiguousClasses = new HashSet<>();
     /** Only bindings admitted as new short aliases by the type checker. */
@@ -281,6 +285,16 @@ public final class OwnershipChecker {
             Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
             Map<Ast.BindingStmt, String> validatedShortAliases,
             Map<String, Ast.ModuleDecl> linkedModules) {
+        return checkWithImportedClasses(
+                program, linkedClasses, validatedShortAliases, linkedModules, Map.of());
+    }
+
+    /** As above, plus the declarations behind named {@code import fnc} bindings. */
+    public static Ast.Program checkWithImportedClasses(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<Ast.BindingStmt, String> validatedShortAliases,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedFunctions) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -337,6 +351,9 @@ public final class OwnershipChecker {
             checker.classes.put(name, declaration);
             checker.linkedClassLayouts.add(declaration);
         }
+        linkedFunctions.forEach((local, fn) -> {
+            if (checker.hasLinkedOwnershipSignature(fn)) checker.linkedImportedFunctions.put(local, fn);
+        });
         for (Map.Entry<String, Ast.ModuleDecl> entry : linkedModules.entrySet()) {
             String alias = entry.getKey();
             if (checker.modules.contains(alias)) continue; // a local module wins
@@ -366,6 +383,21 @@ public final class OwnershipChecker {
     private final Map<String, List<Ast.FunctionDecl>> linkedGenericFunctions = new HashMap<>();
 
     /** The imported generic selected by a call that spells every type argument, or null. */
+    /**
+     * The signature alone describes every ownership effect of this function: it
+     * runs to completion, and its result cannot carry a loan back to the caller.
+     */
+    private boolean hasLinkedOwnershipSignature(Ast.FunctionDecl fn) {
+        return fn.kind() == Ast.CallableKind.FNC && fn.actorKind() == Ast.ActorKind.NONE
+                && !fn.async() && !fn.suspends() && !fn.generator() && !fn.structural()
+                && !fn.nonLexical() && fn.genericParameters().isEmpty()
+                && fn.returnType() != null && !fn.returnType().inferArguments()
+                && !containsBorrowType(fn.returnType()) && !containsMutexGuardType(fn.returnType())
+                && fn.parameters().stream().allMatch(param -> param.type() != null
+                        && !param.structural() && !param.type().inferArguments()
+                        && !containsMutexGuardType(param.type()));
+    }
+
     private Ast.FunctionDecl linkedGenericFunction(String name, Ast.CallExpr call, Scope scope) {
         List<Ast.FunctionDecl> candidates = linkedGenericFunctions.get(name);
         if (candidates == null || call.typeArguments().isEmpty()
@@ -810,6 +842,7 @@ public final class OwnershipChecker {
     private Set<Ast.Param> implicitBorrowOwnedByOverride;
 
     private Ast.Param effectiveParam(Ast.Param param) {
+        if (foreignParams.contains(param)) return param;
         if (implicitBorrowParams == null) computeImplicitBorrowParams();
         Ast.Param byIdentity = implicitBorrowParams.get(param);
         if (byIdentity != null) return byIdentity;
@@ -3582,6 +3615,20 @@ public final class OwnershipChecker {
                 throw error(E_UNSUPPORTED, "imports::" + qualified.member()
                         + " cannot specialize an opaque imported fnc");
             }
+            Ast.FunctionDecl linked = linkedImportedFunctions.get(qualified.member());
+            if (linked != null && linked.parameters().size() == call.arguments().size()
+                    && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance)) {
+                // The other unit's own check proves that a borrowed parameter
+                // does not outlive the call, so the declared loans are enough.
+                foreignParams.addAll(linked.parameters());
+                recordRuntimeParkingCall(linked, scope, linked.name());
+                checkArguments(call.arguments(), linked.parameters(), scope,
+                        "function imports::" + qualified.member(), false);
+                // Nominal names belong to the other unit, so only scalars keep a type.
+                return isPrimitiveCopyType(linked.returnType())
+                        ? new ValueInfo(linked.returnType(), kindOfType(linked.returnType()), null)
+                        : new ValueInfo(Ast.TypeRef.inferred(), ValueKind.MOVE_ONLY, null);
+            }
             // The other source unit's effects and parameter lifetimes are not
             // yet linked. An active borrow or MutexGuard cannot escape.
             checkSuspensionBorrows(scope, "call imports::" + qualified.member());
@@ -5984,9 +6031,10 @@ public final class OwnershipChecker {
                     // the mailbox is already sealed, the actor stays alive until
                     // cleanup finishes, and no later receive turn can overlap it.
                     // Preserve self as a non-escapable borrow inside this one closure.
-                    closure.define(
-                            capture.name,
-                            new VarState(source.type, false, source.kind, Origin.CAPTURE));
+                    VarState confined = new VarState(source.type, false, source.kind, Origin.CAPTURE);
+                    confined.debugName = capture.name;
+                    confined.borrowSource = source;
+                    closure.define(capture.name, confined);
                     continue;
                 }
                 throw error(E_BORROW, "closure cannot capture borrowed value '" + capture.name + "'; capture its owner by value or pass the borrow as a lambda parameter");
