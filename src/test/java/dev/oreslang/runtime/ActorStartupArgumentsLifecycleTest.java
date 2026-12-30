@@ -59,4 +59,37 @@ final class ActorStartupArgumentsLifecycleTest {
             assertEquals(0, runtime.sharedMemoryBytes());
         }
     }
+
+    @Test void selectedSupervisorOwnsTheExactIncarnationAndRespectsMailboxCeilings() throws Exception {
+        try (var store = new SharedCodeImageStore(); var runtime = new ActorRuntime()) {
+            var image = store.publish("workers-identity", Parser.parse("define actor Worker as end"));
+            var executor = new ActorRuntime.ActorCodeExecutor() {
+                @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
+                @Override public ActorRuntime.ActorOwnedGuestState initializeActor(String type,
+                        ActorRuntime.ActorContext<Object> context) {
+                    assertEquals(1, context.policy().maxMailboxMessages());
+                    return () -> context.self().id();
+                }
+                @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
+                        ActorRuntime.ActorInboxMail<Object> mail, ActorRuntime.ActorContext<Object> context) { }
+            };
+            var grant = runtime.grantObservation(runtime.rootSupervisor(), 30000);
+            assertThrows(IllegalArgumentException.class, () -> runtime.spawnWorkersCodeActor(
+                    ActorRuntime.ActorKind.SHARED, executor, "Worker", List.of(), Integer.MAX_VALUE));
+            assertTrue(runtime.observe(grant, 10).actors().isEmpty());
+            var worker = runtime.spawnWorkersCodeActor(ActorRuntime.ActorKind.SHARED,
+                    executor, "Worker", List.of(), 1);
+            worker.getReady().get(5, TimeUnit.SECONDS);
+            var observations = runtime.observe(grant, 10);
+            assertEquals(2, observations.supervisors().size());
+            assertEquals(1, observations.actors().size());
+            var child = observations.supervisors().getLast();
+            assertEquals(runtime.rootSupervisor().id().toString(), child.parentId());
+            var observed = observations.actors().getFirst();
+            assertEquals(child.id(), observed.supervisorId());
+            assertEquals(worker.generation(), observed.generation());
+            worker.stop();
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
 }

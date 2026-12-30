@@ -1695,13 +1695,9 @@ public final class OresEvalRootNode extends RootNode {
 
         private record ActorSpawnTarget(Evaluator owner, Ast.ClassDecl actor, String runtimeName) { }
 
-        private static Ast.NewExpr spawnTargetExpression(Ast.RuntimeCallExpr call) {
-            if (call.arguments().size() != 1 || !(call.arguments().getFirst() instanceof Ast.NewExpr created))
-                throw new IllegalStateException("spawn requires one compiler-owned nominal target");
-            return created;
-        }
-
-        private Object spawnActorEvaluated(Ast.NewExpr created, List<Object> arguments) {
+        private Object spawnActorEvaluated(dev.oreslang.runtime.ActorStartupProfile.Selection selection,
+                                           List<Object> arguments) {
+            Ast.NewExpr created = selection.target();
             ActorSpawnTarget target = resolveActorSpawnTarget(created.type().name());
             dev.oreslang.runtime.ActorStartupProfile.requireArity(target.actor(), arguments.size());
             target.owner().requireSupportedActorExecutionPolicy(target.actor());
@@ -1711,6 +1707,10 @@ public final class OresEvalRootNode extends RootNode {
                 case SHARED -> ActorRuntime.ActorKind.SHARED;
                 case UNTRUSTED -> ActorRuntime.ActorKind.UNTRUSTED;
             };
+            if (selection.workers()) {
+                return context.actors().spawnWorkersCodeActor(kind, target.owner(), target.runtimeName(),
+                        arguments, selection.mailboxCapacity());
+            }
             return context.actors().spawnCodeActor(kind, target.owner(), target.runtimeName(), arguments);
         }
 
@@ -7983,11 +7983,12 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (runtime.operation().equals("spawn")) {
                 try {
-                    Ast.NewExpr created = spawnTargetExpression(runtime);
+                    var selection = dev.oreslang.runtime.ActorStartupProfile.selection(runtime);
+                    Ast.NewExpr created = selection.target();
                     rejectUnloweredNamedArguments(created.arguments(), "actor startup");
                     evalSuspendableArguments(task, created.arguments(), env, (owner, args, failure) -> {
                         if (failure != null) { continuation.accept(owner, null, failure); return; }
-                        try { continuation.accept(owner, spawnActorEvaluated(created, args), null); }
+                        try { continuation.accept(owner, spawnActorEvaluated(selection, args), null); }
                         catch (RuntimeException | Error invalid) { continuation.accept(owner, null, invalid); }
                     });
                 } catch (RuntimeException | Error invalid) { continuation.accept(task, null, invalid); }
@@ -12718,11 +12719,12 @@ public final class OresEvalRootNode extends RootNode {
                     return checkedRefinement(runtime, eval(runtime.arguments().getFirst(), env));
                 }
                 if (runtime.operation().equals("spawn")) {
-                    Ast.NewExpr created = spawnTargetExpression(runtime);
+                    var selection = dev.oreslang.runtime.ActorStartupProfile.selection(runtime);
+                    Ast.NewExpr created = selection.target();
                     rejectUnloweredNamedArguments(created.arguments(), "actor startup");
                     List<Object> arguments = new ArrayList<>();
                     for (Ast.Expr argument : created.arguments()) arguments.add(eval(argument, env));
-                    return spawnActorEvaluated(created, arguments);
+                    return spawnActorEvaluated(selection, arguments);
                 }
                 if (runtime.operation().equals("cooperate")) {
                     if (!runtime.arguments().isEmpty()) {

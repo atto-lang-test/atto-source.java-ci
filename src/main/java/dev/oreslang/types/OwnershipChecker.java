@@ -3007,10 +3007,11 @@ public final class OwnershipChecker {
                 return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
             }
             if (runtime.operation().equals("spawn")) {
-                if (runtime.arguments().size() != 1
-                        || !(runtime.arguments().getFirst() instanceof Ast.NewExpr created)) {
-                    throw error(E_ARITY, "internal spawn intrinsic requires exactly one actor target");
-                }
+                var selection = dev.oreslang.runtime.ActorStartupProfile.selection(runtime);
+                if (selection.workers() && (scope.lookup("workers") != null
+                        || currentInstanceMethodOwner != null && currentInstanceMethodOwner.actorKind() != Ast.ActorKind.NONE))
+                    throw new IllegalArgumentException("E_SUPERVISOR_SELECTION: shadowed or unauthorized workers supervisor");
+                Ast.NewExpr created = selection.target();
                 Ast.ClassDecl actor = findClass(created.type().name());
                 if (actor == null || actor.actorKind() == Ast.ActorKind.NONE)
                     throw error(E_UNSUPPORTED, "actor spawn target requires a resolved actor declaration");

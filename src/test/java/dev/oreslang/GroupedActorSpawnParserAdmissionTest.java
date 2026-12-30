@@ -5,7 +5,7 @@ import dev.oreslang.compiler.OresCompiler;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Empty profile normalizes to ordinary spawn; nonempty option lowering is disabled. */
+/** Empty options normalize to ordinary spawn. Unimplemented option groups fail closed. */
 final class GroupedActorSpawnParserAdmissionTest {
     private static String program(String expr) {
         return "pub routine main(): void { val result = " + expr + "; return; }";
@@ -15,7 +15,7 @@ final class GroupedActorSpawnParserAdmissionTest {
         assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
     }
 
-    @Test void nonemptyGroupsBindToSpawnButCannotExecuteYet() {
+    @Test void unsupportedGroupsBindToSpawnAndFailClosed() {
         for (String expr : new String[] {
             "await spawn MyActor() with { schedule { max_parallelism = 2; affinity = sticky; } resources { heap_size = 64 * 1024 * 1024; stack_size = 64 * 1024; mailbox_capacity = 1024; } init { name = \"worker-1\"; seed = 42; } }",
             "spawn Worker() with { init { seed = compute(42); } resources { stack_size = 64; } }",

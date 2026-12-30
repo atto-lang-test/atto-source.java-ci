@@ -7,6 +7,28 @@ import java.util.List;
 public final class ActorStartupProfile {
     private ActorStartupProfile() { }
 
+    public record Selection(Ast.NewExpr target, boolean workers, Integer mailboxCapacity) { }
+
+    /** Validate the complete internal operand vector in every consumer, even
+     * for a synthesized or deserialized tree that bypassed source parsing. */
+    public static Selection selection(Ast.RuntimeCallExpr call) {
+        var args = call.arguments();
+        if (!call.operation().equals("spawn") || args.isEmpty() || args.size() > 3
+                || !(args.getFirst() instanceof Ast.NewExpr target))
+            throw denied("internal spawn requires a single nominal target");
+        if (args.size() == 1) {
+            if ("1".equals(System.getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR")))
+                throw new IllegalArgumentException("E_SUPERVISOR_REQUIRED: select a supervisor at spawn");
+            return new Selection(target, false, null);
+        }
+        if (!(args.get(1) instanceof Ast.LiteralExpr owner) || !"workers".equals(owner.value()))
+            throw denied("unknown supervisor authority");
+        if (args.size() == 2) return new Selection(target, true, null);
+        if (!(args.get(2) instanceof Ast.LiteralExpr literal) || !(literal.value() instanceof Long limit)
+                || limit < 1 || limit > Integer.MAX_VALUE) throw denied("invalid mailbox capacity");
+        return new Selection(target, true, limit.intValue());
+    }
+
     public static boolean copyShape(Ast.TypeRef type) {
         return SealedOwnedState.scalar(type) || !type.inferArguments()
                 && type.name().equals("ActorRef") && type.arguments().size() == 1

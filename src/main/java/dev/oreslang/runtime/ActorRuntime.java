@@ -8267,8 +8267,53 @@ public final class ActorRuntime implements AutoCloseable {
         return spawnCodeActor(kind, defaultSpawnPolicy(), executor, actorTypeName, null, false, packet);
     }
 
-    private record StartupArguments(List<Object> values, long bytes) {
-        private static final StartupArguments EMPTY = new StartupArguments(List.of(), 0);
+    // A single runtime-minted identity under root. No separate dispatcher.
+    private ActorGroup sourceWorkers;
+    private int sourceWorkersLimit;
+
+    /** Called with runtimeLifecycleLock held. */
+    private ActorGroup sourceWorkers() {
+        if (sourceWorkers != null) return sourceWorkers;
+        int limit = dispatcherConfig.maxActors();
+        String configured = System.getenv("ATTO_WORKERS_MAX_CHILDREN");
+        if (configured != null) {
+            try { limit = Integer.parseInt(configured); }
+            catch (NumberFormatException invalid) { throw new IllegalArgumentException("E_SPAWN_QUOTA", invalid); }
+            if (limit <= 0) throw new IllegalArgumentException("E_SPAWN_QUOTA");
+        }
+        ActorSupervisor supervisor = createSupervisor();
+        try {
+            ActorGroup group = createActorGroup(supervisor);
+            sourceWorkersLimit = Math.min(limit, group.memberLimit);
+            sourceWorkers = group;
+            return group;
+        } catch (RuntimeException | Error failure) {
+            supervisors.remove(supervisor.id(), supervisor);
+            throw failure;
+        }
+    }
+
+    /** Only accept an explicit selection in this runtime's root context.
+     * A resource option may narrow, never expand, host policy. */
+    public ActorRef<Object> spawnWorkersCodeActor(ActorKind kind, ActorCodeExecutor executor,
+            String actorTypeName, List<Object> arguments, Integer mailboxCapacity) {
+        requireSupervisorContext("spawn under workers");
+        requireCallerRuntimeAffinity("spawn under workers");
+        IsolatePolicy policy = defaultSpawnPolicy();
+        if (mailboxCapacity != null) {
+            if (mailboxCapacity < 1 || mailboxCapacity > policy.maxMailboxMessages()
+                    || kind == ActorKind.UNTRUSTED && mailboxCapacity > IsolatePolicy.untrustedActor().maxMailboxMessages())
+                throw new IllegalArgumentException("E_SPAWN_QUOTA: invalid mailbox capacity");
+            policy = new IsolatePolicy(policy.capabilities(), policy.maxHeapBytes(), mailboxCapacity,
+                    policy.maxWallTime(), policy.adversarial());
+        }
+        StartupArguments packet = captureStartupArguments(arguments);
+        return spawnCodeActor(kind, policy, executor, actorTypeName, null, false,
+                new StartupArguments(packet.values(), packet.bytes(), true));
+    }
+
+    private record StartupArguments(List<Object> values, long bytes, boolean workers) {
+        private static final StartupArguments EMPTY = new StartupArguments(List.of(), 0, false);
     }
 
     private StartupArguments captureStartupArguments(List<Object> arguments) {
@@ -8291,7 +8336,7 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
         if (bytes > 1024L * 1024L) throw new IllegalArgumentException("actor startup packet exceeds byte bound");
-        return new StartupArguments(values, bytes);
+        return new StartupArguments(values, bytes, false);
     }
 
     public ActorRef<Object> spawnCodeActor(
@@ -8471,6 +8516,11 @@ public final class ActorRuntime implements AutoCloseable {
             // (its child is drained in a later round); root spawns stay rejected.
             if (closed.get() || (linkedExitSealed && parent == null))
                 throw new IllegalStateException("actor runtime is closed");
+            ActorGroup explicit = startup.workers() ? sourceWorkers() : null;
+            if (explicit != null && (parent != null || explicit.closed()
+                    || supervisors.get(explicit.supervisor.id()) != explicit.supervisor
+                    || actorGroups.get(explicit.id) != explicit))
+                throw new SecurityException("E_SUPERVISOR_SELECTION: stale or foreign supervisor");
             reserveActorSlot();
 
             ActorCell<M> cell = null;
@@ -8555,6 +8605,16 @@ public final class ActorRuntime implements AutoCloseable {
                             linkedToParent = true;
                             actors.put(id, cell);
                         }
+                    }
+                } else if (explicit != null) {
+                    // Quota, CONTROL and startup charges precede publication.
+                    synchronized (explicit.authorityLock) {
+                        explicit.requireOpen();
+                        if (explicit.managedWorkers.size() >= sourceWorkersLimit)
+                            throw new IllegalStateException("E_SPAWN_QUOTA");
+                        cell.managedByGroup.set(explicit.id);
+                        explicit.managedWorkers.put(id, ref);
+                        actors.put(id, cell);
                     }
                 } else {
                     actors.put(id, cell);
@@ -11393,7 +11453,13 @@ public final class ActorRuntime implements AutoCloseable {
                 if (firstRound) {
                     if (closed.get() || linkedExitSealed)
                         throw new IllegalStateException("linked exit already sealed");
-                    if (!actorGroups.isEmpty() || supervisors.size() != 1)
+                    // The linked image owns the workers domain. No other
+                    // host supervisor or group may be retired by this exit.
+                    boolean ownsWorkers = sourceWorkers != null
+                            && actorGroups.get(sourceWorkers.id) == sourceWorkers
+                            && supervisors.get(sourceWorkers.supervisor.id()) == sourceWorkers.supervisor;
+                    if (actorGroups.size() != (ownsWorkers ? 1 : 0)
+                            || supervisors.size() != (ownsWorkers ? 2 : 1))
                         throw new IllegalStateException(
                                 "linked actor drain requires explicit group/supervisor retirement");
                     linkedExitSealed = true;
@@ -11434,6 +11500,14 @@ public final class ActorRuntime implements AutoCloseable {
             cell.awaitFinalized(Math.max(0L, deadline - System.nanoTime()));
             if (!cell.retirementFinished())
                 throw new IllegalStateException("linked actor carrier retirement incomplete: " + cell.ref.id());
+        }
+        // Keep identity and ownership live until the last physical receipt.
+        if (sourceWorkers != null) {
+            sourceWorkers.closeFromRuntime();
+            synchronized (runtimeLifecycleLock) {
+                supervisors.remove(sourceWorkers.supervisor.id(), sourceWorkers.supervisor);
+                sourceWorkers = null;
+            }
         }
     }
 

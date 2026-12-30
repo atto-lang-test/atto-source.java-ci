@@ -5778,11 +5778,11 @@ public final class TypeChecker {
                 return Primitive.INT;
             }
             if (runtime.operation().equals("spawn")) {
-                if (runtime.arguments().size() != 1
-                        || !(runtime.arguments().getFirst() instanceof Ast.NewExpr created)) {
-                    throw new IllegalArgumentException(
-                            "internal spawn intrinsic requires exactly one actor target");
-                }
+                var selection = dev.oreslang.runtime.ActorStartupProfile.selection(runtime);
+                if (selection.workers() && (env.lookup("workers") != null
+                        || currentActorKind != Ast.ActorKind.NONE))
+                    throw new IllegalArgumentException("E_SUPERVISOR_SELECTION: shadowed or unauthorized workers supervisor");
+                Ast.NewExpr created = selection.target();
                 Ast.ClassDecl actorClass = findClass(created.type().name());
                 if (actorClass == null) {
                     throw new IllegalArgumentException(

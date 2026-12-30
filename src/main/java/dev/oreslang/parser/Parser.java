@@ -13460,21 +13460,38 @@ public final class Parser {
             if (isContextualIdentifier("with") && !checkNext(LBRACE)) {
                 throw error(peek(), "E_SPAWN_OPTIONS_UNSUPPORTED: typed scheduling policy requires runtime admission");
             }
-            // Grouped spawn options bind to spawn, not immutable with-update.
-            // The empty profile has no requests or expressions to evaluate.
-            // Preserve ordinary spawn defaults and all ordinary type/runtime checks.
-            // Never discard a nonempty group: those require typed lowering.
+            List<Ast.Expr> operands = new ArrayList<>();
+            operands.add(new Ast.NewExpr(type, args));
+            Set<String> selected = new java.util.HashSet<>();
+            Ast.LiteralExpr capacity = null;
+            if (isContextualIdentifier("under")) {
+                advance();
+                selectWorkers(selected);
+            }
             if (isContextualIdentifier("with") && checkNext(LBRACE)) {
                 Token site = peek();
-                var options = parseGroupedSpawnOptions();
-                if (options.groups().stream().anyMatch(group -> !group.entries().isEmpty())) {
-                    throw error(site, "E_SPAWN_OPTIONS_UNSUPPORTED: grouped actor spawn requires typed initialization, resource admission and runtime lowering");
+                var options = parseGroupedSpawnOptions(selected);
+                for (var group : options.groups()) {
+                    for (var entry : group.entries()) {
+                        if (!(entry instanceof GroupedSpawnOptions.ResourceEntry<Ast.Expr> resource)
+                                || resource.key() != GroupedSpawnOptions.ResourceKey.MAILBOX_CAPACITY)
+                            throw error(site, "E_SPAWN_OPTIONS_UNSUPPORTED: unsupported schedule, resource or init request");
+                        if (!(resource.expression() instanceof Ast.LiteralExpr literal)
+                                || !(literal.value() instanceof Long n) || n < 1 || n > Integer.MAX_VALUE)
+                            throw error(site, "E_SPAWN_OPTION_LIMIT: mailbox_capacity must be a positive int literal");
+                        capacity = literal;
+                    }
                 }
             }
-            // Keep actor creation semantically distinct from ordinary class construction.
-            // RuntimeCallExpr is an internal intrinsic encoding; source syntax is only
-            // `spawn ActorType(...)`, never `rt spawn` or `new ActorType(...)`.
-            return new Ast.RuntimeCallExpr("spawn", List.of(new Ast.NewExpr(type, args)));
+            if (isContextualIdentifier("under") || isContextualIdentifier("with"))
+                throw error(peek(), "E_SPAWN_OPTION_DUPLICATE: unexpected second spawn policy");
+            if (!selected.isEmpty()) operands.add(new Ast.LiteralExpr("workers"));
+            if (capacity != null) {
+                if (selected.isEmpty())
+                    throw error(previous(), "E_SUPERVISOR_REQUIRED: mailbox admission requires an explicit supervisor");
+                operands.add(capacity);
+            }
+            return new Ast.RuntimeCallExpr("spawn", List.copyOf(operands));
         }
         if (match(NEW)) {
             Ast.TypeRef type = parseTypeRef();
@@ -15196,13 +15213,27 @@ public final class Parser {
     }
 
     // Closed syntax-only shape: cannot enter executable Ast.Expr visitors.
-    private GroupedSpawnOptions<Ast.Expr> parseGroupedSpawnOptions() {
+    private void selectWorkers(Set<String> selected) {
+        Token name = consume(IDENT, "E_SUPERVISOR_SELECTION: expected supervisor name");
+        if (!name.lexeme().equals("workers"))
+            throw error(name, "E_SUPERVISOR_SELECTION: unknown supervisor " + name.lexeme());
+        if (!selected.add(name.lexeme()))
+            throw error(name, "E_SPAWN_OPTION_DUPLICATE: duplicate supervisor selection");
+    }
+
+    private GroupedSpawnOptions<Ast.Expr> parseGroupedSpawnOptions(Set<String> selected) {
         advance();
         consume(LBRACE, "expected '{' after spawn with");
         List<GroupedSpawnOptions.Group<Ast.Expr>> sections = new ArrayList<>();
         var seenSections = java.util.EnumSet.noneOf(GroupedSpawnOptions.Section.class);
         while (!check(RBRACE) && !check(EOF)) {
             Token section = consume(IDENT, "expected spawn option section");
+            if (section.lexeme().equals("supervisor")) {
+                consume(EQUAL, "expected '=' after supervisor");
+                selectWorkers(selected);
+                consume(SEMICOLON, "expected ';' after supervisor selection");
+                continue;
+            }
             var kind = switch (section.lexeme()) {
                 case "schedule" -> GroupedSpawnOptions.Section.SCHEDULE;
                 case "resources" -> GroupedSpawnOptions.Section.RESOURCES;
