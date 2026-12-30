@@ -30,13 +30,23 @@ struct TransitionResult {
   std::map<std::size_t,Name> calls;
   std::optional<Name> consumer;
 };
+// Postorder tree. Internal nodes test an immutable parameter for zero.
+// Leaves contain a fully settled ownership path and its scalar projection.
+struct Decision {
+  std::size_t condition=no_owner, zero=no_owner, nonzero=no_owner;
+  std::size_t result=no_owner;
+  bool exits=false;
+  std::vector<Owner> owners;
+  std::optional<TransitionResult> transition;
+};
 struct TypedProgram {
+  std::vector<Decision> decisions;
   Machine graph;
   std::vector<Name> parameters, parameter_types;
   Name result_type;
   std::set<std::string> types{"int"};
   std::vector<Owner> owners;
-  std::size_t result_parameter;
+  std::size_t result_parameter=no_owner;
   std::size_t condition = no_owner, else_result = no_owner;
   std::vector<Owner> else_owners;
   std::optional<Name> failure;
@@ -386,28 +396,12 @@ public:
     if (!binding && p.take("match")) {
       transition_match();
     } else if (p.take("if")) {
-      const auto guard = p.identifier();
-      if (!arguments.contains(guard.text) ||
-          ir.parameter_types.at(arguments.at(guard.text)).text != "int")
-        reject("GUARD_TYPE",guard.offset);
-      ir.condition = arguments.at(guard.text);
-      p.expect("eq"); p.expect("0");
-      const bool statement=p.take("do");
-      if (statement && (binding || outer)) reject("STATEMENT_VALUE",p.start);
-      if (!statement) p.expect("then");
-      const auto mode=statement ? Mode::Statement : Mode::Value;
-      // Fork the live owner and tombstones. Both arms must return a terminal field.
-      auto alternate = *this;
-      bindings_until_exit();
-      finish_path(mode);
-      p.expect("else");
-      alternate.p = p;
-      alternate.bindings_until_exit();
-      alternate.finish_path(mode);
-      p = alternate.p;
-      p.expect("fi");
-      ir.else_result = alternate.ir.result_parameter;
-      ir.else_owners = std::move(alternate.ir.owners);
+      std::vector<Decision> tree;
+      conditional(tree,1,binding || outer,false);
+      ir.decisions=std::move(tree);
+      // The tree is authoritative. Do not expose a leftover first-arm match.
+      ir.condition=ir.result_parameter=ir.else_result=no_owner;
+      ir.owners.clear(); ir.else_owners.clear(); ir.transition.reset(); ir.failure.reset();
       if (binding) {
         p.expect(";");
         return_marker();
@@ -418,17 +412,76 @@ public:
           const auto slot=arguments.at(returned.text);
           if (ir.parameter_types.at(slot).text!=ir.result_type.text)
             reject("RESULT_TYPE",returned.offset);
-          if (!exits_callable) ir.result_parameter=slot;
-          if (!alternate.exits_callable) ir.else_result=slot;
+          for (auto& node:ir.decisions)
+            if (node.condition==no_owner && !node.exits) node.result=slot;
         }
         p.expect(";");
-      } else if (!statement) p.take(";");
+      } else p.take(";");
     } else finish_path(Mode::Tail);
     p.expect("}");
     if (!p.token.empty()) reject("TRAILING",p.start);
     return std::move(ir);
   }
 private:
+  static std::size_t append(std::vector<Decision>& tree, Decision node, std::size_t at) {
+    if (tree.size()>=127) reject("LIMIT",at);
+    tree.push_back(std::move(node));
+    return tree.size()-1;
+  }
+  std::size_t conditional(std::vector<Decision>& tree, unsigned depth, bool value_only, bool exits) {
+    if (depth>8) reject("LIMIT",p.start);
+    const auto guard=p.identifier();
+    if (!arguments.contains(guard.text) || ir.parameter_types.at(arguments.at(guard.text)).text!="int")
+      reject("GUARD_TYPE",guard.offset);
+    Decision test;
+    test.condition=arguments.at(guard.text);
+    p.expect("eq"); p.expect("0");
+    const bool statement=p.take("do");
+    if (statement && value_only) reject("STATEMENT_VALUE",p.start);
+    if (!statement) p.expect("then");
+    const auto mode=statement ? Mode::Statement : Mode::Value;
+    // Fork before either branch can move an owner or introduce a binding.
+    auto alternate=*this;
+    test.zero=branch(tree,depth,mode,exits);
+    p.expect("else");
+    alternate.p=p;
+    test.nonzero=alternate.branch(tree,depth,mode,exits);
+    p=alternate.p;
+    p.expect("fi");
+    return append(tree,std::move(test),guard.offset);
+  }
+  std::size_t branch(std::vector<Decision>& tree, unsigned depth, Mode mode, bool exits) {
+    bindings_until_exit();
+    const auto saved=p;
+    const bool marker=return_marker();
+    if (p.take("if")) {
+      if (mode==Mode::Statement && !marker) {
+        Parser look=p;
+        look.identifier(); look.expect("eq"); look.expect("0");
+        if (look.token!="do") reject("RETURN_REQUIRED",saved.start);
+      }
+      const auto index=conditional(tree,depth+1,marker || mode==Mode::Value,exits || marker);
+      p.take(";");
+      return index;
+    }
+    if (p.take("match")) {
+      if (mode==Mode::Statement && !marker) reject("RETURN_REQUIRED",saved.start);
+      // An exit in either match arm would bypass an outer continuation.
+      transition_match();
+      Decision test;
+      test.condition=ir.condition;
+      test.zero=append(tree,{no_owner,no_owner,no_owner,ir.result_parameter,
+                             exits || marker || exits_callable,std::move(ir.owners),ir.transition},saved.start);
+      test.nonzero=append(tree,{no_owner,no_owner,no_owner,ir.else_result,
+                                exits || marker || success_exit,std::move(ir.else_owners),ir.transition},saved.start);
+      return append(tree,std::move(test),saved.start);
+    }
+    p=saved;
+    finish_path(mode);
+    return append(tree,{no_owner,no_owner,no_owner,ir.result_parameter,
+                        exits || exits_callable,std::move(ir.owners),{}},saved.start);
+  }
+  bool success_exit=false;
   void arm_binding(bool recovery) {
     p.expect("on");
     if (!p.take(recovery ? "Failure" : "Success")) reject("OUTCOME_ARM",p.start);
@@ -550,6 +603,7 @@ private:
     }
     success.p.expect("over");
     success.arm_binding(false);
+    success_exit=success.exits_callable;
     p=success.p;
     // Transfer the original payload under a fresh name. Keep the source
     // binding as a tombstone even though the state and revision are unchanged.

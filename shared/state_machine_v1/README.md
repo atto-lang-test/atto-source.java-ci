@@ -16,7 +16,7 @@ The checker exercises the proposed Order example, UTF-8 comment offsets, a forwa
 
 The optional typed.hpp pass accepts one declaration followed by one main with one to four int or distinct int parameters. See consume.atto. Each const binding is a new owner. Only the initial constructor starts a chain. Subsequent state constructors require an adjacent take! prefix followed by whitespace and the current owner. Old bindings are inaccessible. Matching int fields transfer by name. Other destination fields require int arguments in declaration order. Unretained scalar fields need no destructor. A terminal owner must supply the returned field. The compiler rejects unresolved field types, a live nonterminal at exit, a second owner chain, and reuse after transfer.
 
-Outside the guarded pilot below this profile has no effects, general control flow, external identities, fallible transitions, implicit grants or resource drops. Its typed IR records a predecessor index, state index, field-to-parameter mapping and retention bit per step. Once checked, the result is a parameter projection or a conditional choice between two projections. The target must never use this erasure for effectful or fallible transitions. Order.Paid(...) is pilot syntax, pending language review.
+Outside the guarded pilot below this profile has no effects, general control flow, external identities, fallible transitions, implicit grants or resource drops. Its typed IR records a predecessor index, state index, field-to-parameter mapping and retention bit per step. Once checked, the result is a parameter projection or a decision tree over parameter projections. The target must never use this erasure for effectful or fallible transitions. Order.Paid(...) is pilot syntax, pending language review.
 
 Run the Forge CLI with `run-machine-v1 consume.atto 17 42 99` or `emit-machine-asm-v1 x86_64 consume.atto`. Run the following commands from this directory on Linux x86-64.
 
@@ -35,7 +35,7 @@ The executable pilot accepts local declarations such as `define distinct Receipt
 
 See named.atto for `transition pay: Pending -> Paid;`. An operation name must be unique and distinct from all state names. Once named, an edge requires that exact operation. Calling the destination constructor directly fails. Anonymous edges retain their prior spelling.
 
-The branch.atto fixture exercises statement mode with `if decision eq 0 do ... else ... fi`. Each arm must explicitly exit via return or caret in this terminal profile. The value_branch.atto fixture uses `return if decision eq 0 then ... else ... fi` with implicit field values. The callable tail may omit the outer return. Redundant return and caret markers are accepted. A binding initializer may be followed by returning its result or a compatible parameter. An explicit arm exit bypasses that continuation. Nested conditionals and arbitrary continuation expressions are outside the pilot. Each branch starts with an independent copy of the compiler's ownership facts. Both branches must finish with a valid terminal owner and matching return type. A local actor session selects the path at construction using the immutable arguments. A denied request leaves the revision unchanged. The same unrevoked grant can retry the expected operation. This covers local denial only. No external payment is attempted.
+The branch.atto fixture exercises statement mode with `if decision eq 0 do ... else ... fi`. Each arm must explicitly exit via return or caret in this terminal profile. The value_branch.atto fixture uses `return if decision eq 0 then ... else ... fi` with implicit field values. The callable tail may omit the outer return. Redundant return and caret markers are accepted. A binding initializer may be followed by returning its result or a compatible parameter. An explicit arm exit bypasses that continuation. Nested conditionals are supported. Arbitrary continuation expressions are outside the pilot. Each branch starts with an independent copy of the compiler's ownership facts. Both branches must finish with a valid terminal owner and matching return type. A local actor session selects the path at construction using the immutable arguments. A denied request leaves the revision unchanged. The same unrevoked grant can retry the expected operation. This covers local denial only. No external payment is attempted.
 
 The portable and solver commands above run in atto-common-source. Forge uses the shared compiler headers and guest corpus and adds the local mailbox session tests.
 
@@ -149,3 +149,25 @@ separately from identity transfers. Calls neither mint actor grants nor add
 state revisions. Scalar lowering specializes the checked branches at the call
 site. This pilot only accepts a tail call in main, without recursion, extra
 arguments, side effects or a separately linked calling convention.
+
+
+### Nested terminal paths
+
+In nested.atto each branch starts with its own copy of the incoming owner
+and consumed-name history. Every leaf must settle the owner and return a
+field of the declared type, even if repeated guards make the leaf unreachable.
+Nested value branches use then with an optional return or caret. Nested do
+statements require explicit exits at the leaves. A direct guarded match can
+finish a conditional arm. Within a binding initializer, explicit exits bypass
+the subsequent return and implicit values flow into it.
+
+For a conditional the decisions vector is authoritative. Its last entry is
+the root. The zero and nonzero indices point to earlier entries in left-to-right
+postorder. Leaves carry their own owner paths and scalar slots. Actor sessions
+select one leaf using the argument snapshot before issuing grants. Checking
+an unselected path never grants its operations. Pure scalar emitters may use
+select instructions because projections have no side effects.
+
+The pilot admits up to eight nested if levels and 127 decision entries including
+leaves. It still requires terminal outcomes and does not merge live owners
+after a conditional or support loops.
