@@ -10,9 +10,21 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/Build.java" <<'JAVA'
 import dev.oreslang.parser.ByvalPairSource;
+import dev.oreslang.parser.Parser;
 import java.nio.file.*;
 public class Build {
     public static void main(String[] args) throws Exception {
+        // Ordinary callable parsing must keep contextual names and fail closed
+        // when there is no emitter that can honor a requested direct boundary.
+        Parser.parse("fnc ordinary(int byval): int { return byval; }");
+        for (String prefix : new String[]{"byval", "rebind byval", "byval borrow!"}) {
+            try {
+                Parser.parse("fnc ordinary(" + prefix + " Point p): int { return 0; }");
+                throw new AssertionError("silently lost direct boundary");
+            } catch (IllegalArgumentException e) {
+                if (!e.getMessage().contains("E_BYVAL_LAYOUT")) throw e;
+            }
+        }
         String s = Files.readString(Path.of(args[0]));
         s += """
                 fnc square(u64 n): u64 { return n * n; }
@@ -76,8 +88,11 @@ public class Build {
                 s + "fnc unfinished(Point p): u64 { return p.x.n;",
                 deep.replace("define struct L1 as u64 a;", "define struct L0 as u64 z; end define struct L1 as L0 a;")
                         .replace(".c.b.a", ".c.b.a.z"),
-                flat.replace("u64 y;", "u64 y; u64 z;"),
+                flat.replace("u64 y;", "u64 y; u64 a; u64 b; u64 c; u64 d; u64 e; u64 f; u64 g;"),
                 flat.replace("u64 y;", ""),
+                flat.replace("u64 y;", "u64 y; Handle hidden;"),
+                s.replace("u64 n;", "u64 n; Handle nested;"),
+                s.replace("Point q)", "rebind Point q)"),
                 s.replace("pick(1, p, p)", "pick(1, p, take! p)"),
                 s.replace("pick(1, p, p)", "pick(1, p, mut p)"),
                 s.replace("pick(1, p, p)", "pick(1, p, share! p)"),
@@ -121,12 +136,39 @@ public class Build {
             }
         }
         Files.writeString(Path.of(args[1]), code);
+        StringBuilder probes = new StringBuilder("class Widths { static void check() {\n");
+        for (int width = 3; width <= 8; width++) {
+            StringBuilder fields = new StringBuilder();
+            StringBuilder left = new StringBuilder(), right = new StringBuilder();
+            for (int i = 0; i < width; i++) {
+                fields.append("Cell f" + i + "; ");
+                left.append("," + (10 + i));
+                right.append("," + (80 + i));
+            }
+            String source = "define struct Cell as u64 n; end define struct Block as " + fields + "end\n"
+                    + "fnc relay(u64 flag, rebind byval Block p, Block q): u64 { "
+                    + "if flag eq 1 do set p <- q; fi return read(q, p); }\n"
+                    + "fnc read(byval Block a, Block b): u64 { return a.f0.n + b.f" + (width-1) + ".n; }";
+            String name = "Wide" + width;
+            String wide = ByvalPairSource.compile(source);
+            if (!wide.equals(ByvalPairSource.compile(source.replace("byval ", ""))))
+                throw new AssertionError("different implicit lowering");
+            Files.writeString(Path.of(args[1]).resolveSibling(name + ".java"), wide.replace("class AttoPair", "class " + name));
+            for (long flag : new long[]{0, 1, 4294967297L}) {
+                long expected = 80 + (flag == 1 ? 80 : 10) + width - 1;
+                probes.append("if (" + name + ".atto_pair_relay(" + flag + "L" + left + right + ") != "
+                        + expected + ") throw new AssertionError(" + width + ");\n");
+            }
+        }
+        Files.writeString(Path.of(args[1]).resolveSibling("Widths.java"), probes.append("} }").toString());
     }
 }
 JAVA
 cat > "$tmp/Peer.java" <<'JAVA'
 public class Peer {
     public static void main(String[] args) {
+        Widths.check();
+        System.out.println("PASS 18 nested aggregate calls at widths 3 through 8");
         if (AttoPair.atto_pair_sum(17,23) != 40 ||
             AttoPair.atto_pair_sum(-10,9) != -1 ||
             AttoPair.atto_pair_sum(Long.MAX_VALUE,1) != Long.MIN_VALUE ||
@@ -166,13 +208,13 @@ public class Peer {
     }
 }
 JAVA
-# Compile the lexer dependency closure on the class path. The full runtime
+# Compile the parser dependency closure on the class path. The full runtime
 # module descriptor requires Graal and database dependencies unrelated to it.
 mkdir "$tmp/src"
 ln -s "$PWD/src/main/java/dev" "$tmp/src/dev"
 javac -proc:none -sourcepath "$tmp/src" -d "$tmp" "$tmp/Build.java"
 java -cp "$tmp" Build tests/byval_pair_java.atto "$tmp/AttoPair.java"
-javac -proc:none -d "$tmp" "$tmp/AttoPair.java" "$tmp/Peer.java"
+javac -proc:none -d "$tmp" "$tmp/AttoPair.java" "$tmp/Peer.java" "$tmp"/Wide*.java "$tmp/Widths.java"
 javap -classpath "$tmp" -public -s AttoPair > "$tmp/descriptor"
 test "$(grep -Fc 'descriptor: (JJ)J' "$tmp/descriptor")" = 6
 test "$(grep -Fc 'descriptor: (JJJJJ)J' "$tmp/descriptor")" = 4
@@ -187,7 +229,7 @@ if [ "${1-}" = --native ]; then
     # Expose only the already generated application classes to image build.
     # A successful host JVM run cannot satisfy this native assertion.
     mkdir "$tmp/image"
-    cp "$tmp/AttoPair.class" "$tmp/Peer.class" "$tmp/image/"
+    cp "$tmp"/Wide*.class "$tmp/Widths.class" "$tmp/AttoPair.class" "$tmp/Peer.class" "$tmp/image/"
     (
         cd "$tmp/image"
         native-image --no-fallback -O1 -J-Xmx4g -cp . Peer pair-peer

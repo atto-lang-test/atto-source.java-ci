@@ -33,3 +33,6 @@ runtime/OresSymbol.java
 types/CheckedCallPlan.java
 types/PureEffectChecker.java
 parser/ConditionalPurity.java
+parser/VerifiedQuantityUnit.java
+types/RefinementProofs.java
+types/EffectContracts.java
