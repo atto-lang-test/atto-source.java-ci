@@ -46,6 +46,23 @@ final class CanonicalBorrowFormalForwardingTest {
         }
     }
 
+    @Test void freshOwnedTemporaryCanBeReadBorrowedButCannotEscape() throws Exception {
+        String base = """
+                define class Box as
+                  pub val int value;
+                end
+                fnc fresh(): Box { return new Box(42); }
+                fnc read(borrow! Box value): int { return value.value; }
+                pub fnc main(): int { return read(fresh()); }
+                """;
+        assertNotNull(OresCompiler.parseAndTypeCheck(base));
+        try (Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
+            assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID,base,"fresh-loan.atto").build()).asLong());
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(base.replace("borrow! Box", "borrow! mut Box")));
+    }
+
     private static Ast.Param param(String type) {
         Ast.Program p = Parser.parse("fnc read(" + type + " data): int { return 42; }");
         return ((Ast.FunctionDecl) p.modules().getFirst().declarations().getFirst()).parameters().getFirst();

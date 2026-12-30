@@ -5458,6 +5458,14 @@ public final class TypeChecker {
                     }
                     yield operand;
                 }
+                case "$binding_transfer" -> {
+                    if (operand != Primitive.INT && operand != Primitive.BOOL
+                            && operand != Primitive.STRING && !(operand instanceof Types.BoolLiteral)) {
+                        throw new IllegalArgumentException(
+                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
+                    }
+                    yield operand;
+                }
                 case "copy", "share" -> {
                     if (containsUnprovenAtomicCell(operand, 0)) {
                         throw new IllegalArgumentException(

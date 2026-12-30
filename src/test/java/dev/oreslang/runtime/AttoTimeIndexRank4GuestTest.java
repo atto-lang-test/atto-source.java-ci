@@ -28,7 +28,10 @@ final class AttoTimeIndexRank4GuestTest {
           set x <- x + y;
           set x <- x + 1;
           set flag <- x eq 42;
-          if flag then return x; fi
+          let String text = "a";
+          val String suffix = "b";
+          set text <- text + suffix;
+          if flag && text eq "ab" then return x; fi
           return 7;
         }
         """;
@@ -41,7 +44,6 @@ final class AttoTimeIndexRank4GuestTest {
     for (String body : new String[]{
         "const int x = 1; set x <- x + 1; return x;",
         "let mut int x = 1; set x <- true; return x;",
-        "let mut string x = \"a\"; set x <- \"b\"; return 42;",
         "let mut int x = 1; set x <- missing; return x;"
     }) {
       assertThrows(IllegalArgumentException.class,
