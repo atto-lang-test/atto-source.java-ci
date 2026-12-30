@@ -63,6 +63,13 @@ reject '$s/}/} extra/' 'trailing supervised source'
 # Trusted host policy denies the second reservation. No partial trace may
 # escape, and balanced() runs before reporting the quota error.
 "$build/compiler" "$build/test.atto" > "$build/two.cpp"
+if [ -c /dev/full ]; then
+    compile "$build/two.cpp" "$build/heap.o" "$build/actor.o" "$build/host.o" -o "$build/full"
+    code=0
+    "$build/full" > /dev/full 2> "$build/events" || code=$?
+    test "$code" = 1
+    printf 'E_ACTOR_OUTPUT\n' | cmp - "$build/events"
+fi
 sed 's/, true, 2); }$/, true, 2, 1); }/' "$build/two.cpp" > "$build/denied.cpp"
 compile "$build/denied.cpp" "$build/heap.o" "$build/actor.o" "$build/host.o" -o "$build/denied"
 code=0

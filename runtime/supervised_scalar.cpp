@@ -99,6 +99,10 @@ int run_supervised_scalar(Actor::FramedInitializer init, Actor::FramedHandler ha
     balanced(workers);
     // This bounded profile publishes a completed trace only on success.
     std::cout << input << std::flush;
+    if (!std::cout) {
+        std::cerr << "E_ACTOR_OUTPUT\n";
+        return 1;
+    }
     std::cerr << events.str();
     return std::cout && std::cerr ? 0 : 2;
 }
