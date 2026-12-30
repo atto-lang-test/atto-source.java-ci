@@ -175,7 +175,8 @@ java -cp "$tmp" Build tests/byval_pair_java.atto "$tmp/AttoPair.java"
 javac -proc:none -d "$tmp" "$tmp/AttoPair.java" "$tmp/Peer.java"
 javap -classpath "$tmp" -public -s AttoPair > "$tmp/descriptor"
 test "$(grep -Fc 'descriptor: (JJ)J' "$tmp/descriptor")" = 6
-test "$(grep -Fc 'descriptor: (JJJJJ)J' "$tmp/descriptor")" = 3
+test "$(grep -Fc 'descriptor: (JJJJJ)J' "$tmp/descriptor")" = 4
+grep -F -A1 'atto_pair_reverse(' "$tmp/descriptor" | grep -Fq 'descriptor: (JJJJJ)J'
 for descriptor in '(J)J' '(JJJJ)J' '(JJJJJJ)J'; do
     test "$(grep -Fc "descriptor: $descriptor" "$tmp/descriptor")" = 1
 done
