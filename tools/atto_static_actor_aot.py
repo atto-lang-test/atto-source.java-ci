@@ -30,10 +30,14 @@ class CompileError(ValueError):
     pass
 
 
-def source_tokens(source):
+def source_tokens(source, *, actor_mail=False):
     pos = 0
     tokens = []
     while pos < len(source):
+        if actor_mail and source[pos] in "<>":
+            tokens.append(source[pos])
+            pos += 1
+            continue
         found = TOKEN.match(source, pos)
         if not found:
             raise CompileError("unsupported AttoLang token at byte/character position " + str(pos))
