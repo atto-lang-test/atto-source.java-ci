@@ -14450,13 +14450,36 @@ public final class TypeChecker {
             String recordWidth = strictRecordFieldWidths(member.receiver(), env).get(member.member());
             if (recordWidth != null) return Ast.TypeRef.simple(recordWidth);
             Ast.TypeRef receiver = strictSourceRef(member.receiver(), env);
-            if (receiver == null || receiver.isBorrow()) return null;
+            if (receiver == null && member.receiver() instanceof Ast.CallExpr call) {
+                // A checked direct named-lifetime selector can expose only a
+                // declared immutable int field. The plan binds the actual
+                // resolved callable, rather than a spelling or erased INT.
+                CheckedDispatchPlansV1.Plan plan = checkedDispatchPlans.get(call);
+                if (plan != null && plan.kind() == AotDispatchPlannerV1.CallKind.FREE_FUNCTION
+                        && plan.function() != null && plan.function().namedLifetimes() != null
+                        && call.callee() instanceof Ast.NameExpr name && env.lookup(name.name()) == null
+                        && !lexicalMethodOwnsCallName(call, env, name.name())
+                        && findFunction(name.name(), call.arguments().size()) == plan.function()) {
+                    Ast.TypeRef returned = plan.function().returnType();
+                    if (returned != null && returned.isBorrow() && !returned.mutableBorrow()
+                            && NamedLifetimeSelectorProfile.readonlyIntField(
+                                findClass(returned.borrowedTarget().name()), member.member())) {
+                        return Ast.TypeRef.simple("int");
+                    }
+                }
+                return null;
+            }
+            if (receiver != null && receiver.isBorrow()) return null;
             // Exact declared structural fields carry their original source
             // widths. Never reconstruct a width from erased runtime INT.
-            if (receiver.isRecordType() && !receiver.inferArguments()) {
+            if (receiver != null && receiver.isRecordType() && !receiver.inferArguments()) {
                 return receiver.aggregateMembers().get(member.member());
             }
-            Ast.ClassDecl klass = findClass(receiver.name());
+            // An inferred fixed local initialized by a concrete new has the
+            // same exact nominal witness already used by checked dispatch.
+            // Resolve only its declared field, with no method-return inference.
+            Ast.ClassDecl klass = receiver == null ? exactNewClass(member.receiver(), env)
+                    : findClass(receiver.name());
             if (klass == null || !klass.genericParameters().isEmpty()) return null;
             for (Ast.FieldDecl field : klass.fields()) {
                 if (field.name().equals(member.member())) return field.type();
