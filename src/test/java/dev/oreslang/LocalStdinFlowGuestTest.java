@@ -94,18 +94,24 @@ final class LocalStdinFlowGuestTest {
     }
 
     @Test void localLoanCannotEscapeOrReadIndependently() throws Exception {
-        for (String invalid : new String[] {
-                "val duplicate = subscription;",
-                "val pending = subscription.next();",
-                "val duplicate = source.subscribe();",
-                "val illegal = readch stdio.in;",
-                "subscription.close();"
-        }) {
-            assertThrows(RuntimeException.class, () -> run(IMPORT + "pub susp fnc main() -> int {\n"
-                    + BEGIN + invalid + "\nawait subscription.close(); return 42;}\n", "x\n"), invalid);
+        Map<String, String> invalid = Map.of(
+                "val duplicate = subscription;", "E_FLOW_LOCAL_PROFILE",
+                "val pending = subscription.next();", "E_FLOW_LOCAL_PROFILE",
+                "val duplicate = source.subscribe();", "E_FLOW_LOCAL_PROFILE",
+                "val illegal = readch stdio.in;", "stdin retained by open plan",
+                "subscription.close();", "E_FLOW_LOCAL_PROFILE",
+                "val child = task<int> { val demand = subscription.request(1); return 0; };",
+                "line selection plan");
+        for (var entry : invalid.entrySet()) {
+            RuntimeException failure = assertThrows(RuntimeException.class, () -> run(
+                    IMPORT + "pub susp fnc main() -> int {\n" + BEGIN + entry.getKey()
+                    + "\nawait subscription.close(); return 42;}\n", "x\n"), entry.getKey());
+            assertTrue(failure.toString().contains(entry.getValue()), failure.toString());
         }
-        assertThrows(RuntimeException.class, () -> run(IMPORT + "pub susp fnc main() -> int {\n"
-                + BEGIN + "await subscription.close(); val illegal = subscription.request(1); return 42;}\n", "x\n"));
+        RuntimeException moved = assertThrows(RuntimeException.class, () -> run(
+                IMPORT + "pub susp fnc main() -> int {\n" + BEGIN
+                + "await subscription.close(); val illegal = subscription.request(1); return 42;}\n", "x\n"));
+        assertTrue(moved.toString().contains("E_MOVED"), moved.toString());
     }
 
     @Test void caughtCallbackFaultRetiresLeaseOnCallableExit() throws Exception {

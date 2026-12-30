@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Closed compiler-fusion profile for a local std.stream line plan. Descriptors
+ * Closed compiler-fusion profile for a local std.stream or reliable std.rx line plan. Descriptors
  * have no guest effects until their one terminal operation. A two-binding
  * plan and its immediately awaited sink become one source-task loop, using
  * the ordinary checked stdio operations and normal callback ownership checks.
@@ -18,6 +18,7 @@ import java.util.Set;
  */
 final class FunctionalLocalStreamLowering {
     private static final String LIBRARY = "atto.std/stream";
+    private static final String RX_LIBRARY = "atto.std/rx";
     private static final int MAX_STAGES = 128;
     private static final int MAX_WALK = 100_000;
 
@@ -27,15 +28,17 @@ final class FunctionalLocalStreamLowering {
 
     static Ast.Program lower(Ast.Program program, Set<Ast.LambdaExpr> suspending) {
         List<Ast.ImportDecl> streamImports = program.imports().stream()
-                .filter(i -> i.path().equals(LIBRARY) || i.path().equals(LIBRARY + ".atto")).toList();
+                .filter(i -> Set.of(LIBRARY, LIBRARY + ".atto", RX_LIBRARY, RX_LIBRARY + ".atto").contains(i.path())).toList();
         if (streamImports.isEmpty()) return program;
         if (streamImports.size() != 1) throw unsupported("one explicit stream namespace import required");
         Ast.ImportDecl imported = streamImports.getFirst();
+        boolean rx = imported.path().equals(RX_LIBRARY) || imported.path().equals(RX_LIBRARY + ".atto");
+        String namespace = rx ? "rx" : "stream";
         if (imported.kind() != Ast.ImportKind.MODULE || imported.wildcard()
-                || !imported.names().equals(List.of("stream")) || ImportRules.isReexport(imported)) {
-            throw unsupported("std.stream requires a named namespace import");
+                || !imported.names().equals(List.of(namespace)) || ImportRules.isReexport(imported)) {
+            throw unsupported("std." + namespace + " requires a named namespace import");
         }
-        String alias = ImportRules.localName(imported, "stream");
+        String alias = ImportRules.localName(imported, namespace);
         Set<String> aliases = new HashSet<>();
         for (Ast.ImportDecl other : program.imports()) {
             for (String binding : ImportRules.exposedBindings(other)) {
@@ -52,7 +55,7 @@ final class FunctionalLocalStreamLowering {
             List<Ast.Decl> declarations = new ArrayList<>();
             for (Ast.Decl declaration : module.declarations()) {
                 if (declaration instanceof Ast.FunctionDecl fn) {
-                    Ast.FunctionDecl lowered = lowerFunction(fn, alias, aliases, suspending);
+                    Ast.FunctionDecl lowered = lowerFunction(fn, alias, aliases, suspending, rx);
                     if (lowered != fn) plans++;
                     declarations.add(lowered);
                 } else declarations.add(declaration);
@@ -60,7 +63,7 @@ final class FunctionalLocalStreamLowering {
             modules.add(new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(),
                     declarations, module.visibility()));
         }
-        if (plans == 0) throw unsupported("std.stream has no admitted local terminal plan");
+        if (plans == 0) throw unsupported("std." + namespace + " has no admitted local terminal plan");
         List<Ast.ImportDecl> retained = program.imports().stream().filter(i -> i != imported).toList();
         Ast.Program lowered = new Ast.Program(program.namespace(), retained, modules, program.exports());
         // The import is discharged only when ALL uses of its capability have
@@ -84,11 +87,12 @@ final class FunctionalLocalStreamLowering {
     }
 
     private static Ast.FunctionDecl lowerFunction(Ast.FunctionDecl fn, String alias,
-            Set<String> namespaces, Set<Ast.LambdaExpr> suspending) {
+            Set<String> namespaces, Set<Ast.LambdaExpr> suspending, boolean rx) {
         List<Ast.Stmt> body = fn.body();
         int sourceIndex = -1;
         for (int i = 0; i < body.size(); i++) {
-            if (body.get(i) instanceof Ast.BindingStmt source && stdinSource(source.initializer())) {
+            if (body.get(i) instanceof Ast.BindingStmt source
+                    && (rx ? rxSource(source.initializer(), alias) : stdinSource(source.initializer()))) {
                 if (sourceIndex != -1) throw unsupported("one local stream source per callable");
                 sourceIndex = i;
             }
@@ -104,7 +108,8 @@ final class FunctionalLocalStreamLowering {
                 || !(body.get(sourceIndex + 1) instanceof Ast.BindingStmt plan)
                 || !ordinaryLocal(plan)
                 || source.name().equals(plan.name())
-                || !terminal(body.get(sourceIndex + 2), alias, plan.name())) {
+                || !(rx ? rxTerminal(body.get(sourceIndex + 2), plan.name())
+                        : terminal(body.get(sourceIndex + 2), alias, plan.name()))) {
             throw unsupported("expected local input, local composed plan, then its immediate awaited write_lines");
         }
         if (Set.of("stdio", alias).contains(source.name()) || Set.of("stdio", alias).contains(plan.name())) {
@@ -139,16 +144,28 @@ final class FunctionalLocalStreamLowering {
 
         List<Stage> stages = new ArrayList<>();
         Ast.Expr upstream = plan.initializer();
-        while (upstream instanceof Ast.CallExpr stage
-                && stage.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT
-                && stage.callee() instanceof Ast.MemberExpr member
-                && member.receiver().equals(new Ast.NameExpr(alias))) {
-            if (stages.size() >= MAX_STAGES || stage.typeArgumentsPresent() || stage.arguments().size() != 2
-                    || !(stage.arguments().get(1) instanceof Ast.LambdaExpr callback)) {
-                throw unsupported("each bounded stage requires one literal callback and no type arguments");
+        while (upstream instanceof Ast.CallExpr stage && stage.callee() instanceof Ast.MemberExpr member) {
+            if (stages.size() >= MAX_STAGES || stage.typeArgumentsPresent())
+                throw unsupported("bounded stage count and no type arguments required");
+            if (rx) {
+                String operation = member.member();
+                boolean async = operation.equals("concat_map_async");
+                if (!Set.of("map", "filter", "concat_map_async").contains(operation)
+                        || stage.origin() != Ast.CallOrigin.DIRECT || stage.arguments().size() != (async ? 2 : 1)
+                        || !(stage.arguments().getFirst() instanceof Ast.LambdaExpr callback)
+                        || async && !namedLiteral(stage.arguments().get(1), "max_in_flight", 1L))
+                    throw unsupported("Rx requires one callback and concat_map_async max_in_flight: 1");
+                stages.addFirst(checkStage(async ? "map_async" : operation, callback, stableCaptures, namespaces, suspending));
+                upstream = member.receiver();
+            } else {
+                if (stage.origin() != Ast.CallOrigin.VALUE_PIPE_ARGUMENT
+                        || !member.receiver().equals(new Ast.NameExpr(alias)) || stage.arguments().size() != 2
+                        || !(stage.arguments().get(1) instanceof Ast.LambdaExpr callback)) {
+                    throw unsupported("each bounded stage requires one literal callback and no type arguments");
+                }
+                stages.addFirst(checkStage(member.member(), callback, stableCaptures, namespaces, suspending));
+                upstream = stage.arguments().getFirst();
             }
-            stages.addFirst(checkStage(member.member(), callback, stableCaptures, namespaces, suspending));
-            upstream = stage.arguments().getFirst();
         }
         if (stages.isEmpty() || !upstream.equals(new Ast.NameExpr(source.name()))) {
             throw unsupported("stream stages must consume the one local upstream plan");
@@ -157,7 +174,22 @@ final class FunctionalLocalStreamLowering {
         List<Ast.Stmt> rewritten = new ArrayList<>(body.subList(0, sourceIndex));
         // Compiler-only block flag is the runtime authority to acquire and
         // retire the stdin stream lease around the entire source-task loop.
-        rewritten.add(new Ast.BlockStmt(List.of(new Ast.LoopStmt(terminalLoop(stages, sourceIndex))), true));
+        if (rx) {
+            // The reliable cold terminal acquires the same exclusive one-credit
+            // subscription as Flow. Each callback completes before the next
+            // credit; output uses checked raw stdout and an awaited flush barrier.
+            String subscription = "$local_rx_subscription_" + sourceIndex;
+            rewritten.add(new Ast.BlockStmt(List.of(
+                    local(subscription, new Ast.RuntimeCallExpr(LocalStdinFlowLowering.SUBSCRIBE,
+                            List.of(new Ast.LiteralExpr(rxMaxBytes(source.initializer()))))),
+                    new Ast.LoopStmt(terminalLoop(stages, sourceIndex, subscription)),
+                    new Ast.ExprStmt(new Ast.AwaitExpr(invoke(new Ast.NameExpr(subscription), "close"), false)),
+                    new Ast.ExprStmt(new Ast.AwaitExpr(new Ast.CallExpr(
+                            new Ast.MemberExpr(new Ast.NameExpr("stdio"), "flush_async_logs"), List.of()), false))
+            ), false));
+        } else {
+            rewritten.add(new Ast.BlockStmt(List.of(new Ast.LoopStmt(terminalLoop(stages, sourceIndex, null))), true));
+        }
         rewritten.addAll(body.subList(sourceIndex + 3, body.size()));
         return new Ast.FunctionDecl(fn.name(), fn.kind(), fn.visibility(), fn.async(), fn.suspends(),
                 fn.generator(), fn.structural(), fn.nonLexical(), fn.trapped(), fn.actorKind(),
@@ -187,6 +219,50 @@ final class FunctionalLocalStreamLowering {
                 && call.origin() == Ast.CallOrigin.DIRECT && !call.typeArgumentsPresent()
                 && call.callee().equals(new Ast.MemberExpr(new Ast.NameExpr(alias), "write_lines"))
                 && call.arguments().equals(List.of(new Ast.NameExpr(plan), endpoint("out")));
+    }
+
+    private static boolean rxSource(Ast.Expr expression, String alias) {
+        return expression instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
+                && call.origin() == Ast.CallOrigin.DIRECT
+                && call.callee().equals(new Ast.MemberExpr(new Ast.MemberExpr(new Ast.NameExpr(alias), "Observable"), "from_ch"));
+    }
+
+    private static boolean namedLiteral(Ast.Expr expression, String name, Object value) {
+        return expression instanceof Ast.NamedArgExpr named && !named.pun() && named.name().equals(name)
+                && named.value() instanceof Ast.LiteralExpr literal && value.equals(literal.value());
+    }
+
+    private static long rxMaxBytes(Ast.Expr expression) {
+        var call = (Ast.CallExpr) expression;
+        if (call.arguments().size() != 4 || !call.arguments().getFirst().equals(endpoint("in")))
+            throw unsupported("Rx requires the canonical stdin endpoint and bounded reliable strategy");
+        Long maxBytes = null;
+        boolean reliable = false, capacity = false;
+        for (Ast.Expr argument : call.arguments().subList(1, 4)) {
+            if (!(argument instanceof Ast.NamedArgExpr named) || named.pun()
+                    || !(named.value() instanceof Ast.LiteralExpr literal))
+                throw unsupported("Rx bounds and strategy require explicit literals");
+            if (named.name().equals("strategy") && !reliable
+                    && literal.value() instanceof dev.oreslang.runtime.OresSymbol symbol
+                    && symbol.kind() == dev.oreslang.runtime.OresSymbol.Kind.PROCESS
+                    && symbol.name().equals("reliable")) reliable = true;
+            else if (named.name().equals("capacity") && !capacity && Long.valueOf(1).equals(literal.value())) capacity = true;
+            else if (named.name().equals("max_bytes") && maxBytes == null && literal.value() instanceof Long bytes) maxBytes = bytes;
+            else throw unsupported("Rx supports one-credit reliable bounded input");
+        }
+        if (!reliable || !capacity || maxBytes == null || maxBytes < 1 || maxBytes > 65536)
+            throw unsupported("Rx max_bytes must be in 1..65536");
+        return maxBytes;
+    }
+
+    private static boolean rxTerminal(Ast.Stmt statement, String plan) {
+        if (!(statement instanceof Ast.ExprStmt expr) || !(expr.expression() instanceof Ast.AwaitExpr await)
+                || await.coreAdapter() || !(await.expression() instanceof Ast.CallExpr call)
+                || call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                || !call.callee().equals(new Ast.MemberExpr(new Ast.NameExpr(plan), "write_to"))
+                || call.arguments().size() != 3 || !call.arguments().getFirst().equals(endpoint("out"))) return false;
+        return call.arguments().subList(1, 3).stream().anyMatch(arg -> namedLiteral(arg, "demand", 1L))
+                && call.arguments().subList(1, 3).stream().anyMatch(arg -> namedLiteral(arg, "flush_on_complete", true));
     }
 
     private static Stage checkStage(String operation, Ast.LambdaExpr lambda, Set<String> captures,
@@ -264,7 +340,7 @@ final class FunctionalLocalStreamLowering {
         throw unsupported("callback expression is outside the closed pipeline effect profile");
     }
 
-    private static List<Ast.Stmt> terminalLoop(List<Stage> stages, int index) {
+    private static List<Ast.Stmt> terminalLoop(List<Stage> stages, int index, String subscription) {
         String prefix = "$local_stream_" + index + "_";
         Ast.TypeRef string = Ast.TypeRef.simple("String");
         Ast.TypeRef option = new Ast.TypeRef("Option", List.of(string), false);
@@ -273,9 +349,18 @@ final class FunctionalLocalStreamLowering {
         String next = prefix + "next";
         String current = prefix + "0";
         List<Ast.Stmt> body = new ArrayList<>();
-        body.add(new Ast.BindingStmt(Ast.BindingKind.VAL, checked, lineResult,
-                new Ast.ChannelOpExpr(Ast.ChannelOperation.READ, Ast.WaitMode.BLOCKING,
-                        endpoint("in"), null, false, List.of())));
+        Ast.Expr pull;
+        if (subscription != null) {
+            String credit = prefix + "credit";
+            body.add(local(credit, new Ast.CallExpr(new Ast.MemberExpr(new Ast.NameExpr(subscription), "request"),
+                    List.of(new Ast.LiteralExpr(1L)))));
+            body.add(local(prefix + "granted", invoke(take(credit), "unwrap")));
+            pull = new Ast.AwaitExpr(invoke(new Ast.NameExpr(subscription), "next"), false);
+        } else {
+            pull = new Ast.ChannelOpExpr(Ast.ChannelOperation.READ, Ast.WaitMode.BLOCKING,
+                    endpoint("in"), null, false, List.of());
+        }
+        body.add(new Ast.BindingStmt(Ast.BindingKind.VAL, checked, lineResult, pull));
         // Result.unwrap raises an ordinary guest failure carrying the original
         // error payload. It never treats Err or an empty String as EOF.
         body.add(local(next, invoke(take(lineResult), "unwrap")));
@@ -301,7 +386,8 @@ final class FunctionalLocalStreamLowering {
         }
         body.add(new Ast.BindingStmt(Ast.BindingKind.VAL, string, prefix + "line", new Ast.NameExpr(current)));
         body.add(new Ast.ExprStmt(new Ast.CallExpr(
-                new Ast.MemberExpr(endpoint("out"), "write_line"), List.of(new Ast.NameExpr(prefix + "line")))));
+                new Ast.MemberExpr(endpoint("out"), subscription == null ? "write_line" : "write"),
+                List.of(new Ast.NameExpr(prefix + "line")))));
         return List.copyOf(body);
     }
 

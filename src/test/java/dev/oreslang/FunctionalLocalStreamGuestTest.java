@@ -68,6 +68,22 @@ final class FunctionalLocalStreamGuestTest {
             }
             """;
 
+    private static final String RX_PLAN = """
+            import module support from "./support.atto";
+            import namespace rx from std.rx;
+            susp fnc run(String level) -> int {
+              val source = rx.Observable.from_ch(stdio.in, strategy: #reliable, capacity: 1, max_bytes: 65536);
+              val output = source
+                .map(|line| -> support.decode(line))
+                .filter(|event| -> event.level eq level)
+                .concat_map_async(susp |event| -> { return await support.lookup(take! event); }, max_in_flight: 1)
+                .filter(|row| -> support.keep(row))
+                .map(|row| -> support.encode(take! row) + "\\n");
+              await output.write_to(stdio.out, demand: 1, flush_on_complete: true);
+              return 0;
+            }
+            """;
+
     private record Run(int exit, String stdout, String stderr) { }
 
     private Run execute(String main, String input) throws Exception {
@@ -153,6 +169,50 @@ final class FunctionalLocalStreamGuestTest {
                   return 42;
                 }
                 """, "bad\nnext\n");
+        assertEquals(42, result.exit(), result.stderr());
+        assertEquals("", result.stdout());
+    }
+
+    @Test void reliableRxHasExclusiveDemandOrderedAsyncStagesAndRawFlushedOutput() throws Exception {
+        Run result = execute(RX_PLAN, """
+                pub susp fnc main() -> int {
+                  val status = await run("keep");
+                  val eof = readch stdio.in;
+                  if eof.is_err() do return 1; fi
+                  if (take! eof).unwrap().is_some() do return 2; fi
+                  return status + 42;
+                }
+                """, "alpha\nskip\n\nomega");
+        assertEquals(42, result.exit(), result.stderr());
+        assertEquals("alpha\n\nomega\n", result.stdout());
+    }
+
+    @Test void rxRejectsUnprovedDemandAndPlanEscapes() throws Exception {
+        for (String invalid : new String[] {
+                RX_PLAN.replace("#reliable", "#drop"),
+                RX_PLAN.replace("max_in_flight: 1", "max_in_flight: 2"),
+                RX_PLAN.replace("capacity: 1", "capacity: 2"),
+                RX_PLAN.replace("demand: 1", "demand: 2"),
+                RX_PLAN.replace("flush_on_complete: true", "flush_on_complete: false"),
+                RX_PLAN.replace("await output.write_to", "val alias = output; await output.write_to")
+        }) {
+            RuntimeException failure = assertThrows(RuntimeException.class, () -> execute(invalid,
+                    "pub susp fnc main() -> int { return await run(\"keep\"); }", "one\n"), invalid);
+            assertTrue(failure.toString().contains("E_STREAM_LOCAL_PROFILE"), failure.toString());
+        }
+    }
+
+    @Test void rxQuotaFailureReleasesSubscriptionWithoutExtraOutput() throws Exception {
+        Run result = execute(RX_PLAN.replace("max_bytes: 65536", "max_bytes: 3"), """
+                pub susp fnc main() -> int {
+                  val failed = trap! await run("keep");
+                  if failed.is_ok() do return 1; fi
+                  val next = readch stdio.in;
+                  val line = (take! next).unwrap();
+                  if (take! line).unwrap() neq "next" do return 2; fi
+                  return 42;
+                }
+                """, "😀\nnext\n");
         assertEquals(42, result.exit(), result.stderr());
         assertEquals("", result.stdout());
     }
