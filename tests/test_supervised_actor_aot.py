@@ -45,9 +45,9 @@ class LifecycleTests(unittest.TestCase):
     def test_hosted_admission(self):
         base = ROOT / "tools/supervised"
         for name, cap, code, output, diagnostic in [
-            ("siblings", "1", 1, b"", b"E_SPAWN_QUOTA\\n"),
+            ("siblings", "1", 1, b"", b"E_SPAWN_QUOTA\n"),
             ("siblings", "2", 0, b"42", None),
-            ("ordinary", "01", 1, b"", b"E_SPAWN_POLICY\\n"),
+            ("ordinary", "01", 1, b"", b"E_SPAWN_POLICY\n"),
             ("counter", "1", 0, b"742", None),
         ]:
             with self.subTest(name=name, cap=cap):
