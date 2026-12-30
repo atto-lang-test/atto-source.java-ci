@@ -61,6 +61,13 @@ final class ConcreteTaskPayloadGuestTest {
         runGuest(TYPES + BODY);
     }
 
+    @Test void emptyPlacementPreservesIndependentOwnedNestedResults() throws Exception {
+        runGuest(TYPES + BODY.replace("task<Result<Option<User>,String>> {",
+                        "task<Result<Option<User>,String>> with {} {")
+                .replace("task<Result<Array<Entry>,String>> {",
+                        "task<Result<Array<Entry>,String>> with {} {"));
+    }
+
     @Test void importedNominalResultsAndSplitReceipts() throws Exception {
         Files.writeString(directory.resolve("payload.atto"), """
                 define pub module payload as
