@@ -1,7 +1,26 @@
 # Bounded list guest compiler
 
-This explicit compiler entry point uses the strict Java parser. The general
-launcher still rejects comprehensions. The compiler emits straight-line
+The launcher accepts two explicit Linux build profiles for .atto files.
+The general execution path and existing three-argument build are unchanged.
+
+```sh
+# Use a GraalVM JDK with native-image installed.
+export GRAALVM_HOME=/absolute/path/to/graalvm
+oreslang build --list-native input.atto ./guest-native
+
+# Use the independent C++ frontend from atto-source.llvm PR 2574.
+export ATTO_LIST_LLVM_DRIVER=/absolute/path/to/tools/list-aot/build_list_aot.py
+export ATTO_LIST_FRONTEND=/absolute/path/to/list_frontend
+oreslang build --list-llvm input.atto ./guest-llvm
+```
+
+Use trusted absolute tool paths. The LLVM route requires /usr/bin/python3,
+LLVM 19 and cc. Both routes accept regular non-symlink inputs up to
+128 KiB. They snapshot the input in a private temporary directory beside
+the requested output, require a new output path and publish by hard link.
+Missing tools and rejected guests fail without switching backends.
+
+The Java profile uses the strict parser. The compiler emits straight-line
 Java and LLVM IR with ordinary loops and conditionals. It does not embed
 Atto source, a parser, or a guest interpreter in the generated program.
 There is no implicit change to NativeBuildMode or release qualification.
@@ -46,3 +65,8 @@ Boolean projections store canonical 0 or 1 in the existing 64-bit element
 slots. Loads recover a Boolean before evaluating guards. A declared
 List<bool> gives an empty literal its element type. Mixed elements,
 implicit integer truthiness, and arithmetic on Booleans are rejected.
+
+Run `bash ci/list-aot/test-cli-llvm.sh "$CLASSPATH"` with the complete
+launcher classpath and the LLVM tool variables above to test the real
+OresMain routing. The narrower Native Image workflow invokes the same
+ListBuildCommand handler directly without the full launcher dependencies.
