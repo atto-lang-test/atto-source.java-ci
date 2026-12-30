@@ -2971,6 +2971,10 @@ public final class OwnershipChecker {
                         if (ownerClass != null) {
                             Ast.FieldDecl slot = findField(
                                     ownerClass, member.member(), new LinkedHashSet<>());
+                            if (argument == member) {
+                                ValueInfo payload = takeSolePayload(member, ownerClass, slot, scope);
+                                if (payload != null) yield payload;
+                            }
                             if (slot != null && slot.bindingKind() != Ast.BindingKind.LET) {
                                 throw error(E_MUTABILITY, "cannot rt take immutable/final class field '"
                                         + ownerClass.name() + "." + member.member() + "'");
@@ -7787,6 +7791,41 @@ public final class OwnershipChecker {
         if (type.isBorrow()) type = type.borrowedTarget();
         if (isMutexGuardType(type)) type = type.arguments().getFirst();
         return type;
+    }
+
+    /**
+     * A direct take of the sole affine payload of a plain fixed record can
+     * consume the entire local. No other slot needs a destructor or retains
+     * independent ownership. The normal move ledger handles aliases, loan
+     * conflicts, joins, loop edges and exceptional exits.
+     */
+    private ValueInfo takeSolePayload(Ast.MemberExpr member, Ast.ClassDecl owner,
+                                      Ast.FieldDecl slot, Scope scope) {
+        if (!(member.receiver() instanceof Ast.NameExpr name) || slot == null
+                || slot.bindingKind() != Ast.BindingKind.VAL || owner.isAbstract()
+                || owner.actorKind() != Ast.ActorKind.NONE || owner.constructor() != null
+                || !owner.parents().isEmpty() || !owner.interfaces().isEmpty()
+                || !owner.genericParameters().isEmpty() || !owner.methods().isEmpty()
+                || !owner.annotations().isEmpty() || !owner.sealedStateFields().isEmpty()) return null;
+        VarState binding = scope.lookup(name.name());
+        if (binding == null || binding.origin != Origin.LOCAL || binding.kind != ValueKind.MOVE_ONLY
+                || binding.rebindable || binding.borrowSource != null || binding.aliasSource != null
+                || !binding.aggregateSources.isEmpty() || binding.type.isBorrow()
+                || !binding.type.arguments().isEmpty() || hasLocalTypeAliasNamed(binding.type.name())) return null;
+        for (var field : owner.fields()) {
+            if (!field.annotations().isEmpty() || field.initializer() != null
+                    || field.bindingKind() != Ast.BindingKind.VAL
+                    || field.type() == null || containsBorrowType(field.type())
+                    || containsMutexGuardType(field.type())
+                    || field != slot && !isCopyType(field.type())) return null;
+        }
+        if (kindOfType(slot.type()) != ValueKind.MOVE_ONLY) return null;
+        requireNoLinePlanAlias(binding, scope);
+        ValueInfo payload = checkExpr(member, scope, false);
+        if (payload.kind != ValueKind.MOVE_ONLY || isBorrowValue(payload)
+                || !slot.type().equals(payload.type)) return null;
+        move(binding, name.name());
+        return new ValueInfo(payload.type, ValueKind.MOVE_ONLY, null);
     }
 
     private Ast.ClassDecl classOfReceiver(Ast.Expr receiver, Scope scope) {

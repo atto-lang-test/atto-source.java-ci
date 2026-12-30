@@ -2090,12 +2090,10 @@ public final class TypeChecker {
                         false,
                         "parameter '" + param.name() + "' of actor callable '" + module + "." + fn.name() + "'");
             }
-            // A suspends frame is not a Task (SUSPENDS_AWAIT_EXECUTION_CONTEXT_V1):
-            // it may take a Future it will await. Other non-Send capabilities,
-            // such as #2440's ActorGroup/Topic/Subscription handles, still may
-            // not cross into a suspendable frame.
+            // A suspending function keeps its caller's execution. Independent
+            // tasks and generators still require the normal transfer proof.
             if (fn.async() || asyncGeneratorProtocol
-                    || (fn.suspends() && !containsFutureType(parameterType))) {
+                    || (fn.suspends() && !fitsContinuationFrame(parameterType))) {
                 validateAsyncBoundaryType(
                         parameterType,
                         false,
@@ -2130,7 +2128,7 @@ public final class TypeChecker {
                     "return type of actor callable '" + module + "." + fn.name() + "'");
         }
         if (fn.async() || asyncGeneratorProtocol
-                || (fn.suspends() && !containsFutureType(returns))) {
+                || (fn.suspends() && !fitsContinuationFrame(returns))) {
             validateAsyncBoundaryType(
                     returns,
                     true,
@@ -11759,14 +11757,53 @@ public final class TypeChecker {
         throw new IllegalArgumentException("assignment target '" + member.member() + "' is not a mutable data field");
     }
 
-    /** True when the type is or contains a Future (through generic arguments). */
-    private static boolean containsFutureType(Type type) {
-        if (!(type instanceof Named named)) return false;
-        if (named.name().equals("Future")) return true;
-        for (Type argument : named.arguments()) {
-            if (containsFutureType(argument)) return true;
+    /**
+     * A suspended caller can retain an affine Future and recover it exactly
+     * once. This is a frame-local proof, never a Send/Sync or capture grant.
+     * Every sibling and the eventual payload must qualify independently.
+     */
+    private boolean fitsContinuationFrame(Type type) {
+        return new ContinuationProof().admits(type, 0);
+    }
+
+    private final class ContinuationProof {
+        private final Set<Ast.ClassDecl> visiting = new LinkedHashSet<>();
+        private int remaining = 4096;
+
+        private boolean admits(Type type, int depth) {
+            if (depth >= 128 || --remaining < 0) return false;
+            if (isSendSafe(type, new LinkedHashSet<>(), Map.of())) return true;
+            if (!(type instanceof Named named)) return false;
+            List<Type> args = named.arguments();
+            switch (named.name()) {
+                case "Future":
+                    return args.size() == 1 && (args.getFirst() == Primitive.VOID
+                            || admits(args.getFirst(), depth + 1));
+                case "Option":
+                    return args.size() == 1 && admits(args.getFirst(), depth + 1);
+                case "Result":
+                    return args.size() == 2 && admits(args.getFirst(), depth + 1)
+                            && admits(args.getLast(), depth + 1);
+                default:
+                    // Inspect plain, concrete records only. Never tunnel a
+                    // Future through a transport, resource or alias wrapper.
+                    if (!args.isEmpty()) return false;
+            }
+            Ast.ClassDecl owner = findClass(named.name());
+            if (owner == null || owner.actorKind() != Ast.ActorKind.NONE
+                    || !owner.parents().isEmpty() || !owner.genericParameters().isEmpty()
+                    || owner.fields().isEmpty() || !visiting.add(owner)) return false;
+            try {
+                Type nominal = nominalClassType(owner);
+                for (Ast.FieldDecl field : owner.fields()) {
+                    if (field.bindingKind() == Ast.BindingKind.LET
+                            || !admits(resolve(field.type(), Set.of(), nominal), depth + 1)) return false;
+                }
+                return true;
+            } finally {
+                visiting.remove(owner);
+            }
         }
-        return false;
     }
 
     private void validateAsyncBoundaryType(
