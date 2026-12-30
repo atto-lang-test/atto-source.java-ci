@@ -284,7 +284,7 @@ public final class Parser {
                       pub let string message;
                     end
                     """);
-    private final java.util.Set<String> usedPreludeProducts = new java.util.LinkedHashSet<>();
+    private java.util.Set<String> usedPreludeProducts = new java.util.LinkedHashSet<>();
 
     /** Root `pure fnc` / `pure routine` declarations, verified after parsing. */
     private final List<Ast.FunctionDecl> pureFunctionDecls = new ArrayList<>();
@@ -1357,10 +1357,7 @@ public final class Parser {
         }
 
         for (String product : usedPreludeProducts) {
-            boolean declared = rootDeclarations.stream().anyMatch(d ->
-                    (d instanceof Ast.ClassDecl c && c.name().equals(product))
-                            || (d instanceof Ast.TypeAliasDecl a && a.name().equals(product)));
-            if (!declared) {
+            if (!declaresProduct(rootDeclarations, product)) {
                 Ast.Program prelude = new Parser(new Lexer(PRELUDE_PRODUCTS.get(product)).scan()).parseProgram();
                 for (Ast.ModuleDecl module : prelude.modules()) {
                     for (Ast.Decl declaration : module.declarations()) {
@@ -1936,6 +1933,12 @@ public final class Parser {
         }
     }
 
+    private static boolean declaresProduct(List<Ast.Decl> declarations, String name) {
+        return declarations.stream().anyMatch(d ->
+                d instanceof Ast.ClassDecl c && c.name().equals(name)
+                || d instanceof Ast.TypeAliasDecl a && a.name().equals(name));
+    }
+
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         rejectModuleCompilerAnnotations(annotations);
         String name = consume(IDENT, "expected flat module name").lexeme();
@@ -1954,6 +1957,10 @@ public final class Parser {
         List<ForwardType> enclosing = moduleForwards;
         List<ForwardType> forwards = new ArrayList<>();
         moduleForwards = forwards;
+        // Resolve forward references against the completed module before
+        // requesting any file-root Pair, Entry or Error prelude declarations.
+        var outerProducts = usedPreludeProducts;
+        usedPreludeProducts = new java.util.LinkedHashSet<>();
         try {
             while (!check(END) && !check(EOF)) {
                 Ast.Decl declaration = parseModuleMember();
@@ -1961,7 +1968,11 @@ public final class Parser {
             }
             consume(END, "expected 'end' to close module " + name);
             validateForwardTypes(forwards, declarations, "module " + name);
+            for (String product : usedPreludeProducts) {
+                if (!declaresProduct(declarations, product)) outerProducts.add(product);
+            }
         } finally {
+            usedPreludeProducts = outerProducts;
             moduleForwards = enclosing;
         }
         return new Ast.ModuleDecl(name, annotations, contracts, declarations, visibility);
