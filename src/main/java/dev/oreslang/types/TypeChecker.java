@@ -80,6 +80,7 @@ public final class TypeChecker {
     private final Set<Ast.RuntimeCallExpr> checkedCaughtRethrows =
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private boolean checkedI64Arithmetic;
+    private boolean checkedI32LiteralOperands;
     /** Selected lexical prelude profile; defaults to hosted Java for compatibility. */
     private AutomaticPrelude.Profile preludeProfile = AutomaticPrelude.Profile.HOSTED;
     /** Exact return spelling scoped to the checked source callable. */
@@ -501,6 +502,13 @@ public final class TypeChecker {
         return checkTypesWithDiagnostics(program, strictAttoEquality, AutomaticPrelude.Profile.HOSTED);
     }
 
+    /** Checked i32 primitive profile. Only fitting literal factors and equality
+     * operands with an independently proven i32 counterpart may specialize width. */
+    public static TypeCheckResult checkCheckedI32PrimitiveTypes(Ast.Program program) {
+        return checkTypesWithDiagnostics(program, true, AutomaticPrelude.Profile.HOSTED,
+                true, false, null, false, true);
+    }
+
     public static TypeCheckResult checkTypesWithDiagnostics(
             Ast.Program program, AutomaticPrelude.Profile preludeProfile) {
         return checkTypesWithDiagnostics(program, false, preludeProfile);
@@ -600,6 +608,16 @@ public final class TypeChecker {
             AutomaticPrelude.Profile preludeProfile, boolean checkedI64Arithmetic,
             boolean canonicalStdoutCheckOnly,
             java.util.function.Consumer<BufferedStdioParkingProof> proofSink, boolean closedExecutable) {
+        return checkTypesWithDiagnostics(program, strictAttoEquality, preludeProfile,
+                checkedI64Arithmetic, canonicalStdoutCheckOnly, proofSink, closedExecutable, false);
+    }
+
+    private static TypeCheckResult checkTypesWithDiagnostics(
+            Ast.Program program, boolean strictAttoEquality,
+            AutomaticPrelude.Profile preludeProfile, boolean checkedI64Arithmetic,
+            boolean canonicalStdoutCheckOnly,
+            java.util.function.Consumer<BufferedStdioParkingProof> proofSink, boolean closedExecutable,
+            boolean checkedI32LiteralOperands) {
         if (preludeProfile == null) {
             throw new IllegalArgumentException("prelude profile cannot be null");
         }
@@ -616,6 +634,7 @@ public final class TypeChecker {
         checker.strictAttoEquality = strictAttoEquality;
         checker.nominalEnums = NominalEnumRegistry.forProgram(program);
         checker.checkedI64Arithmetic = checkedI64Arithmetic || strictAttoEquality;
+        checker.checkedI32LiteralOperands = checkedI32LiteralOperands;
         checker.preludeProfile = preludeProfile;
         checker.validateImports(program);
         checker.collect(program);
@@ -14321,6 +14340,12 @@ public final class TypeChecker {
                     || (checkedI64Arithmetic && arithmetic.operator().equals("/")))) {
             String left = strictNumericSource(arithmetic.left(), env);
             String right = strictNumericSource(arithmetic.right(), env);
+            // The primitive matrix admits checked literal factors. Keep additive
+            // source-width requirements, including desugared increment, intact.
+            if (checkedI32LiteralOperands && arithmetic.operator().equals("*")
+                    && contextualCheckedI32Pair(arithmetic.left(), left, arithmetic.right(), right)) {
+                return "i32";
+            }
             return left != null && left.equals(right) ? left : null;
         }
         if (expr instanceof Ast.CallExpr linked && checkedLinkedIntCallScopes.get(linked) == env)
@@ -14493,10 +14518,22 @@ public final class TypeChecker {
         }
     }
 
+    private static boolean fittingI32Literal(Ast.Expr expr) {
+        Long value = contextualIntegerLiteral(expr);
+        return value != null && value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE;
+    }
+
+    private static boolean contextualCheckedI32Pair(
+            Ast.Expr left, String leftWidth, Ast.Expr right, String rightWidth) {
+        return ("i32".equals(leftWidth) && "int".equals(rightWidth) && fittingI32Literal(right))
+                || ("i32".equals(rightWidth) && "int".equals(leftWidth) && fittingI32Literal(left));
+    }
+
     private void requireStrictNumericEqualitySourceTypes(
             Ast.Expr left, Ast.Expr right, Env env) {
         String leftSource = strictNumericSource(left, env);
         String rightSource = strictNumericSource(right, env);
+        if (checkedI32LiteralOperands && contextualCheckedI32Pair(left, leftSource, right, rightSource)) return;
         if (leftSource == null || rightSource == null) {
             throw new IllegalArgumentException(
                     "ATTO_STRICT_UNRESOLVED_NUMERIC_WIDTH: equality requires "
