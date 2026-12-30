@@ -141,3 +141,90 @@ native carrier threads on the JVM and Erlang/OTP 29.1.2. The embedded
 counter comes from `DirectorInventoryTest` and the probe from
 `TheatreRecoveryTest`. Loading a native carrier library does not compile
 the guest to a native executable.
+
+## I/O on the restart path
+
+A Java Flight Recorder comparison on this host tracked file and socket
+events across 50 warmups and 500 measured recoveries per fresh JVM. Three
+runs at `b68a464e1aef62464a67f3c230c24c5c0f035e5e` each recorded 68 reads
+of `/dev/urandom` on the actor restart path. The stacks passed through
+`UUID.randomUUID`, `ActorId.create` and `Supervisor.resumeRestarts`.
+Summed event durations were 0.471, 0.469 and 0.402 ms per run. These reads
+cannot explain most of the recovery time.
+
+The runtime now initializes an instance of the JDK
+[DRBG provider](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/security/DrbgParameters.html)
+at startup and uses it for new actor UUIDs. Bootstrap requires that provider.
+The change leaves group secrets and capability checks alone. Three equivalent
+runs showed zero random-device reads on actor threads. All six recordings
+showed 356 class-file reads on runtime threads and zero socket events there.
+Class loading still needs separate cold-start measurement. The provider and
+its reseed behavior are platform-dependent. This is a JVM observation. Full syscall coverage and Native Image
+behavior require separate evidence.
+
+Reproduce in a compiled checkout, keeping the recording separate from the
+latency samples. The default event throttle can hide most short reads.
+
+```sh
+jfr configure --input default.jfc --output target/recovery.jfc \
+  jdk.FileRead#threshold=0ms jdk.FileWrite#threshold=0ms \
+  jdk.SocketRead#threshold=0ms jdk.SocketWrite#threshold=0ms \
+  jdk.FileRead#throttle=1000000/s jdk.FileWrite#throttle=1000000/s \
+  jdk.SocketRead#throttle=1000000/s jdk.SocketWrite#throttle=1000000/s
+mvn -B -ntp -Dores.runtime.carriers=native \
+  "-DargLine=-XX:StartFlightRecording=filename=$PWD/target/recovery.jfr,settings=$PWD/target/recovery.jfc,dumponexit=true" \
+  '-Dtest=TheatreRecoveryTest#repeatedCrashToFirstUsefulReplies' surefire:test
+jfr print --events jdk.FileRead,jdk.FileWrite,jdk.SocketRead,jdk.SocketWrite \
+  --stack-depth 32 target/recovery.jfr
+```
+
+## Follow-up recovery comparison
+
+After moving actor ID initialization to runtime startup, the same five-pair
+protocol at `e93e8d868a49bb15f0b9137a7716334becd33b7b` gave the following
+medians of per-process percentiles. Recordings were off for these runs.
+Raw runs are appended to [the samples](theatre-recovery-samples.txt).
+
+| Interval | Implementation | p50 μs | p95 μs | p99 μs |
+| --- | --- | ---: | ---: | ---: |
+| healthy | Atto Java | 34.750 | 81.083 | 154.459 |
+| healthy | Erlang/OTP | 0.459 | 0.666 | 1.750 |
+| neighbor | Atto Java | 54.292 | 103.000 | 215.667 |
+| neighbor | Erlang/OTP | 1.708 | 3.834 | 6.792 |
+| recovery | Atto Java | 193.750 | 537.791 | 923.750 |
+| recovery | Erlang/OTP | 5.542 | 11.333 | 16.667 |
+
+The before and after Java samples overlap. No causal speedup is established.
+OTP still has a substantial lead on this workload. For transport pressure,
+[the stalled-peer test](https://github.com/atto-lang/atto-source.java/pull/3999)
+exercises the separate connection-pool exhaustion problem.
+
+## LLVM comparison
+
+[LLVM #2587](https://github.com/atto-lang/atto-source.llvm/pull/2587) ran
+compiled native actors using the checked incarnation ID ABI. Its Rust
+source actor suite exercised 16 guest programs and 49 negative cases.
+The frame quota probe ran compiler-generated actor handlers in a host
+driver. At both O0 and O2, 20 trials each observed two panic notices
+and a healthy peer returning 42. The macOS driver omitted the guest
+main with `llvm-extract` to run the host sequence.
+
+For a direct comparison, feed the same Java test inputs to
+`oreslang-llvmc --check` and then to `oreslang-llvmc` without that flag.
+The compiler at `a621af52d4af3b9f29ded0176b6d51fcab2eb261` rejected
+each input in both modes and emitted zero bytes of IR.
+
+| Guest input | First LLVM diagnostic |
+| --- | --- |
+| `DirectorInventoryTest.counterSource` with multipliers 1 and 10 | Expected an initializer after the integer field |
+| `theatre/recovery-subscriber.atto` and `contracts/v1/fixtures/actor-pubsub-v1.atto` | Requires a scalar field |
+| `actor-graph/v1/three-stage-explicit-coordinator.ores` | Actor implements requires additional lowering |
+
+These are the first admission failures. Fixing them alone cannot prove
+Director, Ensemble or stateful upgrades. The native scheduler's latency from send to
+callback excludes the crash, physical retirement, replacement
+and guest replies. Keep it out of the recovery comparison until both
+backends execute the full trace. For tenant admission, require the same
+untrusted guest to pass isolation, termination and neighbor progress
+checks. Both backends currently deny that execution profile in the tested
+entry points.

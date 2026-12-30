@@ -47,3 +47,46 @@ THEATRE java recovery n=500 p50_ns=192042 p95_ns=547833 p99_ns=823250 max_ns=168
 THEATRE otp healthy n=500 p50_ns=459 p95_ns=667 p99_ns=1500 max_ns=4083
 THEATRE otp neighbor n=500 p50_ns=1708 p95_ns=3333 p99_ns=6709 max_ns=12709
 THEATRE otp recovery n=500 p50_ns=5542 p95_ns=10750 p99_ns=15000 max_ns=26834
+
+Follow-up with runtime-local actor ID generation
+Commit e93e8d868a49bb15f0b9137a7716334becd33b7b
+Tree 953f7fc74dd47a973ae9a0d5e9731508eca3c449
+Same host, runtimes, warmup, sample count and alternating order. No JFR.
+Changed fixture blob
+31c879ffbf04d6aefd9357590b6bb2f944e6c2d1  TheatreRecoveryTest.java
+
+run 1
+THEATRE java healthy n=500 p50_ns=34167 p95_ns=78292 p99_ns=115958 max_ns=1042042
+THEATRE java neighbor n=500 p50_ns=51708 p95_ns=104250 p99_ns=215667 max_ns=1549750
+THEATRE java recovery n=500 p50_ns=186459 p95_ns=537791 p99_ns=883500 max_ns=1656375
+THEATRE otp healthy n=500 p50_ns=459 p95_ns=750 p99_ns=1833 max_ns=3834
+THEATRE otp neighbor n=500 p50_ns=1709 p95_ns=4125 p99_ns=6792 max_ns=10292
+THEATRE otp recovery n=500 p50_ns=5625 p95_ns=12166 p99_ns=16792 max_ns=19584
+run 2
+THEATRE java healthy n=500 p50_ns=36750 p95_ns=81083 p99_ns=186125 max_ns=1312625
+THEATRE java neighbor n=500 p50_ns=54292 p95_ns=100958 p99_ns=213417 max_ns=2643083
+THEATRE java recovery n=500 p50_ns=201125 p95_ns=535542 p99_ns=954542 max_ns=2957500
+THEATRE otp healthy n=500 p50_ns=459 p95_ns=709 p99_ns=1750 max_ns=12250
+THEATRE otp neighbor n=500 p50_ns=1708 p95_ns=4167 p99_ns=5667 max_ns=7625
+THEATRE otp recovery n=500 p50_ns=5542 p95_ns=11500 p99_ns=16667 max_ns=28125
+run 3
+THEATRE java healthy n=500 p50_ns=34667 p95_ns=78875 p99_ns=120167 max_ns=1000334
+THEATRE java neighbor n=500 p50_ns=53917 p95_ns=103000 p99_ns=175792 max_ns=587250
+THEATRE java recovery n=500 p50_ns=192959 p95_ns=522833 p99_ns=912166 max_ns=3537750
+THEATRE otp healthy n=500 p50_ns=459 p95_ns=666 p99_ns=1458 max_ns=2375
+THEATRE otp neighbor n=500 p50_ns=1709 p95_ns=3834 p99_ns=7125 max_ns=11125
+THEATRE otp recovery n=500 p50_ns=5583 p95_ns=11041 p99_ns=15917 max_ns=20833
+run 4
+THEATRE java healthy n=500 p50_ns=36042 p95_ns=84042 p99_ns=154459 max_ns=581083
+THEATRE java neighbor n=500 p50_ns=56417 p95_ns=99833 p99_ns=223958 max_ns=587792
+THEATRE java recovery n=500 p50_ns=196250 p95_ns=567625 p99_ns=952250 max_ns=1689292
+THEATRE otp healthy n=500 p50_ns=459 p95_ns=625 p99_ns=1250 max_ns=4542
+THEATRE otp neighbor n=500 p50_ns=1708 p95_ns=3375 p99_ns=5958 max_ns=11958
+THEATRE otp recovery n=500 p50_ns=5500 p95_ns=10500 p99_ns=16792 max_ns=21625
+run 5
+THEATRE java healthy n=500 p50_ns=34750 p95_ns=81542 p99_ns=158375 max_ns=1261208
+THEATRE java neighbor n=500 p50_ns=54917 p95_ns=105250 p99_ns=306916 max_ns=2740792
+THEATRE java recovery n=500 p50_ns=193750 p95_ns=551625 p99_ns=923750 max_ns=3026292
+THEATRE otp healthy n=500 p50_ns=459 p95_ns=625 p99_ns=2041 max_ns=11625
+THEATRE otp neighbor n=500 p50_ns=1708 p95_ns=3625 p99_ns=9500 max_ns=12625
+THEATRE otp recovery n=500 p50_ns=5541 p95_ns=11333 p99_ns=15625 max_ns=19583
