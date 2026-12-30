@@ -31,7 +31,7 @@ jobs:
             ec6927a7a76eab469908a033806e863416126fcd|86a042b83bf8897f506351c27515c6e4ddd41016) ;;
             *) echo "Replay source changed; review model assumptions"; exit 1 ;;
           esac
-          test "$(git hash-object formal/ReplayWindowAbsoluteSymbolic.smt2)" = c84712c2db76c5d884222f7fd256b11f605cc5d1
+          test "$(git hash-object formal/ReplayWindowAbsoluteSymbolic.smt2)" = 78ce3b99cae0a7a73d8c198ebc388b6687855908
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends z3
           z3 --version
