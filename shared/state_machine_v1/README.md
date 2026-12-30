@@ -115,5 +115,21 @@ Each transfer invalidates its input and reserves the new name in both arms.
 The IR keeps the original binding and the ordered transfer destinations.
 Only the last name can be matched. Transfers do not advance actor revisions
 or allocate guest storage. The local pilot permits up to 256 transfers and
-requires a final exhaustive match. It does not support returning a result
-across a function boundary, storing it in a collection or awaiting with it live.
+requires a final exhaustive match. Storage in collections and suspension with
+a live result remain unsupported.
+
+### Consuming helper calls
+
+In relay.atto, relay takes one result by ownership and returns exactly that
+input via take!. Its input and output must identify the same guarded edge
+types, even for an uncalled helper. The caller consumes the live binding in
+the argument and must bind the returned value to a fresh name.
+
+    const forwarded = relay(take! attempt);
+    return match take! forwarded over
+
+Up to 64 such helpers may precede main. Each body consists only of a consuming
+return with optional return or caret marker. No aliases, nested calls inside
+the helper, side effects or alternate returns are allowed. The checker records
+the helper name by transfer index. Scalar lowering erases these identity calls
+after checking. This is not an ABI for arbitrary owned results.

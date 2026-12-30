@@ -26,6 +26,8 @@ struct TransitionResult {
   Name operation;
   ErrorPayload error;
   std::vector<Name> transfers;
+  // Index into transfers and statically checked identity callable.
+  std::map<std::size_t,Name> calls;
 };
 struct TypedProgram {
   Machine graph;
@@ -107,6 +109,38 @@ class ProgramParser {
     if (type.original.text!=ir.graph.states.at(ir.owners.at(result.original).state).name.text)
       reject("RESULT_ORIGINAL",type.original.offset);
     if (type.error.text!=result.error.type.text) reject("RESULT_ERROR",type.error.offset);
+  }
+  std::map<std::string,ResultType> forwarders;
+  void forwarder(Name name) {
+    if (forwarders.contains(name.text) || name.text==ir.graph.name.text || name.text=="take" || name.text=="rt")
+      reject("DUPLICATE_BINDING",name.offset);
+    p.expect("(");
+    transfer_prefix();
+    const auto arg=p.identifier();
+    p.expect(":");
+    const auto input=annotation(p);
+    if (!input) reject("RESULT_SIGNATURE",p.start);
+    p.expect(")"); p.expect(":");
+    const auto output=annotation(p);
+    if (!output || output->next.text!=input->next.text ||
+        output->original.text!=input->original.text || output->error.text!=input->error.text)
+      reject("RESULT_SIGNATURE",name.offset);
+    // Validate even uncalled functions against a real guarded edge.
+    bool compatible=false;
+    for (const auto& edge : ir.graph.edges) {
+      if (edge.nonzero.text.empty()) continue;
+      const auto error=edge.error_type.text.empty() ? "NonZeroGuardError" : edge.error_type.text;
+      if (edge.from.text==input->original.text && edge.to.text==input->next.text &&
+          error==input->error.text) { compatible=true; break; }
+    }
+    if (!compatible) reject("RESULT_SIGNATURE",name.offset);
+    p.expect("{");
+    return_marker();
+    transfer_prefix();
+    const auto returned=p.identifier();
+    if (returned.text!=arg.text) reject("RESULT_BINDING",returned.offset);
+    p.expect(";"); p.expect("}");
+    forwarders.emplace(name.text,*input);
   }
   bool guarded_binding() const {
     Parser look=p;
@@ -252,7 +286,13 @@ public:
       edges.emplace(std::make_pair(states.at(e.from.text),to),e.operation.text);
       if (!e.operation.text.empty()) operations.emplace(e.operation.text,to);
     }
-    p.expect("fnc"); p.expect("main"); p.expect("(");
+    p.expect("fnc");
+    while (!p.take("main")) {
+      if (forwarders.size()>=64) reject("LIMIT",p.start);
+      forwarder(p.identifier());
+      p.expect("fnc");
+    }
+    p.expect("(");
     do {
       if (arguments.size() == 4) reject("LIMIT",p.start);
       const auto arg = p.identifier();
@@ -385,7 +425,7 @@ private:
     } else {
       error.slots.push_back({{{"int",op.offset},{"rejected_value",op.offset}},success.ir.condition});
     }
-    ir.transition=TransitionResult{result,live,success.live,op,error,{}};
+    ir.transition=TransitionResult{result,live,success.live,op,error,{},{}};
     if (type) check_result(*type);
     if (result) {
       // The only permitted intervening statements transfer the entire result.
@@ -403,11 +443,21 @@ private:
         if (bindings.contains(dest.text) || arguments.contains(dest.text))
           reject("DUPLICATE_BINDING",dest.offset);
         success.p.expect("=");
-        if (success.p.token!="take" && success.p.token!="rt")
+        const bool call=forwarders.contains(std::string(success.p.token));
+        if (call) {
+          const auto function=success.p.identifier();
+          if (arguments.contains(function.text) || bindings.contains(function.text))
+            reject("RESULT_BINDING",function.offset);
+          check_result(forwarders.at(function.text));
+          ir.transition->calls.emplace(ir.transition->transfers.size(),function);
+          success.p.expect("(");
+        }
+        if (!call && success.p.token!="take" && success.p.token!="rt")
           reject("UNHANDLED_FAILURE",success.p.start);
         success.transfer_prefix();
         const auto from=success.p.identifier();
         if (from.text!=current_result.text) reject("RESULT_BINDING",from.offset);
+        if (call) success.p.expect(")");
         success.p.expect(";");
         reserve(dest);
         ir.transition->transfers.push_back(dest);
