@@ -4620,6 +4620,16 @@ public final class TypeChecker {
                     throw new IllegalArgumentException("'for await' is only valid inside an async fnc/routine or async generator");
                 }
                 element = asyncIterableElementType(iterable);
+            } else if (iterable instanceof Borrow borrow && !borrow.mutable()
+                    && borrow.target() instanceof ListType sequence) {
+                Type item = sequence.element();
+                if (!nativeCollectionCopyScalar(item)) {
+                    if (loop.mutableReferent() || loop.bindingKind() != Ast.BindingKind.CONST)
+                        throw new IllegalArgumentException("read-only array iteration requires a const element binding");
+                    element = new Borrow(item, false);
+                } else {
+                    element = item;
+                }
             } else {
                 element = iterableElementType(iterable);
             }

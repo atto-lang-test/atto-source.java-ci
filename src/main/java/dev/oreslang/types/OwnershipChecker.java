@@ -2195,14 +2195,31 @@ public final class OwnershipChecker {
                 rejectRetainedOperandLoan(iterable, "borrowed generator iterable");
             }
             Ast.TypeRef elementType = iterableElementType(iterable.type, loop.asyncIteration());
+            VarState elementLender = null;
+            if (!loop.asyncIteration() && iterable.type.isBorrow() && !iterable.type.mutableBorrow()
+                    && Set.of("Array", "List").contains(concreteIterable.name())
+                    && kindOfType(elementType) != ValueKind.COPY) {
+                if (loop.mutableReferent() || loop.bindingKind() != Ast.BindingKind.CONST)
+                    throw error(E_MUTABILITY, "read-only array iteration requires a const element binding");
+                // The loop lends its current element. A loan may be read in
+                // this body, but it is neither an owner nor a return origin.
+                if (iterable.borrowSource == null)
+                    throw error(E_LIFETIME, "borrowed array iteration requires a known owner");
+                elementLender = iterable.borrowSource;
+                elementType = loanType(elementType, false);
+                if (borrowMirAudit != null) borrowMirAudit.unsupported("borrowed collection element projection");
+                if (loanV3 != null && loanV3.active()) loanV3.unsupported();
+            }
             Map<VarState,Boolean> before = movedSnapshot(scope);
             Scope loopScope = new Scope(scope);
-            loopScope.define(loop.bindingName(), new VarState(
+            VarState item = new VarState(
                     elementType,
                     loop.mutableReferent(),
                     loop.bindingKind() == Ast.BindingKind.LET,
                     kindOfType(elementType),
-                    Origin.LOCAL));
+                    Origin.LOCAL);
+            item.borrowSource = elementLender;
+            loopScope.define(loop.bindingName(), item);
             checkLoopBlock(loop.body(), loopScope, returnType);
             loopScope.close();
             rejectLoopMoves(before, scope);
@@ -7742,6 +7759,24 @@ public final class OwnershipChecker {
                     && findClass(receiver.name()) == null && !hasLocalTypeAliasNamed(receiver.name())) {
                 return Ast.TypeRef.simple("int");
             }
+            if (receiver == null && member.receiver() instanceof Ast.CallExpr call
+                    && call.callee() instanceof Ast.MemberExpr get && get.member().equals("get")
+                    && !call.typeArgumentsPresent() && call.arguments().size() == 1) {
+                Ast.TypeRef collection = receiverType(get.receiver(), scope);
+                if (collection != null && Set.of("Array", "List").contains(collection.name())
+                        && findClass(collection.name()) == null && !hasLocalTypeAliasNamed(collection.name())
+                        && collection.arguments().size() == 1) {
+                    Ast.TypeRef item = collection.arguments().getFirst();
+                    Ast.ClassDecl klass = findClass(item.name());
+                    if (klass == null || item.isBorrow()) return null;
+                    ResolvedField field = findFieldTarget(klass, item, member.member(), new LinkedHashSet<>());
+                    if (field == null) return null;
+                    Ast.TypeRef scalar = substituteType(ownershipFieldType(field.field()),
+                            genericBindings(field.owner().genericParameters(), field.ownerType().arguments()));
+                    return isPrimitiveCopyType(scalar) && isCopyType(scalar)
+                            && findClass(scalar.name()) == null && !hasLocalTypeAliasNamed(scalar.name()) ? scalar : null;
+                }
+            }
             Ast.TypeRef type = receiverType(member, scope);
             return isPrimitiveCopyType(type) && isCopyType(type) ? type : null;
         }
@@ -7755,6 +7790,19 @@ public final class OwnershipChecker {
             Ast.TypeRef element = receiver.arguments().getFirst();
             return isPrimitiveCopyType(element) && isCopyType(element)
                     && findClass(element.name()) == null && !hasLocalTypeAliasNamed(element.name()) ? element : null;
+        }
+        if (expr instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr namespace
+                && scope.lookup(namespace.name()) == null && modules.contains(namespace.name())
+                && !call.typeArgumentsPresent()) {
+            // A linked scalar declaration is a Copy witness only after the
+            // ordinary call checker has verified every argument and effect.
+            Ast.FunctionDecl fn = findFunction(namespace.name() + "." + member.member(), call.arguments().size());
+            if (fn == null || fn.async() || fn.generator() || fn.trapped()
+                    || fn.actorKind() != Ast.ActorKind.NONE || !fn.genericParameters().isEmpty()) return null;
+            Ast.TypeRef result = fn.returnType();
+            return isPrimitiveCopyType(result) && isCopyType(result)
+                    && findClass(result.name()) == null && !hasLocalTypeAliasNamed(result.name()) ? result : null;
         }
         if (!(expr instanceof Ast.BinaryExpr binary)) return null;
         Ast.TypeRef left = provenComputedCopyType(binary.left(), scope, depth + 1);
