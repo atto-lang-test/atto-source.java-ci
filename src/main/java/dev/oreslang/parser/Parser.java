@@ -751,6 +751,10 @@ public final class Parser {
     }
 
     public static Ast.Program parseStrictAtto(String source) {
+        return strictParser(source).parseProgram();
+    }
+
+    private static Parser strictParser(String source) {
         List<Token> scanned = new Lexer(source).scan();
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
@@ -768,7 +772,7 @@ public final class Parser {
         }
         Parser parser = new Parser(LocalConstantPair.lower(scanned), null, true, false);
         parser.strictStaticTemplateKeys = true;
-        return parser.parseProgram();
+        return parser;
     }
 
 
@@ -11984,9 +11988,24 @@ public final class Parser {
         return new CompBody(qualifiers, projection);
     }
 
+    // Only the closed list compiler sees these identity keys. Never pass a
+    // program containing unresolved comprehension sites to ordinary backends.
+    private java.util.IdentityHashMap<Ast.Expr, CompBody> listSites;
+
+    static ListAot.Output lowerListProgram(String source) {
+        Parser p = strictParser(source);
+        p.listSites = new java.util.IdentityHashMap<>();
+        return ListAot.lower(p.parseProgram(), p.listSites);
+    }
+
     private Ast.Expr checkedCompRequired() {
         Token start = peek();
-        parseComprehensionBody();
+        CompBody body = parseComprehensionBody();
+        if (listSites != null) {
+            Ast.Expr site = new Ast.NameExpr("$list$" + listSites.size());
+            listSites.put(site, body);
+            return site;
+        }
         throw error(start, "E_STD_COMP_LOWERING: checked AOT comprehension lowering is unavailable");
     }
 
