@@ -108,7 +108,7 @@ public final class CollectionSharingProbe {
         """, "E_TASK_CAPTURE");
     rejects("""
         fnc illicit_publish(structural {value: int} view): void {
-          val shared = rt share view;
+          const shared = rt share view;
           return;
         }
         pub fnc main(): void {
@@ -129,7 +129,9 @@ public final class CollectionSharingProbe {
         new Types.Named("Arc", List.of(scalar)),
         new Types.Named("Weak", List.of(scalar)),
         new Types.Named("Box", List.of(scalar)))) {
-      require(TypeAutoTraits.inferClosed(referent).sync(), "expected general Sync");
+      // Arc, Weak and Box have no thread-safety contract, so they fail closed.
+      boolean contracted = !Set.of("Arc", "Weak", "Box").contains(((Types.Named) referent).name());
+      require(TypeAutoTraits.inferClosed(referent).sync() == contracted, "unexpected general Sync");
       require(!ThreadSafetyTraits.has(referent,
           ThreadSafetyTraits.Trait.SYNC, (named, trait)->false),
           "unverified wrapper acquired runtime Sync proof");
