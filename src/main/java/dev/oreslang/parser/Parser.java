@@ -11176,10 +11176,11 @@ public final class Parser {
                     throw error(site, "E_TASK_OPTIONS_UNSUPPORTED: nonempty task scheduling requires typed runtime admission");
                 }
             }
-            // Empty options never widen the existing primitive-only payload profile.
-            if (payload != null && (!payload.arguments().isEmpty() || payload.inferArguments()
-                    || !java.util.Set.of("int", "bool", "string", "String", "void").contains(payload.name())))
-                throw error(previous(), "E_UNSUPPORTED: explicit task payload requires checked primitive lowering");
+            // Concrete payloads are validated recursively by the type checker;
+            // an explicit task annotation must not infer unresolved arguments.
+            if (payload != null && payload.inferArguments()) {
+                throw error(previous(), "E_TASK_RETURN_TYPE: explicit task payload requires concrete type arguments");
+            }
             return new Ast.TaskExpr(Ast.ExecutionDomain.CPU, parseBlock(), false,
                     false, false, null, null, List.of(), payload);
         }
