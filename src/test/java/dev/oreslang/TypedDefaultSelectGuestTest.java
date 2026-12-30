@@ -12,13 +12,124 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Restricted executable typed-default and checked scalar counted selection. */
 @Timeout(20)
 final class TypedDefaultSelectGuestTest {
-    @Test void bareTypedSelectAndLegacyAliasReturnTrackedFuture() throws Exception {
+    @Test void literalDefaultIsAlreadySettledWithoutScheduling() throws Exception {
+        assertEquals("false|#success|42", run("""
+                pub async fnc main(): void {
+                  val Future<int> f = select<int> { default: -> { return 42; } };
+                  stdio.stdout.write(f.cancel()); stdio.stdout.write("|");
+                  stdio.stdout.write(await f.get_done()); stdio.stdout.write("|");
+                  stdio.stdout.write(await f);
+                  return;
+                }
+                """));
+    }
+
+    @Test void literalDefaultAndDistinctAliasRotationAreDeterministic() throws Exception {
+        String code = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "tests/fixtures/select-source-v2/counted-distinct-alias-projection.atto"));
+        try (var context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
+            for (int i = 0; i < 64; i++) {
+                assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, code,
+                        "counted-distinct-alias-projection.atto")
+                        .mimeType(OresLanguage.MIME_TYPE).buildLiteral()).asLong(),
+                        "distinct alias trial " + i);
+            }
+        }
+    }
+
+    @Test void inferredAndExplicitFutureBindingsKeepResultType() throws Exception {
+        assertEquals("42|43|44",run("""
+                pub async fnc main(): void {
+                  const selection = select { default: -> { return 42; } };
+                  val Future<int> typed = select<int> over default: -> { return 43; } end;
+                  val Channel<int> incoming = Channel.new<int>(1);
+                  writech incoming, 44;
+                  const Future<Array<int>> counted = select(1) {
+                    when readch incoming: int n -> { return n; }
+                  };
+                  val Array[int] values = await counted;
+                  stdio.stdout.write(await selection); stdio.stdout.write("|");
+                  stdio.stdout.write(await typed); stdio.stdout.write("|");
+                  stdio.stdout.write(values[0]);
+                  return;
+                }
+                """));
+    }
+
+    @Test void localRawFutureBindingCannotEraseAnUnrelatedType() {
+        for (String body : new String[]{
+            "const Future selection = 42;",
+            "const Future selection = select { default: -> { return 42; } }; val bool wrong = await selection;",
+            "const Future selection = select<int> { default: -> { return true; } };",
+            "const Future selection = select(1) { when readch incoming: int n -> { return n; } }; val int wrong = await selection;"
+        }) assertThrows(IllegalArgumentException.class,
+            () -> OresCompiler.parseAndTypeCheck("pub async fnc main(): void { val Channel<int> incoming = Channel.new<int>(1); "+body+" return; }"),body);
+    }
+
+    @Test void exactSharedFutureDefaultGuestAndDenials() throws Exception {
+        var fixtures = java.nio.file.Path.of("tests/fixtures/select-source-v2");
+        String code = java.nio.file.Files.readString(fixtures.resolve("future-default.atto"));
+        try (var context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
+            assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, code, "future-default.atto")
+                    .mimeType(OresLanguage.MIME_TYPE).buildLiteral()).asLong());
+        }
+        for (String name : new String[]{"reject-select-implicit-await", "reject-select-missing-result"}) {
+            String negative = java.nio.file.Files.readString(fixtures.resolve(name + ".atto"));
+            assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(negative), name);
+        }
+    }
+
+    @Test void inferredDefaultSelectProducesSameTrackedFutureAsTypedForm() throws Exception {
+        assertEquals("42|43|44",run("""
+                pub async fnc main(): void {
+                  val Future<int> first = select { default: -> { return 40 + 2; } };
+                  val Future<int> second = select over
+                    default: -> { return 43; }
+                  end;
+                  val int third = await select { default: -> { return 44; } };
+                  stdio.stdout.write(await first); stdio.stdout.write("|");
+                  stdio.stdout.write(await second); stdio.stdout.write("|");
+                  stdio.stdout.write(third);
+                  return;
+                }
+                """));
+    }
+
+    @Test void inferredDefaultSelectDoesNotBroadenUnsupportedProfiles() {
+        for (String body : new String[]{
+            "val int result = select { default: -> { return 42; } };",
+            "val Future<bool> result = select { default: -> { return 42; } };",
+            "val Future<int> result = try select { default: -> { return 42; } };",
+            "val Future<int> result = select { default: -> { return true; } };",
+            "val Future<int> result = select { default: -> { return missing; } };",
+            "val Future<int> result = select { default: -> {} };"
+        }) assertThrows(IllegalArgumentException.class,
+            () -> OresCompiler.parseAndTypeCheck("pub async fnc main(): void { val Channel<int> incoming = Channel.new<int>(1); "+body+" return; }"),body);
+    }
+
+    // #2118 admitted general block-arm value-select lowering through a checked
+    // lambda. Its normal expression rules are distinct from the restricted
+    // counted projection's 64-node cloning budget.
+    @Test void generalBlockDefaultExecutesButOversizedCountedProjectionRejects() throws Exception {
+        String expression = "1" + " + 1".repeat(64);
+        assertEquals("65", run("pub async fnc main(): void { val Future<int> result = "
+                + "select { default: -> { return " + expression
+                + "; } }; stdio.stdout.write(await result); return; }"));
+        String projection = "n" + " + 1".repeat(64);
+        String source = "pub async fnc main(): void { val Channel<int> incoming = Channel.new<int>(1); "
+                + "val Future<Array<int>> result = select<int>(1) { when readch incoming: int n -> { return "
+                + projection + "; } }; val Array[int] values = await result; return; }";
+        var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(source));
+        assertTrue(failure.getMessage().contains("restricted scalar read/Future slice"), failure::getMessage);
+    }
+
+    @Test void typedSelectBraceAndOverFormsReturnTrackedFuture() throws Exception {
         assertEquals("42|42",run("""
                 pub async fnc main(): void {
                   val Future<int> first = select<int> over
                     default: -> { return 42; }
                   end;
-                  val Future<int> second = nb select<int> { default: -> { return 42; } };
+                  val Future<int> second = select<int> { default: -> { return 42; } };
                   stdio.stdout.write(await first);
                   stdio.stdout.write("|");
                   stdio.stdout.write(await second);
@@ -26,6 +137,58 @@ final class TypedDefaultSelectGuestTest {
                 }
                 """));
     }
+    // Preserve the legacy shared fixture verbatim. Its canonical migration
+    // is a distinct local guest test; it is not an exact shared-byte pass.
+    @Test void retiredNbSelectFixtureRejectsAndCanonicalReplacementExecutes() throws Exception {
+        String legacy = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "tests/fixtures/select-source-v2/counted-alias.atto"));
+        assertTrue(legacy.contains("nb select<int>(1)"));
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(legacy));
+        assertTrue(failure.getMessage().contains("nb select"), failure::getMessage);
+        String migrated = legacy.replace("nb select<int>(1)", "select<int>(1)");
+        try (var context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
+            assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, migrated,
+                    "counted-canonical-migration.atto")
+                    .mimeType(OresLanguage.MIME_TYPE).buildLiteral()).asLong());
+        }
+    }
+
+    @Test void rawFutureAndRetiredNbSelectFormsReject() {
+        for (String body : new String[]{
+                "const Future f = select { default: -> { return 42; } };",
+                "val Future<int> f = nb select<int> { default: -> { return 42; } };",
+                "val Future<int> f = nb select over default: -> { return 42; } end;"
+        }) assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck("pub async fnc main(): void { "+body+" return; }"), body);
+    }
+
+    // Current compiler accepts this value-position form. Verify it executes,
+    // rather than silently dropping the former rejection assertion. This is
+    // not qualification of the distinct suspending statement form.
+    @Test void inferredSingleReadValueSelectExecutes() throws Exception {
+        assertEquals("42", run("""
+                pub async fnc main(): void {
+                  val Channel<int> incoming = Channel.new<int>(1);
+                  writech incoming, 42;
+                  val Future<int> result = select {
+                    when readch incoming: int n -> { return n; }
+                  };
+                  stdio.stdout.write(await result);
+                  return;
+                }
+                """));
+    }
+
+    @Test void canonicalBracketIndexDoesNotAuthorizeMoveOnlyElementConsumption() {
+        for (String collection : new String[]{"Array", "List"}) {
+            String source = "fnc consume("+collection+"[Bytes] input): Bytes { return input[0]; }";
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> OresCompiler.parseAndTypeCheck(source), source);
+            assertTrue(failure.getMessage().contains("E_MOVE_UNPROVEN"), failure::getMessage);
+        }
+    }
+
     @Test void explicitAwaitUsesTypedResultWithoutContextualFutureAnnotation() throws Exception {
         assertEquals("42",run("""
                 pub async fnc main(): void {
@@ -114,12 +277,12 @@ final class TypedDefaultSelectGuestTest {
                 """));
     }
 
-    @Test void countedSingleReadAliasAndDirectAwaitExecute() throws Exception {
+    @Test void countedSingleReadFutureAndDirectAwaitExecute() throws Exception {
         assertEquals("42|42",run("""
                 pub async fnc main(): void {
                   val Channel<int> incoming = Channel.new<int>(2);
                   writech incoming, 21; writech incoming, 40;
-                  val Future<Array<int>> first = nb select<int>(1) {
+                  val Future<Array<int>> first = select<int>(1) {
                     when readch incoming: int value -> { return value * 2; }
                   };
                   val Array[int] result = await first;
@@ -158,8 +321,8 @@ final class TypedDefaultSelectGuestTest {
 
     // Exact bytes from atto-platform-conformance #608, head
     // 62471273cf3d62abdf24bbfbdf312645a08d578e. Keep unsupported targets separate.
-    @Test void portableSixPositiveCountedExactBlobsReturn42() throws Exception {
-        for (String name : new String[]{"counted-three", "counted-alias", "counted-one", "counted-zero", "counted-dynamic", "counted-dynamic-zero"}) {
+    @Test void portableFivePositiveCountedExactBlobsReturn42() throws Exception {
+        for (String name : new String[]{"counted-three", "counted-one", "counted-zero", "counted-dynamic", "counted-dynamic-zero"}) {
             String code = java.nio.file.Files.readString(java.nio.file.Path.of("tests/fixtures/select-source-v2", name + ".atto"));
             try (var context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
                 assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, code, name+".atto")
@@ -393,8 +556,29 @@ final class TypedDefaultSelectGuestTest {
         assertTrue(failure.getMessage().contains("all counted selection sources exhausted"), failure.getMessage());
     }
 
+    // A tracked default task is not necessarily ready at select construction.
+    // Observe its physical completion without consuming the Future's value.
+    // This is a distinct readiness-controlled regression, not a replacement
+    // for the exact shared fixture or its unresolved scheduling assumption.
+    @Test void distinctAliasProjectionWithExplicitReadinessFence() throws Exception {
+        String original = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "tests/fixtures/select-source-v2/counted-distinct-alias-projection.atto"));
+        String anchor = "  val Array[int] values = await select<int>(4) fair over";
+        assertTrue(original.contains(anchor));
+        String code = original.replace(anchor,
+                "  await pending.get_done();\n" + anchor);
+        for (int trial = 0; trial < 32; trial++) {
+            try (var context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
+                assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, code,
+                        "distinct-alias-readiness-fence.atto")
+                        .mimeType(OresLanguage.MIME_TYPE).buildLiteral()).asLong(),
+                        "readiness-fenced trial " + trial);
+            }
+        }
+    }
+
     @Test void portableMixedCountedExactBlobsReturn42() throws Exception {
-        for (String name : new String[]{"counted-mixed-future-alias", "counted-multi-channel-fair", "counted-distinct-alias-projection"}) {
+        for (String name : new String[]{"counted-mixed-future-alias", "counted-multi-channel-fair", "counted-distinct-alias-projection", "counted-mixed-zero"}) {
             String code = java.nio.file.Files.readString(java.nio.file.Path.of(
                     "tests/fixtures/select-source-v2", name + ".atto"));
             try (var context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
@@ -422,6 +606,41 @@ final class TypedDefaultSelectGuestTest {
                   stdio.stdout.write(readch b); return;
                 }
                 """));
+    }
+
+    @Test void literalMixedZeroDoesNotCaptureOrConsumeAnySource() throws Exception {
+        assertEquals("false|0|20|22", run("""
+                pub async fnc main(): void {
+                  val Channel<int> incoming = Channel.new<int>(1);
+                  writech incoming, 22;
+                  val Future<int> f = select<int> { default: -> { return 20; } };
+                  val Future<Array<int>> empty = select<int>(0) fair over
+                    when await f: int n -> { return n + 1; }
+                    when readch incoming: int n -> { return n * 2; }
+                    when await f: int n -> { return n; }
+                  end;
+                  stdio.stdout.write(empty.cancel()); stdio.stdout.write("|");
+                  val Array[int] values = await empty;
+                  stdio.stdout.write(values.size); stdio.stdout.write("|");
+                  stdio.stdout.write(await f); stdio.stdout.write("|");
+                  stdio.stdout.write(readch incoming);
+                  return;
+                }
+                """));
+    }
+
+    @Test void mixedZeroStillChecksEveryLexicalWitness() {
+        for (String arm : new String[]{
+                "when readch missing: int n -> { return n; }",
+                "when await incoming: int n -> { return n; }",
+                "when readch f: int n -> { return n; }",
+                "when readch wrong: int n -> { return n; }"
+        }) assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(
+                "pub async fnc main(): void { val Channel<int> incoming = Channel.new<int>(1); "
+                + "val Channel<bool> wrong = Channel.new<bool>(1); "
+                + "val Future<int> f = select<int> { default: -> { return 20; } }; "
+                + "val Future<Array<int>> result = select<int>(0) { when readch incoming: int n -> { return n; } "
+                + arm + " }; return; }"), arm);
     }
 
     private static String run(String program) throws Exception {

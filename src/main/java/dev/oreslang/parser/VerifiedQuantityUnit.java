@@ -16,7 +16,7 @@ record VerifiedQuantityUnit(Map<String, Integer> powers, BigInteger numerator, B
         BigInteger gcd = numerator.gcd(denominator);
         numerator = numerator.divide(gcd);
         denominator = denominator.divide(gcd);
-        if (powers.size() > 32 || powers.values().stream().anyMatch(power -> Math.abs(power) > 64)
+        if (powers.size() > 32 || powers.values().stream().anyMatch(power -> power == 0 || power < -64 || power > 64)
                 || numerator.bitLength() > 256 || denominator.bitLength() > 256) {
             throw new IllegalArgumentException("E_UNIT_LIMIT: normalized quantity exceeds supported limits");
         }

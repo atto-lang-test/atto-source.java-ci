@@ -26,6 +26,7 @@ public final class ActorReceiveAdmission implements AutoCloseable {
     private final Set<Permit> active = Collections.newSetFromMap(new IdentityHashMap<>());
     private long nextTicket;
     private int peak;
+    private boolean fenced;
     private boolean closed;
 
     private ActorReceiveAdmission(long incarnation, int maximum, boolean serialReceive) {
@@ -52,14 +53,13 @@ public final class ActorReceiveAdmission implements AutoCloseable {
     public synchronized boolean isClosed() { return closed; }
 
     /**
-     * Mints an opaque one-shot logical receive identity. Only a physically
-     * admitted receive obtains a permit; full capacity does not spend tickets.
+     * Mints an opaque one-shot logical receive identity. Only the trusted scheduler may admit a logical receive; full capacity does not spend tickets.
      * Validation uses the incarnation, not carrier thread identity.
      */
     public synchronized Permit tryEnter(long actorIncarnation) {
         if (actorIncarnation != incarnation)
             throw new SecurityException("stale or foreign actor incarnation");
-        if (closed) throw new IllegalStateException("actor receive admission closed");
+        if (fenced || closed) throw new IllegalStateException("actor receive admission closed");
         if (active.size() >= maximum) return null;
         if (nextTicket == Long.MAX_VALUE)
             throw new IllegalStateException("receive admission ticket sequence exhausted");
@@ -94,14 +94,20 @@ public final class ActorReceiveAdmission implements AutoCloseable {
         }
     }
 
+    /** Fences new DATA admission without retiring existing physical work. */
+    public synchronized void fence() { fenced = true; }
+
     /**
-     * Closing a retired actor fences every old permit. No permit can ever be
-     * applied to a different gate/incarnation, even if ticket numbers repeat.
+     * Final closure requires physical retirement of every issued permit.
+     * A premature close fences new admission but fails closed, preserving
+     * outstanding retirement debt until the trusted caller returns each permit.
      */
     @Override public synchronized void close() {
         if (closed) return;
+        fenced = true;
+        if (!active.isEmpty()) {
+            throw new IllegalStateException("actor receive admission has live retirement debt");
+        }
         closed = true;
-        for (Permit permit : active) permit.retired = true;
-        active.clear();
     }
 }
