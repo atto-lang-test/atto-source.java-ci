@@ -31,7 +31,12 @@ def check(cmd, **kwargs):
 def qualify(root):
     classes = root / "classes"
     classes.mkdir()
-    check(JAVAC + ["-proc:none", "-sourcepath", MAIN, "-d", classes,
+    # Compile the dependency closure of the two probes in classpath mode.
+    # The application module descriptor also requires unrelated runtime libraries.
+    source = root / "source"
+    source.mkdir()
+    (source / "dev").symlink_to((MAIN / "dev").resolve(strict=True), target_is_directory=True)
+    check(JAVAC + ["-proc:none", "-classpath", classes, "-sourcepath", source, "-d", classes,
                    TEST/"PureConditionalProbe.java", TEST/"PureConditionalAotProbe.java"])
     for name in ("PureConditionalProbe", "PureConditionalAotProbe"):
         check(["java", "-cp", classes, "dev.oreslang."+name, root])
