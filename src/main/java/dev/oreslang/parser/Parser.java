@@ -860,9 +860,10 @@ public final class Parser {
         // unverified runtime-issued affine authority.
         if (ActorProtocolTypestateV1.containsProtocol(tokens)) {
             ActorProtocolTypestateV1.Catalog protocol =
-                    ActorProtocolTypestateV1.parseTokens(tokens);
+                    UnarySessionPreflight.declarations(tokens);
             List<Token> withoutProtocol =
                     ActorProtocolTypestateV1.withoutProtocolPrelude(tokens);
+            UnarySessionPreflight.check(protocol, withoutProtocol);
             // Use the REAL Parser and source-local nominal class/interface AST;
             // never manufacture reply modes from user-supplied string maps.
             Ast.Program nominalAst = new Parser(withoutProtocol,
