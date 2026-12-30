@@ -5804,7 +5804,7 @@ public final class OwnershipChecker {
                     // A writable owner alone is not an explicit exclusive-loan
                     // request. Existing loan forwarding is checked below.
                     if (mutable) {
-                        throw error(E_BORROW, "E_BORROW_MUT_REQUIRED: " + callable + " argument " + position
+                        throw error(E_BORROW_MUT_REQUIRED, callable + " argument " + position
                                 + " requires an explicit mutable borrow (borrow! " + name.name() + ")");
                     }
                     return;
