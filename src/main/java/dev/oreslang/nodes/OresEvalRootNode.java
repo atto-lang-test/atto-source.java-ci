@@ -10643,6 +10643,20 @@ public final class OresEvalRootNode extends RootNode {
                                 "rt " + operation + " cannot duplicate or publish Atomic<int> "
                                         + "without proven shared-domain ownership");
                     }
+                    if (operation.equals("share")) {
+                        if (value instanceof FrozenSharedOwner shared) {
+                            if (shared.payload.owner != this) {
+                                throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
+                            }
+                            yield shared;
+                        }
+                        if (value instanceof OresObject object) {
+                            // Validate the immutable scalar payload and its allocation domain.
+                            // The same allocation survives conversion, with no writable guest path.
+                            checkedCopyClassFields(object);
+                            yield new FrozenSharedOwner(object);
+                        }
+                    }
                     if (operation.equals("copy") && value instanceof OresObject object) {
                         if (!withCopyEligibleClass(object.klass)) {
                             throw new IllegalStateException(
@@ -11566,6 +11580,16 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object member(Object receiver, String name, Env env) {
+            if (receiver instanceof FrozenSharedOwner shared) {
+                if (shared.payload.owner != this) throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
+                for (Ast.FieldDecl field : shared.payload.klass.fields()) {
+                    if (field.name().equals(name) && field.visibility() == Ast.Visibility.PUBLIC) {
+                        Object value = shared.payload.fields.get(name);
+                        if (certifiedWithScalarValue(field.type(), value)) return value;
+                    }
+                }
+                throw new IllegalArgumentException("E_SHARE_UNSUPPORTED: invalid immutable shared field read");
+            }
             if (receiver instanceof String text && name.equals("length")) {
                 return (long) text.codePointCount(0, text.length());
             }
@@ -16386,6 +16410,12 @@ public final class OresEvalRootNode extends RootNode {
         @Override public void releaseState() {
             if (object.fields instanceof dev.oreslang.runtime.AttoActorStateFields words) words.close();
         }
+    }
+
+    /** JVM-local frozen owner; the immutable allocation stays live through every shared reference. */
+    private static final class FrozenSharedOwner {
+        private final OresObject payload;
+        private FrozenSharedOwner(OresObject payload) { this.payload = payload; }
     }
 
     private static final class OresObject implements OresMutex.SharedState {
