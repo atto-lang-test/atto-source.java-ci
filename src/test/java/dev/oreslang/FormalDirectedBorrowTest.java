@@ -151,6 +151,29 @@ final class FormalDirectedBorrowTest {
                 """, "assignment to retained has type Borrow");
     }
 
+    @Test void primitiveGetKeepsItsRootBorrowedUntilTheIndexIsEvaluated() throws Exception {
+        execute("""
+                fnc read(Array<int> values): int {
+                  let int sum = 0;
+                  set sum <- values.get(0);
+                  return sum;
+                }
+                pub fnc main(): int {
+                  val Array<int> values = Array.of(20, 22);
+                  let int result = 0;
+                  set result <- values.get(1);
+                  return result + read(values);
+                }
+                """);
+        reject("""
+                fnc consume(take! Array<int> values): int { return 0; }
+                pub fnc main(): int {
+                  val Array<int> values = Array.of(42);
+                  return values.get(consume(take! values));
+                }
+                """, "E_BORROW");
+    }
+
     @Test void anUnrootedProjectionOrTransferCannotBeLent() {
         reject(TYPES + """
                 define class Envelope as pub val LoanCell item; end

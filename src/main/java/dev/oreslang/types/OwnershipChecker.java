@@ -4871,6 +4871,37 @@ public final class OwnershipChecker {
                     return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
                 }
             }
+            // Legacy Array/List.get returns the scalar itself. Retain the
+            // receiver through index evaluation even when the result is Copy.
+            if (member.member().equals("get") && !call.typeArgumentsPresent()
+                    && member.receiver() instanceof Ast.NameExpr receiverName
+                    && memberReceiverType != null && call.arguments().size() == 1) {
+                Ast.TypeRef sequence = memberReceiverType.isBorrow()
+                        ? memberReceiverType.borrowedTarget() : memberReceiverType;
+                if ((sequence.name().equals("Array") || sequence.name().equals("List"))
+                        && sequence.arguments().size() == 1 && !sequence.inferArguments()
+                        && findClass(sequence.name()) == null && !hasLocalTypeAliasNamed(sequence.name())) {
+                    Ast.TypeRef element = sequence.arguments().getFirst();
+                    if (element.isSequenceShape() && element.arguments().size() == 1)
+                        element = element.arguments().getFirst();
+                    if (isPrimitiveCopyType(element) && isCopyType(element)
+                            && findClass(element.name()) == null && !hasLocalTypeAliasNamed(element.name())) {
+                        VarState owner = requireState(scope, receiverName.name());
+                        requireUsable(owner, receiverName.name(), false);
+                        VarState root = ownershipRoot(owner);
+                        boolean reserved = receiverReadReservations.containsKey(root);
+                        if (!reserved) beginPersistentBorrow(owner, false);
+                        try {
+                            ValueInfo index = checkExpr(call.arguments().getFirst(), scope, false);
+                            if (isBorrowValue(index) || containsMutexGuardType(index.type))
+                                throw error(E_BORROW, "get index cannot carry a borrowed capability");
+                            return new ValueInfo(element, ValueKind.COPY, null);
+                        } finally {
+                            if (!reserved) root.immutableBorrows--;
+                        }
+                    }
+                }
+            }
             // First compiler-owned Copy<int> access path. The value is owned,
             // not a ReadLoan, and the receiver must have a stable named root.
             // Reserve a shared loan across index-argument evaluation so a
