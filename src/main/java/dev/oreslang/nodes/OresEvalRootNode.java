@@ -3595,6 +3595,10 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 if (call.callee() instanceof Ast.NameExpr name
                         && !functionNameBoundLocally(name.name())) {
+                    // This scan has no lexical environment. An ambiguous
+                    // file name may be shadowed by a method or local. Keep
+                    // the resumable path and let real call resolution decide.
+                    if (ambiguousFunctions.contains(name.name())) return true;
                     ImportedBinding sourceImport = unshadowedImport(name.name());
                     if (sourceImport != null
                             && sourceImport.declaration().kind() == Ast.ImportKind.FUNCTION) {
