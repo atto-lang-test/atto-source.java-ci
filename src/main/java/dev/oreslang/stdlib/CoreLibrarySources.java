@@ -105,9 +105,11 @@ public final class CoreLibrarySources {
             "behavior/statechart.ores",
             "core/atomic.atto",
             "core/borrow_ranges.atto",
+            "core/budget_growth_v2.atto",
             "core/byte_budget.atto",
             "core/convert.atto",
             "core/fmt.atto",
+            "core/html_text_width_v1.atto",
             "core/ptr.atto",
             "core/utf8_width_v1.atto",
             "index_bounds.atto",
@@ -132,7 +134,6 @@ public final class CoreLibrarySources {
             "std/fs_io_policy.atto",
             "std/fs_path_policy.atto",
             "std/fs_text_policy.atto",
-            "std/html_text_width_v1.atto",
             "std/http_response_policy.atto",
             "std/io.atto",
             "std/quic.atto",
@@ -162,7 +163,7 @@ public final class CoreLibrarySources {
     private static final java.util.Map<Layer, Set<String>> V1_UNITS = java.util.Map.of(
             Layer.CORE, Set.of("num", "cmp", "option", "result", "mem", "range", "cell", "contracts", "utf8_width_v1", "budget_growth_v2", "html_text_width_v1"),
             Layer.ALLOC, Set.of("box", "vec", "string", "arena", "heap", "region", "bitset", "linked_list", "map", "allocator", "arc", "drop", "pool", "set", "weak", "actor_heap", "deque", "slab", "aligned", "secure", "stats", "json", "budget_growth_v2"),
-            Layer.STD, Set.of("io", "path", "html_text_width_v1"));
+            Layer.STD, Set.of("io", "path", "html_text_width_v1", "json_text_object"));
 
     /** OS family for platform-variant units (std/path). */
     public static boolean targetIsWindows() {
