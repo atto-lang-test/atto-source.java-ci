@@ -104,7 +104,41 @@ relay = Path(__file__).with_name("relay.atto").read_text(encoding="utf-8")
 twice = relay.replace("return match take! forwarded", "const final_result = relay(take! forwarded); return match take! final_result")
 for sample in (relay, twice, relay.replace("return take! value", "^ take! value"), relay.replace("return take! value","take! value")):
     positive.append((sample,lambda row: row[1] if row[1] else row[0]))
+settle=Path(__file__).with_name("settle.atto").read_text(encoding="utf-8")
+straight=settle.replace("    const forwarded = relay(take! attempt);\n","").replace("take! forwarded","take! attempt")
+for source in (settle, straight, settle.replace("return settle","^ settle"), settle.replace("return match","match").replace("return settle","settle"),
+               settle.replace("Success(paid)", "Success(pending)").replace("paid.receipt","pending.receipt")):
+    positive.append((source,lambda row: row[1] if row[1] else row[0]))
+nominal=settle.replace("):int {", "):ReasonCode {").replace("paid.receipt","paid.reason").replace("cancelled.denied","cancelled.cause")
+positive.append((nominal,2))
 def invalid_sources():
+    for old,new,code in [
+        ("take! outcome:", "outcome:", "MISSING_TAKE"),
+        ("take! outcome over", "outcome over", "MISSING_TAKE"),
+        ("take! outcome over", "take! pending over", "RESULT_BINDING"),
+        ("settle(take! forwarded)", "settle(forwarded)", "MISSING_TAKE"),
+        ("settle(take! forwarded)", "settle(rt take forwarded)", "USE_TAKE_BANG"),
+        ("settle(take! forwarded)", "settle(take! attempt)", "RESULT_BINDING"),
+        ("settle(take! forwarded)", "settle(take! pending)", "RESULT_BINDING"),
+        ("settle(take! forwarded)", "settle(take! forwarded, take! forwarded)", "SYNTAX"),
+        ("paid.receipt", "pending.amount", "UNKNOWN_OWNER"),
+        ("paid.receipt", "outcome.receipt", "MOVED"),
+        ("paid.receipt", "paid.reason", "RESULT_TYPE"),
+        ("failure.requested", "amount", "PAYLOAD_TYPE"),
+        ("failure.code", "reason", "PAYLOAD_TYPE"),
+        ("take! original", "take! pending", "UNKNOWN_OWNER"),
+        ("on Failure", "on Success", "OUTCOME_ARM"),
+        ("Success(paid)", "Success(outcome)", "DUPLICATE_BINDING"),
+        ("original, failure", "original, outcome", "DUPLICATE_BINDING"),
+        ("reason:ReasonCode):int", "reason:ReasonCode):ReasonCode", "RESULT_TYPE"),
+        ("const forwarded", "const settle", "RESULT_BINDING"),
+    ]:
+        require(old in settle,old)
+        yield settle.replace(old,new,1),code
+    yield settle.replace("const cancelled = Order.cancel(take! original, failure.requested, failure.code);","").replace("cancelled.denied","original.amount"),"UNRESOLVED_OWNER"
+    # An unused consumer must still type-check independently of the caller.
+    yield settle.split("fnc main")[0].replace("failure.requested","amount")+"fnc main"+relay.split("fnc main")[1],"PAYLOAD_TYPE"
+
     for old,new,code in [
         ("take! value:", "value:", "MISSING_TAKE"),
         ("return take! value", "return value", "MISSING_TAKE"),

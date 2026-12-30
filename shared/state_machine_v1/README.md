@@ -128,8 +128,24 @@ the argument and must bind the returned value to a fresh name.
     const forwarded = relay(take! attempt);
     return match take! forwarded over
 
-Up to 64 such helpers may precede main. Each body consists only of a consuming
+Up to 64 helpers in total may precede main. Each identity body consists only of a consuming
 return with optional return or caret marker. No aliases, nested calls inside
 the helper, side effects or alternate returns are allowed. The checker records
 the helper name by transfer index. Scalar lowering erases these identity calls
 after checking. This is not an ABI for arbitrary owned results.
+
+### Settling a result inside a helper
+
+The settle.atto fixture passes a live result through relay and then calls
+`return settle(take! forwarded);`. A scalar consumer accepts one concrete
+TransitionResult by ownership. Its entire body matches that parameter by
+take! and returns a terminal projection on both paths. It may consume the
+recovered original and use typed error fields to reach a terminal state.
+
+The checker validates the body against the declared edge even if unused.
+At a call it checks the same arms using the actual payload slots in a fresh
+lexical scope. Caller variables are unavailable. The IR records the consumer
+separately from identity transfers. Calls neither mint actor grants nor add
+state revisions. Scalar lowering specializes the checked branches at the call
+site. This pilot only accepts a tail call in main, without recursion, extra
+arguments, side effects or a separately linked calling convention.

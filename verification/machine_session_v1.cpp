@@ -71,10 +71,22 @@ int main(int argc,char** argv) {
   const auto& calls=relayed.transition.value().calls;
   require(calls.size()==1 && calls.at(0).text=="relay");
   require(relayed.owners.size()==moved.owners.size() && relayed.else_owners.size()==moved.else_owners.size());
+  const auto settle=read_regular_source((directory/"settle.atto").string().c_str(),65536,"limit");
+  const auto settled=atto::state_machine_v1::ProgramParser(settle).parse();
+  require(settled.transition.value().consumer.value().text=="settle");
+  require(settled.transition->calls.at(0).text=="relay");
+  require(settled.owners.size()==moved.owners.size() && settled.else_owners.size()==moved.else_owners.size());
   for (const auto receipt : {0,42,-1}) {
     std::array<std::int64_t,3> values{17,receipt,99};
     MachineSessionV1 declined(box,ref,multi,values);
     const auto operation=receipt ? "pay" : "cancel";
+    MachineSessionV1 consumer(box,ref,settle,values);
+    denied([&]{(void)consumer.issue(receipt ? "cancel" : "pay");});
+    const auto permission2=consumer.issue(operation);
+    require(!consumer.result());
+    require(consumer.advance(ref,permission2,operation));
+    require(!consumer.advance(ref,permission2,operation));
+    require(consumer.result()==(receipt ? receipt : 17));
     MachineSessionV1 through_call(box,ref,relay,values);
     const auto once=through_call.issue(operation);
     require(through_call.advance(ref,once,operation));
