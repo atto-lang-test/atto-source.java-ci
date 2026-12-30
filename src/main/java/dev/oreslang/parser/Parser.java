@@ -8128,15 +8128,25 @@ public final class Parser {
         var right=parseVerifiedExpression(0);
         left.unit().requireCompatible(right.unit());
         Map<String,RefinedQuantity> yes=new HashMap<>(facts),no=new HashMap<>(facts);
-        if(left.expression() instanceof Ast.NameExpr read && facts.containsKey(read.name()) &&
-                right.type().range().minimum()==right.type().range().maximum()) {
+        String swapped=switch(op) {
+            case "<" -> ">"; case "<=" -> ">="; case ">" -> "<"; case ">=" -> "<="; default -> op;
+        };
+        for(int side=0;side<2;side++) {
+            var operand=side==0?left:right;
+            var peer=(side==0?right:left).type().range();
+            if(!(operand.expression() instanceof Ast.NameExpr read) || !facts.containsKey(read.name()))continue;
             var binding=facts.get(read.name());
-            long n=right.type().range().minimum();
-            String inverse=switch(op) {
+            String cmp=side==0?op:swapped;
+            String inverse=switch(cmp) {
                 case "<" -> ">="; case "<=" -> ">"; case ">" -> "<="; case ">=" -> "<"; case "==" -> "!="; default -> "==";
             };
-            yes.put(read.name(),new RefinedQuantity(binding.unit(),binding.range().restrict(op,n),binding.i32()));
-            no.put(read.name(),new RefinedQuantity(binding.unit(),binding.range().restrict(inverse,n),binding.i32()));
+            java.util.function.Function<String,Interval> edge=test->{
+                if(test.equals("=="))return binding.range().restrict(">=",peer.minimum()).restrict("<=",peer.maximum());
+                if(test.equals("!=")&&peer.minimum()!=peer.maximum())return binding.range();
+                return binding.range().restrict(test,test.startsWith("<")?peer.maximum():peer.minimum());
+            };
+            yes.put(read.name(),new RefinedQuantity(binding.unit(),edge.apply(cmp),binding.i32()));
+            no.put(read.name(),new RefinedQuantity(binding.unit(),edge.apply(inverse),binding.i32()));
         }
         return new StrictEdges(new Ast.BinaryExpr(op.equals("==")?"eq":op.equals("!=")?"neq":op,left.expression(),right.expression()),yes,no);
     }
@@ -8326,7 +8336,7 @@ public final class Parser {
         guaranteed.require(term.type(),"E_REFINEMENT_POSTCONDITION","ensures of "+name.lexeme());
         for(int upper:upperParameters) {
             String parameter=parameters.get(upper).name();
-            if(!term.upperBounds().contains(parameter)&&!term.type().range().atMost(required.get(upper).range()))
+            if(!term.upperBounds().contains(parameter)&&!term.type().range().atMost(verifiedLocals.get(parameter).range()))
                 throw error(name,"E_REFINEMENT_POSTCONDITION: cannot prove result <= "+parameter);
         }
         consume(SEMICOLON,"expected ';'");
