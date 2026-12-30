@@ -254,6 +254,35 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         wakeIdle(placed);
     }
 
+    // One coalesced retry deadline for line sources without selectable fds.
+    // The carrier that reaches it resumes waiters via the scheduler. No clock
+    // worker, per-line timer task, or producer-side guest continuation.
+    private record InputTick(long due, OresFuture<Void> signal) {}
+    private volatile InputTick inputTick;
+
+    OresFuture<Void> nextInputTick() {
+        InputTick tick;
+        synchronized (admissionLock) {
+            if (runState.get() != RUNNING) throw new RejectedExecutionException("carrier pool is shut down");
+            if (inputTick != null) return inputTick.signal();
+            tick = new InputTick(System.nanoTime() + 2_000_000L, new OresFuture<>(() -> false, () -> {}));
+            inputTick = tick;
+        }
+        wakeIdle(null);
+        return tick.signal();
+    }
+
+    private void fireInputTick(boolean stop) {
+        InputTick tick = inputTick;
+        if (tick == null || !stop && tick.due() - System.nanoTime() > 0) return;
+        synchronized (admissionLock) {
+            if (inputTick != tick) return;
+            inputTick = null;
+        }
+        if (stop) tick.signal().failFromRuntime(new RejectedExecutionException("input poll stopped"));
+        else tick.signal().completeFromRuntime(null);
+    }
+
     private void wakeIdle(Worker skip) {
         if (parkedCount.get() == 0) return;
         int n = workers.length;
@@ -282,6 +311,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         synchronized (admissionLock) {
             runState.compareAndSet(RUNNING, SHUTDOWN);
         }
+        fireInputTick(true);
         closeStartWithoutCarriers();
         tryCompleteTermination();
         wakeAll(false);
@@ -296,6 +326,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         }
         boolean completed = false;
         try {
+            fireInputTick(true);
             // No producer can publish or exiting worker transfer after STOP.
             // Each stop caller exclusively owns its physically removed entries.
             closeStartWithoutCarriers();
@@ -403,6 +434,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
             try {
                 while (true) {
                     if (runState.get() == STOP) break;
+                    if (inputTick != null) fireInputTick(false);
                     Runnable task = next();
                     if (task == null) {
                         if (runState.get() != RUNNING && !hasAnyQueued()) break;
@@ -534,6 +566,12 @@ final class LocalityCarrierPool extends AbstractExecutorService {
             try {
                 long wait = readyIn();
                 if (wait < 0) return;
+                InputTick tick = inputTick;
+                if (tick != null) {
+                    long remaining = tick.due() - System.nanoTime();
+                    if (remaining <= 0) return;
+                    if (wait == 0 || remaining < wait) wait = remaining;
+                }
                 if (runState.get() != RUNNING) return;
                 // A pending interrupt makes park return at once; while the
                 // pool runs, an interrupt left by a task must not cause a spin.

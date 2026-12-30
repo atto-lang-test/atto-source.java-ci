@@ -454,6 +454,10 @@ public final class OresVM implements AutoCloseable {
         return nioTcpListeners.size();
     }
 
+    public OresFuture<Void> nextInputTick() {
+        return controlExecutor.nextInputTick();
+    }
+
     public OresScheduler rootScheduler() {
         if (!started()) {
             throw new IllegalStateException(

@@ -3531,7 +3531,9 @@ public final class OwnershipChecker {
             if (channelOp.mode() != Ast.WaitMode.IMMEDIATE) {
                 rejectRetainedOperandLoan(channel, "borrowed channel operand");
             }
-            Ast.TypeRef element = channelElementType(channel.type);
+            Ast.TypeRef element = channelOp.operation() == Ast.ChannelOperation.READ
+                    ? readElement(channelOp.channel(), channel.type, scope)
+                    : channelElementType(channel.type);
 
             if (channelOp.operation() == Ast.ChannelOperation.WRITE) {
                 // An immediate write now returns a move-only TryWriteResult<T>
@@ -8229,6 +8231,17 @@ public final class OwnershipChecker {
             current = current.aliasSource != null ? current.aliasSource : current.borrowSource;
         }
         return false;
+    }
+
+    private Ast.TypeRef readElement(Ast.Expr operand, Ast.TypeRef type, Scope scope) {
+        if (operand instanceof Ast.MemberExpr endpoint && endpoint.receiver() instanceof Ast.NameExpr root
+                && root.name().equals("stdio") && scope.lookup("stdio") == null
+                && (endpoint.member().equals("in") || endpoint.member().equals("stdin"))) {
+            return new Ast.TypeRef("Result", List.of(
+                    new Ast.TypeRef("Option", List.of(Ast.TypeRef.simple("String")), false),
+                    Ast.TypeRef.simple("IoError")), false);
+        }
+        return channelElementType(type);
     }
 
     private Ast.TypeRef channelElementType(Ast.TypeRef type) {

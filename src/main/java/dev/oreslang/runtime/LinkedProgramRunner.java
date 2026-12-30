@@ -483,6 +483,12 @@ public final class LinkedProgramRunner {
                             context.initialize(OresLanguage.ID);
                         }
                     }
+                    if (input != null) {
+                        context.initialize(OresLanguage.ID);
+                        context.enter();
+                        try { OresContext.get(null).sourceStdin().bind(input); }
+                        finally { context.leave(); }
+                    }
                     LinkedHashMap<String, Value> parsedUnits = new LinkedHashMap<>();
                     List<String> ids = new ArrayList<>(build.units().keySet());
                     ids.sort(String::compareTo);

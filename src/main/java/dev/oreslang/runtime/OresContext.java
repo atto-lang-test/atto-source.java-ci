@@ -52,6 +52,8 @@ public final class OresContext implements AutoCloseable {
     private final AsyncNativeIo nativeIo = new AsyncNativeIo();
     private final SourceSqlite sourceSqlite = new SourceSqlite(this);
     public SourceSqlite sourceSqlite() { return sourceSqlite; }
+    private final SourceStdin sourceStdin = new SourceStdin();
+    public SourceStdin sourceStdin() { return sourceStdin; }
     // Root-owned OS subprocesses, closed before native worker retirement.
     private final NativeChildProcesses childProcesses = new NativeChildProcesses();
     public NativeChildProcesses childProcesses() { return childProcesses; }

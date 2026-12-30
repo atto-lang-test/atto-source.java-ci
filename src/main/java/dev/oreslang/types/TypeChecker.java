@@ -8540,16 +8540,19 @@ public final class TypeChecker {
                             : endpoint.member().equals("err") ? "stdio.stderr" : "stdio.stdout", List.of())
                     : typeOf(channelOp.channel(), env, generics, self);
             if (sink instanceof Named stream && stream.name().startsWith("stdio.")) {
-                // stdio streams are line channels: write a value to stdout/stderr,
-                // read one line (string) from stdin.
+                // An empty string and end-of-input are distinct successful reads.
                 boolean write = channelOp.operation() == Ast.ChannelOperation.WRITE;
                 if (write && (stream.name().equals("stdio.stdout") || stream.name().equals("stdio.stderr"))) {
                     typeOf(channelOp.value(), env, generics, self);
                     return Primitive.VOID;
                 }
-                if (!write && stream.name().equals("stdio.stdin")
-                        && channelOp.mode() == Ast.WaitMode.BLOCKING) {
-                    return Primitive.STRING;
+                if (!write && stream.name().equals("stdio.stdin")) {
+                    if (channelOp.mode() == Ast.WaitMode.IMMEDIATE)
+                        return new Named("Option", List.of(lineResultType()));
+                    if (channelOp.mode() == Ast.WaitMode.BLOCKING) {
+                        requireSuspendableCall(true, "readch stdio.in");
+                        return lineResultType();
+                    }
                 }
                 throw new IllegalArgumentException((write ? "writech" : "readch")
                         + " is not supported on " + stream.name());
@@ -9431,6 +9434,11 @@ public final class TypeChecker {
                     + " without an explicit conversion");
         }
         armEnv.defineStrictSourceType(arm.bindingName(), Ast.TypeRef.simple(width));
+    }
+
+    private static Type lineResultType() {
+        return new Named("Result", List.of(new Named("Option", List.of(Primitive.STRING)),
+                new Named("IoError", List.of())));
     }
 
     private Type channelElementType(Type channel, String where) {

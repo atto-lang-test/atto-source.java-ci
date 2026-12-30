@@ -16,6 +16,7 @@ import dev.oreslang.types.TypeChecker;
 import dev.oreslang.parser.Parser;
 import dev.oreslang.runtime.OresContext;
 import dev.oreslang.runtime.SourceTextTail;
+import dev.oreslang.runtime.SourceStdin;
 import dev.oreslang.runtime.OresVector;
 import dev.oreslang.runtime.ProcessExitSignal;
 import dev.oreslang.runtime.CapabilityChecker;
@@ -7065,6 +7066,39 @@ public final class OresEvalRootNode extends RootNode {
                                     failure));
         }
 
+        private static ResultValue lineResult(SourceStdin.Offer offer) {
+            return offer.error() == null
+                    ? new ResultValue(true, new OptionValue(offer.text() != null, offer.text()))
+                    : new ResultValue(false, offer.error());
+        }
+
+        private void pollInput(SourceTask task, SourceStdin.Reader reader, boolean immediate,
+                               SourceCleanupFrame cleanup, SourceValueCont continuation) {
+            Object value = null;
+            Throwable error = null;
+            try {
+                SourceStdin.Offer offer = reader.poll();
+                if (!immediate && offer == null) {
+                    task.suspend(context.vm().nextInputTick(), (owner, ignored, failed) -> {
+                        if (failed == null) pollInput(owner, reader, false, cleanup, continuation);
+                        else {
+                            reader.close();
+                            owner.disarmSourceCleanup(cleanup);
+                            continuation.accept(owner, null, failed);
+                        }
+                    });
+                    return;
+                }
+                if (offer != null) value = lineResult(reader.commit());
+                if (immediate) value = new OptionValue(offer != null, value);
+            } catch (RuntimeException | Error failed) {
+                error = failed;
+            }
+            reader.close();
+            task.disarmSourceCleanup(cleanup);
+            continuation.accept(task, value, error);
+        }
+
         private void evalSuspendableChannel(
                 SourceTask task,
                 Ast.ChannelOpExpr operation,
@@ -7083,6 +7117,24 @@ public final class OresEvalRootNode extends RootNode {
                             return;
                         }
 
+                        if (channelValue instanceof StdinFacade && operation.operation() == Ast.ChannelOperation.READ) {
+                            SourceStdin.Reader reader;
+                            try {
+                                context.requireCapability(IsolatePolicy.Capability.STDIN, "readch stdio.in");
+                                if (env.hasLiveMutexGuards() && operation.mode() != Ast.WaitMode.IMMEDIATE)
+                                    throw new IllegalStateException("cannot read stdin with a live MutexGuard");
+                                reader = context.sourceStdin().beginRead(t);
+                            } catch (RuntimeException | Error failed) {
+                                continuation.accept(t, null, failed);
+                                return;
+                            }
+                            SourceCleanupFrame cleanup = t.registerSourceCleanup((owner, finished) -> {
+                                reader.close();
+                                finished.accept(owner, SourceFlow.normal());
+                            });
+                            pollInput(t, reader, operation.mode() == Ast.WaitMode.IMMEDIATE, cleanup, continuation);
+                            return;
+                        }
                         if (isStdioStream(channelValue)) {
                             try {
                                 Object written = operation.operation() == Ast.ChannelOperation.WRITE
@@ -9884,7 +9936,7 @@ public final class OresEvalRootNode extends RootNode {
 
         /**
          * stdio streams behave as line channels: writech stdio.out/stdio.err
-         * writes one line; readch stdio.in reads one line ("" at end of input).
+         * writes one line. Blocking stdin reads require a source continuation.
          */
         private Object stdioStreamOperation(Object target, Ast.ChannelOpExpr operation, Object value) {
             boolean write = operation.operation() == Ast.ChannelOperation.WRITE;
@@ -9896,9 +9948,14 @@ public final class OresEvalRootNode extends RootNode {
                 stderr.println(value);
                 return null;
             }
-            if (!write && target instanceof StdinFacade stdin) {
-                Object line = stdin.readLine(List.of());
-                return line instanceof OptionValue option && option.present() ? option.value() : "";
+            if (!write && target instanceof StdinFacade) {
+                if (operation.mode() != Ast.WaitMode.IMMEDIATE)
+                    throw new IllegalStateException("blocking stdin read requires a source continuation");
+                context.requireCapability(IsolatePolicy.Capability.STDIN, "try readch stdio.in");
+                try (var reader = context.sourceStdin().beginRead(this)) {
+                    return reader.poll() == null ? new OptionValue(false, null)
+                            : new OptionValue(true, lineResult(reader.commit()));
+                }
             }
             throw new IllegalArgumentException(
                     (write ? "writech" : "readch") + " is not supported on this stdio stream");
