@@ -140,24 +140,25 @@ final class SourceLineSelectPlanGuestTest {
     @Test void compileRejectsInvalidLifetimesAndPayloadAccess() throws Exception {
         Path tail = Files.createFile(temporary.toRealPath().resolve("tail"));
         String start = "val plan = SelectPlan.from_list([SelectCase.read(tail), SelectCase.read(stdio.in)]); ";
-        for (String body : new String[]{
-                "val plan = SelectPlan.from_list([SelectCase.read(tail), SelectCase.read(tail)]); plan.close(); return 0;",
-                start + "val bad = select fair from plan; plan.close(); return 0;",
-                start + "val borrowed = borrow! tail; plan.close(); return 0;",
-                start + "val closed = tail.close(); plan.close(); return 0;",
-                start + "val moved = take! tail; plan.close(); return 0;",
-                start + "val alias = plan; alias.close(); plan.close(); return 0;",
-                start + "return 0;",
-                start + "plan.close(); val selected = await select fair from plan; return 0;",
-                start + "val selected = await select fair from plan; val first = take! selected.value; val twice = take! selected.value; plan.close(); return 0;",
-                start + "val selected = await select fair from plan; val bad = selected.value; plan.close(); return 0;",
-                start + "val line = readch stdio.in; plan.close(); return 0;",
-                "val alias = stdio.in; " + start + "val line = readch alias; plan.close(); return 0;"
+        record Rejected(String code, String source) {}
+        for (var rejected : new Rejected[]{
+                new Rejected("E_LINE_SELECT_PLAN", "val plan = SelectPlan.from_list([SelectCase.read(tail), SelectCase.read(tail)]); plan.close(); return 0;"),
+                new Rejected("E_LINE_SELECT_PLAN", start + "val bad = select fair from plan; plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", start + "val borrowed = borrow! tail; plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", start + "val closed = tail.close(); plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", start + "val moved = take! tail; plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", start + "val alias = plan; alias.close(); plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", start + "return 0;"),
+                new Rejected("E_MOVED", start + "plan.close(); val selected = await select fair from plan; return 0;"),
+                new Rejected("E_MOVED", start + "val selected = await select fair from plan; val first = take! selected.value; val twice = take! selected.value; plan.close(); return 0;"),
+                new Rejected("E_MOVE_UNPROVEN", start + "val selected = await select fair from plan; val bad = selected.value; plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", start + "val line = readch stdio.in; plan.close(); return 0;"),
+                new Rejected("E_LIFETIME", "val alias = stdio.in; " + start + "val line = readch alias; plan.close(); return 0;"),
         }) {
+            String body = rejected.source();
             var failure = assertThrows(IllegalArgumentException.class,
                     () -> LinkedProgramRunner.validate(guest(tail, body), Map.of()), body);
-            assertTrue(failure.getMessage().contains("E_LINE_SELECT_PLAN")
-                            || failure.getMessage().contains("E_MOVED"),
+            assertTrue(failure.getMessage().contains(rejected.code() + ":"),
                     () -> body + ": " + failure.getMessage());
         }
     }
