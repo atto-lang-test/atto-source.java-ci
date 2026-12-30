@@ -2611,6 +2611,7 @@ public final class OresEvalRootNode extends RootNode {
             private final ArrayDeque<SourceCleanupFrame> activeCleanup =
                     new ArrayDeque<>();
             private final IdentityHashMap<Env, List<SourceLinePlan>> scopedLinePlans = new IdentityHashMap<>();
+            private final IdentityHashMap<Env, List<SourceFlowSubscription>> scopedFlows = new IdentityHashMap<>();
             private boolean cancellationUnwinding;
             private boolean drainingCancellationCleanup;
             private boolean cancellationCleanupNeedsAdvance;
@@ -3964,7 +3965,7 @@ public final class OresEvalRootNode extends RootNode {
                                 change -> expressionContainsPotentialSuspension(change.value(), seen));
             }
             if (expr instanceof Ast.RuntimeCallExpr runtime) {
-                if (runtime.operation().equals("cooperate")) return true;
+                if (runtime.operation().equals("cooperate") || runtime.operation().equals("$stdin_flow_subscribe")) return true;
                 return runtime.arguments().stream()
                         .anyMatch(argument -> expressionContainsPotentialSuspension(argument, seen));
             }
@@ -3974,6 +3975,9 @@ public final class OresEvalRootNode extends RootNode {
             if (expr instanceof Ast.CallExpr call) {
                 if (bufferedStdioProof != null && bufferedStdioProof.site(program, call) != null) return true;
                 if (linePlanConstructor(call)) return true;
+                // Flow request is immediate but must execute in the owning
+                // source frame for its exclusive subscription authority.
+                if (call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")) return true;
                 for (Ast.Expr argument : call.arguments()) {
                     if (expressionContainsPotentialSuspension(argument, seen)) return true;
                 }
@@ -4204,6 +4208,15 @@ public final class OresEvalRootNode extends RootNode {
                 if (plans != null) {
                     for (SourceLinePlan plan : List.copyOf(plans).reversed()) {
                         try { plan.close(); }
+                        catch (RuntimeException | Error failure) {
+                            result = mergeFinallyFlow(result, SourceFlow.throwing(failure));
+                        }
+                    }
+                }
+                List<SourceFlowSubscription> flows = owner.scopedFlows.get(env);
+                if (flows != null) {
+                    for (SourceFlowSubscription flowSubscription : List.copyOf(flows).reversed()) {
+                        try { flowSubscription.close(owner); }
                         catch (RuntimeException | Error failure) {
                             result = mergeFinallyFlow(result, SourceFlow.throwing(failure));
                         }
@@ -6210,6 +6223,19 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (expr instanceof Ast.AwaitExpr awaited) {
+                    if (awaited.expression() instanceof Ast.CallExpr call
+                            && call.callee() instanceof Ast.MemberExpr member
+                            && (member.member().equals("next") || member.member().equals("close"))
+                            && member.receiver() instanceof Ast.NameExpr name
+                            && env.lookup(name.name()) instanceof SourceFlowSubscription flow) {
+                        if (!call.arguments().isEmpty()) throw new IllegalArgumentException("Flow method takes no arguments");
+                        if (member.member().equals("next")) flow.next(task, continuation);
+                        else if (member.member().equals("close")) {
+                            flow.close(task);
+                            continuation.accept(task, null, null);
+                        } else throw new IllegalArgumentException("invalid awaited Flow method");
+                        return;
+                    }
                     evalSuspendableExpr(
                             task,
                             awaited.expression(),
@@ -7781,6 +7807,20 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.RuntimeCallExpr runtime,
                 Env env,
                 SourceValueCont continuation) {
+            if (runtime.operation().equals("$stdin_flow_subscribe")) {
+                evalSuspendableArguments(task, runtime.arguments(), env, (owner, args, failure) -> {
+                    if (failure != null) continuation.accept(owner, null, failure);
+                    else {
+                        try {
+                            requireOne(args, "Flow subscription");
+                            if (!(args.getFirst() instanceof Number number) || !isIntegral(number))
+                                throw new IllegalArgumentException("Flow max_bytes must be integer");
+                            continuation.accept(owner, new SourceFlowSubscription(owner, env, number.longValue()), null);
+                        } catch (RuntimeException | Error error) { continuation.accept(owner, null, error); }
+                    }
+                });
+                return;
+            }
             if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
                 try { continuation.accept(task, evalSealedState(runtime, env), null); }
                 catch (RuntimeException | Error failure) { continuation.accept(task, null, failure); }
@@ -7973,6 +8013,18 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.CallExpr call,
                 Env env,
                 SourceValueCont continuation) {
+            if (call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")
+                    && member.receiver() instanceof Ast.NameExpr name
+                    && env.lookup(name.name()) instanceof SourceFlowSubscription flow) {
+                evalSuspendableArguments(task, call.arguments(), env, (owner, args, failure) -> {
+                    if (failure != null) continuation.accept(owner, null, failure);
+                    else {
+                        try { continuation.accept(owner, flow.request(owner, args), null); }
+                        catch (RuntimeException | Error error) { continuation.accept(owner, null, error); }
+                    }
+                });
+                return;
+            }
             if (linePlanConstructor(call)
                     && eval(((Ast.MemberExpr) call.callee()).receiver(), env) instanceof SelectPlanFactory factory
                     && !factory.dynamic()) {
@@ -10498,6 +10550,109 @@ public final class OresEvalRootNode extends RootNode {
         /** Local immutable descriptor order and independent fair cursor. No
          * read registration is retained between invocations. The plan keeps
          * endpoint authority until close or lexical/cancellation retirement. */
+        /** One exclusive source-owned stdin subscription. Only the admitted
+         * source task drives demand and receives data. The reader cleanup is
+         * registered above the lease cleanup for cancellation. */
+        private final class SourceFlowSubscription {
+            private final SourceTask owner;
+            private final Env env;
+            private final int maxBytes;
+            private final SourceCleanupFrame cleanup;
+            private boolean credit, pending, closed;
+            private ResultValue terminal;
+
+            SourceFlowSubscription(SourceTask owner, Env env, long maxBytes) {
+                if (maxBytes < 1 || maxBytes > 65_536 || ActorRuntime.inActorExecution())
+                    throw new IllegalArgumentException("invalid root stdin Flow bounds or execution domain");
+                this.owner = owner;
+                this.env = env;
+                this.maxBytes = (int) maxBytes;
+                context.requireCapability(IsolatePolicy.Capability.STDIN, "Flow.subscribe");
+                context.sourceStdin().beginStream(this);
+                SourceCleanupFrame registered = null;
+                try {
+                    registered = owner.registerSourceCleanup((task, finished) -> {
+                        try { retire(); finished.accept(task, SourceFlow.normal()); }
+                        catch (RuntimeException | Error failure) { finished.accept(task, SourceFlow.throwing(failure)); }
+                    });
+                    owner.scopedFlows.computeIfAbsent(env, ignored -> new ArrayList<>()).add(this);
+                } catch (RuntimeException | Error failure) {
+                    if (registered != null) owner.disarmSourceCleanup(registered);
+                    context.sourceStdin().endStream(this);
+                    throw failure;
+                }
+                cleanup = registered;
+            }
+
+            private void requireOwner(SourceTask task) {
+                if (task != owner) throw new SecurityException("Flow subscription belongs to another source task");
+            }
+
+            private ResultValue error(int code, String message) {
+                return new ResultValue(false, new SourceTextTail.IoError(code, message));
+            }
+
+            ResultValue request(SourceTask task, List<Object> args) {
+                requireOwner(task);
+                requireOne(args, "Flow.request");
+                if (!(args.getFirst() instanceof Number count) || !isIntegral(count) || count.longValue() != 1)
+                    return error(1, "Flow requires one demand credit");
+                if (closed || terminal != null || credit || pending)
+                    return error(4, "Flow demand unavailable");
+                credit = true;
+                return new ResultValue(true, true);
+            }
+
+            void next(SourceTask task, SourceValueCont continuation) {
+                requireOwner(task);
+                if (closed || pending) { continuation.accept(task, error(4, "Flow subscription closed or busy"), null); return; }
+                if (terminal != null) { continuation.accept(task, terminal, null); return; }
+                if (!credit) { continuation.accept(task, error(4, "Flow.next requires demand"), null); return; }
+                credit = false;
+                SourceStdin.Reader reader = context.sourceStdin().beginRead(this);
+                pending = true;
+                SourceCleanupFrame readCleanup;
+                try {
+                    readCleanup = task.registerSourceCleanup((owner, finished) -> {
+                        reader.close(); pending = false; finished.accept(owner, SourceFlow.normal());
+                    });
+                } catch (RuntimeException | Error failure) {
+                    reader.close(); pending = false; throw failure;
+                }
+                pollInput(task, reader, false, readCleanup, (resumed, value, failure) -> {
+                    pending = false;
+                    if (failure != null) { continuation.accept(resumed, null, failure); return; }
+                    ResultValue result = (ResultValue) value;
+                    if (!result.ok() || result.value() instanceof OptionValue item && !item.present()) terminal = result;
+                    if (result.ok() && result.value() instanceof OptionValue item && item.present()
+                            && ((String) item.value()).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > maxBytes) {
+                        terminal = error(3, "Flow item exceeds max_bytes");
+                        result = terminal;
+                    }
+                    continuation.accept(resumed, result, null);
+                });
+            }
+
+            private void retire() {
+                if (closed) return;
+                context.sourceStdin().endStream(this);
+                closed = true;
+                credit = false;
+                List<SourceFlowSubscription> flows = owner.scopedFlows.get(env);
+                if (flows != null) {
+                    flows.remove(this);
+                    if (flows.isEmpty()) owner.scopedFlows.remove(env);
+                }
+            }
+
+            void close(SourceTask task) {
+                requireOwner(task);
+                if (pending) throw new IllegalStateException("Flow close before read retirement");
+                retire();
+                owner.disarmSourceCleanup(cleanup);
+            }
+        }
+
         private final class SourceLinePlan {
             final SourceTask owner;
             final Env env;

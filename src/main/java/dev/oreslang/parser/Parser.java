@@ -1431,7 +1431,7 @@ public final class Parser {
             }
         }
         return StaticProxySynthesis.expand(
-                FunctionalLocalStreamLowering.lower(new Ast.Program(namespace, imports, modules, exports),
+                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports)),
                         explicitlySuspendingLambdas), staticProxyTargets, staticProxyInterceptors);
     }
 

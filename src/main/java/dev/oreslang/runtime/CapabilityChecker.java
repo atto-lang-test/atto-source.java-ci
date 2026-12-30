@@ -484,6 +484,11 @@ public final class CapabilityChecker {
                 }
                 return;
             }
+            if (runtime.operation().equals("$stdin_flow_subscribe")) {
+                require(policy, IsolatePolicy.Capability.STDIN, "Flow stdin subscription");
+                for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);
+                return;
+            }
             if (runtime.operation().equals("workflow_request")) {
                 require(policy, IsolatePolicy.Capability.WORKFLOW_STORAGE,
                         "rt workflow_request");

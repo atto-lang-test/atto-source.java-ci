@@ -349,7 +349,7 @@ final class FunctionalLocalStreamLowering {
         throw unsupported("unknown async map expression during checked substitution");
     }
 
-    private static void walk(Object root, java.util.function.Consumer<Object> visitor) {
+    static void walk(Object root, java.util.function.Consumer<Object> visitor) {
         ArrayDeque<Object> pending = new ArrayDeque<>();
         pending.add(root);
         int fuel = MAX_WALK;

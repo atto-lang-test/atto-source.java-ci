@@ -5503,6 +5503,15 @@ public final class TypeChecker {
                     "spread expressions are only valid as arguments to a variadic callable");
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (runtime.operation().equals("$stdin_flow_subscribe")) {
+                if (!currentMaySuspend || currentFunction == null || !currentFunction.suspends()
+                        || currentClassOwner != null || currentActorKind != Ast.ActorKind.NONE
+                        || runtime.arguments().size() != 1)
+                    throw new IllegalArgumentException("E_FLOW_LOCAL_PROFILE: Flow requires a root suspending callable");
+                requireAssignable(typeOf(runtime.arguments().getFirst(), env, generics, self), Primitive.INT,
+                        "Flow max_bytes");
+                return new Named("$FlowSubscription", List.of());
+            }
             if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
                 if (dev.oreslang.runtime.SealedOwnedState.selected(currentInstanceMethodOwner)) {
                     var guarded = dev.oreslang.runtime.GuardedStateCalls.site(currentInstanceMethodOwner, runtime);
@@ -6610,6 +6619,21 @@ public final class TypeChecker {
                         throw new IllegalArgumentException("E_LINE_SELECT_PLAN: duplicate line endpoint");
                 }
                 return new Named("SelectPlan", List.of(lineResultType()));
+            }
+            if (call.callee() instanceof Ast.MemberExpr flowCall
+                    && flowCall.receiver() instanceof Ast.NameExpr flow
+                    && env.lookup(flow.name()) != null
+                    && env.lookup(flow.name()).type.equals(new Named("$FlowSubscription", List.of()))) {
+                if (call.typeArgumentsPresent()) throw new IllegalArgumentException("Flow methods take no type arguments");
+                if (flowCall.member().equals("request") && call.arguments().size() == 1) {
+                    requireAssignable(typeOf(call.arguments().getFirst(), env, generics, self), Primitive.INT, "Flow credit");
+                    return new Named("Result", List.of(Primitive.BOOL, new Named("IoError", List.of())));
+                }
+                if (flowCall.member().equals("next") && call.arguments().isEmpty())
+                    return new Named("Future", List.of(lineResultType()));
+                if (flowCall.member().equals("close") && call.arguments().isEmpty())
+                    return new Named("Future", List.of(Primitive.VOID));
+                throw new IllegalArgumentException("E_FLOW_LOCAL_PROFILE: invalid subscription method");
             }
             if (call.callee() instanceof Ast.MemberExpr lineClose && lineClose.member().equals("close")
                     && lineClose.receiver() instanceof Ast.NameExpr plan

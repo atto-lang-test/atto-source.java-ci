@@ -1642,6 +1642,19 @@ public final class OwnershipChecker {
             checkBinding(binding, scope);
             return;
         }
+        if (stmt instanceof Ast.ExprStmt statement && statement.expression() instanceof Ast.AwaitExpr awaited
+                && awaited.expression() instanceof Ast.CallExpr flowCall
+                && flowCall.callee() instanceof Ast.MemberExpr member && member.member().equals("close")
+                && member.receiver() instanceof Ast.NameExpr name) {
+            VarState state = scope.lookup(name.name());
+            if (state != null && state.type.name().equals("$FlowSubscription")) {
+                if (scope.locals.get(name.name()) != state || !flowCall.arguments().isEmpty())
+                    throw error(E_LIFETIME, "Flow: close in the subscription binding scope");
+                requireUsable(state, name.name(), false);
+                move(state, name.name());
+                return;
+            }
+        }
         if (stmt instanceof Ast.ExprStmt statement && statement.expression() instanceof Ast.CallExpr call
                 && call.callee() instanceof Ast.MemberExpr method && method.member().equals("close")
                 && method.receiver() instanceof Ast.NameExpr name) {
@@ -2481,6 +2494,19 @@ public final class OwnershipChecker {
     }
 
     private void checkBinding(Ast.BindingStmt binding, Scope scope) {
+        if (binding.initializer() instanceof Ast.RuntimeCallExpr runtime
+                && runtime.operation().equals("$stdin_flow_subscribe")) {
+            if (scope.visibleStates().stream().anyMatch(plan -> plan.linePlan && plan.lineStdin && !plan.moved))
+                throw error(E_LIFETIME, "Flow: stdin retained by another subscription or plan");
+            for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, scope, false);
+            VarState flow = new VarState(Ast.TypeRef.simple("$FlowSubscription"), true, false,
+                    ValueKind.MOVE_ONLY, Origin.LOCAL);
+            flow.linePlan = true;
+            flow.lineStdin = true;
+            flow.linePlanLoopDepth = loopDepth;
+            scope.define(binding.name(), flow);
+            return;
+        }
         if (isLinePlanFactory(binding.initializer(), scope)) {
             bindLinePlan(binding, scope);
             return;
@@ -4197,6 +4223,20 @@ public final class OwnershipChecker {
         if (call.callee() instanceof Ast.MemberExpr member
                 && member.receiver() instanceof Ast.NameExpr name) {
             VarState receiver = scope.lookup(name.name());
+            if (receiver != null && receiver.type.name().equals("$FlowSubscription")) {
+                requireUsable(receiver, name.name(), false);
+                if (member.member().equals("request") && call.arguments().size() == 1) {
+                    checkExpr(call.arguments().getFirst(), scope, false);
+                    return new ValueInfo(new Ast.TypeRef("Result", List.of(Ast.TypeRef.simple("bool"),
+                            Ast.TypeRef.simple("IoError")), false), ValueKind.MOVE_ONLY, null);
+                }
+                if (member.member().equals("next") && call.arguments().isEmpty()) {
+                    Ast.TypeRef result = new Ast.TypeRef("Result", List.of(new Ast.TypeRef("Option",
+                            List.of(Ast.TypeRef.simple("String")), false), Ast.TypeRef.simple("IoError")), false);
+                    return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
+                }
+                throw error(E_LIFETIME, "Flow: invalid subscription use or non-direct close");
+            }
             if (receiver != null) requireNoLinePlanAlias(receiver, scope);
         }
         if (call.callee() instanceof Ast.MemberExpr member && call.arguments().size() == 1) {
