@@ -3140,6 +3140,9 @@ public final class OresEvalRootNode extends RootNode {
                 if (dynamicCount != null)
                     task.initialBlockEnv.define(taskExpr.dynamicCountName(), dynamicCount, Ast.BindingKind.CONST);
                 TaskScope structuredScope = env.structuredTaskScope();
+                if (structuredScope == null && env.implicitTaskScope != null) {
+                    structuredScope = env.implicitTaskScope.admit();
+                }
                 // An actor Task must use the actor's mailbox-backed scheduler;
                 // selecting the VM root scheduler here would place ordinary
                 // guest work on the supervisor CONTROL workers.
@@ -4425,6 +4428,13 @@ public final class OresEvalRootNode extends RootNode {
                         return;
                     }
                     Env scopedEnv = env.withStructuredTaskScope(runtimeScope);
+                    SourceCleanupFrame scopeCleanup = task.registerSourceCleanup((owner, finished) ->
+                            finishStructuredTaskScope(owner, runtimeScope,
+                                    SourceFlow.throwing(owner.cancellationCause), taskScope.supervise(),
+                                    (resumed, retired) -> {
+                                        if (deadlineTimer != null) deadlineTimer.cancel(false);
+                                        finished.accept(resumed, retired);
+                                    }));
                     runBlock(
                             task,
                             taskScope.body(),
@@ -4436,6 +4446,7 @@ public final class OresEvalRootNode extends RootNode {
                                             flow,
                                             taskScope.supervise(),
                                             (owner, finished) -> {
+                                                owner.disarmSourceCleanup(scopeCleanup);
                                                 if (deadlineTimer != null) deadlineTimer.cancel(false);
                                                 continuation.accept(owner, finished);
                                             }));
@@ -5036,12 +5047,24 @@ public final class OresEvalRootNode extends RootNode {
                 SourceFlow flow,
                 boolean supervise,
                 SourceFlowCont continuation) {
+            finishStructuredTaskScope(task, scope, flow, supervise, false, continuation);
+        }
+
+        private void finishStructuredTaskScope(
+                SourceTask task,
+                TaskScope scope,
+                SourceFlow flow,
+                boolean supervise,
+                boolean cancelUnfinished,
+                SourceFlowCont continuation) {
             boolean cancellingForUnwind =
-                    flow.kind() == SourceFlowKind.THROW;
+                    cancelUnfinished || flow.kind() == SourceFlowKind.THROW;
             SourceFlow pending = flow;
             try {
                 if (cancellingForUnwind) {
-                    scope.cancel("source structured Task scope unwinding");
+                    scope.cancel(cancelUnfinished
+                            ? "source callable task scope exited"
+                            : "source structured Task scope unwinding");
                 } else {
                     scope.seal();
                 }
@@ -8872,21 +8895,51 @@ public final class OresEvalRootNode extends RootNode {
                 List<Ast.Stmt> body,
                 Env params,
                 SourceFlowCont continuation) {
+            // Each independently scheduled callable and inline suspending
+            // call owns the children it creates, even when an ancestor still
+            // owns a separate result receipt. Retire before returning to the
+            // caller, using the same scheduler continuation as an explicit
+            // structured scope. Allocate the backing scope only on admission.
+            if (!ActorRuntime.inActorExecution()) {
+                params.structuredTaskScope = null;
+                ImplicitSourceTaskScope lexical = new ImplicitSourceTaskScope();
+                params.implicitTaskScope = lexical;
+                SourceCleanupFrame cleanup = task.registerSourceCleanup((owner, finished) -> {
+                    SourceFlow cancelled = SourceFlow.throwing(owner.cancellationCause);
+                    lexical.retired = true;
+                    if (lexical.scope == null) finished.accept(owner, cancelled);
+                    else finishStructuredTaskScope(owner, lexical.scope, cancelled, false, true, finished);
+                });
+                SourceFlowCont returned = continuation;
+                continuation = (owner, flow) -> {
+                    // Keep the cancellation frame armed while this normal
+                    // retirement join is parked; a parent cancellation must
+                    // still wait for the children to physically retire.
+                    SourceFlowCont done = (resumed, completed) -> {
+                        resumed.disarmSourceCleanup(cleanup);
+                        returned.accept(resumed, completed);
+                    };
+                    lexical.retired = true;
+                    if (lexical.scope == null) done.accept(owner, flow);
+                    else finishStructuredTaskScope(owner, lexical.scope, flow, false, true, done);
+                };
+            }
             if (function == null || !registersRecover(body)) {
                 runBlock(task, body, params, continuation);
                 return;
             }
             List<Object> handlers = new ArrayList<>();
             params.define(RECOVER_SLOT, handlers, Ast.BindingKind.VAL);
+            SourceFlowCont recovered = continuation;
             runBlock(task, body, params, (owner, flow) -> {
                 if (flow.kind() != SourceFlowKind.THROW || owner.cancellationUnwinding
                         || !(OresFuture.unwrap(flow.failure()) instanceof RuntimeException failure)
                         || !recoverEligible(failure)) {
-                    continuation.accept(owner, flow);
+                    recovered.accept(owner, flow);
                     return;
                 }
                 runSuspendableRecoverHandlers(
-                        owner, handlers, handlers.size() - 1, failure, params, continuation);
+                        owner, handlers, handlers.size() - 1, failure, params, recovered);
             });
         }
 
@@ -16264,6 +16317,26 @@ public final class OresEvalRootNode extends RootNode {
         }
     }
 
+    private static final class ImplicitSourceTaskScope {
+        private final dev.oreslang.runtime.ExecutionContext.ExecutionId owner =
+                Objects.requireNonNull(OresScheduler.currentExecutionContext(),
+                        "source callable execution context").id();
+        private TaskScope scope;
+        private boolean retired;
+
+        private TaskScope admit() {
+            var execution = OresScheduler.currentExecutionContext();
+            if (retired || execution == null || !owner.equals(execution.id())) {
+                throw new SecurityException("source task scope requires its live owning execution");
+            }
+            if (scope == null) {
+                scope = OresScheduler.requireCurrent().newTaskScope();
+                scope.cancelSiblingsOnFailure(true);
+            }
+            return scope;
+        }
+    }
+
     private static final class Env {
         private static final Object MISSING = new Object();
         private static final Object MOVED_TASK_CAPTURE = new Object();
@@ -16292,6 +16365,7 @@ public final class OresEvalRootNode extends RootNode {
         // Logical structured scope follows the source continuation and captured
         // child Env across carrier migration; it is never a ThreadLocal token.
         private TaskScope structuredTaskScope;
+        private ImplicitSourceTaskScope implicitTaskScope;
         private Env(Env parent) {
             this(
                     parent,
@@ -16354,6 +16428,8 @@ public final class OresEvalRootNode extends RootNode {
             this.constructingObject = constructingObject;
             this.structuredTaskScope =
                     parent == null ? null : parent.structuredTaskScope;
+            this.implicitTaskScope =
+                    parent == null ? null : parent.implicitTaskScope;
         }
 
         private Env lexicalBoundaryOnly() {
@@ -16464,6 +16540,7 @@ public final class OresEvalRootNode extends RootNode {
                     null,
                     lexicalModule);
             cp.structuredTaskScope = structuredTaskScope;
+            cp.implicitTaskScope = implicitTaskScope;
             cp.slots.putAll(slots);
             return cp;
         }
@@ -16585,6 +16662,7 @@ public final class OresEvalRootNode extends RootNode {
                     null,
                     lexicalModule);
             cp.structuredTaskScope = structuredTaskScope;
+            cp.implicitTaskScope = implicitTaskScope;
 
             for (Map.Entry<String, Slot> entry : slots.entrySet()) {
                 Ast.TaskCaptureTransfer transfer =

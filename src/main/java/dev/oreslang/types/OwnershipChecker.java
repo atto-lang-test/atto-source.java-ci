@@ -3410,7 +3410,7 @@ public final class OwnershipChecker {
             loopDepth = 0;
             discardingSelectReturn = false;
             try {
-                checkBlock(task.body(), taskScope, Ast.TypeRef.inferred());
+                checkBlock(task.body(), taskScope, taskPayload);
             } finally {
                 loopDepth = savedLoopDepth;
                 discardingSelectReturn = savedDiscard;
