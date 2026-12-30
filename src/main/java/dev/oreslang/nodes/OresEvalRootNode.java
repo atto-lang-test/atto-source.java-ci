@@ -298,6 +298,24 @@ public final class OresEvalRootNode extends RootNode {
 
         private String kind() { return kind; }
 
+        /** copy!: a new array. The checker proves the elements Copy; mutable ones still fail closed. */
+        private NativeAttoSequence copyOfScalars() {
+            acquireRead();
+            try {
+                NativeAttoSequence result = new NativeAttoSequence(kind);
+                for (Object item : this) {
+                    if (item instanceof OresObject || item instanceof NativeAttoSequence
+                            || item instanceof OresKeyedMap<?, ?>) {
+                        throw new IllegalStateException("rt copy cannot alias mutable array elements");
+                    }
+                    result.add(item);
+                }
+                return result;
+            } finally {
+                releaseRead();
+            }
+        }
+
         private void acquireRead() {
             for (;;) {
                 int state = accessState.get();
@@ -10660,6 +10678,9 @@ public final class OresEvalRootNode extends RootNode {
                         throw new SecurityException(
                                 "rt " + operation + " cannot duplicate or publish Atomic<int> "
                                         + "without proven shared-domain ownership");
+                    }
+                    if (operation.equals("copy") && value instanceof NativeAttoSequence sequence) {
+                        yield sequence.copyOfScalars();
                     }
                     if (operation.equals("copy") && value instanceof OresObject object) {
                         if (!withCopyEligibleClass(object.klass)) {

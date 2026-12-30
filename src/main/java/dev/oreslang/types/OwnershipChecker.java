@@ -482,7 +482,10 @@ public final class OwnershipChecker {
                             + "cannot acquire ownership or executable Task admission");
                 }
                 if (decl instanceof Ast.FunctionDecl fn) checkFunction(fn);
-                else if (decl instanceof Ast.ClassDecl klass) checkClass(klass);
+                else if (decl instanceof Ast.ClassDecl klass) {
+                    checkedClass = klass;
+                    try { checkClass(klass); } finally { checkedClass = null; }
+                }
             }
         }
         String violation = runtimeParking.firstViolation();
@@ -2607,6 +2610,11 @@ public final class OwnershipChecker {
                                 && !containsBorrowType(target)) {
                             yield new ValueInfo(target, ValueKind.COPY, null);
                         }
+                        // Copying a borrowed array of Copy elements builds a new
+                        // owned array and leaves the lender untouched.
+                        if (isCopyElementSequence(target)) {
+                            yield new ValueInfo(target, ValueKind.MOVE_ONLY, null);
+                        }
                     }
                     if (containsBorrowType(source.type)) {
                         throw error(E_LIFETIME, "rt copy cannot duplicate a borrowed capability without explicit lifetime proof");
@@ -2636,10 +2644,18 @@ public final class OwnershipChecker {
                         // an implicit immutable self receiver, never an actor
                         // or a mutable/exclusive borrow.
                         copied = new ValueInfo(source.type, ValueKind.MOVE_ONLY, null);
+                    } else if (source.kind != ValueKind.MUT_BORROW
+                            && !scope.hasLiveMutexGuard()
+                            && (isCopyElementSequence(source.type)
+                                || isConditionalCopyField(runtime, scope))) {
+                        // A new array of Copy elements, or a generic field whose
+                        // argument every construction proves Copy.
+                        copied = new ValueInfo(source.type, ValueKind.MOVE_ONLY, null);
                     }
                     if (copied == null) {
                         throw error(E_COPY_SHALLOW_ALIAS, "rt copy of move-only values needs a checked copy contract; "
-                                + "only immutable scalar-field product classes are enabled");
+                                + "only immutable scalar-field product classes, arrays of Copy elements "
+                                + "and own generic fields are enabled");
                     }
                     if (projected != null && projected.warnOnCopy()) {
                         copyWarnings.add("W_COPY_DISCOURAGED: rt copy of @"
@@ -2656,6 +2672,15 @@ public final class OwnershipChecker {
                     if (projected != null && projected.noCopy()) {
                         throw error(E_COPY_FORBIDDEN, "cannot materialize @NoCopy field '"
                                 + projected.origin() + "' through legacy rt share; use a scoped borrow");
+                    }
+                    if (source.kind == ValueKind.MOVE_ONLY && !scope.hasLiveMutexGuard()
+                            && (isFrozenIdentityClass(source.type)
+                                || isCopyResultFuture(source.type)
+                                || isConditionalCopyField(runtime, scope))) {
+                        // Another handle to frozen data or to a completion whose
+                        // result is Copy. No writer exists, so the original
+                        // handle stays usable.
+                        yield new ValueInfo(source.type, ValueKind.MOVE_ONLY, null);
                     }
                     if (source.kind != ValueKind.COPY) {
                         throw error(E_SHARE_ALIAS,
@@ -3069,6 +3094,7 @@ public final class OwnershipChecker {
                 throw error(E_LIFETIME, "constructed object type cannot contain borrowed generic arguments "
                         + "without an explicit scoped lifetime");
             }
+            requireCopyArguments(constructedType);
             return new ValueInfo(constructedType,
                     isCopyType(constructedType) ? ValueKind.COPY : ValueKind.MOVE_ONLY, null);
         }
@@ -8718,6 +8744,132 @@ public final class OwnershipChecker {
                     || hasLocalTypeAliasNamed(slot.name())) return false;
         }
         return true;
+    }
+
+    /** A built-in growable sequence whose elements are all Copy. */
+    private boolean isCopyElementSequence(Ast.TypeRef type) {
+        return isBuiltinSequence(type) && isCopyType(type.arguments().getFirst());
+    }
+
+    private boolean isBuiltinSequence(Ast.TypeRef type) {
+        return type != null && !type.isBorrow() && !type.inferArguments()
+                && Set.of("Array", "List", "Vector").contains(type.name())
+                && type.arguments().size() == 1
+                && findClass(type.name()) == null && !hasLocalTypeAliasNamed(type.name());
+    }
+
+    private boolean isBuiltinFuture(Ast.TypeRef type) {
+        return type != null && !type.isBorrow() && !type.inferArguments()
+                && type.name().equals("Future") && type.arguments().size() == 1
+                && findClass("Future") == null && !hasLocalTypeAliasNamed("Future");
+    }
+
+    /** Every waiter may receive its own copy of the result. */
+    private boolean isCopyResultFuture(Ast.TypeRef type) {
+        return isBuiltinFuture(type) && isCopyType(type.arguments().getFirst());
+    }
+
+    /**
+     * A class with no mutable slot, such as an identity token. Unlike copy!,
+     * share! keeps the same identity, so a constructor is allowed.
+     */
+    private boolean isFrozenIdentityClass(Ast.TypeRef type) {
+        if (type == null || type.isBorrow() || type.inferArguments()
+                || type.isClosedAggregateType() || !type.arguments().isEmpty()) return false;
+        Ast.ClassDecl klass = findClass(type.name());
+        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract()
+                || !klass.parents().isEmpty() || !klass.genericParameters().isEmpty()) return false;
+        return klass.fields().stream().allMatch(field ->
+                field.bindingKind() != Ast.BindingKind.LET && !field.mutableReferent()
+                        && field.type() != null && isPrimitiveCopyType(field.type())
+                        && isCopyType(field.type()));
+    }
+
+    /** Methods of this class are being checked; null outside a class body. */
+    private Ast.ClassDecl checkedClass;
+
+    private boolean isConditionalCopyField(Ast.RuntimeCallExpr runtime, Scope scope) {
+        VarState self = scope.lookup("self");
+        return checkedClass != null && self != null && self.origin == Origin.PARAM
+                && conditionalCopyParameter(checkedClass, runtime) != null;
+    }
+
+    /**
+     * {@code copy! self.field} on T or Array<T>, and {@code share! self.field} on
+     * Future<T>, are safe exactly when T is Copy. Returns that T, or null.
+     */
+    private String conditionalCopyParameter(Ast.ClassDecl klass, Ast.RuntimeCallExpr runtime) {
+        if (runtime.arguments().size() != 1
+                || !(runtime.arguments().getFirst() instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr name) || !name.name().equals("self")) return null;
+        Ast.TypeRef slot = klass.fields().stream()
+                .filter(field -> field.name().equals(member.member()))
+                .map(this::ownershipFieldType).findFirst().orElse(null);
+        if (slot == null || slot.isBorrow()) return null;
+        boolean copy = runtime.operation().equals("copy");
+        Ast.TypeRef element = copy && isBuiltinSequence(slot)
+                || runtime.operation().equals("share") && isBuiltinFuture(slot)
+                ? slot.arguments().getFirst() : copy ? slot : null;
+        return element != null && element.arguments().isEmpty() && !element.isBorrow()
+                && klass.genericParameters().contains(element.name()) ? element.name() : null;
+    }
+
+    private void collectConditionalCopies(Object node, Ast.ClassDecl klass, Set<String> found) {
+        if (node instanceof Ast.RuntimeCallExpr runtime) {
+            String parameter = conditionalCopyParameter(klass, runtime);
+            if (parameter != null) found.add(parameter);
+        }
+        if (node instanceof java.util.Collection<?> items) {
+            for (Object item : items) collectConditionalCopies(item, klass, found);
+        } else if (node instanceof java.util.Map<?, ?> items) {
+            for (Object item : items.values()) collectConditionalCopies(item, klass, found);
+        } else if (node instanceof java.util.Optional<?> item) {
+            item.ifPresent(value -> collectConditionalCopies(value, klass, found));
+        } else if (node instanceof Record record) {
+            for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+                Class<?> type = component.getType();
+                if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+                try {
+                    collectConditionalCopies(component.getAccessor().invoke(record), klass, found);
+                } catch (ReflectiveOperationException failure) {
+                    // An unread body may hide a copy: require every argument to be Copy.
+                    found.addAll(klass.genericParameters());
+                }
+            }
+        }
+    }
+
+    private final Map<Ast.ClassDecl, Set<String>> conditionalCopies = new IdentityHashMap<>();
+
+    /** Every object starts at new, so proving the arguments here covers all later reads. */
+    private void requireCopyArguments(Ast.TypeRef constructed) {
+        Ast.ClassDecl klass = constructed == null ? null : findClass(constructed.name());
+        if (klass != null) requireCopyArguments(klass, constructed, constructed, new LinkedHashSet<>());
+    }
+
+    private void requireCopyArguments(
+            Ast.ClassDecl klass, Ast.TypeRef type, Ast.TypeRef constructed, Set<Ast.ClassDecl> stack) {
+        if (!stack.add(klass)) return;
+        Set<String> required = conditionalCopies.computeIfAbsent(klass, key -> {
+            Set<String> found = new LinkedHashSet<>();
+            if (!key.genericParameters().isEmpty()) collectConditionalCopies(key, key, found);
+            return found;
+        });
+        Map<String, Ast.TypeRef> bindings = genericBindings(klass.genericParameters(), type.arguments());
+        for (String parameter : required) {
+            Ast.TypeRef argument = bindings.get(parameter);
+            if (argument == null || !isCopyType(argument)) {
+                throw error(E_COPY_FORBIDDEN, "new " + constructed.name() + " needs a Copy type for '"
+                        + parameter + "' of " + klass.name() + ", whose methods copy or share a field of that type");
+            }
+        }
+        for (Ast.TypeRef parentRef : klass.parents()) {
+            Ast.ClassDecl parent = findClass(parentRef.name());
+            if (parent != null) {
+                requireCopyArguments(parent, concreteParentType(parentRef, klass, type), constructed, stack);
+            }
+        }
+        stack.remove(klass);
     }
 
     private boolean isCopyType(Ast.TypeRef type) {

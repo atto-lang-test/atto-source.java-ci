@@ -5389,6 +5389,14 @@ public final class TypeChecker {
                             && primitive != Primitive.VOID) {
                         yield primitive;
                     }
+                    // copy! of a borrowed scalar array builds a new owned array.
+                    if (runtime.operation().equals("copy")
+                            && operand instanceof Borrow borrow
+                            && borrow.target() instanceof ListType sequence
+                            && sequence.element() instanceof Primitive element
+                            && element != Primitive.VOID) {
+                        yield sequence;
+                    }
                     yield operand;
                 }
                 default -> throw new IllegalArgumentException(
