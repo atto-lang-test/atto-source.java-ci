@@ -130,6 +130,7 @@ public final class OwnershipChecker {
     private boolean currentAsyncGenerator;
     /** Every active try records outer roots transferred anywhere inside its body. */
     private final List<Set<VarState>> tryMoveObservers = new ArrayList<>();
+    private final List<Set<VarState>> tryTaskResultObservers = new ArrayList<>();
     /**
      * Exact Task capture admissions are staged during checking and published
      * only after the complete ownership pass succeeds. This prevents a Task
@@ -1797,7 +1798,7 @@ public final class OwnershipChecker {
                 for (VarState state : falsePath.keySet()) {
                     StateSnapshot previous = falsePath.get(state);
                     nextFalsePath.put(state, new StateSnapshot(afterCondition.get(state).moved(),
-                            previous.immutableBorrows(), previous.mutableBorrowed()));
+                            previous.immutableBorrows(), previous.mutableBorrowed(), afterCondition.get(state).taskResultTaken()));
                 }
                 Scope branchScope = new Scope(conditionScope);
                 defineConditionAliases(branch.condition(), branchScope, conditionScope);
@@ -1894,15 +1895,21 @@ public final class OwnershipChecker {
             // directly is safer than looking only at the try's final state.
             Set<VarState> movedDuringTry = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             tryMoveObservers.add(movedDuringTry);
+            Set<VarState> taskResultsDuringTry = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            tryTaskResultObservers.add(taskResultsDuringTry);
             try {
                 checkBlock(attempted.body(), scope, returnType);
             } finally {
                 tryMoveObservers.removeLast();
+                tryTaskResultObservers.removeLast();
             }
             Map<VarState, StateSnapshot> normal = stateSnapshot(scope);
             restoreState(entry);
             for (VarState moved : movedDuringTry) {
                 if (entry.containsKey(moved)) moved.moved = true;
+            }
+            for (VarState result : taskResultsDuringTry) {
+                if (entry.containsKey(result)) result.taskResultTaken = true;
             }
             Scope caught = new Scope(scope);
             if (attempted.hasCatch()) {
@@ -2228,6 +2235,15 @@ public final class OwnershipChecker {
     }
 
     private void checkBinding(Ast.BindingStmt binding, Scope scope) {
+        Ast.Expr sourceExpression = binding.initializer();
+        if (sourceExpression instanceof Ast.RuntimeCallExpr moved && moved.operation().equals("take")
+                && moved.arguments().size() == 1) sourceExpression = moved.arguments().getFirst();
+        VarState priorTaskOwner = sourceExpression instanceof Ast.NameExpr source
+                ? scope.lookup(source.name()) : null;
+        boolean explicitReceipt = sourceExpression instanceof Ast.CallExpr call
+                && call.callee() instanceof Ast.MemberExpr member && (member.member().equals("get_ready")
+                    || member.member().equals("from_task") && member.receiver() instanceof Ast.NameExpr factory
+                        && factory.name().equals("Future"));
         boolean recursiveLambda = binding.initializer() instanceof Ast.LambdaExpr;
         VarState placeholder = null;
         if (recursiveLambda) {
@@ -2388,6 +2404,13 @@ public final class OwnershipChecker {
                 Origin.LOCAL);
         state.borrowSource = value.borrowSource;
         state.borrowLease = value.borrowLease;
+        state.taskResultTaken = priorTaskOwner != null && ownershipRoot(priorTaskOwner).taskResultTaken;
+        state.taskResultReceipt = storedType.name().equals("Future") && (explicitReceipt
+                || sourceExpression instanceof Ast.TaskExpr task && !task.typedCountedSelectI64()
+                        && !task.typedDefaultSelectI64()
+                || priorTaskOwner != null && ownershipRoot(priorTaskOwner).taskResultReceipt);
+        if (binding.kind() == Ast.BindingKind.CONST && storedType.name().equals("TaskFuture"))
+            throw error(E_CONST, "TaskFuture and affine task receipts cannot be const");
         if (binding.kind() == Ast.BindingKind.CONST) {
             Object directSelector = directComputedIndexConstant(binding);
             state.computedIndexConstant = directSelector != null
@@ -2854,6 +2877,9 @@ public final class OwnershipChecker {
                         }
                         yield new ValueInfo(new Ast.TypeRef("Shared", List.of(referent), false), ValueKind.MOVE_ONLY, null);
                     }
+                    if (argument instanceof Ast.NameExpr name && scope.lookup(name.name()) != null
+                            && ownershipRoot(scope.lookup(name.name())).taskResultReceipt)
+                        throw error(E_TASK_RESULT_CONSUMED, "cannot share a unique task result receipt");
                     if (source.kind == ValueKind.MOVE_ONLY && !scope.hasLiveMutexGuard()
                             && (isFrozenIdentityClass(source.type)
                                 || isCopyResultFuture(source.type)
@@ -3352,6 +3378,12 @@ public final class OwnershipChecker {
             }
             validateDeferredCaptures(captured);
             Scope taskScope = deferredSelectArmScope(captured);
+            Ast.TypeRef taskPayload = task.payloadType();
+            if (taskPayload == null && task.body().size() == 1
+                    && task.body().getFirst() instanceof Ast.ReturnStmt returned && returned.value() != null)
+                taskPayload = syntacticType(returned.value(), taskScope);
+            if (taskPayload == null) taskPayload = task.body().isEmpty()
+                    ? Ast.TypeRef.simple("void") : Ast.TypeRef.inferred();
             int savedLoopDepth = loopDepth;
             boolean savedDiscard = discardingSelectReturn;
             loopDepth = 0;
@@ -3395,10 +3427,10 @@ public final class OwnershipChecker {
                         "same Task expression produced inconsistent capture admission");
             }
             Ast.TypeRef result = new Ast.TypeRef(
-                    "Future", List.of(task.typedCountedSelectI64()
+                    task.typedCountedSelectI64() || task.typedDefaultSelectI64() ? "Future" : "TaskFuture",
+                    List.of(task.typedCountedSelectI64()
                             ? new Ast.TypeRef("Array", List.of(Ast.TypeRef.simple("int")), false)
-                            : task.typedDefaultSelectI64()
-                                ? Ast.TypeRef.simple("int") : Ast.TypeRef.inferred()), false);
+                            : task.typedDefaultSelectI64() ? Ast.TypeRef.simple("int") : taskPayload), false);
             return new ValueInfo(result, kindOfType(result), null);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
@@ -3414,12 +3446,23 @@ public final class OwnershipChecker {
             // Preserve reusability of named capabilities across two awaits.
             // Unknown expressions keep the existing conservative move rule.
             Ast.TypeRef operandType = syntacticType(awaited.expression(), scope);
+            if (awaited.expression() instanceof Ast.NameExpr name) {
+                VarState state = scope.lookup(name.name());
+                if (state != null && (isTaskFuture(state.type) || ownershipRoot(state).taskResultReceipt)) {
+                    ValueInfo checked = checkExpr(awaited.expression(), scope, false);
+                    if (isBorrowValue(checked)) throw error(E_BORROW, "cannot await a borrowed task result capability");
+                    consumeTaskResult(state);
+                    Ast.TypeRef result = state.type.arguments().getFirst();
+                    return new ValueInfo(result, kindOfType(result), null);
+                }
+            }
             boolean borrowCapability = hasFutureResult(
                     operandType, new LinkedHashSet<>()) != null;
             ValueInfo awaitedValue = checkExpr(
                     awaited.expression(), scope, borrowCapability ? false : consuming);
             rejectRetainedOperandLoan(awaitedValue, "cannot await a borrowed operand");
-            if (awaitedValue.type.name().equals("Future") && awaitedValue.type.arguments().size() == 1) {
+            if ((awaitedValue.type.name().equals("Future") || isTaskFuture(awaitedValue.type))
+                    && awaitedValue.type.arguments().size() == 1) {
                 Ast.TypeRef result = awaitedValue.type.arguments().getFirst();
                 return new ValueInfo(result, kindOfType(result), null);
             }
@@ -3750,7 +3793,40 @@ public final class OwnershipChecker {
         return slots;
     }
 
+    private boolean isTaskFuture(Ast.TypeRef type) {
+        return type != null && !type.isBorrow() && type.name().equals("TaskFuture") && type.arguments().size() == 1;
+    }
+
+    private void consumeTaskResult(VarState state) {
+        VarState root = ownershipRoot(state);
+        if (root.taskResultTaken) throw error(E_TASK_RESULT_CONSUMED, "task result right already transferred or observed");
+        if (root.immutableBorrows > 0 || root.mutableBorrowed || state.borrowSource != null)
+            throw error(E_BORROW, "task result projection requires the unborrowed owner");
+        root.taskResultTaken = true;
+        for (Set<VarState> observer : tryTaskResultObservers) observer.add(root);
+    }
+
     private ValueInfo checkCall(Ast.CallExpr call, Scope scope) {
+        if (call.callee() instanceof Ast.MemberExpr member
+                && Set.of("get_ready", "cancel_task").contains(member.member())) {
+            Ast.TypeRef receiverType = syntacticType(member.receiver(), scope);
+            if (receiverType != null && receiverType.isBorrow() && isTaskFuture(receiverType.borrowedTarget()))
+                throw error(E_BORROW, "task control requires owned TaskFuture");
+            if (isTaskFuture(receiverType) || receiverType != null && receiverType.name().equals("Future")) {
+                if (!isTaskFuture(receiverType)) throw error(E_TASK_CONTROL_TARGET, "task control requires TaskFuture<T>");
+                if (!call.arguments().isEmpty() || call.typeArgumentsPresent()) throw error(E_ARITY, "task control takes no arguments");
+                if (!(member.receiver() instanceof Ast.NameExpr name))
+                    throw error(E_TASK_CONTROL_TARGET, "task control requires an owned named handle");
+                VarState state = requireState(scope, name.name());
+                ValueInfo checked = checkExpr(member.receiver(), scope, false);
+                if (isBorrowValue(checked)) throw error(E_BORROW, "task control requires owned TaskFuture");
+                if (member.member().equals("get_ready")) {
+                    consumeTaskResult(state);
+                    return new ValueInfo(new Ast.TypeRef("Future", receiverType.arguments(), false), ValueKind.MOVE_ONLY, null);
+                }
+                return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
+            }
+        }
         if (DirectNamedCallV1.hasNamed(call)) {
             var dispatch = dev.oreslang.ast.CheckedDispatchPlansV1.forProgram(checkedProgram).get(call);
             if (dispatch == null || dispatch.argumentBinding() == null
@@ -7888,7 +7964,7 @@ public final class OwnershipChecker {
         Map<VarState, StateSnapshot> result = new IdentityHashMap<>();
         for (VarState state : scope.visibleStates()) {
             VarState root = ownershipRoot(state);
-            result.putIfAbsent(root, new StateSnapshot(root.moved, root.immutableBorrows, root.mutableBorrowed));
+            result.putIfAbsent(root, new StateSnapshot(root.moved, root.immutableBorrows, root.mutableBorrowed, root.taskResultTaken));
         }
         return result;
     }
@@ -7900,6 +7976,7 @@ public final class OwnershipChecker {
             state.moved = saved.moved();
             state.immutableBorrows = saved.immutableBorrows();
             state.mutableBorrowed = saved.mutableBorrowed();
+            state.taskResultTaken = saved.taskResultTaken();
         }
     }
 
@@ -7936,11 +8013,16 @@ public final class OwnershipChecker {
         restoreState(base);
         for (VarState state : base.keySet()) {
             boolean movedOnAnyPath = base.get(state).moved();
+            boolean resultTaken = base.get(state).taskResultTaken();
             for (Map<VarState, StateSnapshot> exit : exits) {
                 StateSnapshot saved = exit.get(state);
-                if (saved != null) movedOnAnyPath |= saved.moved();
+                if (saved != null) {
+                    movedOnAnyPath |= saved.moved();
+                    resultTaken |= saved.taskResultTaken();
+                }
             }
             state.moved = movedOnAnyPath;
+            state.taskResultTaken = resultTaken;
         }
     }
 
@@ -7960,9 +8042,10 @@ public final class OwnershipChecker {
         for (Map.Entry<VarState, StateSnapshot> entry : skipped.entrySet()) {
             StateSnapshot original = entry.getValue();
             StateSnapshot evaluated = executed.get(entry.getKey());
-            if (evaluated != null && evaluated.moved() && !original.moved()) {
+            if (evaluated != null && (evaluated.moved() || evaluated.taskResultTaken())) {
                 merged.put(entry.getKey(), new StateSnapshot(
-                        true, original.immutableBorrows(), original.mutableBorrowed()));
+                        original.moved() || evaluated.moved(), original.immutableBorrows(), original.mutableBorrowed(),
+                        original.taskResultTaken() || evaluated.taskResultTaken()));
             }
         }
         return merged;
@@ -7972,14 +8055,14 @@ public final class OwnershipChecker {
         Map<VarState,Boolean> result = new IdentityHashMap<>();
         for (VarState state : scope.visibleStates()) {
             VarState root = ownershipRoot(state);
-            result.putIfAbsent(root, root.moved);
+            result.putIfAbsent(root, root.moved || root.taskResultTaken);
         }
         return result;
     }
 
     private void rejectLoopMoves(Map<VarState,Boolean> before, Scope after) {
         for (Map.Entry<VarState,Boolean> entry : before.entrySet()) {
-            if (!entry.getValue() && entry.getKey().moved && entry.getKey().kind != ValueKind.COPY) {
+            if (!entry.getValue() && (entry.getKey().moved || entry.getKey().taskResultTaken) && entry.getKey().kind != ValueKind.COPY) {
                 throw error(E_MOVED, "cannot move outer value '" + entry.getKey().debugName + "' from a repeating loop; borrow it or move it before entering the loop");
             }
         }
@@ -8304,7 +8387,7 @@ public final class OwnershipChecker {
                     "MutexGuard",
                     "Fnc", "Function",
                     "ActorMail", "ActorOutput", "ActorOutputStream",
-                    "TcpConnection", "HttpExchange", "HttpServer",
+                    "TaskFuture", "TcpConnection", "HttpExchange", "HttpServer",
                     "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
                     "SelectCase", "SelectSet", "SelectResult",
                     "Iterator", "AsyncIterator" -> true;
@@ -9556,6 +9639,8 @@ public final class OwnershipChecker {
         private ValueKind kind;
         private final Origin origin;
         private boolean moved;
+        private boolean taskResultTaken;
+        private boolean taskResultReceipt;
         private int immutableBorrows;
         private boolean mutableBorrowed;
         private VarState borrowSource;
@@ -9677,7 +9762,7 @@ public final class OwnershipChecker {
         }
     }
 
-    private record StateSnapshot(boolean moved, int immutableBorrows, boolean mutableBorrowed) { }
+    private record StateSnapshot(boolean moved, int immutableBorrows, boolean mutableBorrowed, boolean taskResultTaken) { }
 
     private record Capture(
             String name, VarState source, boolean write, boolean consume) { }

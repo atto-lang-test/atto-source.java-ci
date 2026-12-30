@@ -51,7 +51,7 @@ public final class TypeChecker {
             "ActorId", "ActorKind", "ActorMail", "ActorOutput",
             "ActorOutputStream", "Option", "Result", "Box", "Arc", "Weak",
             "Rc", "RefCell", "Mutex", "RwLock", "SharedMutex", "Atomic", "ShardedCounter",
-            "Channel", "Future", "Fnc", "Function",
+            "Channel", "Future", "TaskFuture", "Fnc", "Function",
             "HttpClientResponse", "HttpClientBody");
 
     // Host-supplied nominal types that no source declaration or prelude entry
@@ -73,7 +73,7 @@ public final class TypeChecker {
     // trusted ActorMail/ActorOutput metadata or its instances as ActorRef.
     private static final Set<String> SEALED_ACTOR_PROTOCOL_TYPES = Set.of(
             "ActorMail", "ActorOutput", "ActorOutputStream",
-            "ActorRef", "ActorId", "ActorKind");
+            "ActorRef", "ActorId", "ActorKind", "TaskFuture");
 
     /** Strict source-profile flag is local to this checker; never process-global. */
     private boolean strictAttoEquality;
@@ -1196,7 +1196,7 @@ public final class TypeChecker {
                 "print", "Some", "None", "Ok", "Err", "task_context", "task_cancel_requested", "And", "Or", "Xor", "BooleanOps",
                 "Box", "Arc", "Weak", "Rc", "RefCell", "Mutex", "RwLock", "ByteBuffer",
                 "SharedMutex", "Atomic", "ShardedCounter", "Channel", "BoundedQueue", "QueueTicket", "QueuePush", "QueuePop", "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
-                "Object", "List", "Option", "Result", "Future",
+                "Object", "List", "Option", "Result", "Future", "TaskFuture",
                 "HttpServer", "HttpExchange", "HttpHandler", "HttpRequest", "HttpResponse", "TcpConnection",
                 "HttpClientResponse", "HttpClientBody",
                 "ChildProcess", "ExitStatus", "ProcessOutput", "ProcessError",
@@ -2538,7 +2538,7 @@ public final class TypeChecker {
             case "int", "float", "bool", "String", "string" -> args.isEmpty();
             case "void" -> allowVoid && args.isEmpty();
             // Future<void> is the result of an awaited side effect.
-            case "Future" -> args.size() == 1 && linkableType(args.get(0), generics, linkedNominals, true);
+            case "Future", "TaskFuture" -> args.size() == 1 && linkableType(args.get(0), generics, linkedNominals, true);
             case "Option", "Array", "List", "Set" -> arity.test(1);
             case "Result", "Map" -> arity.test(2);
             default -> args.stream().allMatch(arg -> linkableType(arg, generics, linkedNominals, false))
@@ -3863,6 +3863,11 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.BindingStmt binding) {
+            if (binding.kind() == Ast.BindingKind.CONST && (binding.initializer() instanceof Ast.TaskExpr task
+                    && !task.typedDefaultSelectI64() && !task.typedCountedSelectI64()
+                    || binding.declaredType() != null && binding.declaredType().name().equals("TaskFuture"))) {
+                throw new IllegalArgumentException("E_CONST: task control capability cannot be const");
+            }
             if ("_".equals(binding.name())) {
                 throw new IllegalArgumentException(
                         "E_WILDCARD_BINDING: '_' is a pattern wildcard, not a whole local binding");
@@ -6335,6 +6340,8 @@ public final class TypeChecker {
                 // Without a contextual Future<T>, a value-producing Task body
                 // must not be guessed as Unknown or have its payload erased.
                 Type result = typeOf(call.arguments().getFirst(), env, generics, self);
+                if (result instanceof Named task && task.name().equals("TaskFuture"))
+                    return new Named("Future", task.arguments());
                 return result;
             }
             if (call.callee() instanceof Ast.MemberExpr futureCall
@@ -6537,6 +6544,16 @@ public final class TypeChecker {
                     return checkedFunction.result();
                 }
 
+                if (receiver instanceof Named task && task.arguments().size() == 1
+                        && (task.name().equals("TaskFuture") || task.name().equals("Future"))
+                        && Set.of("get_ready", "cancel_task").contains(member.member())) {
+                    if (!task.name().equals("TaskFuture"))
+                        throw new IllegalArgumentException("E_TASK_CONTROL_TARGET: " + member.member() + " requires TaskFuture<T>");
+                    if (call.typeArgumentsPresent() || !call.arguments().isEmpty())
+                        throw new IllegalArgumentException("TaskFuture." + member.member() + " takes no arguments");
+                    return member.member().equals("get_ready")
+                            ? new Named("Future", task.arguments()) : Primitive.VOID;
+                }
                 // P0: Future callback combinators are direct-call typed operations.
                 // Returning Future<U> from map produces Future<Future<U>>; only
                 // explicitly invoked compose/flatMap removes that inner layer.
@@ -8410,8 +8427,7 @@ public final class TypeChecker {
                         "value-producing task blocks require a contextual Future<T> type; "
                                 + "for example: let Future<int> t = cpu task { return 42; }");
             }
-            checkTaskExpression(task, Primitive.VOID, env, generics, self);
-            return new Named("Future", List.of(Primitive.VOID));
+            return checkTaskExpression(task, Primitive.VOID, env, generics, self);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
             if (awaited.coreAdapter() && env.lookup("std") != null) {
@@ -8429,7 +8445,7 @@ public final class TypeChecker {
                         "std.await requires exactly one Future<T>; got " + awaitedType);
             }
             if (awaitedType instanceof Named named
-                    && named.name().equals("Future")
+                    && (named.name().equals("Future") || named.name().equals("TaskFuture"))
                     && named.arguments().size() == 1) {
                 return named.arguments().getFirst();
             }
@@ -8470,11 +8486,13 @@ public final class TypeChecker {
             // suspends callable already completes in this suspendable scope, so
             // await is identity too. Anything else must be a Future.
             if (!awaited.coreAdapter() && (awaitedType == Primitive.INT
-                    || (currentMaySuspend && awaited.expression() instanceof Ast.CallExpr))) {
+                    || (currentMaySuspend && awaited.expression() instanceof Ast.CallExpr call
+                        && !(call.callee() instanceof Ast.MemberExpr member
+                            && Set.of("cancel_task", "cooperate").contains(member.member()))))) {
                 return awaitedType;
             }
             throw new IllegalArgumentException(
-                    "await requires Future<T>, HasFuture<T>, or ActorRef<T>; got " + awaitedType);
+                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, or ActorRef<T>; got " + awaitedType);
         }
         if (expr instanceof Ast.ChannelOpExpr channelOp) {
             // A direct `writech stdio.out, v` / `readch stdio.in` names the endpoint without
@@ -9863,7 +9881,8 @@ public final class TypeChecker {
             currentAsyncCallable = previousAsync;
             currentMaySuspend = previousMaySuspend;
         }
-        return new Named("Future", List.of(result));
+        return new Named(task.typedDefaultSelectI64() || task.typedCountedSelectI64()
+                ? "Future" : "TaskFuture", List.of(result));
     }
 
     private boolean taskHasValueReturn(List<Ast.Stmt> body) {
@@ -9915,6 +9934,18 @@ public final class TypeChecker {
     }
 
     private Type typeOfAgainstExpected(Ast.Expr expr, Type expected, Env env, Set<String> generics, Type self) {
+        if (expected != null && expr instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                && Set.of("get_ready", "cancel_task").contains(member.member())) {
+            Type receiver = deref(typeOf(member.receiver(), env, generics, self));
+            if (receiver instanceof Named task && task.name().equals("TaskFuture")) {
+                Type actual = typeOf(expr, env, generics, self);
+                if (!assignable(actual, expected)) throw new IllegalArgumentException(
+                        (member.member().equals("cancel_task") ? "E_TASK_CONTROL_TYPE" : "E_TASK_RETURN_TYPE")
+                                + ": TaskFuture." + member.member() + " yields " + actual);
+                return actual;
+            }
+        }
+
         if (expr instanceof Ast.CallExpr call
                 && call.callee() instanceof Ast.MemberExpr futureCall
                 && futureCall.receiver() instanceof Ast.NameExpr futureFactory
@@ -9941,19 +9972,24 @@ public final class TypeChecker {
         }
         if (expr instanceof Ast.TaskExpr task
                 && expected instanceof Named future
-                && future.name().equals("Future")
+                && (future.name().equals("Future") || future.name().equals("TaskFuture"))
                 && future.arguments().size() == 1) {
             Type result = future.arguments().getFirst();
+            Type actual;
             if (task.payloadType() != null) {
-                Type actual = typeOf(task, env, generics, self);
-                requireAssignable(actual, future, "declared task payload");
-                return actual;
+                actual = typeOf(task, env, generics, self);
+                if (!(actual instanceof Named declared) || !declared.arguments().equals(future.arguments()))
+                    throw new IllegalArgumentException("E_TASK_RETURN_TYPE: declared task payload differs from context");
+            } else {
+                if (task.typedDefaultSelectI64() && result != Primitive.INT)
+                    throw new IllegalArgumentException("select<int> has result Future<int>; contextual result cannot change it");
+                if (task.typedCountedSelectI64() && !new ListType(Primitive.INT).equals(result))
+                    throw new IllegalArgumentException("counted select<int> has result Future<Array<int>>; contextual result cannot change it");
+                actual = checkTaskExpression(task, result, env, generics, self);
             }
-            if (task.typedDefaultSelectI64() && result != Primitive.INT)
-                throw new IllegalArgumentException("select<int> has result Future<int>; contextual result cannot change it");
-            if (task.typedCountedSelectI64() && !new ListType(Primitive.INT).equals(result))
-                throw new IllegalArgumentException("counted select<int> has result Future<Array<int>>; contextual result cannot change it");
-            checkTaskExpression(task, result, env, generics, self);
+            if (future.name().equals("TaskFuture") && !((Named) actual).name().equals("TaskFuture"))
+                throw new IllegalArgumentException("E_TASK_RETURN_TYPE: selection results are not task control handles");
+            // Contextual Future binding is the one-way projection of a fresh task.
             return future;
         }
         if (expr instanceof Ast.LambdaExpr lambda && expected instanceof Function fn) {
@@ -13052,11 +13088,12 @@ public final class TypeChecker {
 
     private Type builtinFutureMember(Type receiver, String member) {
         if (!(receiver instanceof Named named)
-                || !named.name().equals("Future")
-                || named.arguments().size() != 1) {
-            return null;
-        }
-
+                || !(named.name().equals("Future") || named.name().equals("TaskFuture"))
+                || named.arguments().size() != 1) return null;
+        if (Set.of("get_ready", "cancel_task").contains(member))
+            throw new IllegalArgumentException("E_TASK_CONTROL_TARGET: TaskFuture control must be directly invoked");
+        if (named.name().equals("TaskFuture") && !Set.of("cancel", "cancel_with", "cancel_after",
+                "is_cancel_requested", "get_done").contains(member)) return null;
         Type element = named.arguments().getFirst();
         Type unknownFuture = new Named("Future", List.of(Unknown.INSTANCE));
         return switch (member) {
@@ -13071,7 +13108,7 @@ public final class TypeChecker {
                     named);
             // Task-handle members. Valid only on a Future produced by a
             // `task { }` block; the runtime rejects borrowed producers.
-            case "cancel" -> new Function(List.of(), Primitive.BOOL);
+            case "cancel" -> new Function(List.of(), named.name().equals("TaskFuture") ? Primitive.VOID : Primitive.BOOL);
             case "cancel_with" -> new Function(
                     List.of(new Named("$builtin$Symbol", List.of())), Primitive.BOOL);
             case "is_cancel_requested" -> new Function(List.of(), Primitive.BOOL);
@@ -17402,12 +17439,12 @@ public final class TypeChecker {
                 validateChannelPayloadType(element, "Channel<T>");
                 yield new Named("Channel", List.of(element));
             }
-            case "Future" -> {
-                if (ref.inferArguments() || ref.arguments().size() != 1) throw new IllegalArgumentException("Future requires exactly one explicit type argument");
+            case "Future", "TaskFuture" -> {
+                if (ref.inferArguments() || ref.arguments().size() != 1) throw new IllegalArgumentException(ref.name() + " requires exactly one explicit type argument");
                 Type element = resolve(ref.arguments().getFirst(), generics, self);
                 // Future<void> is the canonical completion type for nb writech.
                 // OresFuture supports a null terminal payload, so void is valid here.
-                yield new Named("Future", List.of(element));
+                yield new Named(ref.name(), List.of(element));
             }
             case "Generator", "AsyncGenerator", "Iterator", "AsyncIterator", "IteratorResult" -> {
                 if (ref.inferArguments() || ref.arguments().size() != 1) {

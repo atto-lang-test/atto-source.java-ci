@@ -32,6 +32,9 @@ public enum OwnershipDiagnosticCode {
     E_ACTOR_LOAN_ESCAPE(true),
     /** A Task/continuation capture lacks Copy/Send/lifetime proof. */
     E_TASK_CAPTURE(true),
+    E_TASK_RESULT_CONSUMED(false),
+    E_TASK_CONTROL_TARGET(false),
+    E_CONST(false),
     /** Copy of a move-only value without a checked copy contract. */
     E_COPY_SHALLOW_ALIAS(true),
     /** Deep copy requires an independently provable copied value or graph. */
