@@ -61,12 +61,12 @@ final class HttpReceiveAotCompilerTest {
                 import module reply from "./reply.atto";
                 import module view from "./view.atto";
                 define actor Greeting as
-                  susp checkpoint(): bool { rt cooperate; return true; }
+                  susp checkpoint(): int { rt cooperate; return 1; }
                   susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
                     request.set_header("X-Worker", "shared");
-                    val bool checked = self.checkpoint();
-                    if checked do
+                    val int checked = self.checkpoint();
+                    if checked eq 1 do
                       request.set_header("X-Checkpoint", "yes");
                     else
                       request.set_header("X-Checkpoint", "no");

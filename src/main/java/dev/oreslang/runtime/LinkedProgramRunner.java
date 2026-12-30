@@ -215,7 +215,7 @@ public final class LinkedProgramRunner {
 
         Map<String, String> sources = oresSources(units);
         boolean strictSources = strictStandaloneAtto || staticSourceOnly;
-        Map<String, Ast.Program> programs = staticSourceOnly ? parsePrograms(sources, true) : null;
+        Map<String, Ast.Program> programs = staticSourceOnly ? parsePrograms(sources, false) : null;
         if (staticSourceOnly && programs.values().stream().flatMap(program -> program.imports().stream())
                 .anyMatch(imported -> ImportRules.isJavaPath(imported.path()))) {
             throw new IllegalArgumentException("ATTO_STATIC_SOURCE_GRAPH: Java host imports are unsupported");
@@ -225,9 +225,11 @@ public final class LinkedProgramRunner {
         IncrementalCompiler.BuildResult build = !staticSourceOnly && permitsLinkedBufferedStdio(entry, units, policy)
                 ? IncrementalCompiler.compileLinkedSuspendingStdio(
                         sources, importResolutions, strictStandaloneAtto, layout, unitId(entry))
-                : strictSources
-                        ? compiler.compileStrictAtto(sources, importResolutions, layout)
-                        : compiler.compile(sources, importResolutions, layout);
+                : staticSourceOnly
+                        ? IncrementalCompiler.compileStrictAttoForStaticAot(sources, importResolutions, layout)
+                        : strictSources
+                            ? compiler.compileStrictAtto(sources, importResolutions, layout)
+                            : compiler.compile(sources, importResolutions, layout);
         if (programs == null) programs = parsePrograms(sources, strictSources);
         if (policy != null) {
             for (Ast.Program program : programs.values()) {

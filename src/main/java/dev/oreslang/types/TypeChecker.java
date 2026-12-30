@@ -197,9 +197,13 @@ public final class TypeChecker {
     private final IdentityHashMap<Ast.CallExpr, CheckedDispatchPlansV1.Plan> checkedDispatchPlans =
             new IdentityHashMap<>();
     // Source width evidence is bound to the actual checked call identity.
-    // Only fresh, exact, nongeneric ordinary class receivers qualify here.
+    // An exact fresh receiver or a compiler-owned closed nominal graph
+    // proves a method slot's source return width.
+    private boolean closedAotNominals;
     private final IdentityHashMap<Ast.CallExpr, String> checkedFreshMethodWidths =
             new IdentityHashMap<>();
+    private final IdentityHashMap<Ast.Expr, Env> checkedAotBuiltinIntScopes = new IdentityHashMap<>();
+    private final IdentityHashMap<Ast.Expr, Env> checkedAotBuiltinIntCallableScopes = new IdentityHashMap<>();
     // Only a fully checked value match may publish this narrow width witness.
     // The lexical environment identity prevents reuse in another checking scope.
     private final IdentityHashMap<Ast.MatchExpr, Env> checkedIntMatchScopes =
@@ -1056,6 +1060,22 @@ public final class TypeChecker {
             Map<String, Ast.FunctionDecl> linkedImportFunctions,
             boolean strictAttoEquality, boolean checkedI64Arithmetic,
             boolean linkedSuspendingStdio, boolean linkedRequestEffects) {
+        return checkTypesWithLinkedMetadataWithDiagnostics(program, linkedClasses, linkedAliases,
+                linkedContracts, linkedModules, linkedImportFunctions, strictAttoEquality, checkedI64Arithmetic,
+                linkedSuspendingStdio, linkedRequestEffects, false);
+    }
+
+    public static TypeCheckResult checkTypesWithLinkedMetadataWithDiagnostics(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<String, Map<String, Ast.TypeAliasDecl>> linkedAliases,
+            Map<String, Ast.InterfaceDecl> linkedContracts,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedImportFunctions,
+            boolean strictAttoEquality, boolean checkedI64Arithmetic,
+            boolean linkedSuspendingStdio, boolean linkedRequestEffects, boolean closedAotNominals) {
+        if (closedAotNominals && (!strictAttoEquality || linkedSuspendingStdio)) {
+            throw new IllegalArgumentException("closed nominal provenance requires a strict offline AOT graph");
+        }
         if (linkedImportFunctions == null) {
             throw new IllegalArgumentException("linked import functions cannot be null");
         }
@@ -1102,6 +1122,7 @@ public final class TypeChecker {
         checker.canonicalStdoutCheckOnly = linkedSuspendingStdio;
         checker.linkedSuspendingStdio = linkedSuspendingStdio;
         checker.linkedRequestEffects = linkedRequestEffects;
+        checker.closedAotNominals = closedAotNominals;
         checker.validateImports(program);
         checker.collect(program);
         for (Map.Entry<String, Ast.ModuleDecl> entry : linkedModules.entrySet()) {
@@ -4375,6 +4396,7 @@ public final class TypeChecker {
                 Ast.TypeRef sourceType = binding.declaredType();
                 if (sourceType == null) sourceType = inferredChannelSource;
                 if (sourceType == null) sourceType = inferredBorrowSource;
+                if (sourceType == null && closedAotNominals) sourceType = closedAotNominalSource(actual);
                 if (sourceType == null) {
                     String inferred = strictNumericSource(binding.initializer(), env);
                     if (inferred != null) sourceType = Ast.TypeRef.simple(inferred);
@@ -7947,9 +7969,16 @@ public final class TypeChecker {
                             // effectful calls keep their conservative width gate.
                             // A fixed local initialized by that same new keeps
                             // the exact class, so it is the same proof.
-                            if (strictAttoEquality && exactNewClass(member.receiver(), env) == klass
-                                    && owner == klass && klass.actorKind() == Ast.ActorKind.NONE
-                                    && !method.isAbstract() && !method.async() && !method.suspends()
+                            boolean freshOrdinary = strictAttoEquality && exactNewClass(member.receiver(), env) == klass
+                                    && klass.actorKind() == Ast.ActorKind.NONE && !method.suspends();
+                            // The offline compiler only sets this flag after
+                            // checking the complete linked inventory for
+                            // inheritance. All actual emitted nominal values
+                            // use fixed source layouts, with no host refs.
+                            boolean closedNominal = closedAotNominals && !klass.isAbstract()
+                                    && klass.parents().isEmpty();
+                            if (strictAttoEquality && (freshOrdinary || closedNominal)
+                                    && owner == klass && !method.isAbstract() && !method.async()
                                     && method.effects().isEmpty()
                                     && !method.returnType().isBorrow()
                                     && method.returnType().arguments().isEmpty()
@@ -8089,6 +8118,8 @@ public final class TypeChecker {
                 requireAssignable(explicitLoanReferent(argument.expression(), actualArgument,
                         fn.parameters().get(i)), fn.parameters().get(i), "argument " + (i + 1));
             }
+            if (fn.result() == Primitive.INT && checkedAotBuiltinIntCallableScopes.get(call.callee()) == env)
+                checkedAotBuiltinIntScopes.put(call, env);
             return fn.result();
         }
         if (expr instanceof Ast.MemberExpr member) {
@@ -8403,7 +8434,18 @@ public final class TypeChecker {
             Type ioMember = builtinIoMember(sumReceiver, member.member());
             if (ioMember != null) return ioMember;
             Type httpMember = builtinHttpMember(sumReceiver, member.member());
-            if (httpMember != null) return httpMember;
+            if (httpMember != null) {
+                // A compiler-owned HTTP member property with an explicit int
+                // ABI has exact source width. Bind the proof to the actual
+                // checked expression and lexical scope, never a member name.
+                if (closedAotNominals && sumReceiver instanceof Named named
+                        && findClass(named.name()) == null && findTypeAlias(named.name()) == null) {
+                    if (httpMember == Primitive.INT) checkedAotBuiltinIntScopes.put(member, env);
+                    else if (httpMember instanceof Function fn && fn.result() == Primitive.INT)
+                        checkedAotBuiltinIntCallableScopes.put(member, env);
+                }
+                return httpMember;
+            }
             Type futureMember = builtinFutureMember(sumReceiver, member.member());
             if (futureMember != null) return futureMember;
             if (sumReceiver instanceof Named actorRef
@@ -8480,11 +8522,13 @@ public final class TypeChecker {
             // fail typechecking even when the receiver is statically typed.
             if ((sumReceiver instanceof ListType || sumReceiver instanceof Tuple)
                     && member.member().equals("length")) {
+                if (closedAotNominals) checkedAotBuiltinIntScopes.put(member, env);
                 return Primitive.INT;
             }
             // string.length counts Unicode codepoints (codepoints().length), never host UTF-16 units.
             if ((sumReceiver == Primitive.STRING || sumReceiver instanceof StringLiteral)
                     && member.member().equals("length")) {
+                if (closedAotNominals) checkedAotBuiltinIntScopes.put(member, env);
                 return Primitive.INT;
             }
             if (sumReceiver instanceof Function) {
@@ -8526,7 +8570,11 @@ public final class TypeChecker {
                     default -> throw new IllegalArgumentException("unknown string member '" + member.member() + "'");
                 };
             }
-            if (collectionMember != null) return collectionMember;
+            if (collectionMember != null) {
+                if (closedAotNominals && collectionMember == Primitive.INT)
+                    checkedAotBuiltinIntScopes.put(member, env);
+                return collectionMember;
+            }
             if (sumReceiver instanceof ListType || sumReceiver instanceof Tuple) {
                 throw new IllegalArgumentException(
                         "unknown collection member '" + member.member() + "'");
@@ -15431,7 +15479,26 @@ public final class TypeChecker {
         return widths;
     }
 
+    /**
+     * A closed nominal graph cannot produce an overriding instance of a
+     * different class. Retain the resolved concrete class identity of an
+     * inferred local, including a readonly borrowed view. Numeric widths
+     * still come from actual source field declarations, never erased scalars.
+     */
+    private Ast.TypeRef closedAotNominalSource(Type resolved) {
+        if (resolved instanceof Borrow borrow) {
+            Ast.TypeRef referent = closedAotNominalSource(borrow.target());
+            return referent == null ? null : Ast.TypeRef.borrowed(referent, borrow.mutable());
+        }
+        if (!(resolved instanceof Named named) || !named.arguments().isEmpty()) return null;
+        Ast.ClassDecl klass = findClass(named.name());
+        if (klass == null || !klass.genericParameters().isEmpty() || klass.isAbstract()
+                || !klass.parents().isEmpty()) return null;
+        return Ast.TypeRef.simple(named.name());
+    }
+
     private Ast.TypeRef strictSourceRef(Ast.Expr expr, Env env) {
+        if (checkedAotBuiltinIntScopes.get(expr) == env) return Ast.TypeRef.simple("int");
         if (expr instanceof Ast.NameExpr name) {
             Ast.TypeRef declared = env.lookupStrictSourceType(name.name());
             if (declared == null && name.name().equals("self")

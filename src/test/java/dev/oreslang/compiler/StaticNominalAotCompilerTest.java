@@ -105,6 +105,56 @@ final class StaticNominalAotCompilerTest {
     }
 
     @Test
+    void closedNominalMethodWidthRequiresCompleteNoInheritanceGraph() throws Exception {
+        String source = """
+                define class Score as
+                  pub val int points;
+                  pub value(): int { return self.points; }
+                  pub snapshot(): Score { return new Score(self.points); }
+                end
+                fnc read(Score score): int { return score.value(); }
+                pub fnc main(): int {
+                  val score = new Score(42);
+                  val snapshot = score.snapshot();
+                  if snapshot.points neq 42 do return 1; fi
+                  return read(snapshot);
+                }
+                """;
+        Path entry = Files.writeString(root.resolve("closed.atto"), source);
+        Path output = root.resolve("closed-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(42L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+        }
+        var openError = assertThrows(RuntimeException.class,
+                () -> dev.oreslang.runtime.LinkedProgramRunner.validate(entry, Map.of(), null,
+                        dev.oreslang.runtime.PermissionCheckMode.COMPILE, true));
+        assertTrue(openError.getMessage().contains("ATTO_STRICT_UNRESOLVED_NUMERIC_WIDTH"), openError::toString);
+        Path inherited = Files.writeString(root.resolve("inherited.atto"), source + """
+                define class Child extends Score as end
+                """);
+        Path inheritedOutput = root.resolve("inherited-classes");
+        var inheritedError = assertThrows(RuntimeException.class, () ->
+                StaticNominalAotCompiler.compileExecutable(inherited, Map.of(), inheritedOutput));
+        assertTrue(inheritedError.getMessage().contains("ATTO_STRICT_UNRESOLVED_NUMERIC_WIDTH"), inheritedError::toString);
+        assertFalse(Files.exists(inheritedOutput));
+    }
+
+    @Test
+    void checkedCompilerOwnedWidthsDoNotPresumeAnArbitraryMemberSignature() throws Exception {
+        Path entry = Files.writeString(root.resolve("builtin.atto"), """
+                fnc counters(HttpHandler handler, HttpExchange request, Array<int> values): int {
+                  return handler.created + request.param_size("test") + values.size;
+                }
+                pub fnc main(): int { return 0; }
+                """);
+        assertNotNull(dev.oreslang.runtime.LinkedProgramRunner.validateStaticSourceGraph(entry, Map.of()));
+        assertThrows(RuntimeException.class, () ->
+                dev.oreslang.runtime.LinkedProgramRunner.validate(entry, Map.of(), null,
+                        dev.oreslang.runtime.PermissionCheckMode.COMPILE, true));
+    }
+
+    @Test
     void rejectsUnsupportedReachableOperationWithoutArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("option.atto"), """
                 fnc option(): Option<int> { return Some(1); }

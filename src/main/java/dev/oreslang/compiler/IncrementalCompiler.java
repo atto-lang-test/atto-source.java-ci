@@ -153,11 +153,30 @@ public final class IncrementalCompiler {
         return new IncrementalCompiler().compileWithProfile(sources, importResolutions, strictAtto, layout, normalized);
     }
 
+    /**
+     * Fresh offline source-only build. A graph with no nominal inheritance
+     * admits exact method return provenance unavailable to open-world callers.
+     * The offline lowerer must still verify every reachable operation.
+     */
+    public static BuildResult compileStrictAttoForStaticAot(
+            Map<String, String> sources, Map<String, Map<String, String>> importResolutions,
+            PackageLayout layout) {
+        return new IncrementalCompiler().compileWithProfile(sources, importResolutions, true, layout, null, true);
+    }
+
     private BuildResult compileWithProfile(
             Map<String, String> sources,
             Map<String, Map<String, String>> importResolutions,
             boolean strictAtto,
             PackageLayout layout, String bufferedStdioEntry) {
+        return compileWithProfile(sources, importResolutions, strictAtto, layout, bufferedStdioEntry, false);
+    }
+
+    private BuildResult compileWithProfile(
+            Map<String, String> sources,
+            Map<String, Map<String, String>> importResolutions,
+            boolean strictAtto,
+            PackageLayout layout, String bufferedStdioEntry, boolean staticAot) {
         if (layout == null) throw new IllegalArgumentException("package layout cannot be null");
         if (sources == null) throw new IllegalArgumentException("sources cannot be null");
         if (importResolutions == null) throw new IllegalArgumentException("import resolutions cannot be null");
@@ -260,6 +279,17 @@ public final class IncrementalCompiler {
             }
         }
         ImportGraph.validateLinkedImports(parsed, normalizedImportResolutions);
+        if (staticAot && parsed.values().stream().flatMap(program -> program.imports().stream())
+                .anyMatch(imported -> ImportRules.isJavaPath(imported.path()))) {
+            throw new IllegalArgumentException("ATTO_STATIC_SOURCE_GRAPH: Java host imports are unsupported");
+        }
+        // This is a fresh complete inventory, after annotation expansion.
+        // Without inheritance every statically resolved concrete nominal slot
+        // has an exact implementation. Do not reuse this proof in ordinary
+        // incremental, hot-reload, or host-interoperable builds.
+        boolean closedAotNominals = staticAot && parsed.values().stream().noneMatch(program ->
+                program.modules().stream().flatMap(module -> module.declarations().stream())
+                        .anyMatch(declaration -> declaration instanceof Ast.ClassDecl c && !c.parents().isEmpty()));
         Map<String, Set<String>> dependencies =
                 ImportGraph.resolveDependencies(parsed, normalized.keySet(), normalizedImportResolutions);
         List<List<String>> initializationGroups = ImportGraph.initializationGroups(dependencies);
@@ -377,7 +407,7 @@ public final class IncrementalCompiler {
                                 linked.classes(), linked.aliases(), contracts, linkedModules,
                                 linkedFunctions, strictAtto,
                                 dev.oreslang.runtime.AttoCheckedI64Profile.select(normalized.get(id), id),
-                                id.equals(bufferedStdioEntry), true);
+                                id.equals(bufferedStdioEntry), true, closedAotNominals);
                 checked = analysis.program();
                 requestEffects = analysis.requestEffects();
                 var exportedModes = OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots);
