@@ -114,7 +114,7 @@ public final class Lexer {
                     advance();
                     advance();
                     add(NEQ);
-                } else add(BANG);
+                } else addBang();
             }
             case '=' -> add(match('>') ? FAT_ARROW : match('=') ? EQUAL_EQUAL : EQUAL);
             case '<' -> add(match('|') ? PIPE_REVERSE : match('=') ? LTE : LT); case '>' -> add(match('=') ? GTE : GT);
@@ -452,6 +452,15 @@ public final class Lexer {
     private char peek() { return isAtEnd() ? '\0' : source.charAt(current); }
     private char peekNext() { return current + 1 >= source.length() ? '\0' : source.charAt(current + 1); }
     private void newline() { line++; column = 1; }
+    /** Preserve immediate trivia provenance before the scanner skips comments. */
+    private void addBang() {
+        boolean whitespace = switch (peek()) {
+            case ' ', '\t', '\r', '\n', '\f', '\u000b' -> true;
+            default -> false;
+        };
+        tokens.add(new Token(BANG, "!", line, startColumn, '\0', whitespace));
+    }
+
     private void add(Token.Type type) { tokens.add(new Token(type, source.substring(start, current), line, startColumn)); }
     private boolean isDigit(char c) { return c >= '0' && c <= '9'; }
     private boolean isIdentStart(int c) { return Character.isLetter(c) || c == '_' || c == 0x3007; }

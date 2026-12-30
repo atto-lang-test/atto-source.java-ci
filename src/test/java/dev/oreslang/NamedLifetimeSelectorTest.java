@@ -73,6 +73,23 @@ final class NamedLifetimeSelectorTest {
         rejects(RECORD + SELECT.replace("return right;", "return new Item(42);") + CONTROL, "E_LIFETIME");
     }
 
+    @Test void lifetimeBinderNeedsAsciiWhitespaceBeforeAnyComment() throws Exception {
+        for (String keyword : new String[] {"lt!", "lifetime!"}) {
+            for (String separator : new String[] {"", "/*separator*/", "/*separator*/ ", "//separator\n"}) {
+                String source = RECORD + SELECT.replace("lt! a", keyword + separator + "a") + CONTROL;
+                rejects(source, "E_LIFETIME");
+                var strict = assertThrows(IllegalArgumentException.class,
+                        () -> OresCompiler.parseAndTypeCheckStrictAtto(source));
+                assertTrue(strict.getMessage().contains("E_LIFETIME"), strict::getMessage);
+            }
+            for (String separator : new String[] {" /*separator*/", "\t/*separator*/", "\n/*separator*/", " //separator\n"}) {
+                String source = RECORD + SELECT.replace("lt! a", keyword + separator + "a") + CONTROL;
+                assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheckStrictAtto(source));
+                executes(source, 42);
+            }
+        }
+    }
+
     @Test void selectionDoesNotPermitRetainedLoansTemporaryOrMovedOwners() {
         rejects(RECORD + SELECT + ROOT + "val escaped = prefer(true, x, y); return escaped.value; }", "E_LIFETIME");
         rejects(RECORD + SELECT + ROOT + "return prefer(true, new Item(17), y).value; }", "E_LIFETIME");

@@ -5308,8 +5308,8 @@ public final class Parser {
             if (!Set.of("lt", "lifetime").contains(head.lexeme()))
                 throw error(head, "E_LIFETIME: mixed type and lifetime binders are not admitted");
             Token bang = consume(BANG, "E_LIFETIME: expected attached ! in lifetime binder");
-            if (!adjacent(head, bang) || adjacent(bang, peek()))
-                throw error(bang, "E_LIFETIME: use attached lt! followed by a lifetime identifier");
+            if (!adjacent(head, bang) || !bang.asciiWhitespaceAfterBang())
+                throw error(bang, "E_LIFETIME: attached lt! or lifetime! requires immediate ASCII whitespace");
             Token identifier = consume(IDENT, "E_LIFETIME: expected lifetime identifier");
             String name = identifier.lexeme();
             if (!name.matches("[A-Za-z_][A-Za-z0-9_]*") || name.equals("_") || name.equals("static")
