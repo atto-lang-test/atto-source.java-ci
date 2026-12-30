@@ -18,6 +18,8 @@ import java.util.function.Function;
 public final class NativeHttp implements AutoCloseable {
     private final OresContext context;
     private final ActorRuntime actorRuntime;
+    private final RuntimePermissions compiledPermissions;
+    private final OresScheduler compiledRoot;
     private final Object hostOwner;
     private final Set<Server> servers = ConcurrentHashMap.newKeySet();
     private final Map<String, Exchange> transfers = new ConcurrentHashMap<>();
@@ -31,7 +33,7 @@ public final class NativeHttp implements AutoCloseable {
     public NativeHttp(OresContext context) {
         // OresContext constructs NativeHttp as a field initializer, before its
         // ActorRuntime is assigned. Resolve that runtime lazily on use.
-        this(Objects.requireNonNull(context), null);
+        this(Objects.requireNonNull(context), null, null, null);
     }
 
     /**
@@ -39,11 +41,21 @@ public final class NativeHttp implements AutoCloseable {
      * to Oreslang guest code or general network binding.
      */
     NativeHttp(ActorRuntime testRuntime) {
-        this(null, Objects.requireNonNull(testRuntime));
+        this(null, Objects.requireNonNull(testRuntime), null, null);
     }
 
-    private NativeHttp(OresContext context, ActorRuntime actorRuntime) {
+    /** Trusted source-compiled process root, with immutable directional
+     * listener grants supplied by its launcher. No Truffle context needed. */
+    NativeHttp(ActorRuntime actors, RuntimePermissions permissions, OresScheduler root) {
+        this(null, Objects.requireNonNull(actors), Objects.requireNonNull(permissions),
+                Objects.requireNonNull(root));
+    }
+
+    private NativeHttp(OresContext context, ActorRuntime actorRuntime,
+                       RuntimePermissions compiledPermissions, OresScheduler compiledRoot) {
         this.context = context;
+        this.compiledPermissions = compiledPermissions;
+        this.compiledRoot = compiledRoot;
         this.actorRuntime = context == null ? Objects.requireNonNull(actorRuntime) : null;
         this.hostOwner = context == null ? new Object() : context;
         timers.setRemoveOnCancelPolicy(true);
@@ -63,7 +75,14 @@ public final class NativeHttp implements AutoCloseable {
         if (host == null || host.isBlank() || port < 0 || port > 65535
                 || capacity < 1 || capacity > 65536 || bodyLimit < 1 || bodyLimit > 64 * 1024 * 1024
                 || deadlineMillis < 1) throw new IllegalArgumentException("invalid HTTP listener limits");
-        if (context == null) {
+        if (compiledRoot != null) {
+            if (OresScheduler.current() != compiledRoot)
+                throw new SecurityException("compiled HTTP listener requires its authenticated root scheduler");
+            if (!host.equals("127.0.0.1") && !host.equals("::1"))
+                throw new SecurityException("compiled listener supports numeric loopback addresses");
+            String resource = host.contains(":") ? "[" + host + "]:" + port : host + ":" + port;
+            compiledPermissions.require(RuntimePermissions.Permission.NET, resource, "compiled http.listen");
+        } else if (context == null) {
             if (!host.equals("127.0.0.1") && !host.equals("::1"))
                 throw new SecurityException("test-only NativeHttp must bind loopback literal");
         } else {
@@ -691,6 +710,8 @@ public final class NativeHttp implements AutoCloseable {
             if (ActorRuntime.currentActorRuntime() != actors()) throw new SecurityException("foreign actor runtime");
             return ActorRuntime.currentActorId().orElseThrow();
         }
+        if (compiledRoot != null && OresScheduler.current() != compiledRoot)
+            throw new SecurityException("compiled HTTP exchange belongs to its authenticated root scheduler");
         return hostOwner;
     }
 
@@ -799,6 +820,11 @@ public final class NativeHttp implements AutoCloseable {
         /** A trusted supervisor owns all dispatch lanes until listener shutdown. */
         public OresFuture<Object> serve(int lanes, Function<Exchange, OresFuture<Object>> dispatch) {
             supervisor();
+            if (compiledRoot != null) {
+                if (OresScheduler.current() != compiledRoot)
+                    throw new SecurityException("compiled HTTP dispatch requires its authenticated root scheduler");
+                return serveOn(compiledRoot, lanes, dispatch);
+            }
             if (context == null || context.isolatePolicy().adversarial())
                 throw new SecurityException("HTTP dispatch requires a trusted server context");
             return serveOn(context.vm().rootScheduler(), lanes, dispatch);
