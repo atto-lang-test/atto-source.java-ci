@@ -17,8 +17,9 @@ import static dev.oreslang.parser.Token.Type.*;
 public final class ByvalPairSource {
     private final List<Token> tokens;
     private int position;
-    private final Set<String> completed = new HashSet<>();
-    private final Set<String> callable = new HashSet<>();
+    private record Signature(int scalars, int loans) {}
+    private final Map<String, Signature> completed = new HashMap<>();
+    private int operands;
     private final Set<String> bindings = new HashSet<>();
     private String root;
     private List<String> paths;
@@ -184,6 +185,11 @@ public final class ByvalPairSource {
         layouts();
         StringBuilder out = new StringBuilder("""
                 public final class AttoPair {
+                    private static long checkedMultiply(long a, long b) {
+                        if (Math.unsignedMultiplyHigh(a, b) != 0)
+                            throw new ArithmeticException("u64 overflow");
+                        return a * b;
+                    }
                     private static long checkedAdd(long a, long b) {
                         long sum = a + b;
                         if (Long.compareUnsigned(sum, a) < 0)
@@ -194,36 +200,43 @@ public final class ByvalPairSource {
         do {
             need(FNC);
             String fn = name();
-            if (completed.contains(fn) || completed.size() >= 32) throw error("SYMBOL");
+            if (completed.containsKey(fn) || completed.size() >= 32) throw error("SYMBOL");
             need(LPAREN);
             bindings.clear();
             Map<String, String> scalars = new HashMap<>();
             StringBuilder signature = new StringBuilder("(");
+            boolean scalarOnly = false;
             while (word("u64")) {
                 if (scalars.size() == 9) throw error("PREFIX");
                 position++;
                 String slot = "a" + scalars.size();
                 scalars.put(binding(), slot);
-                signature.append("long ").append(slot).append(", ");
+                signature.append("long ").append(slot);
+                if (token().type() == RPAREN) {
+                    scalarOnly = true;
+                    break;
+                }
+                signature.append(", ");
                 need(COMMA);
             }
             boolean rebind = modifier("rebind");
-            String parameter = pair();
+            String parameter = scalarOnly ? null : pair();
             String next = take(COMMA) ? pair() : null;
-            signature.append("long x, long y");
+            if (!scalarOnly) signature.append("long x, long y");
             if (next != null) signature.append(", long nextX, long nextY");
             need(RPAREN);
             if (!take(COLON)) need(ARROW);
             requireWord("u64");
             need(LBRACE);
-            String update = assignment(parameter, next, rebind, scalars);
+            String update = scalarOnly ? "" : assignment(parameter, next, rebind, scalars);
             need(RETURN);
-            String expression = operand(parameter);
-            if (take(PLUS)) expression = "checkedAdd(" + expression + "," + operand(parameter) + ")";
+            operands = 0;
+            String expression = product(parameter, next, scalars);
+            while (take(PLUS))
+                expression = "checkedAdd(" + expression + "," + product(parameter, next, scalars) + ")";
             need(SEMICOLON);
             need(RBRACE);
-            completed.add(fn);
-            if (scalars.isEmpty() && next == null) callable.add(fn);
+            completed.put(fn, new Signature(scalars.size(), scalarOnly ? 0 : next == null ? 1 : 2));
             out.append("    public static long atto_pair_").append(fn)
                     .append(signature).append(") { ").append(update)
                     .append("return ").append(expression).append("; }\n");
@@ -242,16 +255,60 @@ public final class ByvalPairSource {
             throw error("BORROW");
     }
 
-    private String operand(String parameter) {
+    private String product(String parameter, String next, Map<String, String> scalars) {
+        String value = operand(parameter, next, scalars);
+        while (take(STAR))
+            value = "checkedMultiply(" + value + "," + operand(parameter, next, scalars) + ")";
+        return value;
+    }
+
+    private String operand(String parameter, String next, Map<String, String> scalars) {
+        // Bound the nesting depth of the generated javac expression.
+        if (++operands > 64) throw error("EXPRESSION_LIMIT");
         String source = name();
         if (take(LPAREN)) {
-            if (bindings.contains(source) || !callable.contains(source)) throw error("CALLEE");
-            borrow();
-            requireWord(parameter);
+            Signature target = completed.get(source);
+            if (bindings.contains(source) || target == null) throw error("CALLEE");
+            List<String> args = new ArrayList<>();
+            for (int i = 0; i < target.scalars(); i++) {
+                if (i != 0) need(COMMA);
+                if (target.loans() == 0 && parameter != null && word(parameter)
+                        && tokens.get(position + 1).type() == DOT) {
+                    position++;
+                    args.add(projection());
+                } else args.add(scalar(scalars));
+            }
+            if (target.loans() != 0) {
+                if (parameter == null) throw error("ORIGIN");
+                if (target.scalars() != 0) need(COMMA);
+                borrow();
+                requireWord(parameter);
+                args.add("x");
+                args.add("y");
+                if (target.loans() == 2) {
+                    need(COMMA);
+                    borrow();
+                    if (word(parameter)) {
+                        position++;
+                        args.add("x");
+                        args.add("y");
+                    } else {
+                        if (next == null) throw error("ORIGIN");
+                        requireWord(next);
+                        args.add("nextX");
+                        args.add("nextY");
+                    }
+                }
+            }
             need(RPAREN);
-            return "atto_pair_" + source + "(x,y)";
+            return "atto_pair_" + source + "(" + String.join(",", args) + ")";
         }
-        if (!parameter.equals(source)) throw error("ORIGIN");
+        if (scalars.containsKey(source)) return scalars.get(source);
+        if (!source.equals(parameter)) throw error("ORIGIN");
+        return projection();
+    }
+
+    private String projection() {
         need(DOT);
         String field = name();
         while (take(DOT)) {

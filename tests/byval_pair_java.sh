@@ -15,6 +15,21 @@ public class Build {
     public static void main(String[] args) throws Exception {
         String s = Files.readString(Path.of(args[0]));
         s += """
+                fnc square(u64 n): u64 { return n * n; }
+                fnc add(u64 a, u64 b): u64 { return a + b; }
+                fnc distance_squared(byval Point p): u64 {
+                    return p.x.n * p.x.n + p.y.n * p.y.n;
+                }
+                fnc pick(u64 flag, rebind byval Point p, Point q): u64 {
+                    if flag eq 1 do set p <- q; fi
+                    return add(p.x.n, p.y.n);
+                }
+                fnc relay(u64 flag, Point p, byval Point q): u64 {
+                    return pick(flag, p, borrow! q) + square(p.x.n);
+                }
+                fnc alias_read(byval Point p): u64 {
+                    return pick(1, p, p) + p.y.n;
+                }
                 fnc choose_x(u64 flag, rebind byval Point p, byval Point next): u64 {
                     if flag eq 1 do
                         set p <- next;
@@ -53,6 +68,13 @@ public class Build {
                         .replace(".c.b.a", ".c.b.a.z"),
                 flat.replace("u64 y;", "u64 y; u64 z;"),
                 flat.replace("u64 y;", ""),
+                s.replace("pick(1, p, p)", "pick(1, p, take! p)"),
+                s.replace("pick(1, p, p)", "pick(1, p, mut p)"),
+                s.replace("pick(1, p, p)", "pick(1, p, share! p)"),
+                s.replace("pick(1, p, p)", "pick(1, p, missing)"),
+                s.replace("square(p.x.n)", "square(p)"),
+                s.replace("pick(flag, p, borrow! q)", "pick(flag, p)"),
+                s.replace("p.x.n * p.x.n", "p.x.n + ".repeat(65) + "p.x.n"),
                 s.replace("rebind byval", "byval"),
                 s.replace("flag eq 1 do", "flag eq 1 then"),
                 s.replace("flag eq 1", "flag eq 18446744073709551616"),
@@ -104,6 +126,21 @@ public class Peer {
             AttoPair.atto_pair_choose_y(-1,4294967295L,4,9,17,23) != 9 ||
             AttoPair.atto_pair_replace_sum(-1,1,17,23) != 40)
             throw new AssertionError("local selection");
+        if (AttoPair.atto_pair_relay(1,3,4,17,23)!=49 ||
+            AttoPair.atto_pair_relay(4294967297L,3,4,17,23)!=16 ||
+            AttoPair.atto_pair_alias_read(3,4)!=11 ||
+            AttoPair.atto_pair_distance_squared(3,4)!=25 ||
+            AttoPair.atto_pair_distance_squared(4294967295L,0)!=-8589934591L)
+            throw new AssertionError("forwarding or checked product");
+        for (long[] v : new long[][]{{4294967296L,0},{4294967295L,4294967295L}}) {
+            try {
+                AttoPair.atto_pair_distance_squared(v[0],v[1]);
+                throw new AssertionError("unchecked distance");
+            } catch (ArithmeticException e) {
+                if (!"u64 overflow".equals(e.getMessage())) throw e;
+            }
+        }
+        System.out.println("PASS two-loan forwarding, scalar helpers and distance overflow");
         System.out.println("PASS flat and nested JVM rebind, both branches, full-width equality");
         try {
             AttoPair.atto_pair_sum(-1,1);
@@ -123,8 +160,9 @@ javac -proc:none -sourcepath "$tmp/src" -d "$tmp" "$tmp/Build.java"
 java -cp "$tmp" Build tests/byval_pair_java.atto "$tmp/AttoPair.java"
 javac -proc:none -d "$tmp" "$tmp/AttoPair.java" "$tmp/Peer.java"
 javap -classpath "$tmp" -public -s AttoPair > "$tmp/descriptor"
-test "$(grep -Fc 'descriptor: (JJ)J' "$tmp/descriptor")" = 3
-for descriptor in '(JJJJ)J' '(JJJJJ)J' '(JJJJJJ)J'; do
+test "$(grep -Fc 'descriptor: (JJ)J' "$tmp/descriptor")" = 6
+test "$(grep -Fc 'descriptor: (JJJJJ)J' "$tmp/descriptor")" = 3
+for descriptor in '(J)J' '(JJJJ)J' '(JJJJJJ)J'; do
     test "$(grep -Fc "descriptor: $descriptor" "$tmp/descriptor")" = 1
 done
 java -Xint -cp "$tmp" Peer
