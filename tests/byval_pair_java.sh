@@ -20,12 +20,12 @@ public class Build {
                 fnc distance_squared(byval Point p): u64 {
                     return p.x.n * p.x.n + p.y.n * p.y.n;
                 }
+                fnc relay(u64 flag, Point p, byval Point q): u64 {
+                    return pick(flag, p, borrow! q) + square(p.x.n);
+                }
                 fnc pick(u64 flag, rebind byval Point p, Point q): u64 {
                     if flag eq 1 do set p <- q; fi
                     return add(p.x.n, p.y.n);
-                }
-                fnc relay(u64 flag, Point p, byval Point q): u64 {
-                    return pick(flag, p, borrow! q) + square(p.x.n);
                 }
                 fnc alias_read(byval Point p): u64 {
                     return pick(1, p, p) + p.y.n;
@@ -64,6 +64,12 @@ public class Build {
                 throw new AssertionError("loan equivalence");
         }
         for (String bad : new String[]{
+                s + "fnc loop(byval Point p): u64 { return loop(p); }",
+                s + "fnc first(u64 n): u64 { return second(n); } fnc second(u64 n): u64 { return first(n); }",
+                s.replace("return pick(flag", "return missing(flag"),
+                s.replace("Point q): u64 {\n    return pick", "Point pick): u64 {\n    return pick").replace("borrow! q)", "borrow! pick)"),
+                s.replace("return pick(flag, p, borrow! q)", "return pick(flag, p, borrow! q, p)"),
+                s + "fnc unfinished(Point p): u64 { return p.x.n;",
                 deep.replace("define struct L1 as u64 a;", "define struct L0 as u64 z; end define struct L1 as L0 a;")
                         .replace(".c.b.a", ".c.b.a.z"),
                 flat.replace("u64 y;", "u64 y; u64 z;"),
