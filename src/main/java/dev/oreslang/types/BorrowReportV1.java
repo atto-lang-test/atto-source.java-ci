@@ -226,10 +226,7 @@ public final class BorrowReportV1 {
                     borrowedParameter(p.name(), p.type().mutableBorrow());
                     continue;
                 }
-                // A plain nominal formal can remain owned under the current
-                // compiler compatibility profile, for example if its body
-                // consumes it or passes it to an owned formal transitively.
-                // Only the effective loan type establishes a borrowed parameter.
+                // Read the same resolved signature as the production pass.
                 if (suspensionProfile && !isBuiltinScalar(p.type()) && !plainDataClass(p.type()))
                     throw new Unsupported("unproved data formal in suspension profile");
                 define(p.name(), isCopy.test(p.type()), suspensionProfile);
@@ -861,6 +858,11 @@ public final class BorrowReportV1 {
             if (e instanceof Ast.NewExpr created && created.type() != null
                     && classes.containsKey(created.type().name())) {
                 for (Ast.Expr argument : created.arguments()) copyOperands(argument, false);
+                if (plainTemporary(created.type())) {
+                    // Moves out of the function use the same Drop convention
+                    // as returning a named affine parameter above.
+                    consume(define("$return:" + nextOwner, false));
+                }
                 return;
             }
             copyOperands(e, returnsCopy);
@@ -880,28 +882,69 @@ public final class BorrowReportV1 {
                         || callee.parameters().size() != call.arguments().size()) {
                     throw new Unsupported("call of an unknown function or arity mismatch");
                 }
-                List<Integer> temporary = arguments(callee.parameters(), call.arguments());
-                for (int loan : temporary) emit("{\"op\":\"EndBorrow\",\"loan\":" + loan + "}");
+                CallLoans temporary = arguments(callee.parameters(), call.arguments());
+                temporary.finish();
                 return callee.returnType();
             }
             if (call.callee() instanceof Ast.MemberExpr member
                     && member.receiver() instanceof Ast.NameExpr receiver) {
                 Ast.MethodDecl method = method(receiver.name(), member.member(), call.arguments().size());
-                List<Integer> temporary = arguments(method.parameters(), call.arguments());
+                CallLoans temporary = arguments(method.parameters(), call.arguments());
                 // Two-phase receiver borrow: arguments are evaluated first, as in
                 // the production checker (receiver reads in arguments are allowed).
                 boolean mutating = mutatesReceiver(method);
                 if (loans.containsKey(receiver.name())) throughLoan(receiver.name(), mutating);
-                else temporary.add(borrow(owner(receiver.name()), mutating));
-                for (int loan : temporary) emit("{\"op\":\"EndBorrow\",\"loan\":" + loan + "}");
+                else temporary.loans.add(borrow(owner(receiver.name()), mutating));
+                temporary.finish();
                 return method.returnType();
             }
             throw new Unsupported("indirect call");
         }
 
-        /** Arguments against formals; returns the temporary loans to end after the call. */
-        private List<Integer> arguments(List<Ast.Param> formals, List<Ast.Expr> actuals) {
-            List<Integer> temporary = new ArrayList<>();
+        /** All invocation loans span evaluation of later arguments. Only
+         * synthetic whole temporaries are retired here, in reverse order. */
+        private final class CallLoans {
+            final List<Integer> loans = new ArrayList<>();
+            final List<Integer> fresh = new ArrayList<>();
+
+            void finish() {
+                for (int id : loans) emit("{\"op\":\"EndBorrow\",\"loan\":" + id + "}");
+                for (int owner : fresh.reversed()) consume(owner);
+            }
+        }
+
+        private boolean plainTemporary(Ast.TypeRef type) {
+            if (type == null || type.isBorrow() || !type.arguments().isEmpty() || isCopy.test(type)) return false;
+            var cls = classes.get(type.name());
+            return cls != null && cls.actorKind() == Ast.ActorKind.NONE && !cls.isAbstract()
+                    && cls.genericParameters().isEmpty() && cls.parents().isEmpty() && cls.interfaces().isEmpty()
+                    && cls.annotations().isEmpty() && cls.methods().isEmpty() && cls.constructor() == null
+                    && cls.fields().stream().allMatch(field -> isBuiltinScalar(field.type())
+                            && field.annotations().isEmpty() && (field.initializer() == null
+                                || field.initializer() instanceof Ast.LiteralExpr));
+        }
+
+        private int freshRead(Ast.Expr target, Ast.TypeRef expected) {
+            if (!plainTemporary(expected)) throw new Unsupported("unproved temporary layout");
+            if (target instanceof Ast.NewExpr created && expected.equals(created.type())) {
+                for (Ast.Expr argument : created.arguments()) copyOperands(argument, true);
+            } else if (target instanceof Ast.CallExpr invocation
+                    && invocation.callee() instanceof Ast.NameExpr name
+                    && functions.containsKey(name.name())
+                    && functions.get(name.name()).body().size() == 1
+                    && functions.get(name.name()).body().getFirst() instanceof Ast.ReturnStmt result
+                    && result.value() instanceof Ast.NewExpr created
+                    && expected.equals(created.type()) && expected.equals(call(invocation))) {
+                // The factory transfer and its caller's new root have separate
+                // identities in their respective function graphs.
+            } else {
+                throw new Unsupported("no direct owned temporary source");
+            }
+            return define("$temporary:" + nextOwner, false);
+        }
+
+        private CallLoans arguments(List<Ast.Param> formals, List<Ast.Expr> actuals) {
+            CallLoans temporary = new CallLoans();
             for (int i = 0; i < actuals.size(); i++) {
                 Ast.Param p = effectiveParam.apply(formals.get(i));
                 Ast.Expr a = actuals.get(i);
@@ -914,11 +957,17 @@ public final class BorrowReportV1 {
                     boolean mutable = p.type().mutableBorrow();
                     Ast.Expr target = a instanceof Ast.RuntimeCallExpr rt && rt.operation().equals("borrow")
                             && rt.arguments().size() == 1 ? rt.arguments().getFirst() : a;
-                    if (!(target instanceof Ast.NameExpr y)) throw new Unsupported("borrowed argument is not a name");
+                    if (!mutable && (target instanceof Ast.NewExpr || target instanceof Ast.CallExpr)) {
+                        int root = freshRead(target, p.type().borrowedTarget());
+                        temporary.fresh.add(root);
+                        temporary.loans.add(borrow(root));
+                        continue;
+                    }
+                    if (!(target instanceof Ast.NameExpr y)) throw new Unsupported("borrowed argument has no rooted place");
                     if (loans.containsKey(y.name())) {
                         throughLoan(y.name(), mutable);
                     } else {
-                        temporary.add(borrow(owner(y.name()), mutable));
+                        temporary.loans.add(borrow(owner(y.name()), mutable));
                     }
                     continue;
                 }
