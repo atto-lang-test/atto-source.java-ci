@@ -484,6 +484,12 @@ public final class CapabilityChecker {
                 }
                 return;
             }
+            if (runtime.operation().equals("$source_actor_pipe")) {
+                require(policy, IsolatePolicy.Capability.STDIN, "actor pipe input");
+                require(policy, IsolatePolicy.Capability.STDOUT, "actor pipe output");
+                for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);
+                return;
+            }
             if (runtime.operation().equals("$stdin_flow_subscribe")) {
                 require(policy, IsolatePolicy.Capability.STDIN, "Flow stdin subscription");
                 for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);

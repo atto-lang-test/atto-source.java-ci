@@ -5260,6 +5260,105 @@ public final class ActorRuntime implements AutoCloseable {
         ActorRef<M> physicalRefForHostOnly() { return ref; }
     }
 
+    /** Internal graph authority, never a guest DATA value. */
+    public final class SourcePipeIngress {
+        private final List<ActorCell<Object>> stages;
+        private final List<ActorPhysicalHotRouteIngressFence.Permit> permits = new ArrayList<>();
+        private final AtomicBoolean retired = new AtomicBoolean();
+        private final java.util.concurrent.atomic.AtomicLong outputCount = new java.util.concurrent.atomic.AtomicLong();
+
+        private SourcePipeIngress(List<ActorCell<Object>> stages) { this.stages = stages; }
+
+        public OresFuture<Void> sendRoot(String line) {
+            if (currentActor.get() != null) throw new SecurityException("actor cannot impersonate pipe source");
+            return send(0, line);
+        }
+
+        private OresFuture<Void> send(int index, Object packet) {
+            if (retired.get()) return OresFuture.failed(new IllegalStateException("actor pipe closed"));
+            return sendAsyncWithPermit(stages.get(index).ref, packet, permits.get(index));
+        }
+
+        public boolean terminalCurrentStage() {
+            ActorCell<?> cell = currentActor.get();
+            if (cell == null || cell.sourcePipe != this || retired.get())
+                throw new SecurityException("emit requires active source pipe stage");
+            return cell == stages.getLast();
+        }
+
+        public OresFuture<Void> emit(Object packet) {
+            ActorCell<?> cell = currentActor.get();
+            if (cell == null || cell.sourcePipe != this || retired.get())
+                throw new SecurityException("emit requires active source pipe stage");
+            int index = stages.indexOf(cell);
+            if (index < 0 || index + 1 >= stages.size())
+                throw new SecurityException("invalid actor pipe successor");
+            return send(index + 1, packet);
+        }
+
+        public void recordTerminalOutput() {
+            if (!terminalCurrentStage()) throw new SecurityException("only terminal stage publishes output");
+            outputCount.incrementAndGet();
+        }
+
+        public long outputCount() { return outputCount.get(); }
+
+        public void retire(boolean abort) {
+            if (retired.compareAndSet(false, true)) {
+                permits.forEach(ActorPhysicalHotRouteIngressFence.Permit::retire);
+                if (abort) for (ActorCell<?> stage : stages) stage.stop();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public SourcePipeIngress claimSourcePipe(List<ActorRef<Object>> refs, List<Boolean> buffered) {
+        requireCallerRuntimeAffinity("claim source actor pipe");
+        if (currentActor.get() != null || refs.isEmpty() || refs.size() > 16 || refs.size() != buffered.size())
+            throw new SecurityException("invalid root source pipe topology");
+        List<ActorCell<Object>> stages = new ArrayList<>();
+        synchronized (runtimeLifecycleLock) {
+            for (ActorRef<Object> ref : refs) {
+                if (!ref.ownedBy(this)) throw new SecurityException("foreign actor pipe stage");
+                requireActorLifecycleAuthority(ref, "claim source actor pipe");
+                ActorCell<Object> cell = (ActorCell<Object>) actors.get(ref.id());
+                if (cell == null || cell.ref != ref || stages.contains(cell))
+                    throw new IllegalArgumentException("actor pipe requires distinct live incarnations");
+                stages.add(cell);
+            }
+            SourcePipeIngress ingress = new SourcePipeIngress(List.copyOf(stages));
+            // The runtime monitor serializes graph claims; all cell monitors
+            // remain held until every stage passes admission checks.
+            claimSourcePipeCells(ingress, buffered, 0);
+            return ingress;
+        }
+    }
+
+    private void claimSourcePipeCells(SourcePipeIngress ingress, List<Boolean> buffered, int index) {
+        if (index == ingress.stages.size()) {
+            for (ActorCell<Object> cell : ingress.stages) {
+                ingress.permits.add(cell.hotRouteIngress.claim());
+                cell.sourcePipe = ingress;
+            }
+            return;
+        }
+        ActorCell<Object> cell = ingress.stages.get(index);
+        synchronized (cell.lifecycleLock) {
+            if (closed.get() || cell.stopped.get() || cell.finalized || cell.sealing || cell.forceKillFenced
+                    || cell.kind != ActorKind.SHARED || cell.ref.initialSourceImage == null
+                    || cell.reentrantSourceReceives || cell.nextUserMessageSequence != 0
+                    || cell.hotRouteIngress.claimed()
+                    || (buffered.get(index) && cell.policy.maxMailboxMessages() != 1))
+                throw new IllegalArgumentException("actor pipe requires unused trusted serial source stages with exact bounded edges");
+            claimSourcePipeCells(ingress, buffered, index + 1);
+        }
+    }
+
+    public SourcePipeIngress currentSourcePipe() {
+        ActorCell<?> cell = currentActor.get();
+        return cell == null ? null : cell.sourcePipe;
+    }
+
     /**
      * One-way physical ingress claim. This method is package-private and
      * requires host/CONTROL context. The minted endpoint cannot be recreated
@@ -9720,8 +9819,14 @@ public final class ActorRuntime implements AutoCloseable {
      */
     @SuppressWarnings("unchecked")
     public <M> OresFuture<Void> sendAsync(ActorRef<M> ref, M message) {
+        return sendAsyncWithPermit(ref, message, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <M> OresFuture<Void> sendAsyncWithPermit(ActorRef<M> ref, M message,
+            ActorPhysicalHotRouteIngressFence.Permit routePermit) {
         try {
-            send(ref, message);
+            sendWithHotRoutePermit(ref, message, routePermit);
             return OresFuture.completed(null);
         } catch (ActorMailboxFullException full) {
             // Full is the only synchronous send failure converted into
@@ -9735,7 +9840,7 @@ public final class ActorRuntime implements AutoCloseable {
         // Fast-fail before expensive transport graph snapshot; async waiters
         // which predated route claim are checked again at final publication.
         synchronized (cell.lifecycleLock) {
-            cell.hotRouteIngress.require(null);
+            cell.hotRouteIngress.require(routePermit);
         }
         if (currentActor.get() == cell) {
             return OresFuture.failed(new ActorSendWouldDeadlockException(ref.id()));
@@ -9915,7 +10020,7 @@ public final class ActorRuntime implements AutoCloseable {
                     synchronized (cell.lifecycleLock) {
                         // Async producers may have waited before the physical
                         // actor was enrolled; never bypass the new route.
-                        cell.hotRouteIngress.require(null);
+                        cell.hotRouteIngress.require(routePermit);
                         if (cell.stopped.get() || cell.finalized) throw terminated(ref);
                         if (cell.sealing) throw new ActorSealedException(ref.id());
                         if (cell.forceKillFenced) {
@@ -11885,6 +11990,7 @@ public final class ActorRuntime implements AutoCloseable {
     private final class ActorCell<M> {
         private final ActorRef<M> ref;
         /** One-way physical DATA seal; normal ActorRefs remain unaffected. */
+        private volatile SourcePipeIngress sourcePipe;
         private final ActorPhysicalHotRouteIngressFence hotRouteIngress =
                 new ActorPhysicalHotRouteIngressFence();
         /** Minted by this runtime, not supplied by a WAL frame or guest DATA. */

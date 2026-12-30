@@ -2939,6 +2939,21 @@ public final class OwnershipChecker {
             return checkExpr(unary.operand(), scope, false);
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (runtime.operation().equals("$source_actor_pipe")) {
+                if (currentInstanceMethodOwner != null || lambdaBodyDepth != 0)
+                    throw error(E_BORROW, "actor pipeline requires root source callable");
+                checkExplicitSuspension(scope, "actor pipe setup");
+                for (int i = 0; i < runtime.arguments().size() - 1; i++) {
+                    Ast.Expr operand = runtime.arguments().get(i);
+                    if (operand instanceof Ast.NameExpr name) {
+                        ValueInfo ref = checkExpr(name, scope, false);
+                        if (!isVerifiedActorReference(ref.type) || isBorrowValue(ref))
+                            throw error(E_BORROW, "actor pipe requires actor reference capability");
+                    }
+                }
+                return new ValueInfo(new Ast.TypeRef("Result", List.of(Ast.TypeRef.simple("PipeHandle"),
+                        Ast.TypeRef.simple("PipeSetupError")), false), ValueKind.MOVE_ONLY, null);
+            }
             if (dev.oreslang.runtime.SealedScalarState.isGuard(runtime.operation())) {
                 if (dev.oreslang.runtime.SealedOwnedState.selected(currentInstanceMethodOwner)) {
                     var projection = dev.oreslang.runtime.SealedOwnedState.projection(currentInstanceMethodOwner, runtime);
@@ -3835,6 +3850,24 @@ public final class OwnershipChecker {
             return new ValueInfo(result, kindOfType(result), null);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
+            if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr emit
+                    && emit.callee() instanceof Ast.NameExpr name && name.name().equals("emit")
+                    && scope.lookup("emit") == null && currentInstanceMethodOwner != null
+                    && currentInstanceMethodOwner.actorMessageContract().emits() != null) {
+                if (lambdaBodyDepth != 0 || !(currentParkingCallable instanceof Ast.MethodDecl receive)
+                        || !receive.name().equals("receive") || emit.arguments().size() != 1)
+                    throw error(E_BORROW, "E_ACTOR_EMITS: direct receive continuation required");
+                checkExplicitSuspension(scope, "await emit");
+                Ast.Expr argument = emit.arguments().getFirst();
+                ValueInfo value = checkExpr(argument, scope, true);
+                rejectRetainedOperandLoan(value, "emit requires owned data");
+                if (containsBorrowType(value.type))
+                    throw error(E_BORROW, "emit cannot transfer borrowed data");
+                if (value.kind != ValueKind.COPY && (argument instanceof Ast.NameExpr
+                        || argument instanceof Ast.MemberExpr || argument instanceof Ast.IndexExpr))
+                    throw error(E_MOVE_UNPROVEN, "emit requires explicit take! of named owned data");
+                return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
+            }
             Ast.TypeRef awaitWitness = syntacticType(awaited.expression(), scope);
             if (awaitWitness != null && awaitWitness.name().equals("Future")
                     && awaitWitness.arguments().size() == 1
@@ -4281,6 +4314,13 @@ public final class OwnershipChecker {
         if (call.callee() instanceof Ast.MemberExpr member
                 && member.receiver() instanceof Ast.NameExpr name) {
             VarState receiver = scope.lookup(name.name());
+            if (receiver != null && receiver.type.name().equals("PipeHandle")
+                    && member.member().equals("get_done") && call.arguments().isEmpty()) {
+                requireUsable(receiver, name.name(), false);
+                Ast.TypeRef result = new Ast.TypeRef("Result", List.of(Ast.TypeRef.simple("PipeStats"),
+                        Ast.TypeRef.simple("PipeError")), false);
+                return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
+            }
             if (receiver != null && receiver.type.name().equals("$FlowSubscription")) {
                 requireUsable(receiver, name.name(), false);
                 if (member.member().equals("request") && call.arguments().size() == 1) {

@@ -2673,8 +2673,7 @@ public final class TypeChecker {
                 Type output = resolve(protocol.emits(), Set.copyOf(klass.genericParameters()),
                         nominalClassType(klass));
                 requireResolvedActorPipePayload(output);
-                validateActorCallableBoundaryType(output, klass.actorKind(), false,
-                        "emits contract of actor '" + klass.name() + "'");
+                verifyPipeActor(klass);
             } catch (IllegalArgumentException failure) {
                 throw new IllegalArgumentException("E_ACTOR_EMITS: " + failure.getMessage(), failure);
             }
@@ -2702,9 +2701,7 @@ public final class TypeChecker {
         lexicalClassOrigin = klass;
         try {
             checkClassBody(module, klass);
-            if (protocol.emits() != null)
-                throw new IllegalArgumentException(
-                        "E_PIPE_BACKEND_UNSUPPORTED: declared emits requires executable typed actor output lowering");
+            if (protocol.emits() != null) verifyPipeActor(klass);
         } finally {
             lexicalClassOrigin = previousLexicalClass;
         }
@@ -3544,6 +3541,8 @@ public final class TypeChecker {
                         if (requestProtocol) {
                             Named actorRef = new Named("ActorRef", List.of(nominalClassType(klass)));
                             for (Type option : cases) checkedUnaryRequestActorReply(actorRef, option);
+                        } else if (klass.actorMessageContract().emits() != null) {
+                            verifyPipeActor(klass);
                         } else validateActorCallableBoundaryType(received, klass.actorKind(), false,
                                 "mailbox payload of actor '" + klass.name() + ".receive'");
                     }
@@ -5663,6 +5662,8 @@ public final class TypeChecker {
                     "spread expressions are only valid as arguments to a variadic callable");
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (runtime.operation().equals("$source_actor_pipe"))
+                return checkSourcePipe(runtime, env, generics, self);
             if (runtime.operation().equals("$stdin_flow_subscribe")) {
                 if (!currentMaySuspend || currentFunction == null || !currentFunction.suspends()
                         || currentClassOwner != null || currentActorKind != Ast.ActorKind.NONE
@@ -6802,6 +6803,13 @@ public final class TypeChecker {
                         throw new IllegalArgumentException("E_LINE_SELECT_PLAN: duplicate line endpoint");
                 }
                 return new Named("SelectPlan", List.of(lineResultType()));
+            }
+            if (call.callee() instanceof Ast.MemberExpr done && done.member().equals("get_done")
+                    && done.receiver() instanceof Ast.NameExpr handle && env.lookup(handle.name()) != null
+                    && env.lookup(handle.name()).type.equals(new Named("PipeHandle", List.of()))) {
+                if (call.typeArgumentsPresent() || !call.arguments().isEmpty())
+                    throw new IllegalArgumentException("pipe get_done takes no arguments");
+                return new Named("Future", List.of(pipeCompletionType()));
             }
             if (call.callee() instanceof Ast.MemberExpr flowCall
                     && flowCall.receiver() instanceof Ast.NameExpr flow
@@ -8997,6 +9005,21 @@ public final class TypeChecker {
             return checkTaskExpression(task, Primitive.VOID, env, generics, self);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
+            if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr emit
+                    && emit.callee() instanceof Ast.NameExpr name && name.name().equals("emit")
+                    && env.lookup("emit") == null && currentActorKind != Ast.ActorKind.NONE
+                    && currentInstanceMethodOwner != null
+                    && currentInstanceMethodOwner.actorMessageContract().emits() != null) {
+                if (!currentMaySuspend || !(currentGenericCaller instanceof Ast.MethodDecl receive)
+                        || !receive.name().equals("receive") || receive.parameters().size() != 1
+                        || emit.typeArgumentsPresent() || emit.arguments().size() != 1
+                        || emit.arguments().getFirst() instanceof Ast.SpreadExpr || DirectNamedCallV1.hasNamed(emit))
+                    throw new IllegalArgumentException("E_ACTOR_EMITS: direct awaited output of receive required");
+                Type value = typeOf(emit.arguments().getFirst(), env, generics, self);
+                Type expected = resolve(currentInstanceMethodOwner.actorMessageContract().emits(), generics, self);
+                if (!value.equals(expected)) throw new IllegalArgumentException("E_ACTOR_EMITS: exact output type required");
+                return Primitive.VOID;
+            }
             if (awaited.coreAdapter() && env.lookup("std") != null) {
                 throw new IllegalArgumentException(
                         "std.await core adapter cannot resolve through a shadowed 'std' binding");
@@ -11451,6 +11474,64 @@ public final class TypeChecker {
     private boolean builtinUnaryRequestMarker(Ast.TypeRef marker) {
         return marker.name().equals("UnaryRequest") && findClass("UnaryRequest") == null
                 && findInterface("UnaryRequest") == null && findTypeAlias("UnaryRequest") == null;
+    }
+
+    private static Type pipeCompletionType() {
+        return new Named("Result", List.of(new Named("PipeStats", List.of()), new Named("PipeError", List.of())));
+    }
+
+    private void verifyPipeActor(Ast.ClassDecl actor) {
+        var protocol = actor.actorMessageContract();
+        if (actor.actorKind() != Ast.ActorKind.SHARED || !actor.actorConcurrency().serialReceive()
+                || protocol.receives() == null || protocol.emits() == null || protocol.sends() != null
+                || !actor.genericParameters().isEmpty())
+            throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: typed serial shared stage required");
+        for (var type : List.of(protocol.receives(), protocol.emits())) {
+            verifyRequestSpelling(type);
+            verifyRequestData(resolve(type, Set.of(), nominalClassType(actor)), new LinkedHashSet<>());
+        }
+    }
+
+    private Type checkSourcePipe(Ast.RuntimeCallExpr pipe, Env env, Set<String> generics, Type self) {
+        if (!currentMaySuspend || currentActorKind != Ast.ActorKind.NONE || currentFunction == null
+                || currentClassOwner != null || env.lookup("stdio") != null || env.lookup("Stream") != null
+                || pipe.arguments().size() < 2)
+            throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: root typed source graph required");
+        Type next = Primitive.STRING;
+        Set<String> stages = new LinkedHashSet<>();
+        boolean buffered = false;
+        for (int i = 0; i < pipe.arguments().size() - 1; i++) {
+            Ast.Expr operand = pipe.arguments().get(i);
+            if (operand instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                    && member.receiver() instanceof Ast.NameExpr stream && stream.name().equals("Stream")
+                    && member.member().equals("buffered")) {
+                if (stages.isEmpty() || buffered || call.typeArguments().size() != 1 || call.arguments().size() != 1
+                        || !(call.arguments().getFirst() instanceof Ast.LiteralExpr literal)
+                        || !(literal.value() instanceof Number count) || count.longValue() != 1
+                        || !resolve(call.typeArguments().getFirst(), generics, self).equals(next))
+                    throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: exact one-credit typed buffer required");
+                buffered = true;
+                continue;
+            }
+            if (!(operand instanceof Ast.NameExpr local) || !stages.add(local.name())
+                    || !(typeOf(local, env, generics, self) instanceof Named ref)
+                    || !ref.name().equals("ActorRef") || ref.arguments().size() != 1)
+                throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: distinct named source actors required");
+            Ast.ClassDecl actor = actorClassForRef(ref);
+            verifyPipeActor(actor);
+            var actorType = nominalClassType(actor);
+            var protocol = actor.actorMessageContract();
+            if (!resolve(protocol.receives(), Set.of(), actorType).equals(next))
+                throw new IllegalArgumentException("E_PIPE_PORT_TYPE: incompatible stage input");
+            next = resolve(protocol.emits(), Set.of(), actorType);
+            buffered = false;
+        }
+        Ast.Expr sink = pipe.arguments().getLast();
+        if (stages.isEmpty() || buffered || stages.size() > 16 || next != Primitive.STRING
+                || !(sink instanceof Ast.MemberExpr output) || !output.member().equals("out")
+                || !(output.receiver() instanceof Ast.NameExpr stdio) || !stdio.name().equals("stdio"))
+            throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: requires a String stdout sink");
+        return new Named("Result", List.of(new Named("PipeHandle", List.of()), new Named("PipeSetupError", List.of())));
     }
 
     private boolean checkingRequestLayout;

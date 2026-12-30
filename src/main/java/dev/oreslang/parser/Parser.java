@@ -10404,6 +10404,16 @@ public final class Parser {
         Ast.Expr value = parseConditional();
         int stages = 0;
         while (true) {
+            if (isContextualIdentifier("pipe") && sourcePipeInput(value)) {
+                List<Ast.Expr> operands = new ArrayList<>();
+                while (isContextualIdentifier("pipe")) {
+                    Token operator = advance();
+                    consumeActorOperatorBang(operator, "E_PIPE_BANG_BOUNDARY");
+                    if (operands.size() >= 32) throw error(operator, "actor pipeline exceeds 32 operands");
+                    operands.add(parseConditional());
+                }
+                return new Ast.RuntimeCallExpr("$source_actor_pipe", List.copyOf(operands));
+            }
             rejectUnsupportedActorPipeline();
             if (!match(PIPE_FORWARD)) break;
             Token operator = previous();
@@ -10571,6 +10581,13 @@ public final class Parser {
             }
         }
         return value;
+    }
+
+    private static boolean sourcePipeInput(Ast.Expr value) {
+        return value instanceof Ast.CallExpr call && !call.typeArgumentsPresent() && call.arguments().isEmpty()
+                && call.callee() instanceof Ast.MemberExpr stream && stream.member().equals("stream")
+                && stream.receiver() instanceof Ast.MemberExpr in && in.member().equals("in")
+                && in.receiver() instanceof Ast.NameExpr stdio && stdio.name().equals("stdio");
     }
 
     private void rejectUnsupportedActorPipeline() {

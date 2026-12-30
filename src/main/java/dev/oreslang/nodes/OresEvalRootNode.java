@@ -17,6 +17,7 @@ import dev.oreslang.parser.Parser;
 import dev.oreslang.runtime.OresContext;
 import dev.oreslang.runtime.SourceTextTail;
 import dev.oreslang.runtime.SourceStdin;
+import dev.oreslang.runtime.SourceActorPipe;
 import dev.oreslang.runtime.OresVector;
 import dev.oreslang.runtime.ProcessExitSignal;
 import dev.oreslang.runtime.CapabilityChecker;
@@ -1353,6 +1354,15 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalStateException(
                         "actor '" + state.object().klass.name()
                                 + "' has no receive(ActorMail<T>) handler");
+            }
+            if (context.actors().currentSourcePipe() != null) {
+                if (mail.sourceReply() != null)
+                    throw new SecurityException("request reply mail cannot enter actor pipe");
+                var received = state.object().klass.actorMessageContract().receives();
+                if (received == null) throw new IllegalStateException("actor pipe input schema missing");
+                RequestLayout layout = state.object().owner.requestLayout(received, new LinkedHashSet<>());
+                Object payload = transformRequestData(layout, mail.value(), false, new RequestWireBudget(), 0);
+                mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), payload, null);
             }
             if (mail.sourceReply() != null) {
                 if (!state.object().klass.actorConcurrency().serialReceive() || receive.suspends() || receive.async())
@@ -2747,6 +2757,7 @@ public final class OresEvalRootNode extends RootNode {
                     new ArrayDeque<>();
             private final IdentityHashMap<Env, List<SourceLinePlan>> scopedLinePlans = new IdentityHashMap<>();
             private final IdentityHashMap<Env, List<SourceFlowSubscription>> scopedFlows = new IdentityHashMap<>();
+            private final IdentityHashMap<Env, List<OwnedSourcePipe>> scopedPipes = new IdentityHashMap<>();
             private boolean cancellationUnwinding;
             private boolean drainingCancellationCleanup;
             private boolean cancellationCleanupNeedsAdvance;
@@ -4100,7 +4111,8 @@ public final class OresEvalRootNode extends RootNode {
                                 change -> expressionContainsPotentialSuspension(change.value(), seen));
             }
             if (expr instanceof Ast.RuntimeCallExpr runtime) {
-                if (runtime.operation().equals("cooperate") || runtime.operation().equals("$stdin_flow_subscribe")) return true;
+                if (runtime.operation().equals("cooperate") || runtime.operation().equals("$stdin_flow_subscribe")
+                        || runtime.operation().equals("$source_actor_pipe")) return true;
                 return runtime.arguments().stream()
                         .anyMatch(argument -> expressionContainsPotentialSuspension(argument, seen));
             }
@@ -4365,8 +4377,17 @@ public final class OresEvalRootNode extends RootNode {
                         }
                     }
                 }
-                continuation.accept(owner, result);
+                List<OwnedSourcePipe> pipes = owner.scopedPipes.remove(env);
+                finishPipeScope(owner, pipes == null ? List.of() : List.copyOf(pipes).reversed(), 0,
+                        result, continuation);
             });
+        }
+
+        private void finishPipeScope(SourceTask task, List<OwnedSourcePipe> pipes, int index,
+                                     SourceFlow flow, SourceFlowCont continuation) {
+            if (index == pipes.size()) { continuation.accept(task, flow); return; }
+            pipes.get(index).retire(task, (owner, result) ->
+                    finishPipeScope(owner, pipes, index + 1, mergeFinallyFlow(flow, result), continuation));
         }
 
         /** Compiler-only stdin stream lease surrounds the whole terminal,
@@ -6366,6 +6387,20 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (expr instanceof Ast.AwaitExpr awaited) {
+                    if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr call
+                            && call.callee() instanceof Ast.NameExpr emit && emit.name().equals("emit")
+                            && env.lookupSlot("emit") == null && task.receiver != null
+                            && task.receiver.klass.actorMessageContract().emits() != null) {
+                        emitPipeValue(task, call, env, continuation);
+                        return;
+                    }
+                    if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr call
+                            && call.callee() instanceof Ast.MemberExpr member && member.member().equals("get_done")
+                            && call.arguments().isEmpty() && member.receiver() instanceof Ast.NameExpr name
+                            && env.lookup(name.name()) instanceof OwnedSourcePipe pipe) {
+                        pipe.observe(task, continuation);
+                        return;
+                    }
                     if (awaited.expression() instanceof Ast.CallExpr call
                             && call.callee() instanceof Ast.MemberExpr member
                             && (member.member().equals("next") || member.member().equals("close"))
@@ -7957,11 +7992,127 @@ public final class OresEvalRootNode extends RootNode {
             return object.sealed.execute(runtime, env::lookup);
         }
 
+        private void emitPipeValue(SourceTask task, Ast.CallExpr call, Env env, SourceValueCont continuation) {
+            if (task.method == null || !task.method.name().equals("receive") || call.arguments().size() != 1
+                    || env.hasLiveMutexGuards()) {
+                continuation.accept(task, null, new SecurityException("emit requires direct receive continuation"));
+                return;
+            }
+            ActorRuntime.SourcePipeIngress ingress = context.actors().currentSourcePipe();
+            if (ingress == null) {
+                continuation.accept(task, null, new IllegalStateException("actor has no committed pipe output"));
+                return;
+            }
+            evalSuspendableExpr(task, call.arguments().getFirst(), env, (owner, value, failure) -> {
+                if (failure != null) { continuation.accept(owner, null, failure); return; }
+                try {
+                    var type = task.receiver.klass.actorMessageContract().emits();
+                    RequestLayout layout = task.receiver.owner.requestLayout(type, new LinkedHashSet<>());
+                    Object packet = transformRequestData(layout, value, true, new RequestWireBudget(), 0);
+                    if (ingress.terminalCurrentStage()) {
+                        String text = requireString(packet, "terminal pipe String");
+                        OresScheduler.Step<Object> step = context.prepareBufferedStdio(false, text);
+                        if (step == null) {
+                            ingress.recordTerminalOutput();
+                            owner.dispatchImmediateSourceCallback(() -> continuation.accept(owner, null, null));
+                        } else {
+                            owner.awaitingContinuation = (resumed, ignored, error) -> {
+                                if (error == null) ingress.recordTerminalOutput();
+                                continuation.accept(resumed, null, error);
+                            };
+                            owner.nextStep = step;
+                        }
+                    } else {
+                        owner.suspend(context.actors().ownCurrentActorFuture(ingress.emit(packet)),
+                                (resumed, ignored, error) -> continuation.accept(resumed, null, error));
+                    }
+                } catch (RuntimeException | Error error) { continuation.accept(owner, null, error); }
+            });
+        }
+
+        private OwnedSourcePipe startPipe(SourceTask task, Ast.RuntimeCallExpr pipe, Env env) {
+            if (ActorRuntime.inActorExecution() || env.hasLiveMutexGuards())
+                throw new SecurityException("actor pipe setup requires root source task");
+            ArrayList<ActorRuntime.ActorRef<Object>> stages = new ArrayList<>();
+            ArrayList<Boolean> buffered = new ArrayList<>();
+            boolean bounded = false;
+            for (int i = 0; i < pipe.arguments().size() - 1; i++) {
+                Ast.Expr operand = pipe.arguments().get(i);
+                if (operand instanceof Ast.CallExpr) { bounded = true; continue; }
+                if (!(operand instanceof Ast.NameExpr local)
+                        || !(env.lookup(local.name()) instanceof ActorRuntime.ActorRef<?> actor))
+                    throw new SecurityException("invalid actor stage capability");
+                @SuppressWarnings("unchecked") ActorRuntime.ActorRef<Object> ref = (ActorRuntime.ActorRef<Object>) actor;
+                stages.add(ref);
+                buffered.add(bounded);
+                bounded = false;
+            }
+            return new OwnedSourcePipe(task, env, new SourceActorPipe(context, stages, buffered));
+        }
+
+        private final class OwnedSourcePipe {
+            private final SourceTask owner;
+            private final SourceActorPipe graph;
+            private final SourceCleanupFrame cleanup;
+
+            private OwnedSourcePipe(SourceTask owner, Env env, SourceActorPipe graph) {
+                this.owner = owner;
+                this.graph = graph;
+                try {
+                    cleanup = owner.registerSourceCleanup((task, finished) -> retire(task, finished));
+                    owner.scopedPipes.computeIfAbsent(env, ignored -> new ArrayList<>()).add(this);
+                } catch (RuntimeException | Error error) {
+                    graph.abort();
+                    throw error;
+                }
+            }
+
+            void observe(SourceTask task, SourceValueCont continuation) {
+                if (task != owner) {
+                    continuation.accept(task, null, new SecurityException("pipe handle belongs to another source task"));
+                    return;
+                }
+                task.suspend(graph.done(), (resumed, value, error) -> {
+                    if (error != null) { continuation.accept(resumed, null, error); return; }
+                    if (value instanceof TaskHandle.Success<?> success && success.value() instanceof SourceActorPipe.Outcome outcome) {
+                        Object body = outcome.failure() == null ? outcome : outcome.failure();
+                        continuation.accept(resumed, new ResultValue(outcome.failure() == null, body), null);
+                    } else if (value instanceof TaskHandle.Failed<?> failed) {
+                        continuation.accept(resumed, null, failed.failure());
+                    } else continuation.accept(resumed, null, new IllegalStateException("pipe driver cancelled"));
+                });
+            }
+
+            void retire(SourceTask task, SourceFlowCont finished) {
+                if (task != owner) {
+                    finished.accept(task, SourceFlow.throwing(new SecurityException("foreign pipe retirement")));
+                    return;
+                }
+                if (!graph.done().isDone()) graph.abort();
+                task.suspend(graph.done(), (resumed, actual, error) -> {
+                    resumed.disarmSourceCleanup(cleanup);
+                    if (error != null) finished.accept(resumed, SourceFlow.throwing(error));
+                    else if (actual instanceof TaskHandle.Failed<?> failed)
+                        finished.accept(resumed, SourceFlow.throwing(failed.failure()));
+                    else finished.accept(resumed, SourceFlow.normal());
+                });
+            }
+        }
+
         private void evalSuspendableRuntimeCall(
                 SourceTask task,
                 Ast.RuntimeCallExpr runtime,
                 Env env,
                 SourceValueCont continuation) {
+            if (runtime.operation().equals("$source_actor_pipe")) {
+                try {
+                    continuation.accept(task, new ResultValue(true, startPipe(task, runtime, env)), null);
+                } catch (RuntimeException failure) {
+                    continuation.accept(task, new ResultValue(false,
+                            new SourceActorPipe.Failure(-1, failure.getMessage())), null);
+                }
+                return;
+            }
             if (runtime.operation().equals("$stdin_flow_subscribe")) {
                 evalSuspendableArguments(task, runtime.arguments(), env, (owner, args, failure) -> {
                     if (failure != null) continuation.accept(owner, null, failure);
