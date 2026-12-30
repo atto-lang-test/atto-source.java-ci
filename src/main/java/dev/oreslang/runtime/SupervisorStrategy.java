@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /**
@@ -28,8 +29,9 @@ import java.util.function.LongSupplier;
  * <p>Each replacement is a <b>new incarnation</b> (spec chapter 27, section 4):
  * a new ActorId, a new heap and new stacks. Refs to the old incarnation stay
  * fenced. Siblings being replaced are cancelled (non-blocking, structured)
- * in reverse declaration order, then all replacements start in declaration
- * order. Notices from incarnations the supervisor already replaced are stale
+ * in reverse declaration order. Only after every selected child physically
+ * retires are replacements started in declaration order. Notices from
+ * incarnations the supervisor already selected for retirement are stale
  * and ignored, so cancelling a sibling never triggers a second restart.</p>
  *
  * <p>Whether a terminated child is replaced at all depends on its
@@ -273,6 +275,10 @@ public final class SupervisorStrategy {
         private final Children children;
         /** Live handle per declaration index; null when not running. */
         private final ActorRuntime.ActorHandle<?>[] live;
+        // At most one old incarnation per declaration. Overlapping REST_FOR_ONE
+        // failures extend the pending suffix instead of losing its old pins.
+        private final ActorRuntime.ActorRef<?>[] retiring;
+        private int pendingRestarts;
         private final SourceSlot[] sourceSlots;
         private long inventoryEpoch;
         private volatile Inventory inventory;
@@ -287,6 +293,7 @@ public final class SupervisorStrategy {
             this.clock = clock;
             this.children = children;
             this.live = new ActorRuntime.ActorHandle<?>[specs.size()];
+            this.retiring = new ActorRuntime.ActorRef<?>[specs.size()];
             this.sourceSlots = new SourceSlot[specs.size()];
         }
 
@@ -298,6 +305,9 @@ public final class SupervisorStrategy {
         Inventory inventory() { return inventory; }
 
         private void publishInventory() {
+            if (pendingRestarts != 0) {
+                return;
+            }
             if (live.length > DirectorInventory.MAX_CHILDREN || inventoryEpoch >= Long.MAX_VALUE - 1) {
                 return;
             }
@@ -333,11 +343,15 @@ public final class SupervisorStrategy {
             handle.ref().ready();
         }
 
-        private void retire(int index) {
+        private void retireSibling(int index) {
             ActorRuntime.ActorHandle<?> handle = live[index];
-            if (handle == null) return;
+            if (handle == null) {
+                return;
+            }
             live[index] = null; // its notices are stale from here on
             children.current.remove(specs.get(index).name(), handle.ref());
+            retiring[index] = handle.ref();
+            pendingRestarts++;
             handle.cancel();
         }
 
@@ -362,14 +376,23 @@ public final class SupervisorStrategy {
                                    ActorRuntime.ActorContext<M> context) {
             int failed = indexOf(notice);
             if (failed < 0) {
+                if (notice.failureKind() == ActorRuntime.ActorFailureKind.HOST_FATAL) {
+                    for (int i = 0; i < retiring.length; i++) {
+                        var previous = retiring[i];
+                        if (previous != null && previous.id().equals(notice.actor())
+                                && previous.generation() == notice.generation()) {
+                            throw new FatalChildFailureException(specs.get(i).name());
+                        }
+                    }
+                }
                 children.staleNotices.incrementAndGet();
                 return;
             }
             ChildSpec<?> spec = specs.get(failed);
             inventory = null; // no snapshot while Director replaces part of its tree
-            // The failed incarnation is gone; drop it before deciding anything.
+            var previous = live[failed].ref();
             live[failed] = null;
-            children.current.remove(spec.name());
+            children.current.remove(spec.name(), previous);
             if (notice.failureKind() == ActorRuntime.ActorFailureKind.HOST_FATAL) {
                 throw new FatalChildFailureException(spec.name());
             }
@@ -387,38 +410,44 @@ public final class SupervisorStrategy {
                 throw new RestartIntensityExceededException(spec.name(), intensity.maxRestarts(), window);
             }
             children.restartEvents.incrementAndGet();
-            List<Integer> affected = affected(failed);
-            // Stop the siblings being replaced in reverse declaration order...
-            for (int k = affected.size() - 1; k >= 0; k--) {
-                int index = affected.get(k);
-                if (index != failed) retire(index);
+            retiring[failed] = previous;
+            pendingRestarts++;
+            int first = mode == Mode.ONE_FOR_ALL ? 0 : failed;
+            int last = mode == Mode.ONE_FOR_ONE ? failed : live.length - 1;
+            for (int index = last; index >= first; index--) {
+                retireSibling(index);
             }
-            // ...then start every replacement in declaration order. A TEMPORARY
-            // sibling that was running is stopped but not started again.
-            for (int index : affected) {
-                if (index == failed || specs.get(index).restart() != Restart.TEMPORARY) {
+        }
+
+        /** Only called on a runtime wakeup, never from DATA or a child's finalizer. */
+        void resumeRestarts(ActorRuntime.ActorContext<M> context, BooleanSupplier controlPending) {
+            if (pendingRestarts == 0) {
+                return;
+            }
+            if (mode != Mode.ONE_FOR_ONE) {
+                for (var previous : retiring) {
+                    if (previous != null && !previous.releasedForRestart()) {
+                        return;
+                    }
+                }
+                // A sibling may have published CONTROL during the scan. Settle
+                // its slot and check for HOST_FATAL before starting the group.
+                if (controlPending.getAsBoolean()) {
+                    return;
+                }
+            }
+            for (int index = 0; index < retiring.length; index++) {
+                var previous = retiring[index];
+                if (previous == null || !previous.releasedForRestart()) {
+                    continue;
+                }
+                retiring[index] = null;
+                pendingRestarts--;
+                if (specs.get(index).restart() != Restart.TEMPORARY) {
                     start(index, context);
                 }
             }
             publishInventory();
-        }
-
-        private List<Integer> affected(int failed) {
-            List<Integer> affected = new ArrayList<>();
-            switch (mode) {
-                case ONE_FOR_ONE -> affected.add(failed);
-                case ONE_FOR_ALL -> {
-                    for (int i = 0; i < specs.size(); i++) {
-                        if (i == failed || live[i] != null) affected.add(i);
-                    }
-                }
-                case REST_FOR_ONE -> {
-                    for (int i = failed; i < specs.size(); i++) {
-                        if (i == failed || live[i] != null) affected.add(i);
-                    }
-                }
-            }
-            return affected;
         }
     }
 }

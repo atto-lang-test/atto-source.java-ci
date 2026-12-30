@@ -4763,6 +4763,9 @@ public final class ActorRuntime implements AutoCloseable {
         // deregistration, mailbox/accounting cleanup, and done notification.
         // It belongs to the ref so lookup removal cannot race host waiters.
         private final CountDownLatch retirementBarrier = new CountDownLatch(1);
+        // An abnormal exit can still release its resources successfully. This is
+        // independent of the one-shot clean-retirement claim used by hosts.
+        private volatile boolean releasedForRestart;
         // Conservative host-only one-shot acknowledgement. Never inferred from done().
         private final AtomicBoolean cleanRetirementAvailable = new AtomicBoolean();
         private volatile ActorOutputStream<Object> outputStream;
@@ -4787,6 +4790,10 @@ public final class ActorRuntime implements AutoCloseable {
             return new ActorAddress(runtimeInstanceId, id, generation, kind, "local-process");
         }
         private boolean ownedBy(ActorRuntime runtime) { return ActorRuntime.this == runtime; }
+        boolean releasedForRestart() {
+            return releasedForRestart;
+        }
+
         public boolean isAlive() { return ActorRuntime.this.isAlive(this); }
 
         /**
@@ -11471,6 +11478,13 @@ public final class ActorRuntime implements AutoCloseable {
         /** Separate pre-reserved child terminal CONTROL plane. */
         private final ActorSupervisorControlLane childControl =
                 new ActorSupervisorControlLane(dispatcherConfig.maxActors());
+        // Coalesced wakeup only. Restart authority stays with the parent's
+        // serialized turn and its exact set of retiring child refs.
+        private boolean directorRetirementPending;
+        // A nested supervisor may itself be stopping while its children drain
+        // done callbacks. Removing a child edge cannot release that subtree.
+        private int pendingDirectorRetirements;
+        private volatile boolean finalizationFailed;
         private final AtomicLong supervisorFairnessYields = new AtomicLong();
         private int consecutiveSupervisorControls;
         private final Set<OresFuture<?>> pendingOperations = ConcurrentHashMap.newKeySet();
@@ -12333,7 +12347,8 @@ public final class ActorRuntime implements AutoCloseable {
             return !sourceTaskMailbox.isEmpty()
                     || (!stopped.get() && (!continuationMailbox.isEmpty()
                             || (!sourceReceiveSuspended
-                                && (childControl.hasPending() || !mailbox.isEmpty()))));
+                                && (childControl.hasPending() || directorRetirementPending
+                                        || !mailbox.isEmpty()))));
         }
 
         private void mintTerminalNoticeIfAbsent() {
@@ -12560,6 +12575,7 @@ public final class ActorRuntime implements AutoCloseable {
                     || pendingStopFutureNotifications != 0
                     || pendingStopDrainNotifications != 0
                     || pendingChildStopDispatches != 0
+                    || pendingDirectorRetirements != 0
                     || pendingCleanupFutures != 0
                     || activeTurns != 0
                     || scheduled.get()
@@ -12815,6 +12831,31 @@ public final class ActorRuntime implements AutoCloseable {
             }
             ref.retirementBarrier.countDown();
             lifecycleLock.notifyAll();
+            if (parent != null && parent.behaviorFactory instanceof SupervisorStrategy.SupervisorFactory<?>) {
+                // childFinalized publishes CONTROL before done callbacks and
+                // the host barrier. A notice alone cannot authorize replacement.
+                ref.releasedForRestart = virtualPhysicalCleanupComplete && actorAndGroupDeregistered
+                        && parentReleased && !finalizationFailed;
+                parent.signalDirectorRetirement(ref.releasedForRestart);
+            }
+        }
+
+        private void signalDirectorRetirement(boolean released) {
+            synchronized (lifecycleLock) {
+                pendingDirectorRetirements--;
+                if (!released) {
+                    recordFinalizationFailure(new IllegalStateException("supervised child cleanup incomplete"));
+                }
+                if (stopped.get()) {
+                    finalizeStopLocked();
+                    return;
+                }
+                if (directorRetirementPending) {
+                    return;
+                }
+                directorRetirementPending = true;
+            }
+            schedule();
         }
 
         private void sourceTaskCleanupQuiesced() {
@@ -12831,6 +12872,9 @@ public final class ActorRuntime implements AutoCloseable {
                 if (!children.remove(child)) {
                     throw new IllegalStateException(
                             "duplicate or foreign child finalization for " + child.ref.id());
+                }
+                if (behaviorFactory instanceof SupervisorStrategy.SupervisorFactory<?>) {
+                    pendingDirectorRetirements++;
                 }
                 ActorFailureNotice notice =
                         child.ref.terminalFailureNotice.get();
@@ -13334,6 +13378,7 @@ public final class ActorRuntime implements AutoCloseable {
                     boolean sourceTaskCommand;
                     ActorSupervisorControlLane.Delivery controlDelivery = null;
                     ActorFailureNotice controlNotice = null;
+                    boolean checkRetirements = false;
                     PendingUpgrade<M> upgradeToRun = null;
                     synchronized (lifecycleLock) {
                         // Stop closes user mail and freezes CONTROL admission
@@ -13365,8 +13410,12 @@ public final class ActorRuntime implements AutoCloseable {
                             if (!sourceReceiveSuspended && !fairnessYield) {
                                 controlDelivery = childControl.poll().orElse(null);
                                 if (controlDelivery != null) controlNotice = controlDelivery.notice();
+                                if (controlDelivery == null && directorRetirementPending) {
+                                    directorRetirementPending = false;
+                                    checkRetirements = true;
+                                }
                             }
-                            if (controlNotice == null) {
+                            if (controlNotice == null && !checkRetirements) {
                                 envelope = continuationMailbox.tryRead().orElse(null);
                                 // A pending hot upgrade freezes admission of new user mail
                                 // (spec ch. 27 rule 10); generation N keeps draining.
@@ -13385,6 +13434,19 @@ public final class ActorRuntime implements AutoCloseable {
                                 }
                             }
                         }
+                    }
+
+                    if (checkRetirements) {
+                        // Run outside lifecycleLock. Failures already in CONTROL
+                        // have been settled, freeing their reserved child slots.
+                        if (finalizationFailed) {
+                            throw new IllegalStateException("supervised child cleanup incomplete");
+                        }
+                        if (behavior instanceof SupervisorStrategy.Supervisor<M> director) {
+                            director.resumeRestarts(context, childControl::hasPending);
+                        }
+                        processed++;
+                        continue;
                     }
 
                     if (upgradeToRun != null) {
@@ -13715,6 +13777,7 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         private void recordFinalizationFailure(Throwable failure) {
+            finalizationFailed = true;
             Throwable original = ref.terminationCause.get();
             if (original == null && ref.terminationCause.compareAndSet(null, failure)) return;
             original = ref.terminationCause.get();
