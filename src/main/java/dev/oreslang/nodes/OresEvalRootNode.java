@@ -1881,7 +1881,11 @@ public final class OresEvalRootNode extends RootNode {
             return null;
         }
 
-        private Object admitDeclaredVector(Ast.TypeRef declared, Object value) {
+        private Object admitDeclaredValue(Ast.TypeRef declared, Object value) {
+            if (declared != null && declared.name().equals("Future") && value instanceof OresFuture<?> future) {
+                SourceTaskHandles.projectLegacy(future, context);
+                return value;
+            }
             if (declared == null || !declared.name().equals("Vector")
                     || findClass("Vector") != null || !(value instanceof List<?> sequence)) {
                 return value;
@@ -1898,7 +1902,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private void defineBinding(Env env, Ast.BindingStmt binding, Object value) {
-            value = admitDeclaredVector(binding.declaredType(), value);
+            value = admitDeclaredValue(binding.declaredType(), value);
             Ast.ClassDecl view = staticClassView(binding.declaredType());
             if (view == null) view = staticClassView(binding.initializer(), env);
             env.define(binding.name(), value, binding.kind(), view);
@@ -2145,7 +2149,7 @@ public final class OresEvalRootNode extends RootNode {
             ArrayList<Object> tuple = new ArrayList<>(args.size());
             for (int i = 0; i < parameters.size(); i++) {
                 Ast.Param param = parameters.get(i);
-                Object value = admitDeclaredVector(param.type(), args.get(i));
+                Object value = admitDeclaredValue(param.type(), args.get(i));
                 Ast.TypeRef readonlyTarget = checkedReadonlyShapeTarget(param);
                 if (readonlyTarget != null) {
                     if (!permitScopedReadonlyShape || param.mutable()) {
@@ -3154,7 +3158,8 @@ public final class OresEvalRootNode extends RootNode {
                             ? current
                             : context.vm().rootScheduler()).startTracked(task);
                 }
-                OresFuture<Object> future = SourceTaskHandles.register(handle);
+                OresFuture<Object> future = taskExpr.typedCountedSelectI64() || taskExpr.typedDefaultSelectI64()
+                        ? SourceTaskHandles.register(handle) : SourceTaskHandles.registerPrincipal(handle, context);
                 transfer.commit();
                 return future;
             } catch (RuntimeException | Error failure) {
@@ -3222,6 +3227,7 @@ public final class OresEvalRootNode extends RootNode {
                 boolean observeSuccess) {
             Objects.requireNonNull(source, "source");
             Objects.requireNonNull(callback, "callback");
+            SourceTaskHandles.claimAwait(source, context);
             return startFutureChainTask(new OresScheduler.Task<>() {
                 private int pc;
 
@@ -3268,6 +3274,7 @@ public final class OresEvalRootNode extends RootNode {
                             throw new IllegalArgumentException(
                                     "Future.compose/flatMap callback must return Future<T>");
                         }
+                        SourceTaskHandles.claimAwait(nested, context);
                         pc = 2;
                         return OresScheduler.await(nested);
                     }
@@ -6814,6 +6821,8 @@ public final class OresEvalRootNode extends RootNode {
                 SourceValueCont continuation) {
             OresFuture<?> future;
             if (value instanceof OresFuture<?> oresFuture) {
+                try { SourceTaskHandles.claimAwait(oresFuture, context); }
+                catch (RuntimeException invalidReceipt) { continuation.accept(task, null, invalidReceipt); return; }
                 future = oresFuture;
             } else if (value instanceof ActorRuntime.ActorRef<?> actorRef) {
                 // Preserve the reference result; await only actor initialization.
@@ -7760,7 +7769,7 @@ public final class OresEvalRootNode extends RootNode {
             // Every continuation is delivered through the SourceTask trampoline
             // (bounded synchronous chaining, no StackOverflowError), and never
             // from inside an evaluation catch.
-            if (result instanceof OresFuture<?> future && !declaredFuture) {
+            if (result instanceof OresFuture<?> future && !declaredFuture && !future.isSourceTaskPrincipal()) {
                 // Already-settled Futures remain values, without yielding.
                 if (future.isDone()) {
                     Object completed;
@@ -10840,6 +10849,9 @@ public final class OresEvalRootNode extends RootNode {
                     yield value;
                 }
                 case "share", "copy" -> {
+                    if (value instanceof OresFuture<?> future
+                            && (future.isSourceTaskPrincipal() || future.isSourceTaskReceipt()))
+                        throw new SecurityException("E_TASK_RESULT_CONSUMED: task capabilities cannot be duplicated");
                     if (containsAtomicCell(value,
                             java.util.Collections.newSetFromMap(new IdentityHashMap<>()),
                             new int[] {4_096})) {
@@ -11426,6 +11438,7 @@ public final class OresEvalRootNode extends RootNode {
                     return actorRef;
                 }
                 if (value instanceof OresFuture<?> future) {
+                    SourceTaskHandles.claimAwait(future, context);
                     return AsyncRuntime.await(future);
                 }
                 if (value instanceof OresObject object && guestHasFuture(object)) {
@@ -13520,8 +13533,21 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         return chainFuture(future, callback, false, true);
                     };
+                    case "get_ready" -> (Invokable) args -> {
+                        requireZero(args, "TaskFuture.get_ready");
+                        return SourceTaskHandles.getReady(future, context);
+                    };
+                    case "cancel_task" -> (Invokable) args -> {
+                        requireZero(args, "TaskFuture.cancel_task");
+                        SourceTaskHandles.cancelTask(future, context);
+                        return null;
+                    };
                     case "cancel" -> (Invokable) args -> {
                         requireZero(args, "Future.cancel");
+                        if (future.isSourceTaskPrincipal()) {
+                            SourceTaskHandles.cancelTask(future, context);
+                            return null;
+                        }
                         return requireOwnedTask(future, "cancel").cancel("cancelled");
                     };
                     case "cancel_with" -> (Invokable) args -> {
@@ -13567,19 +13593,32 @@ public final class OresEvalRootNode extends RootNode {
                             throw new IllegalArgumentException(
                                     "Future.from_task requires one compiler-admitted task { } result");
                         }
+                        if (source.isSourceTaskPrincipal()) return SourceTaskHandles.getReady(source, context);
                         return OresFuture.observe(source);
                     };
                     case "all" -> (Invokable) args -> {
                         requireOne(args, "Future.all");
-                        return OresFutures.all(asSequence(args.getFirst()));
+                        List<?> inputs = asSequence(args.getFirst());
+                        for (Object input : inputs) {
+                            if (input instanceof OresFuture<?> future) SourceTaskHandles.claimAwait(future, context);
+                        }
+                        return OresFutures.all(inputs);
                     };
                     case "race" -> (Invokable) args -> {
                         requireOne(args, "Future.race");
-                        return OresFutures.race(asSequence(args.getFirst()));
+                        List<?> inputs = asSequence(args.getFirst());
+                        for (Object input : inputs) {
+                            if (input instanceof OresFuture<?> future) SourceTaskHandles.claimAwait(future, context);
+                        }
+                        return OresFutures.race(inputs);
                     };
                     case "first" -> (Invokable) args -> {
                         requireOne(args, "Future.first");
-                        return SourceTaskHandles.first(asSequence(args.getFirst()));
+                        List<?> inputs = asSequence(args.getFirst());
+                        for (Object input : inputs) {
+                            if (input instanceof OresFuture<?> future) SourceTaskHandles.claimAwait(future, context);
+                        }
+                        return SourceTaskHandles.first(inputs);
                     };
                     default -> throw new IllegalArgumentException("unknown Future member " + name);
                 };
@@ -16040,8 +16079,9 @@ public final class OresEvalRootNode extends RootNode {
                         nominal.tag(),
                         payload);
             }
-            if (declared.name().equals("Vector") && value instanceof List<?>) {
-                return admitDeclaredVector(declared, value);
+            if (declared.name().equals("Future") && value instanceof OresFuture<?>
+                    || declared.name().equals("Vector") && value instanceof List<?>) {
+                return admitDeclaredValue(declared, value);
             }
 
             if (declared.name().equals("Array") || declared.name().equals("List")) {

@@ -1978,6 +1978,13 @@ public final class ChannelRuntime {
                     Object settled = awaiting.future().runtimeSelectReadyStateOrNull();
                     if (settled == null) continue;
                     Throwable failure = OresFuture.runtimeTerminalFailure(settled);
+                    try {
+                        if (awaiting.future().isSourceTaskPrincipal())
+                            throw new IllegalStateException("E_TASK_CONTROL_TARGET: select requires TaskFuture.get_ready() receipt");
+                        awaiting.future().claimSourceResultObservation();
+                    } catch (IllegalStateException invalidReceipt) {
+                        failure = invalidReceipt;
+                    }
                     if (failure != null) {
                         commitFailureLocked(chosen, failure, completions);
                     } else {
