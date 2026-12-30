@@ -19,6 +19,14 @@ final class StaticWorkers implements AutoCloseable {
     }
 
     Child spawn(boolean serial) {
+        return spawn(serial, 0, false);
+    }
+
+    Child counter(long initial) {
+        return spawn(true, initial, true);
+    }
+
+    private Child spawn(boolean serial, long initial, boolean persistent) {
         if (closed || count == children.length) throw new IllegalStateException("E_CLOSED");
         var permit = quota.reserve(new ActorSpawnReservation.Charge(8, 1, 8, 1), 1);
         boolean installed = false;
@@ -26,7 +34,7 @@ final class StaticWorkers implements AutoCloseable {
             var lease = quota.beginInit(permit);
             Child child;
             try {
-                child = new Child(count, permit, serial);
+                child = new Child(count, permit, serial, persistent, initial);
             } catch (RuntimeException | Error e) {
                 quota.completeInit(lease, false);
                 throw e;
@@ -50,15 +58,34 @@ final class StaticWorkers implements AutoCloseable {
         private final ActorReceiveAdmission gate;
         private boolean retired;
         private long slot;
+        private long state;
+        private final boolean persistent;
 
-        private Child(int index, ActorSpawnReservation.Permit permit, boolean serial) {
+        private Child(int index, ActorSpawnReservation.Permit permit, boolean serial, boolean persistent, long initial) {
+            this.persistent = persistent;
+            this.state = initial;
             this.index = index;
             this.permit = permit;
             gate = serial ? ActorReceiveAdmission.serial(permit.generation)
                           : ActorReceiveAdmission.concurrent(permit.generation, 1);
         }
 
+        long add(long value) {
+            if (!persistent) throw new IllegalStateException("E_MODE");
+            return dispatch(value, mail -> state = Math.addExact(state, mail));
+        }
+
+        void stop() {
+            if (!persistent || retired) throw new IllegalStateException("E_STALE");
+            retire();
+        }
+
         long send(long value, LongUnaryOperator receive) {
+            if (persistent) throw new IllegalStateException("E_MODE");
+            return dispatch(value, receive);
+        }
+
+        private long dispatch(long value, LongUnaryOperator receive) {
             if (retired || closed || !quota.mayReceive(permit)) throw new IllegalStateException("E_STALE");
             try (var credit = quota.tryEnterReceiveChecked(permit);
                  var turn = gate.tryEnter(permit.generation)) {
@@ -67,7 +94,8 @@ final class StaticWorkers implements AutoCloseable {
                 System.err.println("sent");
                 return receive.applyAsLong(slot);
             } finally {
-                retire();
+                slot = 0;
+                if (!persistent) retire();
             }
         }
 
@@ -77,7 +105,7 @@ final class StaticWorkers implements AutoCloseable {
             gate.fence();
             gate.close();
             if (gate.activeReceives() != 0) throw new IllegalStateException("E_LIVE");
-            slot = 0;
+            state = slot = 0;
             quota.releaseAfterQuiescence(permit);
             retired = true;
             terminal[index] = permit.generation;
