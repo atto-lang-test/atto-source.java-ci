@@ -385,6 +385,30 @@ public final class LinkedProgramRunner {
                 executionProfile, allowedHostClasses, environment, out, err, null, input, true);
     }
 
+    /** Explicit guest argv, separate from the host's policy/application arguments. */
+    public static RunResult runWithGuestArguments(
+            Path entryFile, IsolatePolicy policy, RuntimePermissions permissions,
+            PermissionCheckMode permissionCheckMode, ExecutionProfile executionProfile,
+            Set<String> allowedHostClasses, Map<String, String> environment,
+            InputStream input, OutputStream out, OutputStream err, boolean strictStandaloneAtto,
+            List<String> guestArguments) throws IOException {
+        if (input != null) policy.require(IsolatePolicy.Capability.STDIN, "host stdin admission");
+        return runWithExitStatusInternal(entryFile, policy, permissions, permissionCheckMode,
+                executionProfile, allowedHostClasses, environment, out, err, null, input,
+                strictStandaloneAtto, List.copyOf(guestArguments));
+    }
+
+    private static RunResult runWithExitStatusInternal(
+            Path entryFile, IsolatePolicy policy, RuntimePermissions permissions,
+            PermissionCheckMode permissionCheckMode, ExecutionProfile executionProfile,
+            Set<String> allowedHostClasses, Map<String, String> environment, OutputStream out,
+            OutputStream err, WorkflowHostServiceRegistry.Service trustedWorkflowService,
+            InputStream input, boolean strictStandaloneAtto) throws IOException {
+        return runWithExitStatusInternal(entryFile, policy, permissions, permissionCheckMode,
+                executionProfile, allowedHostClasses, environment, out, err, trustedWorkflowService,
+                input, strictStandaloneAtto, List.of());
+    }
+
     private static RunResult runWithExitStatusInternal(
             Path entryFile,
             IsolatePolicy policy,
@@ -396,7 +420,7 @@ public final class LinkedProgramRunner {
             OutputStream out,
             OutputStream err,
             WorkflowHostServiceRegistry.Service trustedWorkflowService,
-            InputStream input, boolean strictStandaloneAtto) throws IOException {
+            InputStream input, boolean strictStandaloneAtto, List<String> guestArguments) throws IOException {
         Path entry = entryFile.toAbsolutePath().normalize();
         if (!Files.isRegularFile(entry)) throw new IllegalArgumentException("not a file: " + entry);
 
@@ -480,7 +504,9 @@ public final class LinkedProgramRunner {
                     @Override public void close() { /* host retains ownership */ }
                 });
 
-                try (Context context = builder.build()) {
+                try (GuestProcessArguments.Scope guestScope = guestArguments.isEmpty()
+                            ? () -> {} : GuestProcessArguments.provision(guestArguments);
+                     Context context = builder.build()) {
                     // Provision only the intended Oreslang context, before any
                     // user source is parsed/initialized. A scoped one-shot
                     // ThreadLocal must never surround mixed-source compilation.
@@ -489,6 +515,10 @@ public final class LinkedProgramRunner {
                                      WorkflowHostServiceRegistry.provisionForHost(trustedWorkflowService)) {
                             context.initialize(OresLanguage.ID);
                         }
+                    } else if (!guestArguments.isEmpty()) {
+                        // Consume the one-shot snapshot in exactly this context
+                        // before any linked unit or child actor is initialized.
+                        context.initialize(OresLanguage.ID);
                     }
                     if (input != null) {
                         context.initialize(OresLanguage.ID);

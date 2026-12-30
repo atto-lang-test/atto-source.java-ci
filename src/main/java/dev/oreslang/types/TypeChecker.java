@@ -5787,6 +5787,23 @@ public final class TypeChecker {
                             env, generics, self);
                 }
             }
+            if (call.callee() instanceof Ast.MemberExpr access
+                    && access.receiver() instanceof Ast.NameExpr root && root.name().equals("process")
+                    && canonicalStdoutRoot(root.name(), env)
+                    && Set.of("args_count", "arg").contains(access.member())) {
+                boolean count = access.member().equals("args_count");
+                if (call.typeArgumentsPresent() || call.arguments().size() != (count ? 0 : 1)
+                        || call.arguments().stream().anyMatch(argument ->
+                            argument instanceof Ast.SpreadExpr || argument instanceof Ast.NamedArgExpr))
+                    throw new IllegalArgumentException("process." + access.member()
+                            + " expects " + (count ? "no arguments" : "one positional int index"));
+                if (!count) {
+                    Type index = typeOf(call.arguments().getFirst(), env, generics, self);
+                    if (index != Primitive.INT)
+                        throw new IllegalArgumentException("process.arg index must be a checked int, got " + index);
+                }
+                return count ? Primitive.INT : Primitive.STRING;
+            }
             if (canonicalStdoutCall(call, env)) {
                 if (call.typeArgumentsPresent() || call.arguments().size() != 1
                         || call.arguments().getFirst() instanceof Ast.SpreadExpr
@@ -7697,6 +7714,11 @@ public final class TypeChecker {
                 return new Function(List.of(
                         Primitive.STRING, new ListType(Primitive.STRING),
                         Primitive.STRING), new Named("Future", List.of(result)));
+            }
+            if (member.receiver() instanceof Ast.NameExpr argvRoot && argvRoot.name().equals("process")
+                    && canonicalStdoutRoot(argvRoot.name(), env)
+                    && Set.of("args_count", "arg").contains(member.member())) {
+                throw new IllegalArgumentException("process argument accessor is direct-call-only");
             }
             if (member.receiver() instanceof Ast.NameExpr idName && idName.name().equals("process")
                     && env.lookup("process") == null && member.member().equals("unique_id")) {

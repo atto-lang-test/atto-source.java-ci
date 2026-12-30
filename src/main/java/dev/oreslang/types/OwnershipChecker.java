@@ -4413,6 +4413,22 @@ public final class OwnershipChecker {
 
         if (call.callee() instanceof Ast.MemberExpr member) {
             if (member.receiver() instanceof Ast.NameExpr process && process.name().equals("process")
+                    && scope.lookup("process") == null && !modules.contains("process")
+                    && !importedFncs.contains("process")
+                    && !classes.containsKey("process") && !ambiguousClasses.contains("process")
+                    && !functions.containsKey("process") && !ambiguousFunctions.contains("process")
+                    && !interfaces.containsKey("process") && !ambiguousInterfaces.contains("process")
+                    && !hasLocalTypeAliasNamed("process")
+                    && checkedProgram.imports().stream().noneMatch(i -> i.wildcard()
+                        || i.names().stream().anyMatch(n -> ImportRules.localName(i, n).equals("process")))
+                    && Set.of("args_count", "arg").contains(member.member())) {
+                boolean count = member.member().equals("args_count");
+                if (call.typeArgumentsPresent() || call.arguments().size() != (count ? 0 : 1))
+                    throw error(E_ARITY, "process." + member.member() + " argument count");
+                if (!count) checkExpr(call.arguments().getFirst(), scope, false);
+                return new ValueInfo(Ast.TypeRef.simple(count ? "int" : "String"), ValueKind.COPY, null);
+            }
+            if (member.receiver() instanceof Ast.NameExpr process && process.name().equals("process")
                     && scope.lookup("process") == null && member.member().equals("unique_id")
                     && call.arguments().isEmpty() && !call.typeArgumentsPresent()) {
                 return new ValueInfo(Ast.TypeRef.simple("String"), ValueKind.COPY, null);

@@ -13328,6 +13328,18 @@ public final class OresEvalRootNode extends RootNode {
                                             .from(failure)));
                         }
                     };
+                    case "args_count" -> (Invokable) args -> {
+                        requireZero(args, "process.args_count");
+                        return process.context().guestArgumentCount();
+                    };
+                    case "arg" -> (Invokable) args -> {
+                        requireOne(args, "process.arg");
+                        Object value = args.getFirst();
+                        if (!(value instanceof Long || value instanceof Integer
+                                || value instanceof Short || value instanceof Byte))
+                            throw new IllegalArgumentException("process.arg index must be an integer");
+                        return process.context().guestArgument(((Number) value).longValue());
+                    };
                     case "monotonic_ns" -> (Invokable) args -> { requireZero(args, "process.monotonic_ns"); return System.nanoTime(); };
                     case "sleep_async" -> (Invokable) args -> {
                         requireOne(args, "process.sleep_async");

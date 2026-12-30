@@ -35,6 +35,7 @@ public final class OresContext implements AutoCloseable {
     private final int sourceQuantumBackedges;
     private final long sourceQuantumNanos;
     private final TruffleLanguage.Env env;
+    private final java.util.List<String> guestArguments;
     private final BufferedReader input;
     private final PrintWriter output;
     private final AsyncStdioLogs asyncStdio;
@@ -158,6 +159,7 @@ public final class OresContext implements AutoCloseable {
         long contextPerf = CorePerf.start();
         this.language = language;
         this.env = env;
+        this.guestArguments = GuestProcessArguments.forNewContext();
         this.input = new BufferedReader(new InputStreamReader(env.in(), StandardCharsets.UTF_8));
         this.output = new PrintWriter(new OutputStreamWriter(env.out(), StandardCharsets.UTF_8), true);
         this.asyncStdio = new AsyncStdioLogs(this.output);
@@ -287,6 +289,12 @@ public final class OresContext implements AutoCloseable {
 
     public OresLanguage language() { return language; }
     public TruffleLanguage.Env env() { return env; }
+    public long guestArgumentCount() { return guestArguments.size(); }
+    public String guestArgument(long index) {
+        if (index < 0 || index >= guestArguments.size())
+            throw new IllegalArgumentException("process.arg index outside guest argument bounds");
+        return guestArguments.get((int) index);
+    }
     public BufferedReader input() { return input; }
     public PrintWriter output() { return output; }
     public AsyncStdioLogs asyncStdio() { return asyncStdio; }
