@@ -191,6 +191,7 @@ public final class Parser {
     // Global conservatism is deliberate until typed-HIR symbol ownership is
     // available: preserving ordinary CallExpr beats inventing guest authority.
     private final java.util.Set<String> shadowedOfTypes = new java.util.HashSet<>();
+    private final Set<String> pipelineNamespaceAliases = new HashSet<>();
     private int current;
     private boolean parsingNamedLifetimeSignature;
     // Exact token index of the standalone subject's closing single bar.
@@ -996,6 +997,9 @@ public final class Parser {
         // by a syntactic Type.of rewrite, even when token lookbehind misses
         // their brace-delimited declaration form.
         for (Ast.ImportDecl imported : imports) {
+            if (imported.kind() == Ast.ImportKind.MODULE || imported.kind() == Ast.ImportKind.ALL) {
+                pipelineNamespaceAliases.addAll(dev.oreslang.imports.ImportRules.exposedBindings(imported));
+            }
             for (String name : imported.names()) {
                 if (COLLECTION_OF_TYPES.contains(name)) shadowedOfTypes.add(name);
             }
@@ -10691,8 +10695,14 @@ public final class Parser {
         return false;
     }
 
-    private static boolean isPipelineCallable(Ast.Expr stage) {
-        return stage instanceof Ast.NameExpr || stage instanceof Ast.LambdaExpr;
+    private boolean isPipelineCallable(Ast.Expr stage) {
+        // The linked checker must resolve a qualified stage as a static module
+        // function. Merely spelling a member expression does not turn an
+        // arbitrary dynamic receiver into a functional pipeline target.
+        return stage instanceof Ast.NameExpr || stage instanceof Ast.LambdaExpr
+                || stage instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr namespace
+                && pipelineNamespaceAliases.contains(namespace.name());
     }
 
     /** Canonical value if shares the checked conditional-expression AST. */

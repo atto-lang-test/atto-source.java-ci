@@ -5691,6 +5691,14 @@ public final class TypeChecker {
             };
         }
         if (expr instanceof Ast.CallExpr call) {
+            if (call.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT
+                    && call.callee() instanceof Ast.MemberExpr qualified
+                    && (!(qualified.receiver() instanceof Ast.NameExpr namespace)
+                            || env.lookup(namespace.name()) != null
+                            || !modules.containsKey(namespace.name()))) {
+                throw new IllegalArgumentException(
+                        "E_PIPE_STAGE_TARGET: a qualified pipeline stage requires an unshadowed linked module");
+            }
             // Direct bare declaration names are not runtime call arguments, even
             // on builtin/variadic paths that do not invoke requireAssignable.
             // Lexical value bindings still take precedence over type names.
@@ -6211,6 +6219,11 @@ public final class TypeChecker {
                     requireSuspendableCall(target.suspends() && !target.generator(), "function '" + target.name() + "'");
                     recordStaticFunctionCall(target);
                     return trappedCallableResult(target.trapped(), target.async(), target.suspends(), target.generator(), result);
+                }
+                if (call.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT) {
+                    throw new IllegalArgumentException(
+                            "E_PIPE_STAGE_TARGET: no linked module function " + moduleName + "."
+                                    + qualifiedCall.member() + " at arity " + arity);
                 }
                 if (pkgRoot) {
                     throw new IllegalArgumentException(

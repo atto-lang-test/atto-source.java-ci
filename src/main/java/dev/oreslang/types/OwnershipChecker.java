@@ -4404,6 +4404,10 @@ public final class OwnershipChecker {
 
         if (call.callee() instanceof Ast.MemberExpr qualified
                 && qualified.receiver() instanceof Ast.NameExpr namespace) {
+            boolean qualifiedPipeline = call.origin() == Ast.CallOrigin.VALUE_PIPE_ARGUMENT;
+            if (qualifiedPipeline && scope.lookup(namespace.name()) != null) {
+                throw error(E_UNSUPPORTED, "qualified pipeline stage requires an unshadowed module");
+            }
             Ast.FunctionDecl fn = findFunction(
                     namespace.name() + "." + qualified.member(),
                     syntacticCallArgumentTypes(call.arguments(), scope).size());
@@ -4425,6 +4429,9 @@ public final class OwnershipChecker {
                         "function " + namespace.name() + "." + qualified.member(), fn.suspends() && !fn.generator());
                 Ast.TypeRef callResult = callableResultType(signature.result(), fn.async() || (fn.generator() && fn.suspends()), fn.generator());
                 return new ValueInfo(callResult, kindOfType(callResult), null);
+            }
+            if (qualifiedPipeline) {
+                throw error(E_UNSUPPORTED, "qualified pipeline stage requires a resolved module function");
             }
         }
 
