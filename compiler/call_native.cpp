@@ -1577,7 +1577,7 @@ class Parser {
     return value;
   }
   void depth(std::size_t n) {if(n>kMaxDepth)fail("callable expression nesting too deep");}
-  int value_arm(std::size_t d) {
+  int value_arm(std::size_t d,bool legacy_tail=false) {
     std::vector<int> prefixes;
     std::vector<std::string> names;
     while(prefixes.size()<=32) {
@@ -1600,7 +1600,10 @@ class Parser {
       int result=expr(d+1);
       require_integer(result);
       const bool comma=take(",");
-      const bool semi=!comma && take(";");
+      // Preserve the outer return delimiter of the historical unclosed form.
+      const bool terminator=legacy_tail && token_.text==";" &&
+        (peek_next()=="}" || peek_next()=="return" || peek_next()=="^");
+      const bool semi=!comma && !terminator && take(";");
       if(!comma && (token_.text=="else" || token_.text=="elif" || token_.text=="fi" || !semi)) {
         for(const auto& key:names) int_locals_.erase(key);
         for(auto it=prefixes.rbegin();it!=prefixes.rend();++it)
@@ -1631,7 +1634,7 @@ class Parser {
         arms.emplace_back(condition,value_arm(d));
       }
       expect("else");
-      int tail=value_arm(d);
+      int tail=value_arm(d,!negated && arms.size()==1);
       if(negated || arms.size()>1) expect("fi");
       else take("fi"); // historical two-arm migration spelling
       check_value_calls(start);
