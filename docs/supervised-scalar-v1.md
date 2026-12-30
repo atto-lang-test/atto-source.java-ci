@@ -29,3 +29,23 @@ A trace becomes visible only after successful completion and a zero ledger.
 The host does not publish partial output on overflow. This is a local,
 trusted profile. It does not provide general asynchronous awaits, dynamic
 supervisor discovery, worker scheduling, durable recovery or live migration.
+
+## Serial counter extension
+
+The opt-in supervised emitter also accepts the closed program shape in
+`verification/supervised_counter.atto`. One serial child keeps the same
+protected field and permit across 1–64 send, await and write rounds.
+The initializer and each admitted handler consume one unit of lifetime
+fuel. The compiler checks nonnegative i64 literals and all cumulative
+sums before emitting any C++. The native callback independently checks
+each addition while holding an exclusive heap loan. A repeated send
+is legal only after consuming the previous reply. The parent issues
+`stop` before observing completion. The supervised source limit is
+16 KiB. Other scalar entry points retain their 8 KiB limit.
+
+Unlike the one-shot profile, counter outputs are flushed per turn.
+A later I/O failure can leave a visible prefix. Failure unwinds the
+child and checks the ledger without reporting done. Neither the heap
+nor the output is durable. Send and receive never overlap in this test.
+Pass the lifecycle and serial counter suite paths as consecutive arguments
+to `sh verification/supervised_scalar_test.sh` to run both.
