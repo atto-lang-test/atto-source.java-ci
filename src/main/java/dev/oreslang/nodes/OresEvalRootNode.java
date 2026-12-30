@@ -8231,6 +8231,31 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.CallExpr call,
                 Env env,
                 SourceValueCont continuation) {
+            if (call.origin() == Ast.CallOrigin.STREAM_FILTER_CALLBACK
+                    || call.origin() == Ast.CallOrigin.STREAM_MOVE_MAP_CALLBACK
+                    || call.origin() == Ast.CallOrigin.STREAM_COPY_MAP_CALLBACK) {
+                // A synchronous callback can call an ordinary source helper
+                // with cooperative backedges. Resume its expression on this
+                // source task before applying the enclosing operator.
+                Env local;
+                Ast.Expr body;
+                try {
+                    if (!(call.callee() instanceof Ast.LambdaExpr callback)
+                            || callback.expressionBody() == null || callback.nonLexical()
+                            || callback.parameters().size() != 1 || call.arguments().size() != 1
+                            || !(call.arguments().getFirst() instanceof Ast.NameExpr input))
+                        throw new IllegalArgumentException("expected checked inline stream callback");
+                    boolean isolated = env.descendantsNonLexical();
+                    local = new Env(isolated ? env.lexicalBoundaryOnly() : env.snapshot(), isolated);
+                    bindCallableArguments(local, callback.parameters(), List.of(env.lookup(input.name())), "stream callback");
+                    body = callback.expressionBody();
+                } catch (RuntimeException | Error failure) {
+                    continuation.accept(task, null, failure);
+                    return;
+                }
+                evalSuspendableExpr(task, body, local, continuation);
+                return;
+            }
             if (call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")
                     && member.receiver() instanceof Ast.NameExpr name
                     && env.lookup(name.name()) instanceof SourceFlowSubscription flow) {

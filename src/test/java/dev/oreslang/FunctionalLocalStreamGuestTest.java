@@ -50,6 +50,15 @@ final class FunctionalLocalStreamGuestTest {
                 return decode(line);
               }
               pub fnc encode(take! Event row) -> String { return row.line; }
+              pub fnc checked_encode(take! Event row) -> String {
+                // Force a cooperative helper inside the callback's concatenation.
+                let int n = 0;
+                loop {
+                  if n eq 2 do break; fi
+                  set n <- n + 1;
+                }
+                return row.line;
+              }
             end
             """;
     private static final String PLAN = """
@@ -185,6 +194,13 @@ final class FunctionalLocalStreamGuestTest {
                 """, "alpha\nskip\n\nomega");
         assertEquals(42, result.exit(), result.stderr());
         assertEquals("alpha\n\nomega\n", result.stdout());
+    }
+
+    @Test void rxResumesACooperativeHelperBeforeConcatenating() throws Exception {
+        Run result = execute(RX_PLAN.replace("support.encode(", "support.checked_encode("),
+                "pub susp fnc main() -> int { return await run(\"keep\"); }", "alpha\nomega");
+        assertEquals(0, result.exit(), result.stderr());
+        assertEquals("alpha\nomega\n", result.stdout());
     }
 
     @Test void rxRejectsUnprovedDemandAndPlanEscapes() throws Exception {
