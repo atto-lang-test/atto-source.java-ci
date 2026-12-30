@@ -8950,15 +8950,18 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 SourceValueCont continuation,
                 boolean tail) {
-            // A checked ordinary callable borrowing an opaque database handle
-            // must retain the caller's logical execution authority. Its
-            // continuation may park, but it cannot become an independent
-            // task. Imported callables use their declaring evaluator.
+            // A checked ordinary function with a cooperative continuation is
+            // still the caller's logical invocation. Use its declaring
+            // evaluator for imported calls, and keep its unwind state on
+            // the already admitted Task. Launching a new scheduler Task here
+            // races actor STOP and can strand the caller's lexical cleanup.
             if (!declaredFuture && invocation.kind() == InvocationKind.FUNCTION
                     && invocation.target() instanceof Ast.FunctionDecl function
-                    && !function.async() && !function.trapped()
+                    && !function.async() && !function.trapped() && !function.generator()
                     && function.actorKind() == Ast.ActorKind.NONE
-                    && invocation.arguments().stream().anyMatch(this::isSqliteCapability)
+                    && (function.kind() == Ast.CallableKind.FNC
+                        || invocation.arguments().stream().anyMatch(this::isSqliteCapability))
+                    && !guardedCallActive() && !env.hasLiveMutexGuards()
                     && invocation.owner().functionContainsPotentialSuspension(function)) {
                 invocation.owner().runInlineSuspendsFunction(task, function, invocation.arguments(), continuation);
                 return;

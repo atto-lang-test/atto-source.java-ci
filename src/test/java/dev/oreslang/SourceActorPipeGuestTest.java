@@ -28,6 +28,11 @@ final class SourceActorPipeGuestTest {
                 pub val String line;
               end
               pub fnc encode(take! Event event) -> String {
+                let int n = 0;
+                loop {
+                  if n eq 128 do break; fi
+                  set n <- n + 1;
+                }
                 return event.line + "\\n";
               }
             end
@@ -107,6 +112,12 @@ final class SourceActorPipeGuestTest {
         Run result = execute(STAGES + MAIN, "bad\nafter");
         assertNotEquals(42, result.exit(), result.stderr());
         assertEquals("", result.stdout());
+    }
+
+    @Test void failureDuringImportedCooperativeFunctionPhysicallyRetiresPrefixStage() throws Exception {
+        Run result = execute(STAGES + MAIN, "one\nbad\nafter");
+        assertNotEquals(42, result.exit(), result.stderr());
+        assertTrue(result.stdout().isEmpty() || result.stdout().equals("one\n"), result.stdout());
     }
 
     @Test void repeatedPhysicalAliasFailsSetupWithoutSealingOtherGraph() throws Exception {
