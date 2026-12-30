@@ -7,7 +7,7 @@ import javax.tools.ToolProvider;
 public final class FP64Guest {
     public static void main(String[] args) throws Exception {
         Path root = Path.of(args[0]);
-        int count = 0, rejected = 0;
+        int count = 0, rejected = 0, probes = 0, calls = 0;
         for (String line : Files.readAllLines(root.resolve("cases.tsv"))) {
             String[] parts = line.split("\\t");
             Path input = root.resolve(parts[0]);
@@ -31,9 +31,11 @@ public final class FP64Guest {
             try (var loader = new URLClassLoader(new java.net.URL[]{dir.toUri().toURL()},null)) {
                 var cls = loader.loadClass("Guest");
                 if (expected.equals("probe")) {
+                    probes++;
                     var run = cls.getMethod("run",long.class);
                     for (int j=2;j<parts.length;j++) {
                         String[] pair=parts[j].split(":");
+                        calls++;
                         long i=Long.parseLong(pair[0]);
                         try {
                             Object value=run.invoke(null,i);
@@ -51,6 +53,7 @@ public final class FP64Guest {
             count++;
         }
         if (count!=Integer.parseInt(args[1]) || rejected!=Integer.parseInt(args[2])) throw new AssertionError(count+"/"+rejected);
-        System.out.println("FP64_JVM_PASS compiled="+count+" rejections="+rejected);
+        if (probes != 18 || calls != 981) throw new AssertionError(probes+"/"+calls);
+        System.out.println("FP64_JVM_PASS compiled="+count+" rejections="+rejected+" probes="+probes+" calls="+calls);
     }
 }

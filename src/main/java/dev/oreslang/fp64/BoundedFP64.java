@@ -35,11 +35,12 @@ public final class BoundedFP64 {
     private String name() {
         String value = peek().lexeme();
         need(IDENT);
-        if (value.equals("_")) throw error("E_RESERVED");
+        if (value.equals("_") || value.equals("int") || value.equals("float")) throw error("E_RESERVED");
         return value;
     }
     private void word(String expected) {
-        if (!name().equals(expected)) throw error("E_LAYOUT_SYNTAX");
+        if (peek().type() != IDENT || !peek().lexeme().equals(expected)) throw error("E_LAYOUT_SYNTAX");
+        at++;
     }
     private long integer() {
         String sign = eat(MINUS) ? "-" : "";
