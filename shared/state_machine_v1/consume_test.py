@@ -100,7 +100,30 @@ chain = forward.replace("return match take! forwarded", "const last = take! forw
 for sample in (forward, typed_move, chain, forward.replace(signature+" ","")):
     positive.append((sample,lambda row: row[1] if row[1] else row[0]))
 positive.append((result.replace("const attempt", "const "+signature.replace("PaymentError","NonZeroGuardError")+" attempt"),lambda row: row[0] if row[1] else row[1]))
+relay = Path(__file__).with_name("relay.atto").read_text(encoding="utf-8")
+twice = relay.replace("return match take! forwarded", "const final_result = relay(take! forwarded); return match take! final_result")
+for sample in (relay, twice, relay.replace("return take! value", "^ take! value"), relay.replace("return take! value","take! value")):
+    positive.append((sample,lambda row: row[1] if row[1] else row[0]))
 def invalid_sources():
+    for old,new,code in [
+        ("take! value:", "value:", "MISSING_TAKE"),
+        ("return take! value", "return value", "MISSING_TAKE"),
+        ("return take! value", "return take! other", "RESULT_BINDING"),
+        ("return take! value;", "return take! value; return take! value;", "SYNTAX"),
+        ("relay(take! attempt)", "relay(attempt)", "MISSING_TAKE"),
+        ("relay(take! attempt)", "relay(take! pending)", "RESULT_BINDING"),
+        ("relay(take! attempt)", "relay(rt take attempt)", "USE_TAKE_BANG"),
+        ("Order<Paid>", "Order<Cancelled>", "RESULT_SIGNATURE"),
+        ("Order<Pending>", "Order<Paid>", "RESULT_SIGNATURE"),
+        ("PaymentError>", "NonZeroGuardError>", "RESULT_SIGNATURE"),
+        ("return match take! forwarded","return match take! attempt","RESULT_BINDING"),
+        ("relay(take! attempt)", "relay(take! attempt, take! attempt)", "SYNTAX"),
+    ]:
+        require(old in relay,old)
+        yield relay.replace(old,new,1),code
+    yield twice.replace("relay(take! forwarded)", "relay(take! attempt)"),"RESULT_BINDING"
+    yield relay.replace("relay(take! attempt)", "take! attempt").replace("Order<Paid>", "Order<Cancelled>",2),"RESULT_SIGNATURE"
+
     for old,new,code in [
         ("Order<Paid>", "Other<Paid>", "RESULT_MACHINE"),
         ("Order<Paid>", "Order<Cancelled>", "RESULT_SUCCESSOR"),

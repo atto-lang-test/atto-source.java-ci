@@ -66,10 +66,20 @@ int main(int argc,char** argv) {
   const auto& transfers=moved.transition.value().transfers;
   require(transfers.size()==1 && transfers.front().text=="forwarded");
   require(moved.owners.size()==parsed.owners.size() && moved.else_owners.size()==parsed.else_owners.size());
+  const auto relay=read_regular_source((directory/"relay.atto").string().c_str(),65536,"limit");
+  const auto relayed=atto::state_machine_v1::ProgramParser(relay).parse();
+  const auto& calls=relayed.transition.value().calls;
+  require(calls.size()==1 && calls.at(0).text=="relay");
+  require(relayed.owners.size()==moved.owners.size() && relayed.else_owners.size()==moved.else_owners.size());
   for (const auto receipt : {0,42,-1}) {
     std::array<std::int64_t,3> values{17,receipt,99};
     MachineSessionV1 declined(box,ref,multi,values);
     const auto operation=receipt ? "pay" : "cancel";
+    MachineSessionV1 through_call(box,ref,relay,values);
+    const auto once=through_call.issue(operation);
+    require(through_call.advance(ref,once,operation));
+    require(!through_call.advance(ref,once,operation));
+    require(through_call.result()==(receipt ? receipt : 17));
     MachineSessionV1 forwarded(box,ref,forward,values);
     const auto token2=forwarded.issue(operation);
     require(!declined.advance(ref,token2,operation));
