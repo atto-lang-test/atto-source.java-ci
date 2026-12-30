@@ -10708,7 +10708,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     if (operation.equals("share")) {
                         if (value instanceof FrozenSharedOwner shared) {
-                            if (shared.payload.owner != this) {
+                            if (!shared.payload.inAllocationDomain(context)) {
                                 throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
                             }
                             yield shared;
@@ -10716,7 +10716,10 @@ public final class OresEvalRootNode extends RootNode {
                         if (value instanceof OresObject object && object.owner.withCopyEligibleClass(object.klass)) {
                             // Validate the immutable scalar payload and its allocation domain.
                             // The same allocation survives conversion, with no writable guest path.
-                            checkedCopyClassFields(object);
+                            if (!object.inAllocationDomain(context)) {
+                                throw new SecurityException("E_SHARE_DOMAIN: foreign allocated owner");
+                            }
+                            object.owner.checkedCopyClassFields(object);
                             yield new FrozenSharedOwner(object);
                         }
                     }
@@ -11672,7 +11675,7 @@ public final class OresEvalRootNode extends RootNode {
 
         private Object member(Object receiver, String name, Env env) {
             if (receiver instanceof FrozenSharedOwner shared) {
-                if (shared.payload.owner != this) throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
+                if (!shared.payload.inAllocationDomain(context)) throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
                 for (Ast.FieldDecl field : shared.payload.klass.fields()) {
                     if (field.name().equals(name) && field.visibility() == Ast.Visibility.PUBLIC) {
                         Object value = shared.payload.fields.get(name);
@@ -16657,12 +16660,17 @@ public final class OresEvalRootNode extends RootNode {
 
     private static final class OresObject implements OresMutex.SharedState {
         private final Evaluator owner;
+        private final Object allocationActorDomain;
         private final Ast.ClassDecl klass;
         private final Map<String,Object> fields;
         private OresObject(Evaluator owner, Ast.ClassDecl klass, Map<String,Object> fields) {
             this.owner = owner;
+            this.allocationActorDomain = ActorRuntime.currentActorExecutionDomain();
             this.klass = klass;
             this.fields = fields;
+        }
+        private boolean inAllocationDomain(OresContext context) {
+            return owner.context == context && allocationActorDomain == ActorRuntime.currentActorExecutionDomain();
         }
         @Override public Iterable<?> sharedStateChildren(){return fields.values();}
         @Override public String toString() { return CycleSafeDisplay.render(this); }
