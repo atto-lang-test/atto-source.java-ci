@@ -102,6 +102,12 @@ final class ConditionalPurity {
         } else if (expr instanceof Ast.BinaryExpr b) {
             expression(b.left(), locals, restricted);
             expression(b.right(), locals, restricted);
+        } else if (expr instanceof Ast.TypeTestExpr test && test.binding() == null) {
+            expression(test.value(), locals, restricted);
+        } else if (expr instanceof Ast.AwaitExpr await && !await.coreAdapter()
+                && await.expression() instanceof Ast.LiteralExpr l && l.value() instanceof Long) {
+            // Existing immediate integer await is an identity. No Future is consumed.
+            return;
         } else if (expr instanceof Ast.UnaryExpr u) {
             if (restricted && !Set.of("!", "-", "+", "~").contains(u.operator())) throw reject(u.operator());
             expression(u.operand(), locals, restricted);
