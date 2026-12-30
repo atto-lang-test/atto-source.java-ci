@@ -196,6 +196,7 @@ public final class OresLanguage extends TruffleLanguage<OresContext> {
     protected boolean isThreadAccessAllowed(Thread thread, boolean singleThreaded) {
         return singleThreaded
                 || dev.oreslang.runtime.HotReloadManager.isManagedEntryThread(thread)
+                || dev.oreslang.runtime.TenantIsolateManager.isManagedEntryThread(thread)
                 || ActorRuntime.isActorCarrierThread()
                 || AsyncRuntime.isAsyncCarrierThread()
                 || OresScheduler.isSchedulerCarrierThread();
