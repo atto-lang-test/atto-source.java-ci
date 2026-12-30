@@ -136,6 +136,33 @@ public class Build {
             }
         }
         Files.writeString(Path.of(args[1]), code);
+        String mixed = """
+                define struct Sample as
+                    i64 delta;
+                    u64 count;
+                end
+
+                fnc choose_delta(u64 flag, rebind byval Sample p, Sample q): i64 {
+                    if flag eq 1 do set p <- q; fi
+                    return read_delta(p);
+                }
+
+                fnc read_delta(byval Sample p): i64 { return p.delta; }
+                fnc read_count(byval Sample p): u64 { return p.count; }
+                fnc sum_delta(byval Sample p, Sample q): i64 { return p.delta + q.delta; }
+                fnc product_delta(byval Sample p, Sample q): i64 { return p.delta * q.delta; }
+                """;
+        Files.writeString(Path.of(args[1]).resolveSibling("WideSigned.java"),
+                ByvalPairSource.compile(mixed).replace("class AttoPair", "class WideSigned"));
+        for (String invalid : new String[]{"return p.count;", "return read_count(p);",
+                "return p.delta + p.count;", "return flag;"}) {
+            try {
+                ByvalPairSource.compile(mixed.replace("return read_delta(p);", invalid));
+                throw new AssertionError("accepted signedness mismatch " + invalid);
+            } catch (IllegalArgumentException e) {
+                if (!e.getMessage().contains("E_BYVAL_TYPE")) throw e;
+            }
+        }
         StringBuilder probes = new StringBuilder("class Widths { static void check() {\n");
         for (int width = 3; width <= 8; width++) {
             StringBuilder fields = new StringBuilder();
@@ -167,6 +194,21 @@ JAVA
 cat > "$tmp/Peer.java" <<'JAVA'
 public class Peer {
     public static void main(String[] args) {
+        if (WideSigned.atto_pair_choose_delta(1,7,0,Long.MIN_VALUE,1) != Long.MIN_VALUE ||
+                WideSigned.atto_pair_choose_delta(4294967297L,-7,0,11,1) != -7 ||
+                WideSigned.atto_pair_read_count(-4,-1) != -1 ||
+                WideSigned.atto_pair_sum_delta(-7,0,3,0) != -4 ||
+                WideSigned.atto_pair_product_delta(-7,0,3,0) != -21)
+            throw new AssertionError("mixed integer layout");
+        try {
+            WideSigned.atto_pair_sum_delta(Long.MAX_VALUE,0,1,0);
+            throw new AssertionError("signed addition wrapped");
+        } catch (ArithmeticException expected) { }
+        try {
+            WideSigned.atto_pair_product_delta(Long.MIN_VALUE,0,-1,0);
+            throw new AssertionError("signed product wrapped");
+        } catch (ArithmeticException expected) { }
+        System.out.println("PASS mixed signed fields, call results and checked overflow");
         Widths.check();
         System.out.println("PASS 18 nested aggregate calls at widths 3 through 8");
         if (AttoPair.atto_pair_sum(17,23) != 40 ||
