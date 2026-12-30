@@ -14,6 +14,19 @@ public final class ListAotTest {
         }
     }
 
+    // Exercise the general visitors directly so that a bounded-profile
+    // diagnostic cannot accidentally satisfy these regression checks.
+    private static void rejectInChecker(String source, String code, boolean ownership) {
+        var program = Parser.parseListProgram(source);
+        try {
+            if (ownership) dev.oreslang.types.OwnershipChecker.check(program);
+            else dev.oreslang.types.TypeChecker.checkTypes(program);
+            throw new AssertionError("checker admitted " + source);
+        } catch (IllegalArgumentException e) {
+            if (!e.getMessage().contains(code)) throw new AssertionError(source, e);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path cases = Path.of(args[0]);
         for (var entry : Map.of("LC11", "E_LIST_GUARD", "LC12", "E_LIST_ITERABLE",
@@ -30,6 +43,12 @@ public final class ListAotTest {
         }
         String prefix = "pub fnc main(): int { val List<int> xs = [1, 2]; val List<int> r = list! ";
         String suffix = "; return 42; }";
+        rejectInChecker(Files.readString(cases.resolve("LC11.atto")), "E_LIST_GUARD", false);
+        rejectInChecker(Files.readString(cases.resolve("LC12.atto")), "E_LIST_ITERABLE", false);
+        rejectInChecker(Files.readString(cases.resolve("LC13.atto")), "E_LIST_PROJECTION", false);
+        rejectInChecker(Files.readString(cases.resolve("LC15.atto")), "E_MOVED", true);
+        rejectInChecker(prefix + "for x in borrow! xs, -> borrow! x" + suffix, "E_LIFETIME", true);
+        rejectInChecker(prefix + "for x in take! xs, for y in xs, -> y" + suffix, "E_MOVED", true);
         reject(prefix + "for x in [], -> x > 0" + suffix, "E_LIST_PROJECTION");
         reject(prefix + "for x in xs, when false, -> missing" + suffix, "E_LIST_SCOPE");
         reject(prefix + "for x in [x], -> x" + suffix, "E_LIST_SCOPE");

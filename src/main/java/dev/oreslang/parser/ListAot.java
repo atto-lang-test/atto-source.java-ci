@@ -244,7 +244,12 @@ public final class ListAot {
     }
 
     static Output compileSource(String source) {
-        return lower(Parser.parseListProgram(source));
+        Ast.Program program = Parser.parseListProgram(source);
+        // Keep bounded diagnostics stable. No generated text leaves this
+        // method until the normal type and ownership passes also succeed.
+        Output checked = lower(program);
+        dev.oreslang.types.TypeChecker.check(program);
+        return checked;
     }
 
     private static Output lower(Ast.Program p) {

@@ -97,3 +97,23 @@ These rules rely on the absence of alias creation, mutation, arbitrary
 calls and suspension in this profile. They do not implement a general
 borrow checker or cleanup for destructible elements. The ownership
 fixture corresponds to LC28. LC15 changes only the final read.
+
+## Compiler checks before output
+
+The Java frontend runs the standard TypeChecker.check entry point on the
+parsed program, including the ownership checker. Bounded lowering first
+prepares text in memory and preserves its profile diagnostics. The public
+compiler returns no generated text and creates no output directory until
+both standard passes accept the program. The independent C++ driver
+continues to enforce its own admission checks.
+
+Each generator source resolves in the preceding lexical scope. Its binder
+and any shared source loan remain in scope for the later qualifiers and
+projection. The checker snapshots move state after evaluating the source
+and rejects moves of outer owners across repeated iterations. Direct
+visitor tests exercise type errors, loan escape and reads after a move
+without going through the bounded emitter.
+
+The normal parser still restricts these expressions to the list profile.
+The general backend visitors, arbitrary iterators and destructible
+element cleanup remain outside this change.
