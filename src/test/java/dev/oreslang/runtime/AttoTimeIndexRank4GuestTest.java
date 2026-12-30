@@ -27,6 +27,8 @@ final class AttoTimeIndexRank4GuestTest {
           let mut bool flag = false;
           set x <- x + y;
           set x <- x + 1;
+          val Array<int> numbers = Array.of(1, 2, 3);
+          set x <- numbers.size + 39;
           set flag <- x eq 42;
           let String text = "a";
           val String suffix = "b";
