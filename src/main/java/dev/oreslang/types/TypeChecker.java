@@ -4331,6 +4331,22 @@ public final class TypeChecker {
                     inferredChannelSource = new Ast.TypeRef("Channel", List.of(payload), false);
                 }
             }
+            Ast.TypeRef inferredBorrowSource = null;
+            if (strictAttoEquality && binding.declaredType() == null
+                    && binding.initializer() instanceof Ast.CallExpr call) {
+                CheckedDispatchPlansV1.Plan plan = checkedDispatchPlans.get(call);
+                Ast.TypeRef returned = strictDirectCallReturnRef(call, env);
+                if (plan != null && plan.kind() == AotDispatchPlannerV1.CallKind.FREE_FUNCTION
+                        && plan.function() != null && plan.function().returnType().equals(returned)
+                        && call.callee() instanceof Ast.NameExpr name
+                        && findFunction(name.name(), call.arguments().size()) == plan.function()
+                        && actual instanceof Borrow borrow && !borrow.mutable()
+                        && returned != null && returned.isBorrow() && !returned.mutableBorrow()
+                        && returned.borrowedTarget().arguments().isEmpty()
+                        && findClass(returned.borrowedTarget().name()) != null) {
+                    inferredBorrowSource = returned;
+                }
+            }
             if (recursiveLambda && declaredAhead instanceof Function) env.replace(binding.name(), declared, binding.kind());
             else env.define(binding.name(), declared, binding.kind(), missingExplicitFields);
             // This witness belongs to the new immutable lexical binding, not
@@ -4358,6 +4374,7 @@ public final class TypeChecker {
             if (strictAttoEquality) {
                 Ast.TypeRef sourceType = binding.declaredType();
                 if (sourceType == null) sourceType = inferredChannelSource;
+                if (sourceType == null) sourceType = inferredBorrowSource;
                 if (sourceType == null) {
                     String inferred = strictNumericSource(binding.initializer(), env);
                     if (inferred != null) sourceType = Ast.TypeRef.simple(inferred);
@@ -15448,7 +15465,13 @@ public final class TypeChecker {
                 }
                 return null;
             }
-            if (receiver != null && receiver.isBorrow()) return null;
+            // A declared concrete borrowed nominal has the same field widths
+            // as its referent. The ownership pass independently checks whether
+            // this loan, projection, and any subsequent mutation are legal.
+            if (receiver != null && receiver.isBorrow()) {
+                receiver = receiver.borrowedTarget();
+                if (!receiver.arguments().isEmpty() || findClass(receiver.name()) == null) return null;
+            }
             // Exact declared structural fields carry their original source
             // widths. Never reconstruct a width from erased runtime INT.
             if (receiver != null && receiver.isRecordType() && !receiver.inferArguments()) {

@@ -159,6 +159,23 @@ public final class LinkedProgramRunner {
     public static IncrementalCompiler.BuildResult validate(
             Path entryFile, Map<String, String> environment, IsolatePolicy policy,
             PermissionCheckMode permissionCheckMode, boolean strictStandaloneAtto) throws IOException {
+        return validateGraph(entryFile, environment, policy, permissionCheckMode,
+                strictStandaloneAtto, false).build();
+    }
+
+    /** The checked source graph and exact package edges used by offline emitters. */
+    public record StaticSourceGraph(IncrementalCompiler.BuildResult build,
+                                    Map<String, Map<String, String>> resolutions) { }
+
+    public static StaticSourceGraph validateStaticSourceGraph(Path entryFile,
+                                                              Map<String, String> environment) throws IOException {
+        return validateGraph(entryFile, environment, null, PermissionCheckMode.COMPILE, false, true);
+    }
+
+    private static StaticSourceGraph validateGraph(
+            Path entryFile, Map<String, String> environment, IsolatePolicy policy,
+            PermissionCheckMode permissionCheckMode, boolean strictStandaloneAtto,
+            boolean staticSourceOnly) throws IOException {
         Path entry = entryFile.toAbsolutePath().normalize();
         if (!Files.isRegularFile(entry)) throw new IllegalArgumentException("not a file: " + entry);
 
@@ -182,6 +199,9 @@ public final class LinkedProgramRunner {
         }
         ensureJavaEntryContainsOres(entry, units);
 
+        if (staticSourceOnly && units.values().stream().anyMatch(MixedSourceUnit::hasJavaSource)) {
+            throw new IllegalArgumentException("ATTO_STATIC_SOURCE_GRAPH: mixed Java source is unsupported");
+        }
         if (policy != null) {
             boolean hasJavaSource = units.values().stream().anyMatch(MixedSourceUnit::hasJavaSource);
             if (hasJavaSource) {
@@ -194,22 +214,32 @@ public final class LinkedProgramRunner {
         }
 
         Map<String, String> sources = oresSources(units);
+        boolean strictSources = strictStandaloneAtto || staticSourceOnly;
+        Map<String, Ast.Program> programs = staticSourceOnly ? parsePrograms(sources, true) : null;
+        if (staticSourceOnly && programs.values().stream().flatMap(program -> program.imports().stream())
+                .anyMatch(imported -> ImportRules.isJavaPath(imported.path()))) {
+            throw new IllegalArgumentException("ATTO_STATIC_SOURCE_GRAPH: Java host imports are unsupported");
+        }
         IncrementalCompiler compiler = new IncrementalCompiler();
         PackageLayout layout = pinnedLayout == null ? PackageLayout.NONE : pinnedLayout;
-        IncrementalCompiler.BuildResult build = permitsLinkedBufferedStdio(entry, units, policy)
+        IncrementalCompiler.BuildResult build = !staticSourceOnly && permitsLinkedBufferedStdio(entry, units, policy)
                 ? IncrementalCompiler.compileLinkedSuspendingStdio(
                         sources, importResolutions, strictStandaloneAtto, layout, unitId(entry))
-                : strictStandaloneAtto
+                : strictSources
                         ? compiler.compileStrictAtto(sources, importResolutions, layout)
                         : compiler.compile(sources, importResolutions, layout);
-        Map<String, Ast.Program> programs = parsePrograms(sources, strictStandaloneAtto);
+        if (programs == null) programs = parsePrograms(sources, strictSources);
         if (policy != null) {
             for (Ast.Program program : programs.values()) {
                 CapabilityChecker.check(program, policy, permissionCheckMode);
             }
         }
+        Map<String, Map<String, String>> resolved = new LinkedHashMap<>();
+        importResolutions.forEach((id, targets) -> resolved.put(id, Map.copyOf(targets)));
+        StaticSourceGraph graph = new StaticSourceGraph(build, Map.copyOf(resolved));
+        if (staticSourceOnly) return graph;
         try (MixedJavaCompiler.Compilation ignored = MixedJavaCompiler.compile(new ArrayList<>(units.values()), programs)) {
-            return build;
+            return graph;
         }
     }
 
