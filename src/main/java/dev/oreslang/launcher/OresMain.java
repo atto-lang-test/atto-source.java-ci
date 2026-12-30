@@ -199,7 +199,7 @@ public final class OresMain {
         // Explicit on-device AOT build paths. Never interpret "build" as a source file.
         // List profiles are opt-in. Preserve the existing LLVM build for all other inputs.
         if (args.length > 0 && args[0].equals("build")) {
-            if (args.length >= 2 && ("--list-llvm".equals(args[1]) || "--list-native".equals(args[1])))
+            if (ListBuildCommand.handles(args))
                 return ListBuildCommand.run(args);
             return DeviceBuildCommand.run(args);
         }

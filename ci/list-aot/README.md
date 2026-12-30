@@ -1,7 +1,9 @@
 # Bounded list guest compiler
 
-The launcher accepts two explicit Linux build profiles for .atto files.
-The general execution path and existing three-argument build are unchanged.
+On Linux, build SOURCE.atto OUTPUT selects the bounded LLVM profile.
+The .ores device build and general execution route are unchanged. This is
+an extension-based route. It does not enable the general Atto compiler
+to lower comprehensions in arbitrary programs.
 
 ```sh
 # Use a GraalVM JDK with native-image installed.
@@ -11,7 +13,8 @@ oreslang build --list-native input.atto ./guest-native
 # Use the independent C++ frontend from atto-source.llvm PR 2574.
 export ATTO_LIST_LLVM_DRIVER=/absolute/path/to/tools/list-aot/build_list_aot.py
 export ATTO_LIST_FRONTEND=/absolute/path/to/list_frontend
-oreslang build --list-llvm input.atto ./guest-llvm
+oreslang build input.atto ./guest-llvm
+# The explicit --list-llvm spelling remains available.
 ```
 
 Use trusted absolute tool paths. The LLVM route requires /usr/bin/python3,
@@ -40,8 +43,11 @@ javac -d out out/Guest.java
 native-image --no-fallback -cp out -o out/native Guest
 ```
 
-The profile requires a single public int main, explicit val integer or
-List<int> or List<bool> locals, and a literal exit or conditional choice of exit codes.
+The profile requires a single public int main and a literal exit or conditional
+choice of exit codes. Locals use val with int, List<int> or List<bool>.
+A comprehension initializer may omit the destination type. The projection
+determines the element type even when every guard fails. This does not
+infer aliases or arbitrary local initializers.
 Sources are homogeneous integer or Boolean lists or dependent list literals. Integer operands must
 stay in a conservatively proven signed 32-bit interval. No effectful calls,
 borrowed elements, arbitrary iterators, captures, escaping lists, or actor
@@ -56,9 +62,10 @@ ordered clause operands. Qualified calls can supply a dependent generator
 source. The bound on visits includes activations of inner comprehensions.
 Ordinary parser modes still refuse to hand these nodes to unprepared visitors.
 
-Run `z3 ci/list-aot/bounds.smt2` and expect five unsat results. These are
+Run `z3 ci/list-aot/bounds.smt2` and expect eight unsat results followed by
+one sat control. These are
 local mathematical obligations for initialized prefixes, filtered append,
-nested cardinality and integer bounds. They do not prove that emitted
+nested cardinality, integer bounds, ordered output and reverse prefix cleanup. They do not prove that emitted
 instructions refine the model, or establish general ownership safety.
 
 Boolean projections store canonical 0 or 1 in the existing 64-bit element

@@ -7154,6 +7154,14 @@ public final class TypeChecker {
             if (call.typeArgumentsPresent()) {
                 throw new IllegalArgumentException("call-site type arguments require a declared generic function or method");
             }
+            // Do not manufacture a receiver when all ordinary call targets
+            // have been exhausted in a constructor.
+            if (currentConstructorOwner != null && call.origin() == Ast.CallOrigin.DIRECT
+                    && call.callee() instanceof Ast.NameExpr missing && env.lookup(missing.name()) == null
+                    && !findMethodsByName(currentConstructorOwner, missing.name(), new LinkedHashSet<>()).isEmpty()) {
+                throw new IllegalArgumentException("constructor cannot call instance method '"
+                        + missing.name() + "' on partially initialized self");
+            }
             Type callee = typeOf(call.callee(), env, generics, self);
             if (callee instanceof DiscardFunction discard) {
                 for (Ast.Expr argument : call.arguments()) {
@@ -7242,7 +7250,7 @@ public final class TypeChecker {
                 throw new IllegalArgumentException(
                         (namespace.name().equals(Parser.PKG_ROOT_NAMESPACE)
                                 ? "pkg::" : "imports::")
-                                + member.member() + " is direct-call-only");
+                                + member.member() + " is direct-call-only without a checked callable lifetime");
             }
             if (member.receiver() instanceof Ast.NameExpr namespace
                     && namespace.name().equals("BooleanOps")

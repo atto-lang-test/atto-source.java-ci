@@ -42,10 +42,18 @@ final class ListBuildCommand {
         }
     }
 
+    static boolean handles(String[] args) {
+        return args.length >= 2 && "build".equals(args[0]) && ("--list-llvm".equals(args[1])
+                || "--list-native".equals(args[1]) || (args.length == 3 && args[1].endsWith(".atto")));
+    }
+
     static int run(String[] args) throws InterruptedException {
+        // The existing three-argument device build only accepts .ores.
+        if (handles(args) && args.length == 3 && args[1].endsWith(".atto"))
+            args = new String[]{"build", "--list-llvm", args[1], args[2]};
         if (args.length != 4 || !"build".equals(args[0])
                 || !("--list-native".equals(args[1]) || "--list-llvm".equals(args[1]))) {
-            System.err.println("usage: build (--list-native|--list-llvm) SOURCE.atto NEW_OUTPUT");
+            System.err.println("usage: build [--list-native|--list-llvm] SOURCE.atto NEW_OUTPUT");
             return 2;
         }
         try {

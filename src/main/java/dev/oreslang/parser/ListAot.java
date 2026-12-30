@@ -255,7 +255,12 @@ public final class ListAot {
                 v = new Value(Kind.BOOL_LIST, v.id, 0, 1, 0);
             boolean compatible = (v.kind == Kind.LIST && list.equals(b.declaredType()))
                     || (v.kind == Kind.BOOL_LIST && boolDest);
-            if (b.initializer() instanceof Ast.ComprehensionExpr) require(compatible, "E_LIST_PROJECTION");
+            if (b.initializer() instanceof Ast.ComprehensionExpr) {
+                // The projection is checked even for empty sources. Keep its element
+                // type in scope for dependent generators, never infer from length.
+                require(compatible || (b.declaredType() == null
+                        && (v.kind == Kind.LIST || v.kind == Kind.BOOL_LIST)), "E_LIST_PROJECTION");
+            }
             else require((v.kind == Kind.INT && integer.equals(b.declaredType()))
                     || (compatible && b.initializer() instanceof Ast.ListExpr), "E_LIST_DESTINATION");
             scope.put(b.name(), v);

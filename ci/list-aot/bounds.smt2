@@ -43,3 +43,33 @@
 (assert (not (<= 0 (* active bound) 65536)))
 (check-sat)
 (pop)
+
+; In a reverse cleanup, the next drop is initialized and not already dropped.
+(declare-const remaining Int)
+(push)
+(assert (<= 0 remaining accepted))
+(assert (> remaining 0))
+(assert (not (and (<= 0 (- remaining 1)) (< (- remaining 1) accepted)
+                  (< (- remaining 1) remaining))))
+(check-sat)
+(pop)
+; Cleanup preserves the partition of initialized slots and strictly decreases work.
+(declare-const dropped Int)
+(push)
+(assert (and (> remaining 0) (<= 0 dropped) (= accepted (+ remaining dropped))))
+(assert (not (and (= accepted (+ (- remaining 1) (+ dropped 1)))
+                  (<= 0 (- remaining 1)) (< (- remaining 1) remaining))))
+(check-sat)
+(pop)
+; Distinct accepted rows are appended in increasing index order.
+(declare-const between Int)
+(push)
+(assert (and keep (<= 0 between) (< (+ accepted 1 between) capacity)))
+(assert (not (< accepted (+ accepted 1 between))))
+(check-sat)
+(pop)
+; Check that the assumptions admit an actual nonempty prefix.
+(push)
+(assert (and (= accepted 2) (= seen 3) (= capacity 4) keep))
+(check-sat)
+(pop)

@@ -57,6 +57,13 @@ public final class ListAotTest {
         reject(prefix + "for x in xs, -> x; val List<bool> wrong = [1]" + suffix, "E_LIST_DESTINATION");
         reject(prefix + "for x in xs, -> x; val List<bool> flags = []; val List<int> bad = list! for b in flags, -> b + 1" + suffix, "E_LIST_OPERAND");
         var shortForm = ListAot.compileSource(prefix + body + suffix);
+        var inferred = prefix.replace("List<int> r", "r");
+        if (!shortForm.equals(ListAot.compileSource(inferred + body + suffix)))
+            throw new AssertionError("inferred result changed code generation");
+        reject(inferred + "for x in xs, when false, -> x > 0; val bad = list! for b in r, -> b + 1" + suffix, "E_LIST_OPERAND");
+        reject(inferred + "for x in xs, when later, for later in [true], -> x" + suffix, "E_LIST_SCOPE");
+        reject(inferred + "for x in xs, -> x; val alias = r" + suffix, "E_LIST_DESTINATION");
+        reject(longHead + "std.comprehension(for x in xs, -> x, 2)" + suffix, "E_COMP_FINAL");
         for (String form : new String[]{"std.comprehension! " + body, "std.comprehension(" + body + ")"}) {
             if (!shortForm.equals(ListAot.compileSource(longHead + form + suffix)))
                 throw new AssertionError("aliases emitted different code");
