@@ -7280,6 +7280,16 @@ public final class OwnershipChecker {
             Ast.TypeRef type = syntacticType(expr, scope);
             return isPrimitiveCopyType(type) && isCopyType(type) ? type : null;
         }
+        if (expr instanceof Ast.MemberExpr member) {
+            Ast.TypeRef receiver = receiverType(member.receiver(), scope);
+            if (receiver != null && member.member().equals("size")
+                    && Set.of("Array", "List", "Vector", "Map").contains(receiver.name())
+                    && findClass(receiver.name()) == null && !hasLocalTypeAliasNamed(receiver.name())) {
+                return Ast.TypeRef.simple("int");
+            }
+            Ast.TypeRef type = receiverType(member, scope);
+            return isPrimitiveCopyType(type) && isCopyType(type) ? type : null;
+        }
         if (!(expr instanceof Ast.BinaryExpr binary)) return null;
         Ast.TypeRef left = provenComputedCopyType(binary.left(), scope, depth + 1);
         Ast.TypeRef right = provenComputedCopyType(binary.right(), scope, depth + 1);
