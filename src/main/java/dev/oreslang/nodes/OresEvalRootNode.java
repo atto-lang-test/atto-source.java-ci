@@ -12099,6 +12099,7 @@ public final class OresEvalRootNode extends RootNode {
                     case "print", "print_blocking" -> (Invokable) stdio::print;
                     case "println", "println_blocking" -> (Invokable) stdio::println;
                     case "println_async" -> (Invokable) stdio::printlnAsync;
+                    case "log" -> (Invokable) stdio::log;
                     case "flush_async_logs" -> (Invokable) args -> {
                         context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.flush_async_logs");
                         requireZero(args, "stdio.flush_async_logs");
@@ -17476,27 +17477,35 @@ public final class OresEvalRootNode extends RootNode {
 
     private record StdioFacade(OresContext context) {
         private Object print(List<Object> args) {
-            return emitConsole(context, args, "stdio.print", false);
+            return emitConsole(context, args, "stdio.print", "", false);
         }
         private Object println(List<Object> args) {
-            return emitConsole(context, args, "stdio.println", true);
+            return emitConsole(context, args, "stdio.println", "", true);
+        }
+        private Object log(List<Object> args) {
+            return emitConsole(context, args, "stdio.log", " ", true);
         }
         private Object printlnAsync(List<Object> args) {
             return emitStdoutAsync(context, args, "stdio.println_async");
         }
     }
-    private static Object emitConsole(OresContext context, List<Object> args, String operation, boolean newline) {
+    private static Object emitConsole(OresContext context, List<Object> args, String operation, String separator, boolean newline) {
         context.requireCapability(IsolatePolicy.Capability.STDOUT, operation);
-        if (args.isEmpty() || args.size() > 32)
-            throw new IllegalArgumentException(operation + " requires 1 to 32 values");
+        if (args.size() > 32)
+            throw new IllegalArgumentException(operation + " accepts at most 32 values");
         // The evaluator has already evaluated every argument in source order.
         // Render the complete record before publishing one output operation.
         StringBuilder text = new StringBuilder();
-        for (Object argument : args) text.append(CycleSafeDisplay.render(argument));
+        for (int i = 0; i < args.size(); i++) {
+            if (i > 0) text.append(separator);
+            text.append(CycleSafeDisplay.render(args.get(i)));
+        }
+        if (newline) text.append('\n');
+        if (text.isEmpty()) return null;
         long started = dev.oreslang.runtime.CorePerf.start();
         try {
-            if (newline) context.output().println(text);
-            else { context.output().print(text); context.output().flush(); }
+            context.output().print(text);
+            context.output().flush();
         } finally {
             dev.oreslang.runtime.CorePerf.end(dev.oreslang.runtime.CorePerf.STDIO_WRITE, started);
         }

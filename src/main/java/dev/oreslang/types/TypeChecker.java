@@ -5679,11 +5679,11 @@ public final class TypeChecker {
             if (call.callee() instanceof Ast.MemberExpr console
                     && console.receiver() instanceof Ast.NameExpr namespace
                     && namespace.name().equals("stdio") && env.lookup("stdio") == null
-                    && (console.member().equals("print") || console.member().equals("println"))) {
-                if (call.typeArgumentsPresent() || call.arguments().isEmpty()
-                        || call.arguments().size() > 32) {
+                    && (console.member().equals("print") || console.member().equals("println")
+                    || console.member().equals("log"))) {
+                if (call.typeArgumentsPresent() || call.arguments().size() > 32) {
                     throw new IllegalArgumentException("stdio." + console.member()
-                            + " requires 1 to 32 positional values and no type arguments");
+                            + " accepts at most 32 positional values and no type arguments");
                 }
                 for (Ast.Expr argument : call.arguments()) {
                     if (argument instanceof Ast.SpreadExpr) {
