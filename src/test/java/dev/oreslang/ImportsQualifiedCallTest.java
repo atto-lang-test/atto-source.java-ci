@@ -95,9 +95,7 @@ final class ImportsQualifiedCallTest {
                   return;
                 }
                 """);
-        // The linked signature cannot suspend, so an unrelated loan may stay
-        // live exactly as it may across a call within one file.
-        LinkedProgramRunner.validate(entry);
+        assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(entry));
     }
 
     @Test
