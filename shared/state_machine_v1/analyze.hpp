@@ -156,6 +156,7 @@ inline void validate(const Machine& m) {
   if (root == count) reject("MISSING_INITIAL",m.name.offset);
   std::vector<std::set<std::size_t>> successors(count);
   std::set<std::string> operations;
+  std::set<std::pair<std::size_t,std::size_t>> exclusive;
   for (const auto& e : m.edges) {
     if (!e.operation.text.empty() &&
         (ids.contains(e.operation.text) || !operations.insert(e.operation.text).second))
@@ -176,8 +177,13 @@ inline void validate(const Machine& m) {
       if (!found) reject("ERROR_SOURCE",source.offset);
     }
     if (m.states[from].terminal) reject("TERMINAL_EDGE",e.from.offset);
-    if (!successors[from].insert(ids.at(e.to.text)).second)
+    // Parallel edges need distinct operation identities. Guarded outcomes
+    // still resolve by endpoint pair, so keep those pairs unambiguous.
+    const auto to=ids.at(e.to.text);
+    const bool unique=e.operation.text.empty() || !e.nonzero.text.empty();
+    if (!successors[from].insert(to).second && (unique || exclusive.contains({from,to})))
       reject("DUPLICATE_EDGE",e.from.offset);
+    if (unique) exclusive.emplace(from,to);
   }
   std::vector<std::size_t> queue{root};
   std::vector<bool> seen(count,false);
