@@ -400,11 +400,11 @@ public final class ChannelRuntime {
     }
 
     /**
-     * Compiler-owned selection retirement receipt. Unlike isDone(), this
+     * Compiler-owned selection or mapped read/write retirement receipt. Unlike isDone(), this
      * completes only after notification and cancellation cleanup has drained.
      * No guest callback runs on the settling producer thread.
      */
-    public static OresFuture<Void> selectionDrained(OresFuture<SelectResult> selection) {
+    public static OresFuture<Void> selectionDrained(OresFuture<?> selection) {
         Objects.requireNonNull(selection, "selection");
         OresFuture<Void> receipt = new OresFuture<>(() -> false, () -> {});
         selection.whenNotificationsDrainedRuntime(() -> {

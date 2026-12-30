@@ -3180,6 +3180,21 @@ public final class OresEvalRootNode extends RootNode {
                 return true;
             }
 
+            // Only for a fresh blocking channel operation created by this turn.
+            // A shared await or a returned nb Future has a different owner.
+            private void suspendChannelOperation(OresFuture<?> operation, SourceValueCont continuation) {
+                SourceCleanupFrame cleanup = registerSourceCleanup((owner, finished) -> {
+                    operation.cancel(false);
+                    owner.suspend(ChannelRuntime.selectionDrained(operation), (t, ignored, failure) ->
+                            finished.accept(t, failure == null ? SourceFlow.normal()
+                                    : SourceFlow.throwing(OresFuture.unwrap(failure))));
+                });
+                suspend(operation, (owner, value, failure) -> {
+                    owner.disarmSourceCleanup(cleanup);
+                    continuation.accept(owner, value, failure);
+                });
+            }
+
             private void suspend(
                     OresFuture<?> future,
                     SourceValueCont continuation) {
@@ -6509,7 +6524,7 @@ public final class OresEvalRootNode extends RootNode {
                         task.dispatchImmediateSourceCallback(() -> winner.accept(task, chosen, null));
                         return;
                     }
-                    task.suspend(future, winner);
+                    task.suspendChannelOperation(future, winner);
                     return;
                 }
 
@@ -6578,7 +6593,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 null);
                                         return;
                                     }
-                                    t.suspend(
+                                    t.suspendChannelOperation(
                                             future,
                                             (t2, value, failure2) ->
                                                     continuation.accept(
@@ -7684,7 +7699,7 @@ public final class OresEvalRootNode extends RootNode {
                                     continuation.accept(t, null, failure);
                                 }
                             } else {
-                                t.suspend(
+                                t.suspendChannelOperation(
                                         future,
                                         (t2, value, failure) ->
                                                 continuation.accept(
@@ -7802,7 +7817,7 @@ public final class OresEvalRootNode extends RootNode {
                                                     failure);
                                         }
                                     } else {
-                                        t2.suspend(
+                                        t2.suspendChannelOperation(
                                                 future,
                                                 (t3, ignored, failure) ->
                                                         continuation.accept(
