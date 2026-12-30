@@ -5297,7 +5297,8 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         public void recordTerminalOutput() {
-            if (!terminalCurrentStage()) throw new SecurityException("only terminal stage publishes output");
+            if (currentActor.get() != stages.getLast())
+                throw new SecurityException("only terminal stage records an admitted output");
             outputCount.incrementAndGet();
         }
 
@@ -5308,6 +5309,21 @@ public final class ActorRuntime implements AutoCloseable {
                 permits.forEach(ActorPhysicalHotRouteIngressFence.Permit::retire);
                 if (abort) for (ActorCell<?> stage : stages) stage.stop();
             }
+        }
+    }
+
+    /** Read the immutable code identity before validating a proposed source port graph. */
+    public record SourcePipeStageIdentity(ActorCodeExecutor executor, String actorType) {}
+    public SourcePipeStageIdentity sourcePipeStageIdentity(ActorRef<?> ref) {
+        requireCallerRuntimeAffinity("inspect source pipe stage");
+        if (currentActor.get() != null || !ref.ownedBy(this))
+            throw new SecurityException("root source pipe requires local actor");
+        ActorCell<?> cell = actors.get(ref.id());
+        if (cell == null || cell.ref != ref) throw terminated(ref);
+        synchronized (cell.lifecycleLock) {
+            if (cell.codeExecutor == null || cell.codeImage != ref.initialSourceImage)
+                throw new SecurityException("actor pipe requires original checked source image");
+            return new SourcePipeStageIdentity(cell.codeExecutor, ref.initialSourceType);
         }
     }
 
@@ -5346,6 +5362,8 @@ public final class ActorRuntime implements AutoCloseable {
         synchronized (cell.lifecycleLock) {
             if (closed.get() || cell.stopped.get() || cell.finalized || cell.sealing || cell.forceKillFenced
                     || cell.kind != ActorKind.SHARED || cell.ref.initialSourceImage == null
+                    || cell.codeImage != cell.ref.initialSourceImage
+                    || cell.pendingUpgrade != null || cell.runningUpgrade != null || cell.filteringUpgrade != null
                     || cell.reentrantSourceReceives || cell.nextUserMessageSequence != 0
                     || cell.hotRouteIngress.claimed()
                     || (buffered.get(index) && cell.policy.maxMailboxMessages() != 1))
@@ -12320,6 +12338,8 @@ public final class ActorRuntime implements AutoCloseable {
             PendingUpgrade<M> pending = new PendingUpgrade<>(plan);
             synchronized (lifecycleLock) {
                 if (stopped.get() || finalized) throw terminated(ref);
+                if (sourcePipe != null)
+                    throw new IllegalStateException("graph-bound source actor cannot change its checked code image");
                 if (pendingUpgrade != null || runningUpgrade != null || filteringUpgrade != null) {
                     throw new IllegalStateException("actor " + ref.id() + " already has an upgrade in progress");
                 }

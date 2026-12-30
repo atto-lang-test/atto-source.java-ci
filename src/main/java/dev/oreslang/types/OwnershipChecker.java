@@ -3097,6 +3097,13 @@ public final class OwnershipChecker {
                 case "take" -> {
                     if (argument instanceof Ast.MemberExpr member
                             && member.member().equals("value") && member.receiver() instanceof Ast.NameExpr name) {
+                        VarState pipeMail = directPipeMail(member, scope);
+                        if (pipeMail != null) {
+                            Ast.TypeRef payload = pipeMail.type.arguments().getFirst();
+                            if (containsBorrowType(payload)) throw error(E_BORROW, "pipe mail contains borrow");
+                            move(pipeMail, name.name());
+                            yield new ValueInfo(payload, kindOfType(payload), null);
+                        }
                         VarState result = scope.lookup(name.name());
                         if (result != null && result.type.equals(lineSelectType("SelectResult"))) {
                             requireUsable(result, name.name(), false);
@@ -3599,6 +3606,12 @@ public final class OwnershipChecker {
                     throw error(E_UNKNOWN, "unknown built-in actor envelope field '" + member.member() + "'");
                 }
                 if (member.member().equals("value") && concreteReceiver.name().equals("ActorMail")
+                        && directPipeMail(member, scope) != null && kindOfType(fieldType) != ValueKind.COPY) {
+                    if (consuming) throw error(E_MOVE_UNPROVEN, "pipe mail requires explicit take! of its owned payload");
+                    return new ValueInfo(loanType(fieldType, false), ValueKind.IMM_BORROW,
+                            ownershipRoot(scope.lookup(envelopeName.name())));
+                }
+                if (member.member().equals("value") && concreteReceiver.name().equals("ActorMail")
                         && isRequestPayload(fieldType)) {
                     if (consuming) throw error(E_BORROW, "typed request: mailbox request value is a readonly loan");
                     return new ValueInfo(loanType(fieldType, false), ValueKind.IMM_BORROW,
@@ -3850,6 +3863,16 @@ public final class OwnershipChecker {
             return new ValueInfo(result, kindOfType(result), null);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
+            if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr done
+                    && done.callee() instanceof Ast.MemberExpr member && member.member().equals("get_done")
+                    && member.receiver() instanceof Ast.NameExpr handle && scope.lookup(handle.name()) != null
+                    && scope.lookup(handle.name()).type.name().equals("PipeHandle") && done.arguments().isEmpty()) {
+                checkExplicitSuspension(scope, "await pipe completion");
+                checkExpr(handle, scope, false);
+                Ast.TypeRef result = new Ast.TypeRef("Result", List.of(Ast.TypeRef.simple("PipeStats"),
+                        Ast.TypeRef.simple("PipeError")), false);
+                return new ValueInfo(result, ValueKind.MOVE_ONLY, null);
+            }
             if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr emit
                     && emit.callee() instanceof Ast.NameExpr name && name.name().equals("emit")
                     && scope.lookup("emit") == null && currentInstanceMethodOwner != null
@@ -4294,6 +4317,19 @@ public final class OwnershipChecker {
                 : requestReply(type) != null);
     }
 
+    private VarState directPipeMail(Ast.MemberExpr member, Scope scope) {
+        if (!member.member().equals("value") || !(member.receiver() instanceof Ast.NameExpr name)
+                || currentInstanceMethodOwner == null || currentInstanceMethodOwner.actorMessageContract().emits() == null)
+            return null;
+        VarState mail = scope.lookup(name.name());
+        if (mail == null || !isBuiltinActorEnvelopeValue(mail) || !mail.type.name().equals("ActorMail")) return null;
+        if (lambdaBodyDepth != 0 || mail.origin != Origin.PARAM
+                || !(currentParkingCallable instanceof Ast.MethodDecl receive) || !receive.name().equals("receive")
+                || receive.parameters().size() != 1 || !receive.parameters().getFirst().name().equals(name.name()))
+            throw error(E_BORROW, "pipe payload requires direct current receive parameter");
+        return mail;
+    }
+
     private VarState directRequestMail(Ast.Expr subject, Scope scope) {
         if (!(subject instanceof Ast.MemberExpr member) || !member.member().equals("value")
                 || !(member.receiver() instanceof Ast.NameExpr name)) return null;
@@ -4316,10 +4352,7 @@ public final class OwnershipChecker {
             VarState receiver = scope.lookup(name.name());
             if (receiver != null && receiver.type.name().equals("PipeHandle")
                     && member.member().equals("get_done") && call.arguments().isEmpty()) {
-                requireUsable(receiver, name.name(), false);
-                Ast.TypeRef result = new Ast.TypeRef("Result", List.of(Ast.TypeRef.simple("PipeStats"),
-                        Ast.TypeRef.simple("PipeError")), false);
-                return new ValueInfo(new Ast.TypeRef("Future", List.of(result), false), ValueKind.MOVE_ONLY, null);
+                throw error(E_UNSUPPORTED, "direct await of pipe completion required");
             }
             if (receiver != null && receiver.type.name().equals("$FlowSubscription")) {
                 requireUsable(receiver, name.name(), false);
@@ -9267,7 +9300,7 @@ public final class OwnershipChecker {
             case "Task", "TaskHandle", "TaskScope",
                     "MutexGuard",
                     "Fnc", "Function",
-                    "ActorMail", "ActorOutput", "ActorOutputStream",
+                    "ActorMail", "ActorOutput", "ActorOutputStream", "PipeHandle",
                     "TaskFuture", "TcpConnection", "HttpExchange", "HttpServer",
                     "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
                     "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",

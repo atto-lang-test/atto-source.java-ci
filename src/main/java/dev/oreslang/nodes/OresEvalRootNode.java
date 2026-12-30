@@ -8036,6 +8036,8 @@ public final class OresEvalRootNode extends RootNode {
             ArrayList<ActorRuntime.ActorRef<Object>> stages = new ArrayList<>();
             ArrayList<Boolean> buffered = new ArrayList<>();
             boolean bounded = false;
+            RequestLayout string = requestLayout(Ast.TypeRef.simple("String"), new LinkedHashSet<>());
+            RequestLayout expected = string;
             for (int i = 0; i < pipe.arguments().size() - 1; i++) {
                 Ast.Expr operand = pipe.arguments().get(i);
                 if (operand instanceof Ast.CallExpr) { bounded = true; continue; }
@@ -8043,11 +8045,40 @@ public final class OresEvalRootNode extends RootNode {
                         || !(env.lookup(local.name()) instanceof ActorRuntime.ActorRef<?> actor))
                     throw new SecurityException("invalid actor stage capability");
                 @SuppressWarnings("unchecked") ActorRuntime.ActorRef<Object> ref = (ActorRuntime.ActorRef<Object>) actor;
+                var origin = context.actors().sourcePipeStageIdentity(ref);
+                if (!(origin.executor() instanceof Evaluator module) || module.context != context)
+                    throw new SecurityException("actor pipe stage lacks linked source image");
+                var declaration = module.requireLocalActorClass(origin.actorType());
+                var protocol = declaration.actorMessageContract();
+                if (protocol.receives() == null || protocol.emits() == null
+                        || !declaration.actorConcurrency().serialReceive()
+                        || declaration.actorKind() != Ast.ActorKind.SHARED)
+                    throw new SecurityException("actor pipe stage lacks checked receive/emit contract");
+                RequestLayout input = module.requestLayout(protocol.receives(), new LinkedHashSet<>());
+                if (!samePipeLayout(expected, input))
+                    throw new SecurityException("actor pipe runtime port identity mismatch");
+                expected = module.requestLayout(protocol.emits(), new LinkedHashSet<>());
                 stages.add(ref);
                 buffered.add(bounded);
                 bounded = false;
             }
+            if (!samePipeLayout(expected, string))
+                throw new SecurityException("actor pipe runtime sink requires String");
             return new OwnedSourcePipe(task, env, new SourceActorPipe(context, stages, buffered));
+        }
+
+        private static boolean samePipeLayout(RequestLayout first, RequestLayout second) {
+            if (first.kind() != second.kind() || first.children().size() != second.children().size())
+                return false;
+            if (first.kind() == RequestWireKind.RECORD) {
+                if (first.record().owner() != second.record().owner()
+                        || first.record().klass() != second.record().klass()) return false;
+            } else if (first.kind() == RequestWireKind.SCALAR) {
+                if (!first.type().name().equalsIgnoreCase(second.type().name())) return false;
+            } else if (!first.type().name().equals(second.type().name())) return false;
+            for (int i = 0; i < first.children().size(); i++)
+                if (!samePipeLayout(first.children().get(i), second.children().get(i))) return false;
+            return true;
         }
 
         private final class OwnedSourcePipe {
@@ -8077,9 +8108,12 @@ public final class OresEvalRootNode extends RootNode {
                     if (value instanceof TaskHandle.Success<?> success && success.value() instanceof SourceActorPipe.Outcome outcome) {
                         Object body = outcome.failure() == null ? outcome : outcome.failure();
                         continuation.accept(resumed, new ResultValue(outcome.failure() == null, body), null);
-                    } else if (value instanceof TaskHandle.Failed<?> failed) {
-                        continuation.accept(resumed, null, failed.failure());
-                    } else continuation.accept(resumed, null, new IllegalStateException("pipe driver cancelled"));
+                    } else {
+                        Throwable terminal = value instanceof TaskHandle.Failed<?> failed
+                                ? failed.failure() : new IllegalStateException("pipe driver cancelled");
+                        resumed.suspend(graph.retireFailedDriver(), (settled, ignored, cleanupFailure) ->
+                                continuation.accept(settled, null, cleanupFailure == null ? terminal : cleanupFailure));
+                    }
                 });
             }
 
@@ -8090,11 +8124,17 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 if (!graph.done().isDone()) graph.abort();
                 task.suspend(graph.done(), (resumed, actual, error) -> {
-                    resumed.disarmSourceCleanup(cleanup);
-                    if (error != null) finished.accept(resumed, SourceFlow.throwing(error));
-                    else if (actual instanceof TaskHandle.Failed<?> failed)
-                        finished.accept(resumed, SourceFlow.throwing(failed.failure()));
-                    else finished.accept(resumed, SourceFlow.normal());
+                    if (error != null || !(actual instanceof TaskHandle.Success<?>)) {
+                        Throwable terminal = error != null ? error : actual instanceof TaskHandle.Failed<?> failed
+                                ? failed.failure() : new IllegalStateException("pipe driver cancelled");
+                        resumed.suspend(graph.retireFailedDriver(), (settled, ignored, cleanupFailure) -> {
+                            settled.disarmSourceCleanup(cleanup);
+                            finished.accept(settled, SourceFlow.throwing(cleanupFailure == null ? terminal : cleanupFailure));
+                        });
+                    } else {
+                        resumed.disarmSourceCleanup(cleanup);
+                        finished.accept(resumed, SourceFlow.normal());
+                    }
                 });
             }
         }
@@ -8177,6 +8217,16 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
 
+            if (runtime.operation().equals("take") && runtime.arguments().size() == 1
+                    && runtime.arguments().getFirst() instanceof Ast.MemberExpr member
+                    && member.member().equals("value") && member.receiver() instanceof Ast.NameExpr name
+                    && context.actors().currentSourcePipe() != null
+                    && env.lookup(name.name()) instanceof ActorRuntime.ActorInboxMail<?> mail
+                    && mail.sourceReply() == null) {
+                try { continuation.accept(task, env.takePipeMail(name.name(), mail), null); }
+                catch (RuntimeException | Error failure) { continuation.accept(task, null, failure); }
+                return;
+            }
             boolean refinement = runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT);
             if (runtime.arguments().size() != (refinement ? 3 : 1)) {
                 continuation.accept(
@@ -12910,6 +12960,9 @@ public final class OresEvalRootNode extends RootNode {
                         && member.member().equals("value") && member.receiver() instanceof Ast.NameExpr name) {
                     Object owner = eval(name, env);
                     if (owner instanceof LineSelectionResult result) return result.takeValue();
+                    if (owner instanceof ActorRuntime.ActorInboxMail<?> mail
+                            && context.actors().currentSourcePipe() != null && mail.sourceReply() == null)
+                        return env.takePipeMail(name.name(), mail);
                 }
                 Object value = eval(runtime.arguments().getFirst(), env);
                 if (runtime.operation().equals("workflow_request")) {
@@ -17957,6 +18010,7 @@ public final class OresEvalRootNode extends RootNode {
         private static final Object MISSING = new Object();
         private static final Object MOVED_TASK_CAPTURE = new Object();
         private static final Object MOVED_MAP = new Object();
+        private static final Object MOVED_PIPE_MAIL = new Object();
         private static final AtomicLong NEXT_SCOPE_EPOCH = new AtomicLong();
         private final long scopeEpoch;
         private final Env parent;
@@ -18096,6 +18150,14 @@ public final class OresEvalRootNode extends RootNode {
             Slot slot = slots.get(name);
             return slot != null ? slot : parent == null ? null : parent.lookupSlot(name);
         }
+        private Object takePipeMail(String name, ActorRuntime.ActorInboxMail<?> mail) {
+            Slot slot = lookupSlot(name);
+            if (slot == null || slot.value != mail)
+                throw new IllegalStateException("pipe payload requires exact live receive envelope");
+            slot.value = MOVED_PIPE_MAIL;
+            return mail.value();
+        }
+
         private void moveOwnedMap(String name, OresKeyedMap<?, ?> map) {
             Slot slot = lookupSlot(name);
             if (slot == null || slot.value != map) {
@@ -18132,7 +18194,7 @@ public final class OresEvalRootNode extends RootNode {
         private Object lookup(String name) {
             Slot slot = slots.get(name);
             if (slot != null) {
-                if (slot.value == MOVED_TASK_CAPTURE || slot.value == MOVED_MAP) {
+                if (slot.value == MOVED_TASK_CAPTURE || slot.value == MOVED_MAP || slot.value == MOVED_PIPE_MAIL) {
                     throw new IllegalStateException(
                             "binding '" + name + "' was moved from this lexical scope");
                 }

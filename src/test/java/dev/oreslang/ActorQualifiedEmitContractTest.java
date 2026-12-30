@@ -74,17 +74,15 @@ final class ActorQualifiedEmitContractTest {
                 "unresolved actor pipe payload type 'payload.Missing'");
         reject(actor("receives int emits Array<payload.Missing>", receive("return;")),
                 "unresolved actor pipe payload type 'payload.Missing'");
-        // The Java actor transport admits scalar data, not class owner transfer.
-        reject(actor("receives int emits payload.Output", receive("return;")),
-                "cannot transport class instance");
-        reject(actor("receives int emits bool", receive("return;")),
-                "E_PIPE_BACKEND_UNSUPPORTED");
+        // Declared stages can now use the checked source data codec.
+        assertDoesNotThrow(() -> check(actor("receives int emits payload.Output", receive("return;"))));
+        assertDoesNotThrow(() -> check(actor("receives int emits bool", receive("return;"))));
     }
 
-    @Test void actualEmittedValueIsCheckedBeforeUnsupportedTransport() {
+    @Test void actualEmittedValueRequiresExactTypeAndAwaitedReceive() {
         String header = "receives int emits bool";
         reject(actor(header, receive("await emit(7);")), "E_ACTOR_EMITS");
-        reject(actor(header, receive("await emit(true);")), "E_PIPE_BACKEND_UNSUPPORTED");
+        assertDoesNotThrow(() -> check(actor(header, receive("await emit(true);"))));
         reject(actor(header,
                 "receive(ActorMail<int> mail): void { emit(true); }"),
                 "E_ACTOR_EMITS");

@@ -6807,9 +6807,7 @@ public final class TypeChecker {
             if (call.callee() instanceof Ast.MemberExpr done && done.member().equals("get_done")
                     && done.receiver() instanceof Ast.NameExpr handle && env.lookup(handle.name()) != null
                     && env.lookup(handle.name()).type.equals(new Named("PipeHandle", List.of()))) {
-                if (call.typeArgumentsPresent() || !call.arguments().isEmpty())
-                    throw new IllegalArgumentException("pipe get_done takes no arguments");
-                return new Named("Future", List.of(pipeCompletionType()));
+                throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: await pipe.get_done directly in this profile");
             }
             if (call.callee() instanceof Ast.MemberExpr flowCall
                     && flowCall.receiver() instanceof Ast.NameExpr flow
@@ -9005,6 +9003,15 @@ public final class TypeChecker {
             return checkTaskExpression(task, Primitive.VOID, env, generics, self);
         }
         if (expr instanceof Ast.AwaitExpr awaited) {
+            if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr done
+                    && done.callee() instanceof Ast.MemberExpr member && member.member().equals("get_done")
+                    && member.receiver() instanceof Ast.NameExpr handle && env.lookup(handle.name()) != null
+                    && env.lookup(handle.name()).type.equals(new Named("PipeHandle", List.of()))) {
+                if (!currentMaySuspend || currentActorKind != Ast.ActorKind.NONE || done.typeArgumentsPresent()
+                        || !done.arguments().isEmpty())
+                    throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: root direct pipe completion required");
+                return pipeCompletionType();
+            }
             if (!awaited.coreAdapter() && awaited.expression() instanceof Ast.CallExpr emit
                     && emit.callee() instanceof Ast.NameExpr name && name.name().equals("emit")
                     && env.lookup("emit") == null && currentActorKind != Ast.ActorKind.NONE
@@ -11497,6 +11504,10 @@ public final class TypeChecker {
                 || currentClassOwner != null || env.lookup("stdio") != null || env.lookup("Stream") != null
                 || pipe.arguments().size() < 2)
             throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: root typed source graph required");
+        for (String reserved : List.of("PipeHandle", "PipeSetupError", "PipeStats", "PipeError")) {
+            if (findClass(reserved) != null || findInterface(reserved) != null || findTypeAlias(reserved) != null)
+                throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: shadowed runtime pipe type " + reserved);
+        }
         Type next = Primitive.STRING;
         Set<String> stages = new LinkedHashSet<>();
         boolean buffered = false;
@@ -11507,7 +11518,7 @@ public final class TypeChecker {
                     && member.member().equals("buffered")) {
                 if (stages.isEmpty() || buffered || call.typeArguments().size() != 1 || call.arguments().size() != 1
                         || !(call.arguments().getFirst() instanceof Ast.LiteralExpr literal)
-                        || !(literal.value() instanceof Number count) || count.longValue() != 1
+                        || !(literal.value() instanceof Long count) || count != 1L
                         || !resolve(call.typeArguments().getFirst(), generics, self).equals(next))
                     throw new IllegalArgumentException("E_PIPE_BACKEND_UNSUPPORTED: exact one-credit typed buffer required");
                 buffered = true;
