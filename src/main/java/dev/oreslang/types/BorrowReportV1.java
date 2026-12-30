@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
@@ -29,9 +30,10 @@ import java.util.function.UnaryOperator;
  * </ul>
  * Anything outside the profile yields {@code mirUnavailable} with a reason,
  * never a partial graph. The lowering is derived from the type-checked AST
- * using the checker's own Copy and effective formal classifiers. It is an
- * independent translation, not an event stream from the checker, so a disagreement can be either a
- * checker defect or a lowering defect.
+ * using the checker's own Copy and effective formal classifiers. The bounded
+ * suspension profile also requires exact checked loan expiry and capture-free
+ * Task admission identities. It independently lowers the ownership events;
+ * a disagreement can be either a checker defect or a lowering defect.
  *
  * <p>This class only observes. Compilation, diagnostics and emitted code are
  * unchanged.
@@ -45,7 +47,9 @@ public final class BorrowReportV1 {
 
     /** Result of the check-only production lane. */
     record Checked(List<String> order, String failure, Predicate<Ast.TypeRef> isCopy,
-                   UnaryOperator<Ast.Param> effectiveParam) { }
+                   UnaryOperator<Ast.Param> effectiveParam,
+                   BiPredicate<Ast.BindingStmt, Ast.Stmt> provedLoanExpiry,
+                   Predicate<Ast.TaskExpr> checkedCaptureFreeTask) { }
 
     private BorrowReportV1() { }
 
@@ -84,13 +88,18 @@ public final class BorrowReportV1 {
         Map<String, Ast.FunctionDecl> functions = new LinkedHashMap<>();
         Set<String> duplicated = new HashSet<>();
         Map<String, Ast.ClassDecl> classes = new HashMap<>();
+        boolean closedDeclarations = typed.program().imports().isEmpty() && typed.program().modules().size() == 1;
         for (Ast.ModuleDecl module : typed.program().modules()) {
             for (Ast.Decl declaration : module.declarations()) {
                 if (declaration instanceof Ast.FunctionDecl fn
                         && functions.putIfAbsent(fn.name(), fn) != null) duplicated.add(fn.name());
                 if (declaration instanceof Ast.ClassDecl cls) classes.put(cls.name(), cls);
+                if (!(declaration instanceof Ast.ClassDecl || declaration instanceof Ast.FunctionDecl))
+                    closedDeclarations = false;
             }
         }
+
+        if (!duplicated.isEmpty()) closedDeclarations = false;
 
         // The checker stops at its first error. Functions checked before it
         // were accepted, and the last one checked owns the error. Functions
@@ -115,8 +124,7 @@ public final class BorrowReportV1 {
             String local = failing ? localReject(checked.failure()) : "{\"verdict\":\"accept\",\"code\":null}";
             String mir;
             try {
-                mir = "\"mir\":" + new Lowering(checked.isCopy(), checked.effectiveParam(), functions, classes,
-                        typed.shortInferredAliases()).lower(fn, compilerGitSha, sha, functionId);
+                mir = "\"mir\":" + new Lowering(checked, functions, classes, typed.shortInferredAliases(), closedDeclarations).lower(fn, compilerGitSha, sha, functionId);
             } catch (Unsupported u) {
                 mir = "\"mirUnavailable\":" + json(u.getMessage());
             }
@@ -136,6 +144,12 @@ public final class BorrowReportV1 {
     private static final class Lowering {
         private final Predicate<Ast.TypeRef> isCopy;
         private final UnaryOperator<Ast.Param> effectiveParam;
+        private final BiPredicate<Ast.BindingStmt, Ast.Stmt> provedLoanExpiry;
+        private final Predicate<Ast.TaskExpr> checkedCaptureFreeTask;
+        private final boolean closedDeclarations;
+        private final Map<String, Ast.BindingStmt> loanDeclarations = new HashMap<>();
+        private final Set<Integer> taskResults = new HashSet<>();
+        private boolean suspensionProfile;
         private final Map<String, Ast.FunctionDecl> functions;
         private final Map<String, Ast.ClassDecl> classes;
         /** Static type of each named local, when known (method receivers). */
@@ -156,11 +170,14 @@ public final class BorrowReportV1 {
         private int nextLoan = 1;
         private boolean returnsCopy;
 
-        Lowering(Predicate<Ast.TypeRef> isCopy, UnaryOperator<Ast.Param> effectiveParam,
-                 Map<String, Ast.FunctionDecl> functions, Map<String, Ast.ClassDecl> classes,
-                 Map<Ast.BindingStmt, String> aliases) {
-            this.isCopy = isCopy;
-            this.effectiveParam = effectiveParam;
+        Lowering(Checked checked, Map<String, Ast.FunctionDecl> functions,
+                 Map<String, Ast.ClassDecl> classes, Map<Ast.BindingStmt, String> aliases,
+                 boolean closedDeclarations) {
+            this.isCopy = checked.isCopy();
+            this.effectiveParam = checked.effectiveParam();
+            this.provedLoanExpiry = checked.provedLoanExpiry();
+            this.checkedCaptureFreeTask = checked.checkedCaptureFreeTask();
+            this.closedDeclarations = closedDeclarations;
             this.functions = functions;
             this.classes = classes;
             this.aliases = aliases;
@@ -168,10 +185,15 @@ public final class BorrowReportV1 {
 
         String lower(Ast.FunctionDecl fn, String gitSha, String sourceSha, long functionId) {
             if (fn.kind() != Ast.CallableKind.FNC || fn.actorKind() != Ast.ActorKind.NONE
-                    || fn.async() || fn.suspends() || fn.generator() || fn.structural()
+                    || fn.async() || fn.generator() || fn.structural()
                     || fn.nonLexical() || fn.trapped() || !fn.effects().isEmpty()
                     || !fn.genericParameters().isEmpty()) {
                 throw new Unsupported("async, actor, generic or effectful callable outside " + PROFILE);
+            }
+            suspensionProfile = fn.suspends();
+            if (suspensionProfile && (!closedDeclarations || !fn.annotations().isEmpty()
+                    || !isBuiltinScalar(fn.returnType()))) {
+                throw new Unsupported("suspending callable outside closed scalar-result profile");
             }
             List<Ast.Stmt> body = fn.body();
             newBlock();
@@ -184,6 +206,8 @@ public final class BorrowReportV1 {
                 types.put(p.name(), p.type().isBorrow()
                         ? (p.type().arguments().size() == 1 ? p.type().arguments().getFirst() : null) : p.type());
                 if (p.type().isBorrow()) {
+                    if (suspensionProfile)
+                        throw new Unsupported("borrowed suspending formal has no checked transfer proof");
                     borrowedParameter(p.name(), p.type().mutableBorrow());
                     continue;
                 }
@@ -191,7 +215,9 @@ public final class BorrowReportV1 {
                 // compiler compatibility profile, for example if its body
                 // consumes it or passes it to an owned formal transitively.
                 // Only the effective loan type establishes a borrowed parameter.
-                define(p.name(), isCopy.test(p.type()));
+                if (suspensionProfile && !isBuiltinScalar(p.type()) && !plainDataClass(p.type()))
+                    throw new Unsupported("unproved data formal in suspension profile");
+                define(p.name(), isCopy.test(p.type()), suspensionProfile);
             }
             // Parameters' loans are scoped to the whole body.
             Set<String> parameterLoans = new HashSet<>(loans.keySet());
@@ -210,23 +236,35 @@ public final class BorrowReportV1 {
          */
         private boolean lowerList(List<Ast.Stmt> stmts, Set<String> ownLoans, boolean scoped) {
             Map<String, Integer> lastUse = new HashMap<>();
-            for (int i = 0; i < stmts.size(); i++) {
-                for (String name : referencedNames(stmts.get(i))) lastUse.put(name, i);
+            if (!suspensionProfile) {
+                for (int i = 0; i < stmts.size(); i++) {
+                    for (String name : referencedNames(stmts.get(i))) lastUse.put(name, i);
+                }
             }
             List<Integer> ownOwners = new ArrayList<>();
             for (int i = 0; i < stmts.size(); i++) {
                 Ast.Stmt stmt = stmts.get(i);
                 Set<String> before = new HashSet<>(loans.keySet());
                 int ownersBefore = nextOwner;
+                if (suspensionProfile && !(stmt instanceof Ast.BindingStmt || stmt instanceof Ast.ReturnStmt
+                        || stmt instanceof Ast.ExprStmt expression && expression.expression() instanceof Ast.AwaitExpr)) {
+                    throw new Unsupported("non-straight-line statement in suspension profile");
+                }
                 if (stmt instanceof Ast.BindingStmt binding) {
                     binding(binding);
                 } else if (stmt instanceof Ast.ReturnStmt ret) {
                     if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after return");
                     returned(ret);
+                    if (suspensionProfile && !must.containsAll(taskResults))
+                        throw new Unsupported("unjoined task requires cleanup and suspension proof");
                     // Every loan still live on this path ends before the exit.
                     for (int[] live : loans.values()) emit("{\"op\":\"EndBorrow\",\"loan\":" + live[0] + "}");
                     emit("{\"op\":\"Return\"}");
                     return true;
+                } else if (suspensionProfile && stmt instanceof Ast.ExprStmt expression
+                        && expression.expression() instanceof Ast.AwaitExpr awaited) {
+                    if (!awaited(awaited, false).name().equals("void"))
+                        throw new Unsupported("discarded non-void await outside suspension profile");
                 } else if (stmt instanceof Ast.ExprStmt expression
                         && expression.expression() instanceof Ast.CallExpr call) {
                     Ast.TypeRef result = call(call);
@@ -243,9 +281,10 @@ public final class BorrowReportV1 {
                 }
                 for (String name : loans.keySet()) if (!before.contains(name)) ownLoans.add(name);
                 for (int o = ownersBefore; o < nextOwner; o++) if (!copy.get(o)) ownOwners.add(o);
-                endLoansLastUsedAt(i, lastUse, ownLoans);
+                if (suspensionProfile) endProvedLoans(stmt);
+                else endLoansLastUsedAt(i, lastUse, ownLoans);
             }
-            endLoansLastUsedAt(Integer.MAX_VALUE, Map.of(), ownLoans);
+            if (!suspensionProfile) endLoansLastUsedAt(Integer.MAX_VALUE, Map.of(), ownLoans);
             if (scoped) {
                 for (int k = ownOwners.size() - 1; k >= 0; k--) {
                     int o = ownOwners.get(k);
@@ -330,6 +369,10 @@ public final class BorrowReportV1 {
             Ast.Expr e = b.initializer();
             if (e == null) throw new Unsupported("binding without initializer");
             if (b.declaredType() != null) types.put(b.name(), b.declaredType());
+            if (suspensionProfile) {
+                suspensionBinding(b);
+                return;
+            }
             if (e instanceof Ast.RuntimeCallExpr rt && rt.arguments().size() == 1
                     && rt.arguments().getFirst() instanceof Ast.NameExpr y) {
                 if (rt.operation().equals("borrow")) {
@@ -389,9 +432,178 @@ public final class BorrowReportV1 {
             define(b.name(), true);
         }
 
+        private boolean isBuiltinScalar(Ast.TypeRef type) {
+            return type != null && !type.isBorrow() && type.arguments().isEmpty()
+                    && (type.name().equals("int") || type.name().equals("bool"))
+                    && !classes.containsKey(type.name()) && isCopy.test(type);
+        }
+
+        /** Closed scalar-only allocation shape, with no user constructor or cleanup hooks. */
+        private boolean plainDataClass(Ast.TypeRef type) {
+            if (type == null || type.isBorrow() || !type.arguments().isEmpty()) return false;
+            Ast.ClassDecl cls = classes.get(type.name());
+            return cls != null && cls.actorKind() == Ast.ActorKind.NONE && !cls.isAbstract()
+                    && cls.genericParameters().isEmpty() && cls.parents().isEmpty() && cls.interfaces().isEmpty()
+                    && cls.annotations().isEmpty() && cls.methods().isEmpty() && cls.constructor() == null
+                    && cls.fields().stream().allMatch(field -> isBuiltinScalar(field.type())
+                            && field.annotations().isEmpty() && field.initializer() == null);
+        }
+
+        private Ast.TypeRef suspensionScalar(Ast.Expr expression) {
+            if (expression instanceof Ast.LiteralExpr literal) {
+                if (literal.value() instanceof Long) return Ast.TypeRef.simple("int");
+                if (literal.value() instanceof Boolean) return Ast.TypeRef.simple("bool");
+            }
+            if (expression instanceof Ast.NameExpr named) {
+                Ast.TypeRef type = types.get(named.name());
+                if (isBuiltinScalar(type) && !loans.containsKey(named.name())) {
+                    read(owner(named.name()));
+                    return type;
+                }
+            }
+            if (expression instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr named
+                    && plainDataClass(types.get(named.name()))) {
+                Ast.ClassDecl cls = classes.get(types.get(named.name()).name());
+                for (Ast.FieldDecl field : cls.fields()) {
+                    if (field.name().equals(member.member()) && isBuiltinScalar(field.type())) {
+                        if (loans.containsKey(named.name())) throughLoan(named.name(), false);
+                        else read(owner(named.name()));
+                        return field.type();
+                    }
+                }
+            }
+            if (expression instanceof Ast.BinaryExpr binary && binary.operator().equals("+")) {
+                if (suspensionScalar(binary.left()).name().equals("int")
+                        && suspensionScalar(binary.right()).name().equals("int"))
+                    return Ast.TypeRef.simple("int");
+            }
+            throw new Unsupported("unproved scalar expression in suspension profile");
+        }
+
+        private void suspensionBinding(Ast.BindingStmt binding) {
+            if (binding.kind() == Ast.BindingKind.LET || binding.declaredType() != null
+                    || binding.inferredTypeName() != null)
+                throw new Unsupported("rebindable or annotated suspension local outside profile");
+            Ast.Expr expression = binding.initializer();
+            String name = binding.name();
+            if (expression instanceof Ast.NewExpr created && plainDataClass(created.type())) {
+                // The only admitted allocation is a typed plain record of
+                // scalar fields. The checker verified its constructor arguments.
+                for (Ast.Expr argument : created.arguments()) suspensionScalar(argument);
+                types.put(name, created.type());
+                define(name, false, true);
+                return;
+            }
+            if (expression instanceof Ast.RuntimeCallExpr rt && rt.operation().equals("borrow")
+                    && rt.arguments().size() == 1 && rt.arguments().getFirst() instanceof Ast.NameExpr source
+                    && plainDataClass(types.get(source.name())) && !loans.containsKey(source.name())) {
+                int origin = owner(source.name());
+                int loan = borrow(origin, false);
+                types.put(name, types.get(source.name()));
+                loans.put(name, new int[] {loan, origin, 0});
+                loanDeclarations.put(name, binding);
+                return;
+            }
+            if (expression instanceof Ast.TaskExpr task && checkedCaptureFreeTask.test(task)
+                    && task.domain() == Ast.ExecutionDomain.CPU && !task.legacyNb()
+                    && !task.typedCountedSelectI64() && !task.typedDefaultSelectI64()
+                    && isBuiltinScalar(task.payloadType()) && task.payloadType().name().equals("int")
+                    && task.body().size() == 1 && task.body().getFirst() instanceof Ast.ReturnStmt result
+                    && result.value() instanceof Ast.LiteralExpr literal && literal.value() instanceof Long) {
+                // The checked identity proves an empty capture set. The literal
+                // body has no additional ownership/wait effects of its own.
+                types.put(name, new Ast.TypeRef("TaskFuture", List.of(task.payloadType()), false));
+                taskResults.add(define(name, false));
+                return;
+            }
+            Ast.TypeRef result = expression instanceof Ast.AwaitExpr awaited
+                    ? awaited(awaited, true) : suspensionScalar(expression);
+            if (!isBuiltinScalar(result)) throw new Unsupported("non-scalar suspension local");
+            types.put(name, result);
+            define(name, true, true);
+        }
+
+        private void endProvedLoans(Ast.Stmt statement) {
+            var it = loans.entrySet().iterator();
+            while (it.hasNext()) {
+                var entry = it.next();
+                Ast.BindingStmt declaration = loanDeclarations.get(entry.getKey());
+                if (declaration != null && provedLoanExpiry.test(declaration, statement)) {
+                    emit("{\"op\":\"EndBorrow\",\"loan\":" + entry.getValue()[0] + "}");
+                    it.remove();
+                }
+            }
+        }
+
+        /** Explicit await on an admitted task, a host timer, or a joined owned call. */
+        private Ast.TypeRef awaited(Ast.AwaitExpr awaited, boolean valueContext) {
+            if (awaited.coreAdapter()) throw new Unsupported("await adapter outside suspension profile");
+            Ast.Expr operand = awaited.expression();
+            if (operand instanceof Ast.NameExpr named) {
+                int task = owner(named.name());
+                if (!valueContext || !taskResults.contains(task) || must.contains(task))
+                    throw new Unsupported("unproved task result capability");
+                emit("{\"op\":\"Suspend\"}");
+                consume(task);
+                return types.get(named.name()).arguments().getFirst();
+            }
+            if (!(operand instanceof Ast.CallExpr call) || call.typeArgumentsPresent())
+                throw new Unsupported("computed await outside suspension profile");
+            Ast.TypeRef result;
+            if (call.callee() instanceof Ast.MemberExpr member
+                    && member.receiver() instanceof Ast.NameExpr root && root.name().equals("process")
+                    && member.member().equals("sleep_async") && !ownsName("process")
+                    && !functions.containsKey("process") && !classes.containsKey("process")
+                    && call.arguments().size() == 1) {
+                if (valueContext || !suspensionScalar(call.arguments().getFirst()).name().equals("int"))
+                    throw new Unsupported("unproved timer wait");
+                // The closed typed source has no shadowing declaration/import.
+                result = Ast.TypeRef.simple("void");
+            } else if (call.callee() instanceof Ast.NameExpr named && valueContext) {
+                Ast.FunctionDecl target = functions.get(named.name());
+                if (target == null || !target.suspends() || target.async() || target.generator()
+                        || target.kind() != Ast.CallableKind.FNC || target.actorKind() != Ast.ActorKind.NONE
+                        || target.structural() || target.trapped() || target.nonLexical()
+                        || !target.genericParameters().isEmpty() || !target.effects().isEmpty()
+                        || !target.annotations().isEmpty() || !isBuiltinScalar(target.returnType())
+                        || target.parameters().size() != call.arguments().size()) {
+                    throw new Unsupported("unproved joined suspending callable");
+                }
+                for (int i = 0; i < target.parameters().size(); i++) {
+                    Ast.Param formal = effectiveParam.apply(target.parameters().get(i));
+                    Ast.Expr actual = call.arguments().get(i);
+                    if (!formal.consuming() || !plainDataClass(formal.type()) || formal.structural()
+                            || !(actual instanceof Ast.RuntimeCallExpr transfer) || !transfer.operation().equals("take")
+                            || transfer.arguments().size() != 1 || !(transfer.arguments().getFirst() instanceof Ast.NameExpr source)
+                            || !formal.type().equals(types.get(source.name())) || loans.containsKey(source.name())) {
+                        throw new Unsupported("joined suspension needs an explicit proved owned argument");
+                    }
+                    int origin = owner(source.name());
+                    // The closed scalar-field class and successful typed async
+                    // boundary prove Send. Transfer occurs before the wait.
+                    emit("{\"op\":\"TaskCaptureMove\",\"owner\":" + origin + "}");
+                    must.add(origin);
+                    may.add(origin);
+                }
+                result = target.returnType();
+            } else throw new Unsupported("unresolved suspension call");
+            int receipt = define("$await:" + nextOwner, false);
+            emit("{\"op\":\"Suspend\"}");
+            consume(receipt);
+            return result;
+        }
+
+        private boolean ownsName(String name) {
+            return owners.containsKey(name) || loans.containsKey(name);
+        }
+
         private void returned(Ast.ReturnStmt ret) {
             Ast.Expr e = ret.value();
             if (e == null) return;
+            if (suspensionProfile) {
+                suspensionScalar(e);
+                return;
+            }
             if (e instanceof Ast.NameExpr y && !loans.containsKey(y.name())) {
                 int owner = owner(y.name());
                 if (copy.get(owner)) read(owner);
@@ -423,7 +635,8 @@ public final class BorrowReportV1 {
             if (call.typeArgumentsPresent()) throw new Unsupported("generic call");
             if (call.callee() instanceof Ast.NameExpr name) {
                 Ast.FunctionDecl callee = functions.get(name.name());
-                if (callee == null || callee.parameters().size() != call.arguments().size()) {
+                if (callee == null || callee.suspends() || callee.async()
+                        || callee.parameters().size() != call.arguments().size()) {
                     throw new Unsupported("call of an unknown function or arity mismatch");
                 }
                 List<Integer> temporary = arguments(callee.parameters(), call.arguments());
@@ -612,10 +825,14 @@ public final class BorrowReportV1 {
         }
 
         private int define(String name, boolean isCopyValue) {
+            return define(name, isCopyValue, false);
+        }
+
+        private int define(String name, boolean isCopyValue, boolean send) {
             int id = nextOwner++;
             owners.put(name, id);
             copy.put(id, isCopyValue);
-            emit("{\"op\":\"Init\",\"owner\":" + id + ",\"copy\":" + isCopyValue + ",\"send\":false}");
+            emit("{\"op\":\"Init\",\"owner\":" + id + ",\"copy\":" + isCopyValue + ",\"send\":" + send + "}");
             return id;
         }
 
@@ -650,7 +867,8 @@ public final class BorrowReportV1 {
                 for (int i = 0; i < ops.size(); i++) {
                     id++;
                     String op = ops.get(i);
-                    String effect = op.equals("{\"op\":\"Return\"}") ? "Control" : "Ownership";
+                    String effect = op.equals("{\"op\":\"Return\"}") ? "Control"
+                            : op.equals("{\"op\":\"Suspend\"}") ? "Suspension" : "Ownership";
                     if (i > 0) out.append(',');
                     if (id > 1) ids.append(',');
                     // The source node id is the instruction ordinal. It is not an
@@ -730,7 +948,7 @@ public final class BorrowReportV1 {
         return "{\"schema\":\"" + SCHEMA + "\",\"backend\":\"java\",\"compilerGitSha\":" + json(sha)
                 + ",\"sourcePath\":" + json(path) + ",\"case\":null,\"function\":" + json(function)
                 + ",\"local\":" + local + "," + mir + ",\"note\":" + json("atto-source.java BorrowReportV1 "
-                + PROFILE + "; AST lowering with the checker's Copy and effective formal classifiers (not an independent census)") + "}\n";
+                + PROFILE + "; AST lowering with checked Copy, effective formals, loan expiry and task facts (not an independent census)") + "}\n";
     }
 
     static String json(String s) {

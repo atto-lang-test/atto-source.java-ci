@@ -116,6 +116,7 @@ public final class OwnershipChecker {
     private BorrowMirAuditV1.Collector borrowMirAudit;
     // Opt-in BorrowReportV1 lane: names of functions in checking order (null otherwise).
     private List<String> borrowReportOrder;
+    private IdentityHashMap<Ast.BindingStmt, Ast.Stmt> borrowReportLoanExpiries;
     private BorrowMirLoanReplayV3.Collector loanV3;
     private final RuntimeParkingLoanGraph runtimeParking = new RuntimeParkingLoanGraph();
     private Object currentParkingCallable;
@@ -206,6 +207,7 @@ public final class OwnershipChecker {
             Ast.Program program, Map<Ast.BindingStmt, String> validatedShortAliases) {
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
         checker.borrowReportOrder = new ArrayList<>();
+        checker.borrowReportLoanExpiries = new IdentityHashMap<>();
         String failure = null;
         try {
             checker.validate(program);
@@ -213,7 +215,10 @@ public final class OwnershipChecker {
             failure = String.valueOf(e.getMessage());
         }
         return new BorrowReportV1.Checked(
-                List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType, checker::effectiveParam);
+                List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType, checker::effectiveParam,
+                (loan, statement) -> checker.borrowReportLoanExpiries.get(loan) == statement,
+                task -> checker.pendingTaskCaptures.containsKey(task)
+                        && checker.pendingTaskCaptures.get(task).isEmpty());
     }
 
     /** Called only after TypeChecker has proved which short forms create aliases. */
@@ -1407,6 +1412,9 @@ public final class OwnershipChecker {
         }
         loan.borrowLease = false;
         loan.moved = true;
+        if (borrowReportLoanExpiries != null) {
+            borrowReportLoanExpiries.put(binding, body.get(next - 1));
+        }
         shadowEvent("END_BORROW", owner);
         if (loanV3 != null && loanV3.active()) loanV3.unsupported();
         if (borrowMirAudit != null) borrowMirAudit.unsupported("inferred loan expiry");
