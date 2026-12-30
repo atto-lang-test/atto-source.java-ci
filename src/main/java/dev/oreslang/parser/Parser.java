@@ -961,6 +961,32 @@ public final class Parser {
                 parseExport(exports, imports);
                 continue;
             }
+            if (isContextualIdentifier("impl") && checkNext(IDENT)) {
+                Token head = advance();
+                String owner = consumeTypeDeclarationName("expected impl class name");
+                consume(AS, "expected 'as' after impl owner");
+                do {
+                    if (!isContextualIdentifier("mtd") && !(check(PUB)
+                            && current + 1 < tokens.size() && tokens.get(current + 1).lexeme().equals("mtd"))) {
+                        throw error(peek(), "impl requires an instance mtd");
+                    }
+                    Modifiers member = parseModifiers();
+                    if (!matchContextualIdentifier("mtd")) throw error(peek(), "expected mtd");
+                    int start = current;
+                    Ast.MethodDecl method = parseMethod(
+                            List.of(new Ast.Annotation("$ReadonlySelf", List.of())), member);
+                    for (int i = start; i + 1 < current && tokens.get(i).type() != LBRACE
+                            && tokens.get(i).type() != DOUBLE_COLON; i++) {
+                        if (tokens.get(i).type() == LPAREN && (tokens.get(i + 1).type() == SELF
+                                || tokens.get(i + 1).type() == MUT)) {
+                            throw error(tokens.get(i), "impl already supplies the receiver");
+                        }
+                    }
+                    outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
+                    outOfLineHeads.putIfAbsent(owner, head);
+                } while (!match(END));
+                continue;
+            }
             List<Ast.Annotation> annotations = parseAnnotations();
             Modifiers modifiers = parseModifiers();
 
@@ -1515,7 +1541,7 @@ public final class Parser {
     }
 
     private static final java.util.regex.Pattern PACKAGE_SOURCE = java.util.regex.Pattern.compile(
-            "@[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*){2}(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*"
+            "@[a-z0-9][a-z0-9_-]{0,63}(?:\\.[a-z0-9][a-z0-9_-]{0,63}){2}(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*"
                     + "|[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*");
 
     private List<Ast.ImportDecl> parsePackageSelection() {
@@ -1727,7 +1753,11 @@ public final class Parser {
         if (path.startsWith(dev.oreslang.imports.ImportRules.NAMESPACE_PACKAGE_PREFIX)
                 || (isPackage && path.startsWith("namespace:")))
             throw error(previous(),"reserved namespace selector cannot be supplied as an import path");
-        if (isPackage) path = packageImportPath(path);
+        if (isPackage && kind == Ast.ImportKind.MODULE && !wildcard && names.size() == 1
+                && path.startsWith("@") && PACKAGE_SOURCE.matcher(path).matches()
+                && !path.contains("..") && !path.endsWith(".")) {
+            path = dev.oreslang.imports.ImportRules.NAMESPACE_PACKAGE_PREFIX + path + ":" + names.getFirst();
+        } else if (isPackage) path = packageImportPath(path);
         consume(SEMICOLON, "expected ';' after import");
         return new Ast.ImportDecl(kind, names, wildcard, namespace, path);
     }
@@ -7243,6 +7273,9 @@ public final class Parser {
     private boolean explicitLocalUpdateHere() {
         if (!check(IDENT) || !peek().lexeme().equals("set")) return false;
         if (checkNext(IDENT) || checkNext(BANG)) return true;
+        // `set self.field ...`: a field write always names its receiver.
+        if (checkNext(SELF) && current + 2 < tokens.size()
+                && tokens.get(current + 2).type() == DOT) return true;
         if (current + 2 >= tokens.size()) return false;
         Token first = tokens.get(current + 1);
         Token second = tokens.get(current + 2);
@@ -7257,37 +7290,77 @@ public final class Parser {
         String op = null;
         if (matchAdjacentPair(PLUS)) op = "+";
         else if (matchAdjacentPair(MINUS)) op = "-";
-        String name = consume(IDENT, "explicit update requires a local binding name").lexeme();
-        Ast.NameExpr target = new Ast.NameExpr(name);
+        Ast.Expr target = parseExplicitUpdatePlace();
         Ast.Expr value;
         if (op != null) {
-            value = new Ast.BinaryExpr(op, new Ast.NameExpr(name), new Ast.LiteralExpr(1L));
+            value = new Ast.BinaryExpr(op, copyUpdatePlace(target), new Ast.LiteralExpr(1L));
         } else if (matchAdjacentPair(PLUS)) {
-            value = new Ast.BinaryExpr("+", new Ast.NameExpr(name), new Ast.LiteralExpr(1L));
+            value = new Ast.BinaryExpr("+", copyUpdatePlace(target), new Ast.LiteralExpr(1L));
         } else if (matchAdjacentPair(MINUS)) {
-            value = new Ast.BinaryExpr("-", new Ast.NameExpr(name), new Ast.LiteralExpr(1L));
+            value = new Ast.BinaryExpr("-", copyUpdatePlace(target), new Ast.LiteralExpr(1L));
         } else if ((check(PLUS) || check(MINUS) || check(STAR) || check(SLASH))
                 && checkNext(EQUAL) && adjacent(peek(), tokens.get(current + 1))) {
             op = advance().lexeme();
             consume(EQUAL, "expected contiguous compound update");
-            value = new Ast.BinaryExpr(op, new Ast.NameExpr(name), parseExpression());
+            value = new Ast.BinaryExpr(op, copyUpdatePlace(target), parseExpression());
         } else if (isAdjacentReturnFirstArrow()) {
             if (bang) throw error(peek(), "E_OWNERSHIP: set! does not admit a transfer arrow");
             advance(); // <
             advance(); // -
-            // Nonliteral scalar transfer reuses the proven independent-value
-            // copy!! lane (int/bool only). Keep the declaration arrow pilot
-            // unchanged; no affine or nominal transfer is granted here.
             Ast.Expr rhs = parseExpression();
-            value = rhs instanceof Ast.LiteralExpr literal
-                    && (literal.value() instanceof Long || literal.value() instanceof Boolean)
-                    ? rhs : new Ast.RuntimeCallExpr("copy!!", List.of(rhs));
+            if (target instanceof Ast.MemberExpr) {
+                // `set place <- value` on a field is simple reassignment
+                // (atto-spec spec/27-optional-and-named-arguments.md): it
+                // lowers to the same AssignExpr as the legacy `self.f = v`,
+                // so the existing field-assignment type, mutability and
+                // ownership checks own write authority. No transfer is implied.
+                value = rhs;
+            } else {
+                // Nonliteral scalar transfer reuses the proven independent-value
+                // copy!! lane (int/bool only). Keep the declaration arrow pilot
+                // unchanged; no affine or nominal transfer is granted here.
+                value = rhs instanceof Ast.LiteralExpr literal
+                        && (literal.value() instanceof Long || literal.value() instanceof Boolean)
+                        ? rhs : new Ast.RuntimeCallExpr("copy!!", List.of(rhs));
+            }
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
             value = parseExpression();
         }
         if (wrapped) consume(RPAREN, "expected ')' after explicit update");
         return new Ast.AssignExpr(target, value);
+    }
+
+    // The place of an explicit update: a local (`set x ...`), a field of an
+    // explicit receiver (`set self.f ...`, `set obj.f.g ...`). Field writes
+    // must name their receiver; a bare `set f` never reaches a field, and the
+    // type checker rejects it with a `set self.f` hint when `f` is a field.
+    // Only identifiers and `.member` steps are admitted, so the place is
+    // side-effect free and may be re-read by `++`, `--` and `op=` forms.
+    private Ast.Expr parseExplicitUpdatePlace() {
+        Ast.Expr place;
+        if (match(SELF)) {
+            if (!check(DOT)) {
+                throw error(previous(), "explicit update requires a place; write `set self.field <- value`");
+            }
+            place = new Ast.NameExpr("self");
+        } else {
+            place = new Ast.NameExpr(
+                    consume(IDENT, "explicit update requires a local binding name or a `self.field` place").lexeme());
+        }
+        while (check(DOT) && checkNext(IDENT)) {
+            advance(); // .
+            place = new Ast.MemberExpr(place, advance().lexeme());
+        }
+        if (check(DOT)) throw error(peek(), "explicit update place must be a field name after '.'");
+        return place;
+    }
+
+    private static Ast.Expr copyUpdatePlace(Ast.Expr place) {
+        if (place instanceof Ast.MemberExpr member) {
+            return new Ast.MemberExpr(copyUpdatePlace(member.receiver()), member.member());
+        }
+        return new Ast.NameExpr(((Ast.NameExpr) place).name());
     }
 
     private Ast.Expr parseForUpdate() {
@@ -12290,6 +12363,11 @@ public final class Parser {
         }
         if (match(LBRACKET)) {
             List<Ast.Expr> items = parseArgumentsUntil(RBRACKET);
+            if (check(FOR)) {
+                Token first = peek();
+                parseListComprehensionTail(items);
+                throw error(first, "E_LIST_COMPREHENSION_UNSUPPORTED: typed lowering is unavailable");
+            }
             consume(RBRACKET, "expected ']'");
             return new Ast.ListExpr(items);
         }
@@ -13097,6 +13175,35 @@ public final class Parser {
             return new Ast.UnaryExpr("&mut", new Ast.NameExpr(owner.lexeme()));
         }
         return named && canonicalAttoSource ? parseRecordFieldValue() : parseExpression();
+    }
+
+    // Syntax only. Keep the ordered clause stream outside executable Ast.Expr
+    // until the checker can bind each generator after checking its source.
+    sealed interface ListClause permits GeneratorClause, GuardClause {}
+    record GeneratorClause(Token keyword, Token binder, Ast.Expr source) implements ListClause {}
+    record GuardClause(Token keyword, Ast.Expr predicate) implements ListClause {}
+    record ListComprehensionSyntax(Ast.Expr projection, List<ListClause> clauses, Token close) {
+        ListComprehensionSyntax { clauses = List.copyOf(clauses); }
+    }
+
+    ListComprehensionSyntax parseListComprehensionTail(List<Ast.Expr> items) {
+        if (items.size() != 1)
+            throw error(peek(), "E_LIST_COMPREHENSION_MIXED: expected a single projection");
+        List<ListClause> clauses = new ArrayList<>();
+        do {
+            Token keyword = consume(FOR, "expected 'for' in list comprehension");
+            Token binder = consume(IDENT, "expected a list comprehension binding");
+            if (peek().type() != IDENT || !peek().lexeme().equals("in"))
+                throw error(peek(), "expected 'in' after list comprehension binding");
+            advance();
+            clauses.add(new GeneratorClause(keyword, binder, parseExpression()));
+            while (match(IF)) {
+                Token guard = previous();
+                clauses.add(new GuardClause(guard, parseExpression()));
+            }
+        } while (check(FOR));
+        Token close = consume(RBRACKET, "expected ']' after list comprehension");
+        return new ListComprehensionSyntax(items.getFirst(), clauses, close);
     }
 
     private List<Ast.Expr> parseArgumentsUntil(Token.Type terminator) {

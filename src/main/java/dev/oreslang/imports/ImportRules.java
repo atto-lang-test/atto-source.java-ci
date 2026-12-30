@@ -157,12 +157,15 @@ public final class ImportRules {
         // Import grammar admission does not authorize linking. A synthetic
         // package identity must never fall through to a relative-file
         // resolver or host interop lookup.
-        if (packageSelector(imported.path()) != null) {
-            // Well-formed. ImportGraph and the evaluator reject it unless the
-            // package graph linker supplied its exact source unit.
-            if (!imported.wildcard() || imported.kind() != Ast.ImportKind.ALL
-                    || imported.namespace() == null || imported.namespace().isBlank()) {
-                throw new IllegalArgumentException("a package selector binds one namespace");
+        PackageSelector selection = packageSelector(imported.path());
+        if (selection != null) {
+            // ImportGraph and the evaluator require an exact source-unit resolution.
+            boolean namespace = imported.wildcard() && imported.kind() == Ast.ImportKind.ALL
+                    && imported.namespace() != null && !imported.namespace().isBlank();
+            boolean namedModule = !imported.wildcard() && imported.kind() == Ast.ImportKind.MODULE
+                    && imported.names().size() == 1 && selection.namespace().equals(imported.names().getFirst());
+            if (!namespace && !namedModule) {
+                throw new IllegalArgumentException("a package selector binds one namespace or explicit module");
             }
             return;
         }

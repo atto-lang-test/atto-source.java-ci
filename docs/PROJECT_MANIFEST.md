@@ -93,24 +93,28 @@ A `[package]` table describes a package. The rules are
 
 ```toml
 [package]
-name = "@acme/bar/app"
+name = "@acme.bar.app"
 version = "1.0.0"
 
 [dependencies]
-"@acme/bar/baz" = { path = "../baz" }
-"@acme/net/http" = "1.4.2"
+"@acme.bar.baz" = { path = "../baz" }
+"@acme.net.http" = "1.4.2"
 
 [namespaces]
 default = "src/lib.atto"
 tools = "src/tools.atto"
+
+[exports]
+"public/tools" = "tools"
 ```
 
 ```atto
-import tools from pkg '@acme/bar/baz';
-import default as baz from pkg '@acme/bar/baz';
+import tools from pkg '@acme.bar.baz';
+import default as baz from pkg '@acme.bar.baz';
+import module calculator from pkg '@acme.bar.baz/public/tools';
 ```
 
-A version dependency needs an `atto.lock` next to the root manifest and a
+A version dependency needs an `.atto.lock` next to the root manifest and a
 vendored copy whose SHA-256 matches it. The compiler never downloads packages,
 and it checks every package before it parses any of their sources.
 `ORESLANG_PATH` and environment variables do not apply inside a dependency.

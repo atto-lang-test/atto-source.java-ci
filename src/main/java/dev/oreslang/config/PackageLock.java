@@ -17,16 +17,17 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** {@code atto.lock} v1 (atto-spec language/package-dependencies-v1.md, section 4). Never fetches. */
-record PackageLock(String root, boolean offline, Map<String, Entry> packages) {
-    static final String FILE_NAME = "atto.lock";
+record PackageLock(String root, boolean offline, String usesDigest, Map<String, Entry> packages) {
+    static final String FILE_NAME = ".atto.lock";
     static final int MAX_PACKAGES = 512;
     private static final int MAX_BYTES = 256 * 1024;
     private static final int MAX_TREE_FILES = 4096;
     private static final long MAX_TREE_BYTES = 256L * 1024 * 1024;
     private static final Pattern FOLDER = Pattern.compile("[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*");
     private static final Pattern HEAD = Pattern.compile(
-            "# atto\\.lock v1: generated; do not edit by hand\n\\[lock]\nversion = \"([^\"\\\\\n]*)\"\n"
-                    + "root = \"([^\"\\\\\n]*)\"\noffline = \"(true|false)\"\n");
+            "# \\.atto\\.lock v1: generated from \\.zpkg\\.lock; do not edit by hand\n\\[lock]\nversion = \"([^\"\\\\\n]*)\"\n"
+                    + "root = \"([^\"\\\\\n]*)\"\noffline = \"(true|false)\"\n"
+                    + "(?:uses = \"\\.zpkg\\.lock\"\nuses_sha256 = \"([0-9a-f]{64})\"\n)?");
     private static final Pattern PACKAGE = Pattern.compile(
             "\n\\[\\[package]]\nname = \"([^\"\\\\\n]*)\"\nversion = \"([^\"\\\\\n]*)\"\n"
                     + "source = \"([^\"\\\\\n]*)\"\ntree_sha256 = \"([0-9a-f]{64})\"\ndeps = \"([^\"\\\\\n]*)\"\n");
@@ -40,7 +41,17 @@ record PackageLock(String root, boolean offline, Map<String, Entry> packages) {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_BYTES) {
             throw bad("must be a regular file of at most 256 KiB");
         }
-        return parse(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+        PackageLock lock = parse(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+        Path managerLock = file.resolveSibling(".zpkg.lock");
+        boolean present = Files.exists(managerLock, LinkOption.NOFOLLOW_LINKS);
+        if (lock.usesDigest() == null) {
+            if (present) throw bad("does not reference the existing .zpkg.lock");
+        } else if (!Files.isRegularFile(managerLock, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(managerLock) > MAX_BYTES
+                || !lock.usesDigest().equals(sha256(Files.readAllBytes(managerLock)))) {
+            throw bad(".zpkg.lock is missing or its digest changed");
+        }
+        return lock;
     }
 
     /** Only the canonical rendering matches, so there is one byte sequence per lock. */
@@ -71,7 +82,7 @@ record PackageLock(String root, boolean offline, Map<String, Entry> packages) {
             packages.put(name, new Entry(name, next.group(2), vendor(name, next.group(3)), next.group(4), deps));
             if (packages.size() > MAX_PACKAGES) throw bad("lists more than " + MAX_PACKAGES + " packages");
         }
-        return new PackageLock(head.group(2), head.group(3).equals("true"), packages);
+        return new PackageLock(head.group(2), head.group(3).equals("true"), head.group(4), packages);
     }
 
     private static String vendor(String name, String source) {
@@ -83,7 +94,7 @@ record PackageLock(String root, boolean offline, Map<String, Entry> packages) {
             }
             return folder;
         }
-        if (source.matches("registry:[a-z0-9@_/-]+")) return null;
+        if (source.matches("registry:[a-z0-9@_.-]+")) return null;
         throw bad("has an unknown source for '" + name + "'");
     }
 

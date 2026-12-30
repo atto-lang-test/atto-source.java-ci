@@ -32,7 +32,7 @@ public final class PackageGraph {
     private static final int MAX_SOURCES = 4096;
     private static final String COMPONENT = "[a-z0-9][a-z0-9_-]{0,63}";
     private static final Pattern NAME =
-            Pattern.compile("@" + COMPONENT + "/" + COMPONENT + "/" + COMPONENT + "|" + COMPONENT);
+            Pattern.compile("@" + COMPONENT + "\\." + COMPONENT + "\\." + COMPONENT + "|" + COMPONENT);
     private static final Pattern VERSION =
             Pattern.compile("(?:0|[1-9][0-9]{0,8})(?:\\.(?:0|[1-9][0-9]{0,8})){2}");
     private static final Pattern FOLDER = Pattern.compile("[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*");
@@ -262,7 +262,9 @@ public final class PackageGraph {
         TreeMap<String, Dependency> dependencies = new TreeMap<>();
         TomlTable table = table(folder, toml, "dependencies");
         for (String key : table.keySet()) {
-            if (!validName(key)) throw manifest(folder, "invalid dependency name '" + key + "'");
+            if (!validName(key) || (name != null && name.startsWith("@") && !key.startsWith("@"))) {
+                throw manifest(folder, "invalid dependency name '" + key + "'");
+            }
             dependencies.put(key, dependency(folder, key, table.get(List.of(key))));
         }
         if (!dependencies.isEmpty() && name == null) throw manifest(folder, "[dependencies] needs [package].name");
@@ -347,11 +349,7 @@ public final class PackageGraph {
      * {@code source} is a package name, optionally followed by an exported subpath.
      */
     public Selection select(Node importer, String source, String selector) throws IOException {
-        int end = -1;
-        for (int parts = source.startsWith("@") ? 3 : 1; parts > 0; parts--) {
-            end = source.indexOf('/', end + 1);
-            if (end < 0) break;
-        }
+        int end = source.indexOf('/');
         String name = end < 0 ? source : source.substring(0, end);
         Node owner = importer.dependencies.get(name);
         if (owner == null) {

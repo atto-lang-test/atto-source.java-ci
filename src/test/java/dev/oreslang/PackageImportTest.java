@@ -26,13 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs guests that import another package by name. Every accepted guest prints its result. */
 final class PackageImportTest {
-    private static final String BAZ = "[package]\nname = \"@acme/bar/baz\"\nversion = \"1.0.0\"\n";
+    private static final String BAZ = "[package]\nname = \"@acme.bar.baz\"\nversion = \"1.0.0\"\n";
     @TempDir Path temp;
 
     @BeforeEach
     void packages() throws Exception {
-        put("app/.atto.pkg.toml", "[package]\nname = \"@acme/bar/app\"\nversion = \"1.0.0\"\n"
-                + "[dependencies]\n\"@acme/bar/baz\" = { path = \"../baz\" }\n");
+        put("app/.atto.pkg.toml", "[package]\nname = \"@acme.bar.app\"\nversion = \"1.0.0\"\n"
+                + "[dependencies]\n\"@acme.bar.baz\" = { path = \"../baz\" }\n");
         put("baz/.atto.pkg.toml", BAZ + "[namespaces]\ndefault = \"src/lib.atto\"\n");
     }
 
@@ -51,7 +51,7 @@ final class PackageImportTest {
     }
 
     private String run(String body) throws Exception {
-        return run("import default as baz from pkg '@acme/bar/baz';\n" + body, Map.of());
+        return run("import default as baz from pkg '@acme.bar.baz';\n" + body, Map.of());
     }
 
     private static String print(String value) {
@@ -65,6 +65,23 @@ final class PackageImportTest {
 
     private static final String BOX = "define class Duo as\n  pub int left;\n  pub constructor(int left) { self.left = left; }\n"
             + "  pub mtd total(): int { return self.left * 2; }\nend\n";
+
+    @Test
+    void explicitModuleUsesTheDeclaredExportedSubpath() throws Exception {
+        put("baz/.atto.pkg.toml", BAZ + "[namespaces]\nrouting = \"src/lib.atto\"\n"
+                + "[exports]\n\"public/router\" = \"routing\"\n");
+        put("baz/src/lib.atto", "namespace routing;\ndefine pub module router as\n"
+                + "pub fnc twice(int value): int { return value * 2; }\nend\n");
+        String imported = "import module router from pkg '@acme.bar.baz/public/router';\n";
+        assertEquals("42", run(imported + print("router.twice(21)"), Map.of()));
+        assertEquals("42", run(imported.replace("router from", "router as alias from")
+                + print("alias.twice(21)"), Map.of()));
+        assertThrows(IllegalArgumentException.class, () -> run(imported.replace("public/router", "src/lib.atto")
+                + print("router.twice(21)"), Map.of()));
+        put("baz/src/lib.atto", "namespace routing;\ndefine private module router as\n"
+                + "pub fnc twice(int value): int { return value * 2; }\nend\n");
+        assertThrows(IllegalArgumentException.class, () -> run(imported + print("router.twice(21)"), Map.of()));
+    }
 
     @Test
     void reexportedClassIsUsable() throws Exception {
@@ -88,7 +105,7 @@ final class PackageImportTest {
     void reexportsRejectWhatThisCompilerCannotLink() {
         for (String line : List.of("export pub twice from './x.atto';", "export pub trait T from './x.atto';",
                 "export pub[pkg] fnc twice from './x.atto';", "export pub class A as B from './x.atto';",
-                "export pub fnc twice from pkg '@acme/bar/baz';", "export pub fnc twice from 'core.num';",
+                "export pub fnc twice from pkg '@acme.bar.baz';", "export pub fnc twice from 'core.num';",
                 "export pub fnc a as c, b as c from './x.atto';", "export pub fnc twice from './x.atto'")) {
             assertThrows(IllegalArgumentException.class, () -> Parser.parse(line + "\n"), line);
         }
@@ -142,7 +159,7 @@ final class PackageImportTest {
         put("baz/src/lib.atto", "import fnc one from \"${PLACE}/one.atto\";\npub fnc go(): int { return one(); }\n");
         put("baz/src/one.atto", "pub fnc one(): int { return 42; }\n");
         put("ambient/one.atto", "pub fnc one(): int { return 7; }\n");
-        String main = "import default as baz from pkg '@acme/bar/baz';\n" + print("baz.go()");
+        String main = "import default as baz from pkg '@acme.bar.baz';\n" + print("baz.go()");
         assertThrows(IllegalArgumentException.class, () -> run(main, Map.of("PLACE", ".")));
         put("baz/src/lib.atto", "import fnc one from \"one\";\npub fnc go(): int { return one(); }\n");
         Map<String, String> ambient = Map.of("ORESLANG_PATH", temp.resolve("ambient").toString());
@@ -163,7 +180,7 @@ final class PackageImportTest {
 
     @Test
     void packageImportWithoutItsLinkerFails() {
-        String source = "import default as baz from pkg '@acme/bar/baz';\npub fnc main(): int { return 42; }\n";
+        String source = "import default as baz from pkg '@acme.bar.baz';\npub fnc main(): int { return 42; }\n";
         var failure = assertThrows(IllegalArgumentException.class,
                 () -> new IncrementalCompiler().compile(Map.of("main.atto", source)));
         assertTrue(failure.getMessage().contains("E_NAMESPACE_LINK_REQUIRED"), failure.getMessage());
@@ -175,7 +192,7 @@ final class PackageImportTest {
 
     @Test
     void withoutAManifestThereAreNoPackages() throws Exception {
-        put("loose/main.atto", "import default as baz from pkg '@acme/bar/baz';\npub fnc main(): int { return 42; }\n");
+        put("loose/main.atto", "import default as baz from pkg '@acme.bar.baz';\npub fnc main(): int { return 42; }\n");
         var failure = assertThrows(IllegalArgumentException.class, () -> LinkedProgramRunner.validate(
                 temp.resolve("loose/main.atto"), Map.of(), null, dev.oreslang.runtime.PermissionCheckMode.COMPILE));
         assertTrue(failure.getMessage().contains("E_PACKAGE_UNDECLARED"), failure.getMessage());
