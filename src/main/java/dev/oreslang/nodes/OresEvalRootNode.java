@@ -6013,18 +6013,6 @@ public final class OresEvalRootNode extends RootNode {
                     // await select: suspend the task (never the carrier) until
                     // one arm commits, then evaluate that arm's value, which may
                     // itself suspend.
-                    OresFuture<ChannelRuntime.SelectResult> future;
-                    try {
-                        if (env.hasLiveMutexGuards()) {
-                            throw new IllegalStateException(
-                                    "cannot arm select while holding a live MutexGuard");
-                        }
-                        future = buildStaticSelectSet(valueSelect.select(), env)
-                                .selectAsync(runtimeSelectPolicy(valueSelect.select().policy()));
-                    } catch (RuntimeException | Error failure) {
-                        continuation.accept(task, null, failure);
-                        return;
-                    }
                     SourceValueCont winner = (t, value, failure) -> {
                         if (failure != null) {
                             continuation.accept(t, null, failure);
@@ -6041,6 +6029,23 @@ public final class OresEvalRootNode extends RootNode {
                         evalSuspendableExpr(t, valueSelect.armValues().get(result.index()),
                                 armEnv, continuation);
                     };
+                    OresFuture<ChannelRuntime.SelectResult> future;
+                    PreparedSelection prepared;
+                    try {
+                        if (env.hasLiveMutexGuards()) {
+                            throw new IllegalStateException(
+                                    "cannot arm select while holding a live MutexGuard");
+                        }
+                        prepared = new PreparedSelection(valueSelect.select(), env);
+                        future = prepared.hasLines ? null : prepared.selectSet().selectAsync(prepared.policy);
+                    } catch (RuntimeException | Error failure) {
+                        continuation.accept(task, null, failure);
+                        return;
+                    }
+                    if (prepared.hasLines) {
+                        prepared.start(task, winner);
+                        return;
+                    }
                     if (future.isDone()) {
                         Object chosen;
                         try {
@@ -9841,32 +9846,130 @@ public final class OresEvalRootNode extends RootNode {
             executeSelectedArm(selected, result, env, tailBarrier, false);
         }
 
-        private ChannelRuntime.SelectSet buildStaticSelectSet(
-                Ast.SelectStmt selected,
-                Env env) {
-            ArrayList<ChannelRuntime.SelectCase> cases =
-                    new ArrayList<>(selected.arms().size());
-            for (Ast.SelectArm arm : selected.arms()) {
-                switch (arm.operation()) {
-                    case DEFAULT -> cases.add(ChannelRuntime.defaultCase());
-                    case READ -> cases.add(ChannelRuntime.read(
-                            requireChannel(eval(arm.channel(), env), "readch select case")));
-                    case WRITE -> cases.add(ChannelRuntime.write(
-                            requireChannel(eval(arm.channel(), env), "writech select case"),
-                            eval(arm.value(), env)));
-                    case AWAIT -> {
-                        Object future = eval(arm.channel(), env);
-                        if (!(future instanceof OresFuture<?> typedFuture)) {
-                            throw new IllegalArgumentException(
-                                    "when await requires Oreslang Future<T> (not a host callback)");
+        private ChannelRuntime.SelectSet buildStaticSelectSet(Ast.SelectStmt selected, Env env) {
+            return new PreparedSelection(selected, env).selectSet();
+        }
+
+        /** Evaluate operands once. A readiness check offers a line without
+         * consuming it. Only the chosen index may commit that reservation. */
+        private final class PreparedSelection {
+            final ArrayList<ChannelRuntime.SelectCase> cases = new ArrayList<>();
+            final ChannelRuntime.SelectPolicy policy;
+            final ChannelRuntime.StaticSiteCursor cursor;
+            final Map<Integer, SourceTextTail> tails = new LinkedHashMap<>();
+            int inputIndex = -1;
+            boolean hasLines;
+            SourceStdin.Reader input;
+            SourceCleanupFrame cleanup;
+
+            PreparedSelection(Ast.SelectStmt selected, Env env) {
+                policy = runtimeSelectPolicy(selected.policy());
+                cursor = staticSelectCursor(selected);
+                for (var arm : selected.arms()) {
+                    switch (arm.operation()) {
+                        case DEFAULT -> cases.add(ChannelRuntime.defaultCase());
+                        case WRITE -> cases.add(ChannelRuntime.write(
+                                requireChannel(eval(arm.channel(), env), "writech select case"),
+                                eval(arm.value(), env)));
+                        case AWAIT -> {
+                            if (!(eval(arm.channel(), env) instanceof OresFuture<?> future))
+                                throw new IllegalArgumentException("when await requires Oreslang Future<T> (not a host callback)");
+                            cases.add(ChannelRuntime.await(future));
                         }
-                        cases.add(ChannelRuntime.await(typedFuture));
+                        case READ -> {
+                            Object endpoint = eval(arm.channel(), env);
+                            if (endpoint instanceof StdinFacade) {
+                                context.requireCapability(IsolatePolicy.Capability.STDIN, "select readch stdio.in");
+                                if (inputIndex >= 0) throw new IllegalArgumentException("duplicate stdin read");
+                                inputIndex = cases.size();
+                            } else if (endpoint instanceof OresObject object && object.owner.context == context
+                                    && object.owner.codeUnitId.equals("@std/fs.atto")
+                                    && object.klass.name().equals("TextTail")
+                                    && object.fields.get("handle") instanceof SourceTextTail tail) {
+                                if (tails.containsValue(tail)) throw new IllegalArgumentException("duplicate tail read");
+                                tails.put(cases.size(), tail);
+                            } else {
+                                cases.add(ChannelRuntime.read(requireChannel(endpoint, "readch select case")));
+                                continue;
+                            }
+                            cases.add(null);
+                            hasLines = true;
+                        }
                     }
                 }
             }
-            return ChannelRuntime.SelectSet.forStaticSite(
-                    cases,
-                    staticSelectCursor(selected));
+
+            ChannelRuntime.SelectSet selectSet() {
+                return ChannelRuntime.SelectSet.forStaticSite(cases, cursor);
+            }
+
+            void start(SourceTask task, SourceValueCont winner) {
+                try {
+                    if (inputIndex >= 0) input = context.sourceStdin().beginRead(task);
+                    cleanup = task.registerSourceCleanup((owner, finished) -> {
+                        if (input != null) input.close();
+                        finished.accept(owner, SourceFlow.normal());
+                    });
+                } catch (RuntimeException | Error failure) {
+                    if (input != null) input.close();
+                    winner.accept(task, null, failure);
+                    return;
+                }
+                poll(task, winner);
+            }
+
+            private void offer(int slot, Object value) {
+                // trySelect installs no pending waiters. It uses the same fair
+                // cursor for all reads, ready Futures and channel operations.
+                cases.set(slot, ChannelRuntime.await(value == null
+                        ? new OresFuture<Object>() : OresFuture.completed(value)));
+            }
+
+            private void poll(SourceTask task, SourceValueCont winner) {
+                var reserved = new java.util.HashMap<Integer, SourceTextTail.Reservation>();
+                ChannelRuntime.SelectResult chosen = null;
+                Throwable failure = null;
+                try {
+                    if (input != null) {
+                        var offer = input.poll();
+                        offer(inputIndex, offer == null ? null : lineResult(offer));
+                    }
+                    for (var entry : tails.entrySet()) {
+                        try {
+                            var line = entry.getValue().poll();
+                            if (line != null) reserved.put(entry.getKey(), line);
+                            offer(entry.getKey(), line);
+                        } catch (java.io.IOException ex) {
+                            offer(entry.getKey(), new ResultValue(false, new SourceTextTail.IoError(3, "Tail read failed")));
+                        }
+                    }
+                    chosen = selectSet().trySelect(policy).orElse(null);
+                    if (chosen == null) {
+                        task.suspend(context.vm().nextInputTick(), (owner, ignored, error) -> {
+                            if (error == null) poll(owner, winner);
+                            else finish(owner, winner, null, error);
+                        });
+                        return;
+                    }
+                    if (chosen.index() == inputIndex) input.commit();
+                    var line = reserved.get(chosen.index());
+                    if (line != null) {
+                        chosen = new ChannelRuntime.SelectResult(chosen.index(), ChannelRuntime.SelectOperation.READ,
+                                new ResultValue(true, new OptionValue(true, line.commit())));
+                    }
+                } catch (RuntimeException | Error error) {
+                    failure = error;
+                } finally {
+                    reserved.values().forEach(SourceTextTail.Reservation::close);
+                }
+                finish(task, winner, chosen, failure);
+            }
+
+            private void finish(SourceTask task, SourceValueCont winner, ChannelRuntime.SelectResult chosen, Throwable error) {
+                if (input != null) input.close();
+                task.disarmSourceCleanup(cleanup);
+                task.dispatchImmediateSourceCallback(() -> winner.accept(task, chosen, error));
+            }
         }
 
         private ChannelRuntime.StaticSiteCursor staticSelectCursor(Ast.SelectStmt selected) {

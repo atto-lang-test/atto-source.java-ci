@@ -2024,7 +2024,8 @@ public final class OwnershipChecker {
                     }
                     element = source.type.arguments().getFirst();
                 } else {
-                    element = channelElementType(source.type);
+                    element = arm.operation() == Ast.ChannelOperation.READ
+                            ? readElement(arm.channel(), source.type, scope) : channelElementType(source.type);
                 }
                 // Ownership must follow the actual event's source type, not
                 // the user's annotation. TypeChecker validates assignability,
@@ -8269,7 +8270,8 @@ public final class OwnershipChecker {
     }
 
     private Ast.TypeRef readElement(Ast.Expr operand, Ast.TypeRef type, Scope scope) {
-        if (operand instanceof Ast.MemberExpr endpoint && endpoint.receiver() instanceof Ast.NameExpr root
+        if ((type != null && type.name().equals("fs.TextTail"))
+                || operand instanceof Ast.MemberExpr endpoint && endpoint.receiver() instanceof Ast.NameExpr root
                 && root.name().equals("stdio") && scope.lookup("stdio") == null
                 && (endpoint.member().equals("in") || endpoint.member().equals("stdin"))) {
             return new Ast.TypeRef("Result", List.of(

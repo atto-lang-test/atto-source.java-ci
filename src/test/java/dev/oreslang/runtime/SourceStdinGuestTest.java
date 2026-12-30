@@ -46,6 +46,68 @@ final class SourceStdinGuestTest {
         assertEquals(42, run(body, "a".repeat(65537).getBytes(StandardCharsets.UTF_8)));
     }
 
+    @Test void guestSelectPreservesStdinAndTailAcrossARealPipe() throws Exception {
+        Path log = Files.writeString(temp.toRealPath().resolve("live.txt"), "initial\n");
+        Path source = Files.writeString(temp.resolve("main.atto"), """
+                import namespace fs from std.fs;
+                pub susp fnc main() -> int {
+                  val opened = fs.open_text_tail("%s", 2);
+                  if opened.is_err() do return 2; fi
+                  val tail = (take! opened).unwrap();
+                  tail.release_initial();
+                  stdio.out.write_line("ready");
+                  let int count = 0;
+                  loop {
+                    val selected = await select<Result<Option<String>, IoError>> fair over
+                      when readch tail: val line -> take! line,
+                      when readch stdio.in: val line -> take! line
+                    end;
+                    if selected.is_err() do return 3; fi
+                    val next = (take! selected).unwrap();
+                    if next.is_none() do break; fi
+                    stdio.out.write_line(next.unwrap());
+                    set count <- count + 1;
+                  }
+                  if tail.close().is_err() do return 4; fi
+                  return count + 38;
+                }
+                """.formatted(log));
+        Path errors = temp.resolve("stderr");
+        Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--enable-native-access=ALL-UNNAMED", "-cp", System.getProperty("surefire.test.class.path",
+                    System.getProperty("java.class.path")), "dev.oreslang.launcher.OresMain", "--platform=server",
+                "--allow-read=" + log, source.toString()).redirectError(errors.toFile()).start();
+        try {
+            var output = child.inputReader(StandardCharsets.UTF_8);
+            var input = child.getOutputStream();
+            assertEquals("ready", line(child, output, errors));
+            Files.writeString(log, "l1\n", java.nio.file.StandardOpenOption.APPEND);
+            assertEquals("l1", line(child, output, errors));
+            input.write(new byte[]{ (byte) 0xc3 });
+            input.flush();
+            Files.writeString(log, "l2\n", java.nio.file.StandardOpenOption.APPEND);
+            // A partial stdin scalar must not block the carrier or steal the tail's turn.
+            assertEquals("l2", line(child, output, errors));
+            input.write(new byte[]{ (byte) 0xa9, '\n', '\n' });
+            input.flush();
+            assertEquals("é", line(child, output, errors));
+            assertEquals("", line(child, output, errors));
+            input.close();
+            assertTrue(child.waitFor(10, TimeUnit.SECONDS));
+            assertEquals(42, child.exitValue(), Files.readString(errors));
+            assertNull(output.readLine());
+        } finally {
+            if (child.isAlive()) child.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static String line(Process child, java.io.BufferedReader input, Path errors) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        while (!input.ready() && child.isAlive() && System.nanoTime() < deadline) Thread.sleep(5);
+        assertTrue(input.ready(), Files.readString(errors));
+        return input.readLine();
+    }
+
     @Test void streamLeaseAndLosingArmCannotStealBytes() {
         Object owner = new Object();
         SourceStdin input = new SourceStdin();

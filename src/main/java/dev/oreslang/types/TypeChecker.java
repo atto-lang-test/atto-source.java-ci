@@ -8846,7 +8846,13 @@ public final class TypeChecker {
                         }
                         element = future.arguments().getFirst();
                     } else {
-                        element = channelElementType(source, "select " + arm.operation().name().toLowerCase());
+                        if (selected.mode() == Ast.WaitMode.BLOCKING && arm.operation() == Ast.ChannelOperation.READ
+                                && deref(source) instanceof Named endpoint && endpoint.arguments().isEmpty()
+                                && (endpoint.name().equals("stdio.stdin") || endpoint.name().equals("fs.TextTail"))) {
+                            element = lineResultType();
+                        } else {
+                            element = channelElementType(source, "select " + arm.operation().name().toLowerCase());
+                        }
                     }
                     if (arm.operation() == Ast.ChannelOperation.WRITE) {
                         requireAssignable(typeOf(arm.value(), env, generics, self), element, "writech select value");
