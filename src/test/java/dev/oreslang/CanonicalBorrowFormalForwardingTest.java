@@ -63,6 +63,24 @@ final class CanonicalBorrowFormalForwardingTest {
                 () -> OresCompiler.parseAndTypeCheck(base.replace("borrow! Box", "borrow! mut Box")));
     }
 
+    @Test void freshReadLoanCannotCrossLaterArgumentSuspension() {
+        String source = """
+                define class Box as
+                  pub val int value;
+                end
+                fnc fresh(): Box { return new Box(41); }
+                fnc read(borrow! Box value, int suffix): int { return value.value + suffix; }
+                suspends fnc later(): int { rt cooperate; return 1; }
+                pub suspends fnc main(): int { return read(fresh(), later()); }
+                """;
+        assertNotNull(Parser.parse(source));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(source));
+        assertTrue(failure.getMessage().contains("E_LOAN_SUSPEND"), failure::getMessage);
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(source.replace(
+                "return read(fresh(), later());", "val int suffix = later(); return read(fresh(), suffix);")));
+    }
+
     private static Ast.Param param(String type) {
         Ast.Program p = Parser.parse("fnc read(" + type + " data): int { return 42; }");
         return ((Ast.FunctionDecl) p.modules().getFirst().declarations().getFirst()).parameters().getFirst();

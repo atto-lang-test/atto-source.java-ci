@@ -153,6 +153,46 @@ final class ProjectedBorrowOwnershipTest {
     }
 
     @Test
+    void indexedReceiverDoesNotHideReadonlyIntermediateField() {
+        String source = """
+                define class Item as
+                  pub let int number;
+                end
+                define class Inner as
+                  pub let List<Item> locked;
+                end
+                define class Outer as
+                  pub let mut List<Inner> rows;
+                end
+                fnc bad(Outer mut outer): int {
+                  val view = borrow! mut outer.rows[0].locked[0];
+                  return view.number;
+                }
+                """;
+        assertNotNull(Parser.parse(source));
+        IllegalArgumentException readonly = assertThrows(IllegalArgumentException.class,
+                () -> TypeChecker.check(Parser.parse(source)));
+        assertTrue(readonly.getMessage().contains("read-only field 'locked'"), readonly.getMessage());
+        assertDoesNotThrow(() -> TypeChecker.check(Parser.parse(
+                source.replace("pub let List<Item> locked", "pub let mut List<Item> locked"))));
+    }
+
+    @Test
+    void actorOwnedProjectionCannotEscapeThroughBorrowReturn() {
+        String source = """
+                define actor Worker as
+                  let int value = 1;
+                  peek(): borrow int { return borrow! self.value; }
+                  receive(ActorMail<int> mail): void { return; }
+                end
+                """;
+        assertNotNull(Parser.parse(source));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> TypeChecker.check(Parser.parse(source)));
+        assertTrue(failure.getMessage().contains("E_ACTOR_LOAN_ESCAPE"), failure.getMessage());
+    }
+
+    @Test
     void lexicalProjectionBorrowCannotCrossAwait() {
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> TypeChecker.check(Parser.parse(TYPES + """
