@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <thread>
@@ -187,10 +188,40 @@ void test_dequeue_abort_restart_conservation() {
   std::cout << "PASS Forge dequeue abort conservation=256 HOST_ONLY\n";
 }
 
+void test_detached_fanout() {
+  using Bytes = std::vector<std::uint8_t>;
+  for (std::size_t n : {1u, 2u, 7u, 4096u, 1048576u}) {
+    Mailbox a(1, 1, n), b(2, 1, n);
+    auto ar = a.ref(), br = b.ref();
+    Bytes expected(n);
+    for (std::size_t i = 0; i < n; ++i) expected[i] = static_cast<std::uint8_t>(i * 31 + 7);
+    {
+      Bytes sender(n + 2, 0xad);
+      std::copy(expected.begin(), expected.end(), sender.begin() + 1);
+      auto slice = std::span(sender).subspan(1, n);
+      a.send(ar, slice);
+      require(b.try_send(br, slice), "second recipient refused exact-fit slice");
+      require(!a.try_send(ar, slice), "full mailbox accepted duplicate");
+      std::fill(sender.begin(), sender.end(), 0x13);
+    }
+    auto first = a.receive();
+    require(first && *first == expected, "first copy changed with sender");
+    first->front() = 0x8b;
+    auto second = std::get<Bytes>(b.poll(br));
+    require(second == expected && first->data() != second.data(), "recipient alias or corrupt slice");
+    second.front() = 0x2b;
+    a.close();
+    b.close();
+    require(first->front() == 0x8b && second.front() == 0x2b, "retirement changed delivered bytes");
+  }
+  std::cout << "PASS Forge detached fanout sizes=5 HOST_ONLY\n";
+}
+
 } // namespace
 
 int main() {
   try {
+    test_detached_fanout();
     test_dequeue_abort_restart_conservation();
     test_capacity_and_restart();
     test_parallel_producers();
