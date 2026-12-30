@@ -1135,6 +1135,10 @@ public final class Parser {
                     rootDeclarations.add(parseProtectedDeclaration(modifiers, annotations));
                     continue;
                 }
+                if (isCanonicalIsolatedActorHead()) {
+                    rootDeclarations.add(parseCanonicalStatelessIsolatedActor(modifiers, annotations));
+                    continue;
+                }
                 rejectUnloweredRuntimeEntityDeclaration();
                 ActorPrefix actorPrefix = parseActorPrefix();
                 if (match(ACTOR, ISOACTOR)) {
@@ -1968,6 +1972,9 @@ public final class Parser {
                     throw error(previous(), "enum methods are supported only on root enum declarations");
                 }
                 return enumeration;
+            }
+            if (isCanonicalIsolatedActorHead()) {
+                return parseCanonicalStatelessIsolatedActor(modifiers, annotations);
             }
             rejectUnloweredRuntimeEntityDeclaration();
             ActorPrefix actorPrefix = parseActorPrefix();
@@ -2938,6 +2945,34 @@ public final class Parser {
         rejectCallableStructuralAnnotation(annotations, "actor class declarations");
         rejectDiscardedDeclarationAnnotations(annotations, "actor class declarations");
         return recordVisibility(parseActorClass(kind, modifiers.visibility, prefix, modifiers.isAbstract), modifiers);
+    }
+
+    private boolean isCanonicalIsolatedActorHead() {
+        return isContextualIdentifier("isolated") && checkNext(ACTOR);
+    }
+
+    /** Admit the stateless source profile through the private actor arena and
+     * execution-domain path. Owned or inherited state still requires the
+     * separate sealed state-loan lowering before canonical admission. */
+    private Ast.Decl parseCanonicalStatelessIsolatedActor(
+            Modifiers modifiers, List<Ast.Annotation> annotations) {
+        Token head = advance();
+        consume(ACTOR, "expected actor after isolated");
+        modifiers = mergeModifiers(modifiers, parseModifiers());
+        validateOnlyVisibilityModifiers(modifiers, "isolated actors");
+        rejectCallableStructuralAnnotation(annotations, "isolated actor declarations");
+        rejectDiscardedDeclarationAnnotations(annotations, "isolated actor declarations");
+        Ast.Decl declaration = parseActorClass(
+                Ast.ActorKind.PRIVATE, modifiers.visibility, ActorPrefix.DEFAULT, false);
+        if (!(declaration instanceof Ast.ClassDecl actor)
+                || !actor.genericParameters().isEmpty() || !actor.parents().isEmpty()
+                || !actor.interfaces().isEmpty() || !actor.fields().isEmpty()
+                || !actor.sealedStateFields().isEmpty() || actor.constructor() != null
+                || actor.methods().stream().noneMatch(method -> method.name().equals("receive"))) {
+            throw error(head, "define isolated actor requires compiler-owned arena isolation and sealed "
+                    + "state-loan lowering; only the stateless receive profile is currently enabled");
+        }
+        return recordVisibility(actor, modifiers);
     }
 
     /** Preserve first-class syntax; executable lowering stays type-gated. */
