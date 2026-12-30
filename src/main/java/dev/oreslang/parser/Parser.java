@@ -5382,7 +5382,9 @@ public final class Parser {
 
             // `mut Foo f`: an exclusive (writable) loan formal, the same as `borrow mut Foo f`.
             if (!structural && check(MUT) && current + 2 < tokens.size()
-                    && tokens.get(current + 1).type() == IDENT && tokens.get(current + 2).type() == IDENT) {
+                    && tokens.get(current + 1).type() == IDENT
+                    && (tokens.get(current + 2).type() == IDENT || tokens.get(current + 2).type() == LT
+                        || tokens.get(current + 2).type() == DOT)) {
                 advance();
                 Ast.TypeRef type = parseTypeRef();
                 String name = consume(IDENT, "expected parameter name after mut type").lexeme();
@@ -14235,30 +14237,21 @@ public final class Parser {
                 if (!seenLabels.add(name)) {
                     throw error(previous(), "duplicate named argument '" + name + "'");
                 }
-                args.add(new Ast.NamedArgExpr(name, parseCallArgumentValue(true, terminator)));
+                args.add(new Ast.NamedArgExpr(name, parseCallArgumentValue(true)));
                 continue;
             }
             if (namedStarted) {
                 throw error(peek(), "positional arguments cannot follow named arguments");
             }
-            args.add(parseCallArgumentValue(false, terminator));
+            args.add(parseCallArgumentValue(false));
         } while (match(COMMA));
         return List.copyOf(args);
     }
 
-    // Call-only sugar for an explicit exclusive request on a named owner.
-    // Reuse the existing checked mutable-borrow AST; do not grant authority
-    // in the parser or extend general unary/aggregate expression syntax.
-    private Ast.Expr parseCallArgumentValue(boolean named, Token.Type terminator) {
-        // The explicit compatibility alias mut borrow! is already checked
-        // by the unary ownership path. Do not consume it as bare mut sugar.
-        if (check(MUT) && hasBangOwnershipAlias()) return parseExpression();
-        if (match(MUT)) {
-            Token owner = consume(IDENT, "expected named owner after mutable call argument");
-            if (!check(COMMA) && !check(terminator)) {
-                throw error(peek(), "mutable call argument requires a named owner");
-            }
-            return new Ast.UnaryExpr("&mut", new Ast.NameExpr(owner.lexeme()));
+    // The formal determines loan strength. Bare mut belongs on declarations.
+    private Ast.Expr parseCallArgumentValue(boolean named) {
+        if (check(MUT)) {
+            throw error(peek(), "E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! at the call site and mut on the parameter");
         }
         return named && canonicalAttoSource ? parseRecordFieldValue() : parseExpression();
     }
