@@ -39,6 +39,88 @@ final class ContinuationPayloadOwnershipTest {
                 ExecutionProfile.serverJit(), new ByteArrayOutputStream(), err).exitStatus(), err.toString());
     }
 
+    private static final String SELECTOR = """
+            define class Status as
+              pub val bool follower_finished;
+              pub val int code;
+            end
+            define class Outcome as
+              pub val int code;
+              pub val Option<Future<int>> pending;
+            end
+            susp fnc run_scoped(bool block_work, Channel<bool> barrier,
+                    take! Future<int> follower_done) -> Outcome {
+              val work = task<int> {
+                if block_work do val signal = readch barrier; fi
+                return 7;
+              };
+              val work_done = work.get_ready();
+              val selected = await select<Status> fair over
+                when await work_done: int code -> new Status(false, code),
+                when await follower_done: int code -> new Status(true, code)
+              end;
+              if selected.follower_finished do
+                work.cancel_task();
+                return new Outcome(2, None);
+              fi
+              return new Outcome(selected.code, Some(take! follower_done));
+            }
+            """;
+
+    @Test void losingFutureRightReturnsThroughSelectiveRecord(@TempDir Path root) throws Exception {
+        String main = """
+                pub susp fnc main() -> int {
+                  val Channel<bool> barrier = Channel<bool>.bounded(1);
+                  val follower = task<int> { val signal = readch barrier; return 35; };
+                  val follower_done = follower.get_ready();
+                  val result = await run_scoped(false, barrier, take! follower_done);
+                  val code = result.code;
+                  val pending = take! result.pending;
+                  if pending.is_none() do return 1; fi
+                  val future = (take! pending).unwrap();
+                  writech barrier, true;
+                  return code + await future;
+                }
+                """;
+        Path file = Files.writeString(root.resolve("main.atto"), SELECTOR + main);
+        LinkedProgramRunner.validate(file, Map.of());
+        var err = new ByteArrayOutputStream();
+        assertEquals(42, LinkedProgramRunner.runWithExitStatus(file, IsolatePolicy.developer(),
+                ExecutionProfile.serverJit(), new ByteArrayOutputStream(), err).exitStatus(), err.toString());
+    }
+
+    @Test void winningFollowerConsumesRightAndCancelsTheWork(@TempDir Path root) throws Exception {
+        String main = """
+                pub susp fnc main() -> int {
+                  val Channel<bool> barrier = Channel<bool>.bounded(1);
+                  val follower = task<int> { return 35; };
+                  val follower_done = follower.get_ready();
+                  val result = await run_scoped(true, barrier, take! follower_done);
+                  val code = result.code;
+                  val pending = take! result.pending;
+                  if pending.is_some() do return 1; fi
+                  return code + 40;
+                }
+                """;
+        Path file = Files.writeString(root.resolve("main.atto"), SELECTOR + main);
+        LinkedProgramRunner.validate(file, Map.of());
+        var err = new ByteArrayOutputStream();
+        assertEquals(42, LinkedProgramRunner.runWithExitStatus(file, IsolatePolicy.developer(),
+                ExecutionProfile.serverJit(), new ByteArrayOutputStream(), err).exitStatus(), err.toString());
+        // The public Future<T> parameter can be either an ordinary Future or
+        // a projected one-shot TaskFuture receipt. This erased provenance must
+        // fail closed at observation even across a returned owned record.
+        String invalid = SELECTOR.replace("return new Outcome(2, None);",
+                "return new Outcome(2, Some(take! follower_done));")
+                + main.replace("if pending.is_some() do return 1; fi\n  return code + 40;",
+                "val receipt = (take! pending).unwrap();\n  return await receipt;");
+        Files.writeString(file, invalid);
+        var failure = assertThrows(RuntimeException.class, () -> LinkedProgramRunner.runWithExitStatus(
+                file, IsolatePolicy.developer(), ExecutionProfile.serverJit(),
+                new ByteArrayOutputStream(), new ByteArrayOutputStream()));
+        assertTrue(failure.toString().contains("E_TASK_RESULT_CONSUMED"), failure.toString());
+    }
+
     private static void reject(String source, String diagnostic) {
         var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(source));
         assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
