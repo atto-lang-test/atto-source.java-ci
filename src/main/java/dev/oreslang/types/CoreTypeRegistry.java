@@ -327,7 +327,8 @@ public final class CoreTypeRegistry {
      */
     public static boolean protectedIdentity(String name) {
         if ("ArithmeticOverflowError".equals(name) || "DivisionByZeroError".equals(name)
-                || "SqliteNativeHandle".equals(name)) return true;
+                || "SqliteNativeHandle".equals(name) || "TextTailNativeHandle".equals(name)
+                || "IoError".equals(name)) return true;
         TypeInfo info = TYPES.get(name);
         if (info == null) return false;
         if (info.kind() == Kind.CONSTRUCTOR) return true;

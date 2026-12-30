@@ -15,6 +15,7 @@ import dev.oreslang.types.ReadonlyShapeProjectionV1;
 import dev.oreslang.types.TypeChecker;
 import dev.oreslang.parser.Parser;
 import dev.oreslang.runtime.OresContext;
+import dev.oreslang.runtime.SourceTextTail;
 import dev.oreslang.runtime.OresVector;
 import dev.oreslang.runtime.ProcessExitSignal;
 import dev.oreslang.runtime.CapabilityChecker;
@@ -1673,6 +1674,10 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Invocation functionInvocation(Ast.FunctionDecl fn, List<?> args) {
+            if (codeUnitId.equals("@std/fs.atto") && fn.name().equals("open_text_tail")
+                    && "fs".equals(declarationModules.get(fn))) {
+                return invokableInvocation(this::openTextTail, args);
+            }
             if (codeUnitId.equals("@std/db/sqlite.atto") && fn.name().equals("open_readonly")
                     && "sqlite".equals(declarationModules.get(fn))) {
                 return invokableInvocation(values -> sqliteResult(context.sourceSqlite().openReadonly(
@@ -1687,11 +1692,65 @@ public final class OresEvalRootNode extends RootNode {
 
         private Invocation methodInvocation(OresObject receiver, Ast.MethodDecl method, List<?> args) {
             requireSnapshotDispatchReceiver(receiver, method);
+            if (codeUnitId.equals("@std/fs.atto") && receiver.owner == this
+                    && receiver.klass.name().equals("TextTail")) {
+                return invokableInvocation(values -> tailMethod(receiver, method.name(), values), args);
+            }
             if (codeUnitId.equals("@std/db/sqlite.atto") && receiver.owner == this
                     && Set.of("Connection", "Statement").contains(receiver.klass.name())) {
                 return invokableInvocation(values -> sqliteMethod(receiver, method.name(), values), args);
             }
             return new Invocation(this, InvocationKind.METHOD, receiver, method, objectArguments(args));
+        }
+
+        private long tailIndex(Object value) {
+            if (!(value instanceof Number number) || !isIntegral(number)) {
+                throw new IllegalArgumentException("Text tail index must be integral");
+            }
+            return number.longValue();
+        }
+
+        private Object openTextTail(List<Object> args) {
+            requireTwo(args, "fs.open_text_tail");
+            String path = requireString(args.getFirst(), "fs.open_text_tail");
+            long window = tailIndex(args.get(1));
+            Ast.ClassDecl klass = findClass("fs.TextTail");
+            if (klass == null) throw new IllegalStateException("Missing checked fs.TextTail declaration");
+            if (window < 1 || window > 10_000) {
+                return new ResultValue(false, new SourceTextTail.IoError(1, "Invalid tail window"));
+            }
+            try {
+                var handle = SourceTextTail.open(context, path, window);
+                return new ResultValue(true, new OresObject(this, klass, new LinkedHashMap<>(Map.of("handle", handle))));
+            } catch (SecurityException denied) {
+                return new ResultValue(false, new SourceTextTail.IoError(5, "Read denied"));
+            } catch (java.io.IOException | IllegalArgumentException failure) {
+                return new ResultValue(false, new SourceTextTail.IoError(3, "Tail open failed"));
+            }
+        }
+
+        private Object tailMethod(OresObject receiver, String method, List<Object> args) {
+            if (!(receiver.fields.get("handle") instanceof SourceTextTail tail)) {
+                throw new IllegalStateException("Expected registered fs.TextTail");
+            }
+            if (method.equals("initial_at")) {
+                requireOne(args, "TextTail.initial_at");
+                return tail.initialAt(tailIndex(args.getFirst()));
+            }
+            requireZero(args, "TextTail." + method);
+            return switch (method) {
+                case "initial_count" -> tail.initialCount();
+                case "release_initial" -> { tail.releaseInitial(); yield null; }
+                case "close" -> {
+                    try {
+                        yield tail.retire() ? new ResultValue(true, true)
+                                : new ResultValue(false, new SourceTextTail.IoError(4, "Tail closed or busy"));
+                    } catch (java.io.IOException failure) {
+                        yield new ResultValue(false, new SourceTextTail.IoError(3, "Tail close failed"));
+                    }
+                }
+                default -> throw new IllegalStateException("Unknown TextTail method " + method);
+            };
         }
 
         private boolean isSqliteCapability(Object value) {
@@ -13198,6 +13257,13 @@ public final class OresEvalRootNode extends RootNode {
                     case "stderr" -> output.stderr();
                     default -> throw new IllegalArgumentException(
                             "unknown ProcessOutput member " + name);
+                };
+            }
+            if (receiver instanceof SourceTextTail.IoError failure) {
+                return switch (name) {
+                    case "code" -> failure.code();
+                    case "message" -> failure.message();
+                    default -> throw new IllegalArgumentException("unknown IoError member " + name);
                 };
             }
             if (receiver instanceof dev.oreslang.runtime.NativeChildProcesses.ProcessError failure) {

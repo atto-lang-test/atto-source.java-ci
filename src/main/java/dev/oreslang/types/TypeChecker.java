@@ -64,7 +64,7 @@ public final class TypeChecker {
             "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
             "Generator", "AsyncGenerator", "AsyncIterator", "IteratorResult",
             "File", "BinaryFile", "ChildProcess", "ExitStatus", "ProcessOutput", "ProcessError",
-            "SqliteNativeHandle",
+            "SqliteNativeHandle", "TextTailNativeHandle", "IoError",
             "HttpServer", "HttpExchange", "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
             "TcpConnection", "UdpSocket", "UdpPacket",
             "NioConnection", "NioListener", "NioReader", "NioWriter");
@@ -7741,6 +7741,13 @@ public final class TypeChecker {
                         case "stdout", "stderr" -> Primitive.STRING;
                         default -> throw new IllegalArgumentException(
                                 "unknown ProcessOutput member '" + member.member() + "'");
+                    };
+                }
+                if (processType.name().equals("IoError")) {
+                    return switch (member.member()) {
+                        case "code" -> Primitive.INT;
+                        case "message" -> Primitive.STRING;
+                        default -> throw new IllegalArgumentException("unknown IoError member " + member.member());
                     };
                 }
                 if (processType.name().equals("ProcessError")) {
