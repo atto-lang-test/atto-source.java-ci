@@ -7649,11 +7649,9 @@ public final class Parser {
                 // ownership checks own write authority. No transfer is implied.
                 value = rhs;
             } else {
-                // Binding transfer has its own checked intrinsic Copy lane.
-                // A transfer arrow neither requests nor implies a deep copy.
-                // Affine/nominal local transfer remains separately gated.
-                value = rhs instanceof Ast.LiteralExpr literal
-                        && (literal.value() instanceof Long || literal.value() instanceof Boolean)
+                // Fresh operator results have no binding to retire. For
+                // other sources prove the transfer without requesting a copy.
+                value = isFreshUpdateValue(rhs)
                         ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
             }
         } else {
@@ -7663,6 +7661,23 @@ public final class Parser {
         if (wrapped) consume(RPAREN, "expected ')' after explicit update");
         return new Ast.AssignExpr(target, value);
     }
+
+    private static boolean isFreshUpdateValue(Ast.Expr value) {
+        return switch (value) {
+            case Ast.LiteralExpr literal ->
+                    literal.value() instanceof Long || literal.value() instanceof Boolean
+                            || literal.value() instanceof String;
+            // Only operators that compute a new scalar or string. An operator
+            // that can yield one of its operands must stay on the copy lane.
+            case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.operator());
+            case Ast.UnaryExpr unary -> java.util.Set.of("-", "!", "~").contains(unary.operator());
+            default -> false;
+        };
+    }
+
+    private static final java.util.Set<String> FRESH_UPDATE_OPERATORS = java.util.Set.of(
+            "+", "-", "*", "/", "<<<", ">>>", "&", "|", "^^",
+            "<", "<=", ">", ">=", "eq", "neq", "&&", "||");
 
     // The place of an explicit update: a local (`set x ...`), a field of an
     // explicit receiver (`set self.f ...`, `set obj.f.g ...`). Field writes

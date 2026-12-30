@@ -3034,6 +3034,16 @@ public final class OwnershipChecker {
                 }
                 case "copy", "copy!!", "$binding_transfer" -> {
                     ValueInfo source = checkExpr(argument, scope, false);
+                    // A named string descriptor can have borrowed backing.
+                    // Until its storage provenance is available, preserve the
+                    // binding-transfer rejection for such aliases. Literals and
+                    // concatenations arrive as fresh updates from the parser.
+                    if (runtime.operation().equals("$binding_transfer")
+                            && argument instanceof Ast.NameExpr && source.type != null
+                            && Set.of("string", "String").contains(source.type.name())) {
+                        throw error(E_COPY_GRAPH_UNPROVEN,
+                                "binding transfer of a named string requires proof of its backing storage");
+                    }
                     CopyPolicyProjection projected = copyProjectionPolicy(argument, scope);
                     if (projected != null && projected.noCopy()) {
                         throw error(E_COPY_FORBIDDEN, "rt copy of @NoCopy field '" + projected.origin() + "'");
