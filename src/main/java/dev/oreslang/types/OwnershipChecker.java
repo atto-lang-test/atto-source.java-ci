@@ -384,8 +384,8 @@ public final class OwnershipChecker {
 
     /** The imported generic selected by a call that spells every type argument, or null. */
     /**
-     * The signature alone describes every ownership effect of this function: it
-     * runs to completion, and its result cannot carry a loan back to the caller.
+     * The signature describes how this function uses its arguments, and its
+     * result cannot carry a loan back to the caller. Parking is not described.
      */
     private boolean hasLinkedOwnershipSignature(Ast.FunctionDecl fn) {
         return fn.kind() == Ast.CallableKind.FNC && fn.actorKind() == Ast.ActorKind.NONE
@@ -2505,6 +2505,10 @@ public final class OwnershipChecker {
             return checkExpr(unary.operand(), scope, false);
         }
         if (expr instanceof Ast.RuntimeCallExpr runtime) {
+            if (runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT)) {
+                checkExpr(runtime.arguments().getFirst(), scope, false);
+                return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
+            }
             if (runtime.operation().equals("spawn")) {
                 if (runtime.arguments().size() != 1
                         || !(runtime.arguments().getFirst() instanceof Ast.NewExpr created)) {
@@ -3632,7 +3636,9 @@ public final class OwnershipChecker {
                 // The other unit's own check proves that a borrowed parameter
                 // does not outlive the call, so the declared loans are enough.
                 foreignParams.addAll(linked.parameters());
-                recordRuntimeParkingCall(linked, scope, linked.name());
+                // Its body may still park the caller, which the signature does
+                // not say, so no loan or guard may already be live here.
+                checkSuspensionBorrows(scope, "call imports::" + qualified.member());
                 checkArguments(call.arguments(), linked.parameters(), scope,
                         "function imports::" + qualified.member(), false);
                 // Nominal names belong to the other unit, so only scalars keep a type.
