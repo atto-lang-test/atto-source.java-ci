@@ -854,10 +854,13 @@ public final class OwnershipChecker {
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
     /** Provisional signature only. Check the defining unit against it before publishing a build. */
-    public static Set<Ast.Param> exportedMethodReads(Ast.Program source) {
+    public static Set<Ast.Param> exportedMethodReads(
+            Ast.Program source, Map<String, Ast.ClassDecl> linkedClasses) {
         // Analysis must not invalidate checked Task admissions on a cached program.
         var isolated = new Ast.Program(source.namespace(), source.imports(), source.modules(), source.exports());
-        return new OwnershipChecker(isolated).exportedMethodReads();
+        var checker = new OwnershipChecker(isolated);
+        linkedClasses.forEach(checker.classes::putIfAbsent);
+        return checker.exportedMethodReads();
     }
 
     private Set<Ast.Param> exportedMethodReads() {
@@ -5179,8 +5182,16 @@ public final class OwnershipChecker {
             Ast.MemberExpr member,
             List<Ast.Expr> arguments,
             Scope scope) {
-        Ast.TypeRef receiver = receiverType(member.receiver(), scope);
-        if (receiver == null
+        // A chain of the builtin literal replacement operation preserves
+        // String. Only inspect syntax here. checkExpr below performs the
+        // actual evaluation-order and argument ownership checks once.
+        Ast.Expr base = member.receiver();
+        while (base instanceof Ast.CallExpr call && call.arguments().size() == 2
+                && call.callee() instanceof Ast.MemberExpr link && link.member().equals("replace_literal")) {
+            base = link.receiver();
+        }
+        Ast.TypeRef receiver = receiverType(base, scope);
+        if (receiver == null || findClass(receiver.name()) != null || hasLocalTypeAliasNamed(receiver.name())
                 || !(receiver.name().equals("string") || receiver.name().equals("String"))) {
             return null;
         }
@@ -7450,6 +7461,17 @@ public final class OwnershipChecker {
             }
             Ast.TypeRef type = receiverType(member, scope);
             return isPrimitiveCopyType(type) && isCopyType(type) ? type : null;
+        }
+        if (expr instanceof Ast.CallExpr call && call.arguments().size() == 1
+                && call.callee() instanceof Ast.MemberExpr member && member.member().equals("get")
+                && member.receiver() instanceof Ast.NameExpr) {
+            Ast.TypeRef receiver = receiverType(member.receiver(), scope);
+            if (receiver == null || !Set.of("Array", "List").contains(receiver.name())
+                    || findClass(receiver.name()) != null || hasLocalTypeAliasNamed(receiver.name())
+                    || receiver.arguments().size() != 1) return null;
+            Ast.TypeRef element = receiver.arguments().getFirst();
+            return isPrimitiveCopyType(element) && isCopyType(element)
+                    && findClass(element.name()) == null && !hasLocalTypeAliasNamed(element.name()) ? element : null;
         }
         if (!(expr instanceof Ast.BinaryExpr binary)) return null;
         Ast.TypeRef left = provenComputedCopyType(binary.left(), scope, depth + 1);

@@ -87,8 +87,7 @@ public final class IncrementalCompiler {
     // itself). The expanded AST is used for graph linking and ABI indexing.
     // Both are immutable source-derived facts, never checked/borrow-authority.
     private record ParsedUnit(
-            String sourceDigest, String abiDigest,
-            Ast.Program rawProgram, Ast.Program program, Set<Ast.Param> readSlots) { }
+            String sourceDigest, Ast.Program rawProgram, Ast.Program program) { }
 
     public synchronized BuildResult compile(Map<String, String> sources) {
         return compile(sources, Map.of());
@@ -206,14 +205,11 @@ public final class IncrementalCompiler {
                 } catch (IllegalArgumentException invalid) {
                     throw new SourceUnitDiagnosticException(id, "", "", invalid);
                 }
-                var reads = OwnershipChecker.exportedMethodReads(expandedProgram);
-                unit = new ParsedUnit(
-                        sourceDigest, abiDigest(expandedProgram, reads), rawProgram, expandedProgram, reads);
+                unit = new ParsedUnit(sourceDigest, rawProgram, expandedProgram);
                 reparsed.add(id);
             }
             stagedParsed.put(id, unit);
             parsed.put(id, unit.program());
-            abiHashes.put(id, unit.abiDigest());
         }
 
         // Revalidate the complete current package snapshot before any cache
@@ -272,6 +268,23 @@ public final class IncrementalCompiler {
             resolvedBindings.put(id, List.copyOf(targets));
         }
 
+        // The same spelling can denote a different class after an import
+        // changes. Resolve nominal identities before classifying read loans.
+        Set<Ast.Param> readSlots = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        Map<Ast.Param, Ast.Param> origins = new java.util.IdentityHashMap<>();
+        Map<String, LinkedClasses> linkedById = new LinkedHashMap<>();
+        for (var entry : parsed.entrySet()) {
+            String id = entry.getKey();
+            var linked = linkedPublicClasses(id, entry.getValue(), parsed, normalizedImportResolutions, origins);
+            linkedById.put(id, linked);
+            var reads = OwnershipChecker.exportedMethodReads(entry.getValue(), linked.ownershipClasses());
+            readSlots.addAll(reads);
+            abiHashes.put(id, abiDigest(entry.getValue(), reads));
+        }
+        origins.forEach((linked, original) -> {
+            if (readSlots.contains(original)) readSlots.add(linked);
+        });
+
         LinkedHashSet<String> dirty = new LinkedHashSet<>();
         LinkedHashSet<String> abiChanged = new LinkedHashSet<>();
         for (String id : normalized.keySet()) {
@@ -308,8 +321,6 @@ public final class IncrementalCompiler {
             }
         }
 
-        Set<Ast.Param> readSlots = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-        for (var unit : stagedParsed.values()) readSlots.addAll(unit.readSlots());
         LinkedHashMap<String, CompiledUnit> next = new LinkedHashMap<>();
         LinkedHashSet<String> rebuilt = new LinkedHashSet<>();
         LinkedHashSet<String> reused = new LinkedHashSet<>();
@@ -322,8 +333,7 @@ public final class IncrementalCompiler {
             }
 
             Ast.Program checked;
-            LinkedClasses linked = linkedPublicClasses(
-                    id, parsed.get(id), parsed, normalizedImportResolutions, readSlots);
+            LinkedClasses linked = linkedById.get(id);
             LinkedHashMap<String, Ast.InterfaceDecl> contracts = new LinkedHashMap<>(
                     linkedImportedContracts(id, parsed.get(id), parsed, normalizedImportResolutions));
             for (Map.Entry<String, Ast.InterfaceDecl> trait : linkedImportedTraits(
@@ -502,7 +512,7 @@ public final class IncrementalCompiler {
             Map<String, Ast.ClassDecl> ownershipClasses) { }
 
     private static Ast.ClassDecl qualifyLinkedClass(String alias, Ast.ModuleDecl module,
-            Ast.ClassDecl original, Set<Ast.Param> readSlots) {
+            Ast.ClassDecl original, Map<Ast.Param, Ast.Param> origins) {
         // Qualifying sibling types may rebuild method parameters. Map each
         // slot by declaration identity and index, never by short type name.
         var linked = ForeignModuleQualifier.qualify(alias, module, original);
@@ -511,7 +521,7 @@ public final class IncrementalCompiler {
                 var method = original.methods().get(i);
                 var rewritten = linked.methods().get(i);
                 for (int j = 0; j < method.parameters().size(); j++) {
-                    if (readSlots.contains(method.parameters().get(j))) readSlots.add(rewritten.parameters().get(j));
+                    origins.put(rewritten.parameters().get(j), method.parameters().get(j));
                 }
             }
         }
@@ -522,7 +532,7 @@ public final class IncrementalCompiler {
             String unitId,
             Ast.Program importer,
             Map<String, Ast.Program> parsed,
-            Map<String, Map<String, String>> importResolutions, Set<Ast.Param> readSlots) {
+            Map<String, Map<String, String>> importResolutions, Map<Ast.Param, Ast.Param> origins) {
         LinkedHashMap<String, Ast.ClassDecl> linked = new LinkedHashMap<>();
         LinkedHashMap<String, Map<String, Ast.TypeAliasDecl>> aliases = new LinkedHashMap<>();
         LinkedHashMap<String, Ast.ClassDecl> ownershipClasses = new LinkedHashMap<>();
@@ -544,7 +554,7 @@ public final class IncrementalCompiler {
                                 && klass.actorKind() == Ast.ActorKind.NONE) {
                             String qualified = imported.namespace() + "." + klass.name();
                             Ast.ClassDecl linkedClass =
-                                    qualifyLinkedClass(imported.namespace(), module, klass, readSlots);
+                                    qualifyLinkedClass(imported.namespace(), module, klass, origins);
                             if (ownershipClasses.putIfAbsent(qualified, linkedClass) != null
                                     || linked.putIfAbsent(qualified, linkedClass) != null) {
                                 throw new IllegalArgumentException(
@@ -604,7 +614,7 @@ public final class IncrementalCompiler {
                             // Signatures name sibling module classes by short
                             // name; the importer only reaches them as alias.X.
                             Ast.ClassDecl linkedClass =
-                                    qualifyLinkedClass(moduleAlias, selected, klass, readSlots);
+                                    qualifyLinkedClass(moduleAlias, selected, klass, origins);
                             if (ownershipClasses.putIfAbsent(qualified, linkedClass) != null
                                     || linked.putIfAbsent(qualified, linkedClass) != null) {
                                 throw new IllegalArgumentException(
