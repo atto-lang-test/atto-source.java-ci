@@ -7550,7 +7550,7 @@ public final class Parser {
             }
         } else {
             initializer = !transfer && (startsListBang() || startsStdComp(BANG))
-                    ? checkedCompRequired() : parseDirectIntrinsicTupleInitializer(type);
+                    ? parseComprehensionExpr() : parseDirectIntrinsicTupleInitializer(type);
         }
         if (functionShorthand && !(initializer instanceof Ast.LambdaExpr)) {
             throw error(previous(), "'const fnc' requires a lambda initializer");
@@ -11934,50 +11934,35 @@ public final class Parser {
                 && tokens.get(current + 4).type() == FOR;
     }
 
-    // A body is syntax owned by the comprehension, never a free-standing
-    // expression or an argument list. Only the clause operands are expressions.
-    sealed interface CompQualifier permits CompFor, CompWhen {}
-    record CompFor(String binder, Ast.Expr source) implements CompQualifier {}
-    record CompWhen(Ast.Expr predicate) implements CompQualifier {}
-    record CompProjection(Ast.Expr value) {}
-    record CompBody(List<CompQualifier> qualifiers, CompProjection projection) {
-        CompBody {
-            qualifiers = List.copyOf(qualifiers);
-            if (qualifiers.isEmpty() || !(qualifiers.getFirst() instanceof CompFor))
-                throw new IllegalArgumentException("comprehension requires an initial generator");
-            java.util.Objects.requireNonNull(projection);
-        }
-    }
-
     private Ast.Expr compOperand(String role) {
         if (check(COMMA) || check(RPAREN) || check(SEMICOLON) || check(EOF))
             throw error(peek(), "E_COMP_OPERAND: missing " + role + " expression");
         return parseExpression();
     }
 
-    CompBody parseComprehensionBody() {
+    Ast.CompBody parseComprehensionBody() {
         boolean shortForm = startsListBang();
         boolean bare = shortForm || startsStdComp(BANG);
         if (!bare && !startsStdComp(LPAREN)) throw error(peek(), "expected comprehension with leading for");
         current += shortForm ? 2 : 4;
         if (bare && adjacent(previous(), peek()))
             throw error(peek(), "E_COMP_BOUNDARY: separate '!' from 'for'");
-        List<CompQualifier> qualifiers = new ArrayList<>();
+        List<Ast.CompQualifier> qualifiers = new ArrayList<>();
         // At this boundary only, ARROW belongs to the projection clause.
         // Inside compOperand it retains its ordinary zero-arity lambda meaning.
         while (!match(ARROW)) {
             if (match(FOR)) {
                 Token binder = consume(IDENT, "expected comprehension binding");
                 if (!matchContextualIdentifier("in")) throw error(peek(), "expected 'in' after binding");
-                qualifiers.add(new CompFor(binder.lexeme(), compOperand("source")));
+                qualifiers.add(new Ast.CompFor(binder.lexeme(), compOperand("source")));
             } else if (matchWhenKeyword()) {
-                qualifiers.add(new CompWhen(compOperand("guard")));
+                qualifiers.add(new Ast.CompWhen(compOperand("guard")));
             } else {
                 throw error(peek(), "E_COMP_CLAUSE: expected 'for', 'when' or '->' in comprehension");
             }
             consume(COMMA, "expected ',' after comprehension clause");
         }
-        CompProjection projection = new CompProjection(compOperand("projection"));
+        Ast.CompProjection projection = new Ast.CompProjection(compOperand("projection"));
         if (check(COMMA))
             throw error(peek(), "E_COMP_FINAL: projection must be the final clause");
         if (bare) {
@@ -11985,33 +11970,30 @@ public final class Parser {
         } else {
             consume(RPAREN, "expected ')' after comprehension projection");
         }
-        return new CompBody(qualifiers, projection);
+        return new Ast.CompBody(qualifiers, projection);
     }
 
-    // Only the closed list compiler sees these identity keys. Never pass a
-    // program containing unresolved comprehension sites to ordinary backends.
-    private java.util.IdentityHashMap<Ast.Expr, CompBody> listSites;
+    // Keep unqualified backends fail-closed until their visitors implement this node.
+    private boolean listProfile;
 
-    static <T> T lowerListProgram(String source,
-            java.util.function.BiFunction<Ast.Program, java.util.IdentityHashMap<Ast.Expr, CompBody>, T> lower) {
+    static Ast.Program parseListProgram(String source) {
         Parser p = strictParser(source);
-        p.listSites = new java.util.IdentityHashMap<>();
-        return lower.apply(p.parseProgram(), p.listSites);
+        p.listProfile = true;
+        return p.parseProgram();
     }
 
-    private Ast.Expr checkedCompRequired() {
+    private Ast.Expr parseComprehensionExpr() {
         Token start = peek();
-        CompBody body = parseComprehensionBody();
-        if (listSites != null) {
-            Ast.Expr site = new Ast.NameExpr("$list$" + listSites.size());
-            listSites.put(site, body);
-            return site;
-        }
-        throw error(start, "E_STD_COMP_LOWERING: checked AOT comprehension lowering is unavailable");
+        var form = startsListBang() ? Ast.ComprehensionForm.LIST_BANG
+                : startsStdComp(BANG) ? Ast.ComprehensionForm.QUALIFIED_BANG
+                : Ast.ComprehensionForm.QUALIFIED_CALL;
+        var body = parseComprehensionBody();
+        if (!listProfile) throw error(start, "E_STD_COMP_LOWERING: use the bounded list AOT compiler");
+        return new Ast.ComprehensionExpr(form, body, start.line(), start.column());
     }
 
     private Ast.Expr parsePrimary() {
-        if (startsStdComp(LPAREN)) return checkedCompRequired();
+        if (startsStdComp(LPAREN)) return parseComprehensionExpr();
         Ast.TypeRef leadingResult = tryLeadingLambdaResult();
         if (leadingResult != null) return parsePipeLambda(false, false, leadingResult);
         if (check(LT) && !checkAdjacentPair(LT)) {

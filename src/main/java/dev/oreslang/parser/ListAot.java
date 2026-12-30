@@ -17,7 +17,8 @@ public final class ListAot {
     private record Value(Kind kind, String id, long lo, long hi, int capacity) {}
     private final Map<String, Value> scope = new HashMap<>();
     private final StringBuilder java = new StringBuilder(), storage = new StringBuilder(), ir = new StringBuilder();
-    private int serial, slots, work;
+    private int serial, slots, work, comprehensions;
+    private int activationBound = 1;
     private String fresh() { return "v" + serial++; }
     private static void require(boolean ok, String code) {
         if (!ok) throw new IllegalArgumentException(code);
@@ -41,6 +42,11 @@ public final class ListAot {
     private static Value bool(String id) { return new Value(Kind.BOOL, id, 0, 1, 0); }
 
     private Value expr(Ast.Expr e) {
+        if (e instanceof Ast.ComprehensionExpr c) {
+            require(c.form() == Ast.ComprehensionForm.LIST_BANG || !scope.containsKey("std"), "E_LIST_STD_SHADOW");
+            require(++comprehensions <= 32, "E_LIST_COUNT");
+            return comprehension(c.body());
+        }
         if (e instanceof Ast.NameExpr n) {
             Value v = scope.get(n.name());
             require(v != null, "E_LIST_SCOPE");
@@ -127,7 +133,7 @@ public final class ListAot {
         ir.append("  store i64 ").append(next).append(", ptr ").append(ref(a)).append("n\n");
     }
 
-    private Value comprehension(Parser.CompBody body) {
+    private Value comprehension(Ast.CompBody body) {
         require(body.qualifiers().size() <= 32, "E_LIST_DEPTH");
         int j = java.length(), ll = ir.length();
         String dest = fresh();
@@ -144,20 +150,26 @@ public final class ListAot {
         return result;
     }
 
-    private Value clauses(Parser.CompBody body, int depth, int bound, String dest) {
+    private Value clauses(Ast.CompBody body, int depth, int bound, String dest) {
         if (depth == body.qualifiers().size()) {
             Ast.Expr projection = body.projection().value();
+            int saved = activationBound;
+            activationBound = Math.multiplyExact(saved, bound);
             if (projection instanceof Ast.LiteralExpr lit && lit.value() instanceof String)
                 throw new IllegalArgumentException("E_LIST_PROJECTION");
             Value item = expr(projection);
+            activationBound = saved;
             require(item.kind == Kind.INT, "E_LIST_PROJECTION");
             Value result = new Value(Kind.LIST, dest, item.lo, item.hi, bound);
             append(result, item);
             return result;
         }
         String exit = fresh(), enter = fresh();
-        if (body.qualifiers().get(depth) instanceof Parser.CompWhen guard) {
+        if (body.qualifiers().get(depth) instanceof Ast.CompWhen guard) {
+            int saved = activationBound;
+            activationBound = Math.multiplyExact(saved, bound);
             Value test = expr(guard.predicate());
+            activationBound = saved;
             require(test.kind == Kind.BOOL, "E_LIST_GUARD");
             emit("if (" + test.id + ") {", "br i1 " + ref(test) + ", label %" + enter + ", label %" + exit);
             label(enter);
@@ -167,12 +179,15 @@ public final class ListAot {
             java.append("    }\n");
             return out;
         }
-        Parser.CompFor gen = (Parser.CompFor) body.qualifiers().get(depth);
+        Ast.CompFor gen = (Ast.CompFor) body.qualifiers().get(depth);
+        int saved = activationBound;
+        activationBound = Math.multiplyExact(saved, bound);
         Value source = expr(gen.source());
+        activationBound = saved;
         require(source.kind == Kind.LIST, "E_LIST_ITERABLE");
         long visits = (long) bound * source.capacity;
-        require(visits <= 65536 - work, "E_LIST_WORK");
-        work += (int) visits;
+        require(visits <= 65536 && visits * activationBound <= 65536 - work, "E_LIST_WORK");
+        work += (int) visits * activationBound;
         String idx = fresh(), test = fresh(), name = fresh();
         storage.append("  %").append(idx).append(" = alloca i64\n");
         emit("for (int " + idx + " = 0; " + idx + " < " + source.id + "n; ++" + idx + ") {",
@@ -202,12 +217,12 @@ public final class ListAot {
     }
 
     static Output compileSource(String source) {
-        return Parser.lowerListProgram(source, ListAot::lower);
+        return lower(Parser.parseListProgram(source));
     }
 
-    private static Output lower(Ast.Program p, IdentityHashMap<Ast.Expr, Parser.CompBody> sites) {
+    private static Output lower(Ast.Program p) {
         require(p.namespace() == null && p.imports().isEmpty() && p.exports().isEmpty()
-                && p.modules().size() == 1 && !sites.isEmpty(), "E_LIST_PROGRAM");
+                && p.modules().size() == 1, "E_LIST_PROGRAM");
         var module = p.modules().getFirst();
         require(module.name().equals(Parser.ROOT_MODULE) && module.declarations().size() == 1
                 && module.annotations().isEmpty() && module.contracts().isEmpty(), "E_LIST_MODULE");
@@ -219,24 +234,23 @@ public final class ListAot {
                 && f.annotations().isEmpty() && f.genericParameters().isEmpty() && f.genericSpecs().isEmpty()
                 && f.effects().equals(Ast.EffectSpec.none()) && Ast.TypeRef.simple("int").equals(f.returnType())
                 && !f.body().isEmpty() && f.body().size() <= 128, "E_LIST_MAIN");
-        return new ListAot().compile(f.body(), sites);
+        return new ListAot().compile(f.body());
     }
 
-    private Output compile(List<Ast.Stmt> statements, IdentityHashMap<Ast.Expr, Parser.CompBody> sites) {
+    private Output compile(List<Ast.Stmt> statements) {
         var integer = Ast.TypeRef.simple("int");
         var list = new Ast.TypeRef("List", List.of(integer), false);
         for (int i = 0; i < statements.size()-1; ++i) {
             if (!(statements.get(i) instanceof Ast.BindingStmt b) || b.kind() != Ast.BindingKind.VAL
                     || b.inferredTypeName() != null || scope.containsKey(b.name()) || b.name().equals("std"))
                 throw new IllegalArgumentException("E_LIST_BINDING");
-            var body = sites.remove(b.initializer());
-            Value v = body == null ? expr(b.initializer()) : comprehension(body);
+            Value v = expr(b.initializer());
             require(v.kind == Kind.INT && integer.equals(b.declaredType())
                     || v.kind == Kind.LIST && list.equals(b.declaredType())
-                    && (body != null || b.initializer() instanceof Ast.ListExpr), "E_LIST_DESTINATION");
+                    && (b.initializer() instanceof Ast.ComprehensionExpr || b.initializer() instanceof Ast.ListExpr), "E_LIST_DESTINATION");
             scope.put(b.name(), v);
         }
-        require(sites.isEmpty(), "E_LIST_SITE");
+
         if (!(statements.getLast() instanceof Ast.ReturnStmt ret))
             throw new IllegalArgumentException("E_LIST_RETURN");
         if (ret.value() instanceof Ast.ConditionalExpr c) {
@@ -249,6 +263,7 @@ public final class ListAot {
             int code = exitCode(ret.value());
             emit("System.exit(" + code + ");", "ret i32 " + code);
         }
+        require(comprehensions > 0, "E_LIST_PROGRAM");
         return new Output("public final class Guest { public static void main(String[] args) {\n"
                 + java + "} }\n", "declare i32 @memcmp(ptr, ptr, i64)\ndefine i32 @main() {\nentry:\n"
                 + storage + ir + "}\n");

@@ -39,6 +39,18 @@ public final class ListAotTest {
         reject(prefix + "for x in xs, -> x; val List<int> alias = r" + suffix, "E_LIST_DESTINATION");
         String longHead = "pub fnc main(): int { val List<int> xs = [1, 2]; val List<int> r = ";
         String body = "for x in xs, when x > 1, -> x * 2";
+        var ast = Parser.parseListProgram(prefix + body + suffix);
+        var main = (dev.oreslang.ast.Ast.FunctionDecl) ast.modules().getFirst().declarations().getFirst();
+        var binding = (dev.oreslang.ast.Ast.BindingStmt) main.body().get(1);
+        if (!(binding.initializer() instanceof dev.oreslang.ast.Ast.ComprehensionExpr c)
+                || c.form() != dev.oreslang.ast.Ast.ComprehensionForm.LIST_BANG
+                || c.line() != 1 || c.column() != prefix.indexOf("list!") + 1)
+            throw new AssertionError(binding);
+        reject(prefix + "for std in xs, for y in std.comprehension(for n in xs, -> n), -> y"
+                + suffix, "E_LIST_STD_SHADOW");
+        reject(prefix + "for a in xs, ".repeat(10)
+                + "for b in std.comprehension(" + "for c in xs, ".repeat(6) + "-> c), -> b"
+                + suffix, "E_LIST_WORK");
         var shortForm = ListAot.compileSource(prefix + body + suffix);
         for (String form : new String[]{"std.comprehension! " + body, "std.comprehension(" + body + ")"}) {
             if (!shortForm.equals(ListAot.compileSource(longHead + form + suffix)))

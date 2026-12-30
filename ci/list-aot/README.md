@@ -31,3 +31,13 @@ execution are accepted. Bound the profile to 32 qualifiers per comprehension,
 The element-slot bound counts static sites. The Java target may allocate
 temporary arrays repeatedly. These limits are compiler profile restrictions,
 not language guarantees. The LLVM target assumes a 64-bit host with libc.
+
+The list profile retains an Ast.ComprehensionExpr with head location and
+ordered clause operands. Qualified calls can supply a dependent generator
+source. The bound on visits includes activations of inner comprehensions.
+Ordinary parser modes still refuse to hand these nodes to unprepared visitors.
+
+Run `z3 ci/list-aot/bounds.smt2` and expect five unsat results. These are
+local mathematical obligations for initialized prefixes, filtered append,
+nested cardinality and integer bounds. They do not prove that emitted
+instructions refine the model, or establish general ownership safety.

@@ -22,8 +22,8 @@ public final class ListComprehensionParserV1Test {
         String pending = "E_STD_COMP_LOWERING";
         String body = "for x in numbers, when x > 3, -> x * x";
         var baseline = new Parser(new Lexer("std.comprehension(" + body + ")").scan()).parseComprehensionBody();
-        if (baseline.qualifiers().size() != 2 || !(baseline.qualifiers().getFirst() instanceof Parser.CompFor)
-                || !(baseline.qualifiers().getLast() instanceof Parser.CompWhen)
+        if (baseline.qualifiers().size() != 2 || !(baseline.qualifiers().getFirst() instanceof Ast.CompFor)
+                || !(baseline.qualifiers().getLast() instanceof Ast.CompWhen)
                 || !(baseline.projection().value() instanceof Ast.BinaryExpr))
             throw new AssertionError(baseline);
         for (String expr : new String[]{"std.comprehension(" + body + ")",
@@ -43,9 +43,9 @@ public final class ListComprehensionParserV1Test {
         String pairs = "for x in xs, for y in ys, when x > y, -> x * y";
         var product = new Parser(new Lexer("std.comprehension(" + pairs + ")").scan()).parseComprehensionBody();
         if (product.qualifiers().size() != 3
-                || !(product.qualifiers().get(0) instanceof Parser.CompFor x) || !x.binder().equals("x")
-                || !(product.qualifiers().get(1) instanceof Parser.CompFor y) || !y.binder().equals("y")
-                || !(product.qualifiers().get(2) instanceof Parser.CompWhen guard)
+                || !(product.qualifiers().get(0) instanceof Ast.CompFor x) || !x.binder().equals("x")
+                || !(product.qualifiers().get(1) instanceof Ast.CompFor y) || !y.binder().equals("y")
+                || !(product.qualifiers().get(2) instanceof Ast.CompWhen guard)
                 || !(guard.predicate() instanceof Ast.BinaryExpr predicate) || !predicate.operator().equals(">")
                 || !(product.projection().value() instanceof Ast.BinaryExpr value) || !value.operator().equals("*"))
             throw new AssertionError(product);
