@@ -374,8 +374,10 @@ final class SourceTaskCancelTest {
 
     @Test
     void taskCanObserveItsOwnCancellationRequestAndStopEarly() throws Exception {
-        // A task that returns after its cancellation was requested still
-        // reports #cancelled (Kotlin semantics): the request won.
+        // A running task may observe the request and return early. A task
+        // parked at a cooperative backedge instead enters cancellation unwind
+        // before its next body statement. In both schedules its own cleanup
+        // observes the authenticated request, once, before #cancelled.
         assertEquals("false|stopped-early|#cancelled", run("""
                 define class Flag as
                   pub let int value = 0;
@@ -384,13 +386,19 @@ final class SourceTaskCancelTest {
                   val flag = SharedMutex.new(new Flag());
                   stdio.stdout.write(task_cancel_requested());
                   let Future<void> child = task {
+                    defer {
+                      if task_cancel_requested() then
+                        stdio.stdout.write("|stopped-early");
+                      else
+                        stdio.stdout.write("|unexpected-success");
+                      fi
+                    };
                     block {
                       val g = flag.lock();
                       g.value = 1;
                     }
                     loop {
                       if task_cancel_requested() then
-                        stdio.stdout.write("|stopped-early");
                         return;
                       fi
                     }
