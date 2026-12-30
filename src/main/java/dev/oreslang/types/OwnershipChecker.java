@@ -347,6 +347,11 @@ public final class OwnershipChecker {
                         && fn.visibility() == Ast.Visibility.PUBLIC
                         && fn.genericParameters().isEmpty()) {
                     checker.putFunctionSlot(alias + "." + fn.name(), fn);
+                } else if (declaration instanceof Ast.InterfaceDecl iface
+                        && iface.visibility() == Ast.Visibility.PUBLIC && !iface.moduleContract()
+                        && iface.declarationKind() != Ast.InterfaceKind.ACTOR_CONTRACT) {
+                    String qualified = alias + "." + iface.name();
+                    checker.interfaces.put(qualified, iface);
                 }
             }
         }
