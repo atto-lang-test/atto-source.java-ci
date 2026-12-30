@@ -362,7 +362,7 @@ public final class StaticNominalAotCompiler {
             var f = callable.function;
             if (f.async() || f.suspends() || f.generator() || f.structural() || f.nonLexical() || f.trapped()
                     || f.actorKind() != Ast.ActorKind.NONE || !f.genericParameters().isEmpty()
-                    || f.namedLifetimes() != null || f.kind() != Ast.CallableKind.FNC
+                    || f.kind() != Ast.CallableKind.FNC
                     || !f.annotations().isEmpty() || !f.effects().equals(Ast.EffectSpec.none()))
                 throw unsupported("unsupported synchronous function " + f.name());
         } else if (callable.method != null) {
@@ -378,8 +378,10 @@ public final class StaticNominalAotCompiler {
         Ast.TypeRef resultRef = callable.constructor != null ? null
                 : callable.function != null ? callable.function.returnType() : callable.method.returnType();
         boolean borrowedResult = resultRef != null && resultRef.isBorrow();
-        if (borrowedResult && !checkedFieldProjection(callable))
-            throw unsupported("borrowed result requires a checked single-input field projection");
+        boolean namedSelector = callable.function != null && callable.function.namedLifetimes() != null;
+        if (borrowedResult && !(namedSelector ? checkedNamedSelector(callable) : checkedFieldProjection(callable)))
+            throw unsupported("borrowed result requires a checked returning loan contract");
+        if (namedSelector && !borrowedResult) throw unsupported("named lifetime selector must return a loan");
         Type result = callable.constructor != null ? nominal(callable.owner)
                 : type(callable.module, borrowedResult ? resultRef.borrowedTarget() : resultRef);
         if (callable.owner != null) layout(callable.owner);
@@ -447,6 +449,29 @@ public final class StaticNominalAotCompiler {
         Field projected = layout(owner.nominal).fields.get(member.member());
         return projected != null && projected.type.reference()
                 && projected.type.equals(type(callable.module, f.returnType().borrowedTarget()));
+    }
+
+    /** The production NamedLifetimeSelectorProfile validates all declaration
+     * and use sites. Lower only its direct readonly formal returns, keeping
+     * the result in borrowed mode. Lifetime names have no runtime value. */
+    private boolean checkedNamedSelector(Callable callable) {
+        Ast.FunctionDecl fn = callable.function;
+        Ast.NamedLifetimeContract contract = fn.namedLifetimes();
+        if (contract == null || fn.visibility() != Ast.Visibility.PRIVATE || fn.returnType().mutableBorrow())
+            return false;
+        List<Ast.Stmt> body = fn.body();
+        if (body.size() == 1) return namedReturn(body.getFirst(), contract);
+        if (body.size() != 2 || !(body.getFirst() instanceof Ast.IfStmt selection)
+                || selection.branches().size() != 1 || !selection.elseBody().isEmpty()) return false;
+        Ast.IfBranch branch = selection.branches().getFirst();
+        return branch.body().size() == 1
+                && namedReturn(branch.body().getFirst(), contract)
+                && namedReturn(body.getLast(), contract);
+    }
+
+    private static boolean namedReturn(Ast.Stmt statement, Ast.NamedLifetimeContract contract) {
+        return statement instanceof Ast.ReturnStmt ret && ret.value() instanceof Ast.NameExpr origin
+                && contract.resultLifetime().equals(contract.parameterLifetimes().get(origin.name()));
     }
 
     private static String callCode(Code code, boolean charge, String arguments) {
@@ -695,8 +720,14 @@ public final class StaticNominalAotCompiler {
                     if (left.type == TEXT) yield copy(TEXT, "(" + l + " + " + r + ")");
                     require(INT, left.type); yield copy(INT, "Math.addExact(" + l + ", " + r + ")");
                 }
-                case "-", "*" -> {
-                    require(INT, left.type); yield copy(INT, "Math." + (b.operator().equals("-") ? "subtractExact" : "multiplyExact") + "(" + l + ", " + r + ")");
+                case "-", "*", "/" -> {
+                    require(INT, left.type);
+                    String operation = switch (b.operator()) {
+                        case "-" -> "subtractExact";
+                        case "*" -> "multiplyExact";
+                        default -> "divideExact";
+                    };
+                    yield copy(INT, "Math." + operation + "(" + l + ", " + r + ")");
                 }
                 case "<", "<=", ">", ">=" -> { require(INT, left.type); yield copy(BOOL, "(" + l + " " + b.operator() + " " + r + ")"); }
                 case "&&", "||" -> { require(BOOL, left.type); yield copy(BOOL, "(" + l + " " + b.operator() + " " + r + ")"); }

@@ -73,6 +73,38 @@ final class StaticNominalAotCompilerTest {
     }
 
     @Test
+    void namedLifetimeSelectorUsesBothRealInputRecords() throws Exception {
+        Path entry = Files.writeString(root.resolve("named.atto"), """
+                define class Record as pub val int key; end
+                fnc select_value<lt! a>(bool first, Borrow<Record, lt=a> left,
+                        Borrow<Record, lt=a> right): Borrow<Record, lt=a> {
+                    if first do return left; fi
+                    return right;
+                }
+                pub fnc main(): int {
+                    val left = new Record(84);
+                    val right = new Record(2);
+                    val n = select_value(true, left, right).key;
+                    val d = select_value(false, left, right).key;
+                    return n / d;
+                }
+                """);
+        Path output = root.resolve("named-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(42L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+        }
+        String escaping = Files.readString(entry).replace("val n = select_value(true, left, right).key;",
+                "val view = select_value(true, left, right); val n = view.key;");
+        Path invalid = Files.writeString(root.resolve("escaped.atto"), escaping);
+        Path invalidOutput = root.resolve("escaped-classes");
+        var error = assertThrows(RuntimeException.class, () ->
+                StaticNominalAotCompiler.compileExecutable(invalid, Map.of(), invalidOutput));
+        assertTrue(error.getMessage().contains("E_LIFETIME"), error::toString);
+        assertFalse(Files.exists(invalidOutput));
+    }
+
+    @Test
     void rejectsUnsupportedReachableOperationWithoutArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("option.atto"), """
                 fnc option(): Option<int> { return Some(1); }
