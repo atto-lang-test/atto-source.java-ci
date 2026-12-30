@@ -105,7 +105,19 @@ class Parser {
     if (!runtime_entry_ && tok_.text=="define") {
       Parser probe(source_);
       probe.next();
-      if (probe.tok_.text=="struct") return probe.grouped_getter(true);
+      // A struct header alone is insufficient. Preserve ordinary diagnostics
+      // for ungrouped declarations, including unsupported serde contracts.
+      if (probe.take("struct") && probe.tok_.kind==Kind::Word) {
+        probe.next();
+        if (probe.take("as") && probe.take("pub") && probe.tok_.kind==Kind::Word) {
+          probe.next();
+          if (probe.take(":") && probe.take("int") && probe.take(";") &&
+              probe.take("end") && probe.tok_.text=="impl") {
+            next();
+            return grouped_getter(true);
+          }
+        }
+      }
     }
     // A file-scoped namespace is declaration metadata only; this stage-0
     // bootstrap does not gain imports, packages or actor state by admitting it.
