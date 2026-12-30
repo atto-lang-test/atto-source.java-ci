@@ -3879,7 +3879,7 @@ public final class OwnershipChecker {
                     && currentInstanceMethodOwner.actorMessageContract().emits() != null) {
                 if (lambdaBodyDepth != 0 || !(currentParkingCallable instanceof Ast.MethodDecl receive)
                         || !receive.name().equals("receive") || emit.arguments().size() != 1)
-                    throw error(E_BORROW, "E_ACTOR_EMITS: direct receive continuation required");
+                    throw error(E_BORROW, "actor emit requires a direct receive continuation");
                 checkExplicitSuspension(scope, "await emit");
                 Ast.Expr argument = emit.arguments().getFirst();
                 ValueInfo value = checkExpr(argument, scope, true);
