@@ -1452,7 +1452,12 @@ public final class OwnershipChecker {
     private void releaseUnusedDirectLoan(Ast.BindingStmt binding, List<Ast.Stmt> body,
                                          int next, Scope scope, int[] fuel) {
         Ast.Expr operand;
-        if (binding.initializer() instanceof Ast.RuntimeCallExpr rt
+        VarState bound = scope.locals.get(binding.name());
+        boolean fieldView = bound != null && bound.inferredFieldView;
+        if (fieldView && binding.initializer() instanceof Ast.CallExpr call) {
+            operand = call.arguments().getFirst();
+            if (operand instanceof Ast.RuntimeCallExpr explicit) operand = explicit.arguments().getFirst();
+        } else if (binding.initializer() instanceof Ast.RuntimeCallExpr rt
                 && rt.operation().equals("borrow") && rt.arguments().size() == 1) {
             operand = rt.arguments().getFirst();
         } else if (binding.initializer() instanceof Ast.UnaryExpr unary
@@ -1481,6 +1486,10 @@ public final class OwnershipChecker {
                     || findClass(target.name()) != null) return;
         }
         for (int i = next; i < body.size(); i++) {
+            if (fieldView && fuel[0] > 0 && independentFieldViewCall(body.get(i), binding.name(), scope)) {
+                --fuel[0];
+                continue;
+            }
             if (!loanAbsentFromStatement(body.get(i), binding.name(), fuel, 0)) return;
         }
         // The same lease is released exactly once: scope.close observes
@@ -1508,6 +1517,24 @@ public final class OwnershipChecker {
     // alias, lease, callable or aggregate). The receiver must be exactly the
     // contiguous direct loan's binder. The original release helper checks
     // provenance and the entire remaining suffix before releasing.
+    // An unshadowed, lexical module function cannot capture the caller's
+    // local view. Its one explicit argument must be another named place.
+    // Normal argument loan checking still runs when checking this statement.
+    private boolean independentFieldViewCall(Ast.Stmt statement, String view, Scope scope) {
+        if (!(statement instanceof Ast.ExprStmt stmt) || !(stmt.expression() instanceof Ast.CallExpr call)
+                || call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                || !(call.callee() instanceof Ast.NameExpr callee) || scope.lookup(callee.name()) != null
+                || call.arguments().size() != 1
+                || !(call.arguments().getFirst() instanceof Ast.RuntimeCallExpr loan)
+                || !loan.operation().equals("borrow") || loan.arguments().size() != 1
+                || !(loan.arguments().getFirst() instanceof Ast.NameExpr actual)
+                || actual.name().equals(view) || scope.lookup(actual.name()) == null) return false;
+        Ast.FunctionDecl fn = findFunction(callee.name(), 1);
+        return fn != null && !fn.nonLexical() && !fn.async() && !fn.suspends() && !fn.generator()
+                && fn.kind() == Ast.CallableKind.FNC && fn.actorKind() == Ast.ActorKind.NONE
+                && fn.parameters().size() == 1 && fn.parameters().getFirst().type().isBorrow();
+    }
+
     private boolean isNonescapingScalarRead(Ast.BindingStmt read,
                                             Ast.BindingStmt prior, Scope scope) {
         // Java val is const mut. A proven primitive COPY result has no
@@ -2548,6 +2575,7 @@ public final class OwnershipChecker {
             }
         }
         ValueInfo value;
+        boolean inferredFieldView = false;
         boolean requestFuture = directSourceRequest(binding.initializer(), scope);
         if (requestFuture) {
             if (binding.kind() != Ast.BindingKind.VAL || binding.declaredType() != null)
@@ -2586,6 +2614,11 @@ public final class OwnershipChecker {
             value = checkLambda(lambda, scope, binding.name(), binding.declaredType());
         } else {
             value = checkExpr(binding.initializer(), scope, true);
+            if (isBorrowValue(value) && value.borrowSource == null
+                    && binding.initializer() instanceof Ast.CallExpr call) {
+                value = inferredFieldView(call, scope, value);
+                inferredFieldView = value.borrowSource != null;
+            }
         }
 
         if (recursiveLambda) {
@@ -2698,6 +2731,7 @@ public final class OwnershipChecker {
                 Origin.LOCAL);
         state.borrowSource = value.borrowSource;
         state.borrowLease = value.borrowLease;
+        state.inferredFieldView = inferredFieldView;
         state.sourceRequestFuture = requestFuture;
         state.taskResultTaken = priorTaskOwner != null && ownershipRoot(priorTaskOwner).taskResultTaken;
         state.taskResultReceipt = storedType.name().equals("Future") && (explicitReceipt
@@ -7133,6 +7167,40 @@ public final class OwnershipChecker {
                     || (state.type != null && state.type.isBorrow()));
     }
 
+    /** Use a checked single-origin field projection only for a direct,
+     * local call. Retain the whole owner through the view's last use.
+     * Unknown provenance still fails in retainBorrowForBinding. */
+    private ValueInfo inferredFieldView(Ast.CallExpr call, Scope scope, ValueInfo result) {
+        if (result.type == null || !result.type.isBorrow() || result.type.mutableBorrow()
+                || call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()
+                || !(call.callee() instanceof Ast.NameExpr name) || scope.lookup(name.name()) != null
+                || call.arguments().size() != 1) return result;
+        Ast.FunctionDecl fn = findFunction(name.name(), 1);
+        if (fn == null || fn.kind() != Ast.CallableKind.FNC || fn.namedLifetimes() != null
+                || fn.async() || fn.suspends() || fn.generator() || fn.trapped()
+                || fn.actorKind() != Ast.ActorKind.NONE || !fn.genericParameters().isEmpty()
+                || fn.parameters().size() != 1 || !result.type.equals(fn.returnType())
+                || fn.body().size() != 1 || !(fn.body().getFirst() instanceof Ast.ReturnStmt ret)
+                || !(ret.value() instanceof Ast.RuntimeCallExpr loan) || !loan.operation().equals("borrow")
+                || loan.arguments().size() != 1 || !(loan.arguments().getFirst() instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr root)) return result;
+        Ast.Param input = fn.parameters().getFirst();
+        if (!input.name().equals(root.name()) || input.type() == null || !input.type().isBorrow()
+                || input.type().mutableBorrow() || input.consuming() || input.structural()) return result;
+        Ast.Expr actual = call.arguments().getFirst();
+        if (actual instanceof Ast.RuntimeCallExpr explicit && explicit.operation().equals("borrow")
+                && explicit.arguments().size() == 1) actual = explicit.arguments().getFirst();
+        if (!(actual instanceof Ast.NameExpr owner)) return result;
+        VarState source = requireState(scope, owner.name());
+        if (source.kind != ValueKind.MOVE_ONLY || source.aliasSource != null
+                || !source.type.equals(input.type().borrowedTarget()) || findClass(source.type.name()) == null
+                || isActorConfinedBorrow(source)) return result;
+        requireUsable(source, owner.name(), false);
+        validateBorrow(source, false);
+        if (borrowMirAudit != null) borrowMirAudit.unsupported("borrowed field result origin");
+        return new ValueInfo(result.type, ValueKind.IMM_BORROW, source);
+    }
+
     private ValueInfo retainBorrowForBinding(ValueInfo value) {
         if (!isBorrowValue(value)) return value;
         if (value.borrowSource == null) {
@@ -10563,6 +10631,7 @@ public final class OwnershipChecker {
         private boolean mutableBorrowed;
         private VarState borrowSource;
         private boolean borrowLease;
+        private boolean inferredFieldView;
         /** Only set for a checked direct non-rebindable capture-free void callback binding. */
         private boolean captureFreeCallbackSignature;
         /** Narrowing/pattern alias: ownership operations are forwarded to this root place. */

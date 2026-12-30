@@ -2425,6 +2425,29 @@ public final class Parser {
                     ? parseReturnFirstCallableBody(!effects.isEmpty())
                     : parseFreeCallableBody(arrowReturn && actorKind == Ast.ActorKind.NONE);
         }
+        // Chapter 27, one-input elision. Represent a direct field result
+        // as an ordinary read loan. Type and ownership analysis must still
+        // resolve the field and check every use of the caller's place.
+        if (lifetimeContract == null && returnType != null && returnType.name().equals("Borrow")
+                && !returnType.inferArguments() && returnType.arguments().size() == 1
+                && kind == Ast.CallableKind.FNC && actorKind == Ast.ActorKind.NONE
+                && !modifiers.async && !modifiers.suspends && !modifiers.generator
+                && !modifiers.trapped && !structural.enabled() && generics.isEmpty()
+                && params.size() == 1 && body.size() == 1
+                && body.getFirst() instanceof Ast.ReturnStmt returned
+                && returned.value() instanceof Ast.MemberExpr field
+                && field.receiver() instanceof Ast.NameExpr root) {
+            Ast.Param input = params.getFirst();
+            if (!input.mutable() && !input.consuming() && !input.structural()
+                    && input.type() != null && !input.type().inferArguments()
+                    && !input.type().mutableBorrow() && input.name().equals(root.name())) {
+                Ast.TypeRef type = input.type().isBorrow()
+                        ? input.type() : Ast.TypeRef.borrowed(input.type(), false);
+                params = List.of(new Ast.Param(type, input.name(), false, false));
+                returnType = Ast.TypeRef.borrowed(returnType.arguments().getFirst(), false);
+                body = List.of(new Ast.ReturnStmt(new Ast.RuntimeCallExpr("borrow", List.of(field))));
+            }
+        }
         return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, params,
                 returnType, annotations, body, specs, effects, lifetimeContract), modifiers);
     }
