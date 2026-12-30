@@ -582,7 +582,8 @@ public final class LinkedProgramRunner {
                             Value entryPoint = parsedUnits.get(entryId);
                             if (entryPoint == null) throw new IllegalStateException("entry unit was not linked: " + entryId);
                             exitStatus = requireExitStatus(entryPoint.execute(OresEvalRootNode.MAIN_ONLY_COMMAND));
-                            entryPoint.execute(OresEvalRootNode.LINKED_EXIT_COMMAND);
+                            boolean workerFailure = entryPoint.execute(OresEvalRootNode.LINKED_EXIT_COMMAND).asBoolean();
+                            if (workerFailure && exitStatus == 0) exitStatus = 2;
                         }
                     }
                 }

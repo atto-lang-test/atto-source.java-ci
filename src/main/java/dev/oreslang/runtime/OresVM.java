@@ -292,6 +292,7 @@ public final class OresVM implements AutoCloseable {
                 Objects.requireNonNull(config, "config"),
                 Objects.requireNonNull(turn, "turn"),
                 this::executeControl, this::executePhysicalStop);
+        runtime.enableWorkersControl();
         ownedActors = runtime;
         return runtime;
     }

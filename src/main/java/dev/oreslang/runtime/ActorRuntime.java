@@ -8390,11 +8390,64 @@ public final class ActorRuntime implements AutoCloseable {
     // This non-actor supervisor retains terminal receipts independently
     // of the actor registry. No dispatcher or mailbox thread is needed.
     private volatile ActorSupervisorControlLane workersControl;
+    private boolean automaticWorkersControl;
+    private final Object workersTurnLock = new Object();
+    private OresFuture<Void> workersTurn;
+    private volatile boolean unhandledWorkerFailure;
+
+    /** The VM selects a STOP-only policy before publishing the runtime.
+     * Standalone embedders instead supply their own host observer. */
+    void enableWorkersControl() {
+        synchronized (runtimeLifecycleLock) {
+            if (workersControl != null || closed.get())
+                throw new IllegalStateException("workers authority already fixed");
+            automaticWorkersControl = true;
+        }
+    }
+
+    boolean workerFailed() { return unhandledWorkerFailure; }
+
+    // Every caller is a publisher or the host drain. Never run the policy
+    // inline on a publishing actor, and retain the receipt on failed dispatch.
+    private OresFuture<Void> scheduleWorkersControl() {
+        final OresFuture<Void> barrier;
+        synchronized (workersTurnLock) {
+            if (workersTurn != null) return workersTurn;
+            if (!workersControl.hasPending()) return null;
+            workersTurn = barrier = new OresFuture<>();
+        }
+        try {
+            controlDispatcher.execute(() -> {
+                for (int i = 0; i < 64; i++) {
+                    var delivery = workersControl.pollStrictMapped(d -> d).orElse(null);
+                    if (delivery == null) break;
+                    ActorFailureNotice notice = delivery.notice();
+                    if (notice.failureKind() != ActorFailureKind.CANCELLED)
+                        unhandledWorkerFailure = true;
+                    workersControl.ack(delivery);
+                    rootSupervisionControl.retireGracefully(notice.actor(), notice.generation());
+                }
+            }).whenCompleteRuntime((ignored, failure) -> {
+                if (failure != null) {
+                    barrier.failFromRuntime(OresFuture.unwrap(failure));
+                    return;
+                }
+                synchronized (workersTurnLock) { workersTurn = null; }
+                barrier.completeFromRuntime(null);
+                if (workersControl.hasPending()) scheduleWorkersControl();
+            });
+        } catch (RuntimeException rejected) {
+            barrier.failFromRuntime(rejected);
+        }
+        return barrier;
+    }
 
     /** STOP-only observation. The host runs outside the ledger lock. A
      * failed observer leaves the exact notice queued for another attempt. */
     public boolean handleWorkersFailure(java.util.function.Consumer<ActorFailureNotice> observer) {
         requireRawFailureHostAccess("observe workers CONTROL");
+        if (automaticWorkersControl)
+            throw new IllegalStateException("workers CONTROL is VM-owned");
         Objects.requireNonNull(observer, "observer");
         var lane = workersControl;
         if (lane == null) return false;
@@ -11671,6 +11724,17 @@ public final class ActorRuntime implements AutoCloseable {
         }
         // Keep identity and ownership live until the last physical receipt.
         if (sourceWorkers != null) {
+            if (automaticWorkersControl) {
+                for (OresFuture<Void> turn; (turn = scheduleWorkersControl()) != null; ) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) throw new IllegalStateException("workers CONTROL deadline");
+                    try {
+                        turn.get(remaining, TimeUnit.NANOSECONDS);
+                    } catch (ExecutionException | TimeoutException failure) {
+                        throw new IllegalStateException("workers CONTROL incomplete", failure);
+                    }
+                }
+            }
             if (workersControl.snapshot().reserved() != 0)
                 throw new IllegalStateException("linked workers CONTROL settlement incomplete");
             sourceWorkers.closeFromRuntime();
@@ -13463,6 +13527,8 @@ public final class ActorRuntime implements AutoCloseable {
                             throw new IllegalStateException(
                                     "duplicate supervisor CONTROL publication for " + ref.id());
                         }
+                        if (selectedControl != null && automaticWorkersControl)
+                            scheduleWorkersControl();
                     } else {
                         if (selectedControl != null)
                             selectedControl.retireGracefully(ref.id(), ref.generation());

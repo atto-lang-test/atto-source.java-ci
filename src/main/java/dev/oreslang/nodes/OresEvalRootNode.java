@@ -217,8 +217,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         if (isControl(arguments, LINKED_EXIT_COMMAND)) {
-            context.drainLinkedExit(this);
-            return null;
+            return context.drainLinkedExit(this);
         }
         Evaluator current = evaluator(context);
         if (isControl(arguments, LINK_ONLY_COMMAND)) {
