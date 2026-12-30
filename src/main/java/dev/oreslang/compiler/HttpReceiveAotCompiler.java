@@ -4,6 +4,7 @@ import dev.oreslang.ast.Ast;
 import dev.oreslang.imports.ImportRules;
 import dev.oreslang.runtime.LinkedProgramRunner;
 import dev.oreslang.runtime.SharedCodeImageStore;
+import dev.oreslang.runtime.SealedScalarState;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -106,9 +107,11 @@ public final class HttpReceiveAotCompiler {
             if (shadowsHttp(owner)) throw unsupported("ambiguous builtin HTTP binding");
             return HttpUnaryAotCompiler.generate(graph, unit, actor);
         }
+        boolean sealed = !actor.sealedStateFields().isEmpty();
+        if (sealed) SealedScalarState.validateActor(actor);
         if (!(actor.actorKind() == Ast.ActorKind.SHARED || actor.actorKind() == Ast.ActorKind.PRIVATE)
                 || actor.isAbstract() || actor.constructor() != null || !actor.fields().isEmpty()
-                || !actor.sealedStateFields().isEmpty() || !actor.parents().isEmpty()
+                || !actor.parents().isEmpty()
                 || !actor.interfaces().isEmpty() || !actor.genericParameters().isEmpty()
                 || !actor.annotations().isEmpty() || actor.actorMessageContract().declared()
                 || actor.actorConcurrency().transport() != Ast.ActorTransport.GENERIC
@@ -121,7 +124,7 @@ public final class HttpReceiveAotCompiler {
         if (!method.name().equals("receive") || method.isStatic() || method.isAbstract()
                 || method.async() || !method.suspends() || method.critical() || method.structural()
                 || method.explicitReceiverType() != null || !method.genericParameters().isEmpty()
-                || !method.annotations().isEmpty() || !method.effects().equals(Ast.EffectSpec.none())
+                || !stateAnnotations(method, sealed) || !method.effects().equals(Ast.EffectSpec.none())
                 || !type(method.returnType(), "void") || method.parameters().size() != 1
                 || method.parameters().stream().anyMatch(p -> p.structural() || p.mutable() || p.consuming())
                 || !type(method.parameters().getFirst().type(), "ActorMail", "String"))
@@ -131,9 +134,18 @@ public final class HttpReceiveAotCompiler {
             throw unsupported("ambiguous builtin HTTP binding");
         addDigest(unit);
         Frame frame = new Frame(owner, method.parameters().getFirst().name(), true);
+        if (sealed) frame.sealedActor = actor;
+        String startup = "";
+        boolean hasStartup = false;
         for (Ast.MethodDecl member : actor.methods()) {
             if (member == method) continue;
-            frame.addCooperativeMember(member);
+            if (sealed && member.name().equals("on_start") && !hasStartup) {
+                Frame init = new Frame(owner, "", false);
+                init.sealedActor = actor;
+                init.startup(member);
+                startup = init.code.toString();
+                hasStartup = true;
+            } else frame.addCooperativeMember(member);
         }
         int pc = frame.receive(method.body());
         String actorKind = actor.actorKind().name();
@@ -158,17 +170,17 @@ public final class HttpReceiveAotCompiler {
                         return new %s(store.publishCompiled(%s.class.getName(), "%s"), http);
                     }
                     @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
-                    private record State(ActorRuntime.ActorId ownerActorId)
+                    private record State(ActorRuntime.ActorId ownerActorId%s)
                             implements ActorRuntime.ActorOwnedGuestState {
                         @Override public boolean serialReceive() { return %s; }
-                        @Override public boolean reentrantSourceReceive() { return %s; }
+                        @Override public boolean reentrantSourceReceive() { return %s; }%s
                     }
                     @Override public ActorRuntime.ActorOwnedGuestState initializeActor(String type,
                             ActorRuntime.ActorContext<Object> context) {
                         if (!type.equals(%s) || context.kind() != ActorRuntime.ActorKind.%s
                                 || context.codeImage().orElse(null) != image)
                             throw new SecurityException("compiled HTTP actor identity mismatch");
-                        return new State(context.self().id());
+                        %s
                     }
                     @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState raw,
                             ActorRuntime.ActorInboxMail<Object> mail, ActorRuntime.ActorContext<Object> context) {
@@ -178,19 +190,19 @@ public final class HttpReceiveAotCompiler {
                                 || !(mail.value() instanceof String token))
                             throw new SecurityException("compiled HTTP actor receive authority mismatch");
                         ActorRuntime runtime = context.runtime();
-                        var result = runtime.startActorReceiveTask(new Receive(http, runtime, token));
+                        var result = runtime.startActorReceiveTask(new Receive(http, runtime, token%s));
                         runtime.ownCurrentActorFuture(result);
                         runtime.suspendCurrentUserMailboxUntil(result);
                     }
                     private static final class Receive implements OresScheduler.CleanupAwareTask<Object> {
                         private final NativeHttp http;
                         private final ActorRuntime runtime;
-                        private String token;
+                        private String token;%s
                         private int pc;
                         private final int logicalQuota = LogicalStackQuota.heapCallQuota();
                         private final int logicalDepth = LogicalStackQuota.chargeHeapCall();
                         private final TaskContext taskContext = TaskContext.current();
-                        Receive(NativeHttp http, ActorRuntime runtime, String token) {
+                        Receive(NativeHttp http, ActorRuntime runtime, String token%s) {%s
                             this.http = http; this.runtime = runtime; this.token = token;
                         }
                 %s
@@ -228,26 +240,60 @@ public final class HttpReceiveAotCompiler {
                 %s
                 }
                 """;
-        String identity = NamespaceArtifactIdentity.sourceDigest(actorName + template
+        String stateComponent = sealed ? ", CompiledScalarState state" : "";
+        String stateMethods = sealed ? "\n        @Override public CompiledScalarState compiledScalarState() { return state; }\n"
+                + "        @Override public void releaseState() { state.close(); }" : "";
+        String initialize = sealed ? stateInitialization(actor, serial) + "\n        try {\n" + startup
+                + "\n            return new State(context.self().id(), state);\n"
+                + "        } catch (RuntimeException | Error failure) { state.close(); throw failure; }"
+                : "return new State(context.self().id());";
+        String identity = NamespaceArtifactIdentity.sourceDigest(actorName + template + initialize
                 + checkedDigests.values().stream().sorted().toList() + frame.code.toString() + helperCode);
         String className = "HttpReceive_" + identity;
         String code = template.formatted(GENERATED_PACKAGE, className, className, className, className, identity,
-                serial, !serial, actorLiteral, actorKind, actorLiteral, frame.fields, frame.cleanup, frame.code, helperCode);
+                stateComponent, serial, !serial, stateMethods, actorLiteral, actorKind, initialize, actorLiteral,
+                sealed ? ", state.state()" : "", sealed ? "\n        private final CompiledScalarState state;" : "",
+                stateComponent, sealed ? "\n            this.state = state;" : "", frame.fields, frame.cleanup,
+                frame.code, helperCode);
         Map<String, String> linked = new LinkedHashMap<>();
         pureHelpers.values().forEach(p -> linked.put(p.binaryName(), p.javaSource()));
         return new Generated(code, GENERATED_PACKAGE + "." + className, actorName, checked.sourceDigest(), digests, pc,
                 helperNames.size() + pureHelpers.size(), checked.program(), linked);
     }
 
-    private boolean shadowsHttp(UnitModule owner) {
+    private static boolean stateAnnotations(Ast.MethodDecl method, boolean sealed) {
+        return method.annotations().stream().allMatch(a -> sealed && a.arguments().isEmpty()
+                && Set.of(SealedScalarState.READ_AUTHORITY, SealedScalarState.WRITE_AUTHORITY).contains(a.name()));
+    }
+
+    private static String stateInitialization(Ast.ClassDecl actor, boolean serial) {
+        List<String> entries = new ArrayList<>(), immutable = new ArrayList<>();
+        for (Ast.ProtectedStateField field : actor.sealedStateFields()) {
+            if (!(field.initializer() instanceof Ast.LiteralExpr literal)) throw unsupported("sealed scalar initializer");
+            String java;
+            if (type(field.type(), "int") && literal.value() instanceof Long number) java = number + "L";
+            else if (type(field.type(), "bool") && literal.value() instanceof Boolean flag) java = flag.toString();
+            else if ((type(field.type(), "String") || type(field.type(), "string")) && literal.value() instanceof String text)
+                java = quote(text);
+            else throw unsupported("only compiler-verified scalar state is admitted");
+            entries.add("java.util.Map.entry(" + quote(field.name()) + ", " + java + ")");
+            if (!field.rebindable()) immutable.add(quote(field.name()));
+        }
+        return "CompiledScalarState state = CompiledScalarState.allocate(image, type, java.util.Map.ofEntries("
+                + String.join(", ", entries) + "), java.util.Set.of(" + String.join(", ", immutable) + "), " + serial + ");";
+    }
+
+    private boolean shadowsHttp(UnitModule owner) { return shadowsBuiltin(owner, "http"); }
+
+    private boolean shadowsBuiltin(UnitModule owner, String builtin) {
         Ast.Program program = graph.build().units().get(owner.unit).program();
         boolean imported = program.imports().stream().anyMatch(i -> i.wildcard()
-                || "http".equals(i.namespace())
-                || i.names().stream().anyMatch(n -> "http".equals(ImportRules.localName(i, n))));
-        return imported || "http".equals(program.namespace()) || program.modules().stream().anyMatch(m -> m.name().equals("http")
-                || m.declarations().stream().anyMatch(d -> d instanceof Ast.FieldDecl f && f.name().equals("http")
-                        || d instanceof Ast.FunctionDecl fn && fn.name().equals("http")
-                        || d instanceof Ast.ClassDecl c && c.name().equals("http")));
+                || builtin.equals(i.namespace())
+                || i.names().stream().anyMatch(n -> builtin.equals(ImportRules.localName(i, n))));
+        return imported || builtin.equals(program.namespace()) || program.modules().stream().anyMatch(m -> m.name().equals(builtin)
+                || m.declarations().stream().anyMatch(d -> d instanceof Ast.FieldDecl f && f.name().equals(builtin)
+                        || d instanceof Ast.FunctionDecl fn && fn.name().equals(builtin)
+                        || d instanceof Ast.ClassDecl c && c.name().equals(builtin)));
     }
 
     private void addDigest(String unit) {
@@ -258,6 +304,7 @@ public final class HttpReceiveAotCompiler {
         final UnitModule owner;
         final String mail;
         final boolean receiving;
+        Ast.ClassDecl sealedActor;
         final Map<String, Local> locals = new LinkedHashMap<>();
         final Set<String> moved = new HashSet<>();
         final Map<String, Expr> cooperativeMembers = new LinkedHashMap<>();
@@ -270,6 +317,31 @@ public final class HttpReceiveAotCompiler {
 
         Frame(UnitModule owner, String mail, boolean receiving) {
             this.owner = owner; this.mail = mail; this.receiving = receiving;
+        }
+        void startup(Ast.MethodDecl method) {
+            if (method.isStatic() || method.isAbstract() || method.async() || method.suspends()
+                    || method.critical() || method.structural() || method.explicitReceiverType() != null
+                    || !method.genericParameters().isEmpty() || !method.parameters().isEmpty()
+                    || !stateAnnotations(method, true) || !method.effects().equals(Ast.EffectSpec.none())
+                    || !type(method.returnType(), "void") || method.body().size() > MAX_STATEMENTS)
+                throw unsupported("unsupported sealed lifecycle method");
+            for (Ast.Stmt stmt : method.body()) {
+                if (stmt instanceof Ast.BindingStmt binding && binding.kind() != Ast.BindingKind.LET
+                        && binding.initializer() != null && binding.inferredTypeName() == null) {
+                    Expr value = expression(binding.initializer(), 0);
+                    if (value.kind != Kind.TEXT && value.kind != Kind.INT && value.kind != Kind.BOOL || !value.after.isEmpty())
+                        throw unsupported("sealed lifecycle scalar initializer");
+                    Local local = bind(binding.name(), value.kind);
+                    statement("var " + local.javaName + " = " + value.java + ";");
+                } else if (stmt instanceof Ast.ExprStmt expression
+                        && expression.expression() instanceof Ast.RuntimeCallExpr guard && SealedScalarState.isGuard(guard.operation())) {
+                    Expr value = expression(guard, 0);
+                    require(value, Kind.VOID);
+                    statement(value.java + ";");
+                } else if (!(stmt instanceof Ast.ReturnStmt ret && ret.value() == null && stmt == method.body().getLast())) {
+                    throw unsupported("unsupported sealed lifecycle statement");
+                }
+            }
         }
         void addCooperativeMember(Ast.MethodDecl member) {
             if (member.visibility() != Ast.Visibility.PRIVATE || member.isStatic() || member.isAbstract()
@@ -430,6 +502,42 @@ public final class HttpReceiveAotCompiler {
 
         Expr expression(Ast.Expr e, int depth) {
             if (depth > MAX_STATEMENTS) throw unsupported("expression nesting budget");
+            if (sealedActor != null && e instanceof Ast.RuntimeCallExpr guard && SealedScalarState.isGuard(guard.operation())) {
+                var value = HttpScalarGuardAotCompiler.lower(sealedActor, guard, name -> {
+                    Local local = locals.get(name);
+                    if (local == null || moved.contains(name)) return null;
+                    return switch (local.kind) {
+                        case TEXT -> new HttpScalarGuardAotCompiler.Scalar("String", local.javaName);
+                        case INT -> new HttpScalarGuardAotCompiler.Scalar("int", local.javaName);
+                        case BOOL -> new HttpScalarGuardAotCompiler.Scalar("bool", local.javaName);
+                        default -> null;
+                    };
+                });
+                Kind kind = switch (value.type()) {
+                    case "String" -> Kind.TEXT;
+                    case "int" -> Kind.INT;
+                    case "bool" -> Kind.BOOL;
+                    case "void" -> Kind.VOID;
+                    default -> throw unsupported("unverified critical result type");
+                };
+                return expr(kind, value.java());
+            }
+            if (sealedActor != null && e instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
+                    && call.origin() == Ast.CallOrigin.DIRECT) {
+                if (call.callee() instanceof Ast.NameExpr name && name.name().equals("to_string")
+                        && !locals.containsKey(name.name()) && !name.name().equals(mail) && !shadowsBuiltin(owner, name.name())
+                        && call.arguments().size() == 1) {
+                    Expr operand = expression(call.arguments().getFirst(), depth + 1);
+                    if ((operand.kind != Kind.INT && operand.kind != Kind.BOOL && operand.kind != Kind.TEXT) || !operand.after.isEmpty())
+                        throw unsupported("unsupported scalar conversion");
+                    return expr(Kind.TEXT, "String.valueOf(" + operand.java + ")");
+                }
+                if (!receiving && call.callee() instanceof Ast.MemberExpr member
+                        && member.receiver() instanceof Ast.NameExpr receiver && receiver.name().equals("process")
+                        && !locals.containsKey(receiver.name()) && !shadowsBuiltin(owner, receiver.name())
+                        && member.member().equals("unique_id") && call.arguments().isEmpty())
+                    return expr(Kind.TEXT, "java.util.UUID.randomUUID().toString()");
+            }
             if (e instanceof Ast.NameExpr n) {
                 Local l = local(n.name());
                 return new Expr(l.kind, l.javaName, List.of(), l.nominal);

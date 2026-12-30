@@ -112,6 +112,14 @@ final class SealedActorStateRegion
         }
     }
 
+    static SealedActorStateRegion allocateCompiled(SharedCodeImageStore.CodeImage image,
+            String actorType, Map<String, ?> initializers, java.util.Set<String> immutableFields, boolean serial) {
+        if (image == null || !image.compiled() || ActorRuntime.currentActorCodeImage() != image
+                || !Objects.equals(actorType, ActorRuntime.currentSourceActorType()))
+            throw new SecurityException("compiled sealed schema requires the admitted actor image");
+        return allocate(initializers, serial, immutableFields);
+    }
+
     static SealedActorStateRegion allocate(Map<String, ?> literalInitializers) {
         return allocate(literalInitializers, false, java.util.Set.of());
     }

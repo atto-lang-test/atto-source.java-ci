@@ -3696,6 +3696,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         /** Compiler-sealed source state, inaccessible to guest objects. */
         default SealedScalarState sealedScalarState() { return null; }
+        default CompiledScalarState compiledScalarState() { return null; }
         default SealedOwnedState sealedOwnedState() { return null; }
 
         /**
@@ -3708,6 +3709,8 @@ public final class ActorRuntime implements AutoCloseable {
 
     private static SealedActorStateRegion sealedRegion(ActorOwnedGuestState state) {
         if (state instanceof SealedActorStateRegion region) return region;
+        CompiledScalarState compiled = state == null ? null : state.compiledScalarState();
+        if (compiled != null) return compiled.region();
         SealedScalarState scalar = state == null ? null : state.sealedScalarState();
         return scalar == null ? null : scalar.region();
     }
