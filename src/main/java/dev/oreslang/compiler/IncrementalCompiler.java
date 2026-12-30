@@ -353,6 +353,7 @@ public final class IncrementalCompiler {
 
             Ast.Program checked;
             TypeChecker.BufferedStdioParkingProof stdioProof = null;
+            TypeChecker.RequestEffectFacts requestEffects = null;
             LinkedClasses linked = linkedById.get(id);
             LinkedHashMap<String, Ast.InterfaceDecl> contracts = new LinkedHashMap<>(
                     linkedImportedContracts(id, parsed.get(id), parsed, normalizedImportResolutions));
@@ -376,8 +377,9 @@ public final class IncrementalCompiler {
                                 linked.classes(), linked.aliases(), contracts, linkedModules,
                                 linkedFunctions, strictAtto,
                                 dev.oreslang.runtime.AttoCheckedI64Profile.select(normalized.get(id), id),
-                                id.equals(bufferedStdioEntry));
+                                id.equals(bufferedStdioEntry), true);
                 checked = analysis.program();
+                requestEffects = analysis.requestEffects();
                 var exportedModes = OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots);
                 if (analysis.typedStdioSites() != null) {
                     if (dependencies.values().stream().anyMatch(deps -> deps.contains(id)))
@@ -407,10 +409,13 @@ public final class IncrementalCompiler {
                     dependencies.get(id),
                     normalized.get(id),
                     checked,
-                    stdioProof);
+                    stdioProof,
+                    requestEffects);
             next.put(id, unit);
             rebuilt.add(id);
         }
+
+        SourceRequestEffectVerifier.verify(next, normalizedImportResolutions);
 
         // Publish syntax, imported bindings and checked units together ONLY
         // after all graph validation, type/ownership checks have succeeded.
@@ -1350,7 +1355,13 @@ public final class IncrementalCompiler {
             Set<String> dependencies,
             String sourceText,
             Ast.Program program,
-            TypeChecker.BufferedStdioParkingProof bufferedStdioProof) {
+            TypeChecker.BufferedStdioParkingProof bufferedStdioProof,
+            TypeChecker.RequestEffectFacts requestEffects) {
+        public CompiledUnit(String unitId, String packageId, String namespace, String sourceDigest,
+                            String abiDigest, Set<String> dependencies, String sourceText,
+                            Ast.Program program, TypeChecker.BufferedStdioParkingProof proof) {
+            this(unitId, packageId, namespace, sourceDigest, abiDigest, dependencies, sourceText, program, proof, null);
+        }
         public CompiledUnit(String unitId, String packageId, String namespace, String sourceDigest,
                             String abiDigest, Set<String> dependencies, String sourceText,
                             Ast.Program program) {
@@ -1360,6 +1371,8 @@ public final class IncrementalCompiler {
 
         public CompiledUnit {
             dependencies = Set.copyOf(dependencies);
+            if (requestEffects != null && !requestEffects.belongsTo(program))
+                throw new IllegalArgumentException("request effect proof does not bind this checked unit");
             if (bufferedStdioProof != null && (!bufferedStdioProof.closedExecutable()
                     || bufferedStdioProof.program() != program))
                 throw new IllegalArgumentException("buffered stdio proof does not bind this checked unit");

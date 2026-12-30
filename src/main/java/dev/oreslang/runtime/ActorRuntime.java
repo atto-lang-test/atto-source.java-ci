@@ -3138,8 +3138,12 @@ public final class ActorRuntime implements AutoCloseable {
 
         @Override
         public void close() {
+            releaseResources();
+            if (sourceReply != null) sourceReply.retireEnvelope();
+        }
+
+        private void releaseResources() {
             if (release != null) release.run();
-            if (sourceReply != null) sourceReply.failReply("Request did not complete successfully");
             // An aborted/STOP-drained continuation must release its actor-local
             // receipt, not merely the mailbox slot. A running callback can
             // retire only after its own finally executes.
@@ -3305,33 +3309,70 @@ public final class ActorRuntime implements AutoCloseable {
      */
     public record SourceRequestError(boolean send, String message) { }
 
-    public record SourceRequestOutcome(boolean ok, Object value, SourceRequestError error) { }
+    public record SourceRequestOutcome(boolean ok, SourceReplyPacket value, SourceRequestError error) { }
+
+    /** Detached reply data with a runtime-wide quota lease until its caller retires it. */
+    public final class SourceReplyPacket implements AutoCloseable {
+        private Object data;
+        private final long bytes;
+        private boolean retired;
+
+        private SourceReplyPacket(Object data, long bytes) { this.data = data; this.bytes = bytes; }
+
+        public synchronized Object data() {
+            if (retired) throw new IllegalStateException("source reply packet already retired");
+            return data;
+        }
+
+        @Override public synchronized void close() {
+            if (retired) return;
+            retired = true;
+            data = null;
+            releaseSharedRuntimeBytes(bytes);
+        }
+    }
 
     /** Runtime-private correlation retained by the mailbox envelope and exact DATA invocation. */
     public static final class SourceReplyReceipt {
         private final OresFuture<SourceRequestOutcome> result = new OresFuture<>();
-        private boolean staged, settled;
-        private Object value;
+        private boolean settled;
+        private boolean retainedReceive;
+        private SourceReplyPacket value;
 
-        private synchronized boolean stage(Object reply) {
-            if (settled || staged || result.isDone()) return false;
+        private synchronized boolean stage(SourceReplyPacket reply) {
+            if (settled || value != null || result.isDone()) return false;
             value = Objects.requireNonNull(reply, "source reply");
-            staged = true;
             return true;
         }
 
         private synchronized SourceRequestOutcome claim(boolean commit, boolean send, String diagnostic) {
             if (settled) return null;
             settled = true;
-            SourceRequestOutcome outcome = commit && staged
-                    ? new SourceRequestOutcome(true, value, null)
-                    : new SourceRequestOutcome(false, null, new SourceRequestError(send, diagnostic));
+            SourceRequestOutcome outcome;
+            if (commit && value != null) outcome = new SourceRequestOutcome(true, value, null);
+            else {
+                if (value != null) value.close();
+                outcome = new SourceRequestOutcome(false, null, new SourceRequestError(send, diagnostic));
+            }
             value = null;
             return outcome;
         }
 
         private void publish(SourceRequestOutcome outcome) {
-            if (outcome != null) result.completeFromRuntime(outcome);
+            if (outcome != null && !result.completeFromRuntime(outcome) && outcome.value() != null)
+                outcome.value().close();
+        }
+        private synchronized void retainReceive() {
+            if (retainedReceive || settled) throw new IllegalStateException("invalid source reply retention");
+            retainedReceive = true;
+        }
+        private void retireEnvelope() {
+            SourceRequestOutcome outcome;
+            synchronized (this) {
+                if (retainedReceive) return;
+                outcome = claim(false, false, "Request did not complete successfully");
+            }
+            publish(outcome);
         }
         private void failReply(String diagnostic) { publish(claim(false, false, diagnostic)); }
         private void failSend(String diagnostic) { publish(claim(false, true, diagnostic)); }
@@ -3352,15 +3393,26 @@ public final class ActorRuntime implements AutoCloseable {
     public boolean stageSourceReply(ActorInboxMail<?> mail, Object value) {
         requireCallerRuntimeAffinity("stage source typed actor reply");
         ActorCell<?> cell = currentActor.get();
-        if (cell == null || mail.sourceReply() == null
-                || !(value instanceof Long || value instanceof Boolean || value instanceof String)) return false;
-        synchronized (cell.lifecycleLock) {
-            if (cell.stopped.get() || cell.finalized || cell.activeMail == null
-                    || cell.activeMail.sourceReply() != mail.sourceReply()
-                    || cell.activeMail.sequence() != mail.sequence()
-                    || !cell.ref.id().equals(mail.recipient())) return false;
-            return mail.sourceReply().stage(value);
-        }
+        if (cell == null || mail.sourceReply() == null) return false;
+        // A checked data packet uses the same graph verifier and quotas as
+        // ordinary shared actor transport. No caller/receiver object identity
+        // or FFI capability is stored in the correlation slot.
+        validateMessageGraph(value);
+        Object detached = freezeForTransport(value);
+        long bytes = estimateSharedMailboxBytes(detached, new IdentityHashMap<>(), 0);
+        reserveSharedRuntimeBytes(bytes, "source typed actor reply");
+        SourceReplyPacket packet = new SourceReplyPacket(detached, bytes);
+        boolean accepted = false;
+        try {
+            synchronized (cell.lifecycleLock) {
+                if (cell.stopped.get() || cell.finalized || cell.activeMail == null
+                        || cell.activeMail.sourceReply() != mail.sourceReply()
+                        || cell.activeMail.sequence() != mail.sequence()
+                        || !cell.ref.id().equals(mail.recipient())) return false;
+                accepted = mail.sourceReply().stage(packet);
+                return accepted;
+            }
+        } finally { if (!accepted) packet.close(); }
     }
 
     public record ActorInboxMail<M>(
@@ -4771,6 +4823,7 @@ public final class ActorRuntime implements AutoCloseable {
                     throw new IllegalStateException(
                             "only an active user-mail receive may suspend the actor mailbox");
                 }
+                if (cell.activeMail.sourceReply() != null) cell.activeMail.sourceReply().retainReceive();
                 cell.sourceReceiveSuspended = true;
                 retainedSequence = -1L;
             }
@@ -4807,52 +4860,51 @@ public final class ActorRuntime implements AutoCloseable {
         }
         if (!enqueueContinuation(cell, () -> {
             long completedSequence;
+            SourceReplyReceipt reply;
             synchronized (cell.lifecycleLock) {
-                completedSequence = cell.activeMail == null
-                        ? -1L : cell.activeMail.sequence();
-                // Waking a suspended receive does NOT retire its logical
-                // invocation. Completion accounting and all synchronous
-                // observer notifications must finish before the DATA permit
-                // becomes available to another serial receive.
+                completedSequence = cell.activeMail == null ? -1L : cell.activeMail.sequence();
+                reply = cell.activeMail == null ? null : cell.activeMail.sourceReply();
+                // Keep the serial permit until terminal guest continuation and accounting succeed.
                 cell.sourceReceiveSuspended = false;
                 cell.activeMail = null;
                 cell.lifecycleLock.notifyAll();
             }
-            if (failure != null) {
-                Throwable terminal = OresFuture.unwrap(failure);
-                if (terminal instanceof java.util.concurrent.CancellationException
-                        && cell.endRequested) {
-                    return;
+            try {
+                if (failure != null) {
+                    Throwable terminal = OresFuture.unwrap(failure);
+                    if (terminal instanceof java.util.concurrent.CancellationException && cell.endRequested) return;
+                    if (terminal instanceof RuntimeException runtime) throw runtime;
+                    if (terminal instanceof Error error) throw error;
+                    throw new RuntimeException(terminal);
                 }
-                if (terminal instanceof RuntimeException runtime) throw runtime;
-                if (terminal instanceof Error error) throw error;
-                throw new RuntimeException(terminal);
-            }
-            if (completedSequence < 0) {
-                throw new IllegalStateException("source receive lost pending mail sequence");
-            }
-            cell.markMessageProcessed(completedSequence);
-            synchronized (cell.lifecycleLock) {
-                // Only a successful terminal completion releases the permit.
-                // A failure holds it until fail-stop physical retirement.
-                cell.completeReceivePermitLocked();
+                if (completedSequence < 0) throw new IllegalStateException("source receive lost pending mail sequence");
+                cell.markMessageProcessed(completedSequence);
+                SourceRequestOutcome outcome = null;
+                synchronized (cell.lifecycleLock) {
+                    cell.completeReceivePermitLocked();
+                    if (reply != null) {
+                        boolean commit = !cell.stopped.get() && !cell.finalized;
+                        outcome = reply.claim(commit, false, commit ? "Handler completed without a reply" : "Request stopped");
+                    }
+                }
+                if (reply != null) reply.publish(outcome);
+            } finally {
+                if (reply != null) reply.failReply("Request continuation failed or was cancelled");
             }
         })) {
             boolean failActor = false;
+            SourceReplyReceipt reply = null;
             synchronized (cell.lifecycleLock) {
                 if (!cell.stopped.get() && !cell.finalized) {
                     cell.sourceReceiveSuspended = false;
+                    reply = cell.activeMail == null ? null : cell.activeMail.sourceReply();
                     cell.activeMail = null;
                     failActor = true;
                 }
             }
-            // A failed Future invokes registered callbacks inline. Never
-            // initiate termination while an outer lifecycle monitor is
-            // still held: drain observers may re-enter the runtime.
-            if (failActor) {
-                cell.fail(new IllegalStateException(
-                        "actor source receive completion could not re-enter its continuation lane"));
-            }
+            if (reply != null) reply.failReply("Request continuation admission failed");
+            if (failActor) cell.fail(new IllegalStateException(
+                    "actor source receive completion could not re-enter its continuation lane"));
         }
     }
 
@@ -13990,12 +14042,12 @@ public final class ActorRuntime implements AutoCloseable {
                                 throw receiveStack.overflowFailure();
                             }
                             if (mail.sourceReply() != null) {
-                                // The admitted source request profile is a synchronous serial turn.
-                                // Do not publish a staged reply from a suspended, failed or stopped turn.
+                                // A cooperative helper may retain the serial invocation.
+                                // Its terminal continuation commits the staged reply instead.
                                 SourceRequestOutcome outcome;
                                 synchronized (lifecycleLock) {
-                                    boolean commit = !sourceReceiveSuspended && !stopped.get() && !finalized;
-                                    outcome = mail.sourceReply().claim(commit, false, commit
+                                    boolean commit = !stopped.get() && !finalized;
+                                    outcome = sourceReceiveSuspended ? null : mail.sourceReply().claim(commit, false, commit
                                             ? "Handler completed without a reply" : "Request turn did not commit");
                                 }
                                 // No completion callback runs under lifecycleLock.
@@ -14186,7 +14238,7 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
-        private void drainOrdinaryMailboxReservations() {
+        private void drainOrdinaryMailboxReservations(List<SourceReplyReceipt> retiredReplies) {
             synchronized (lifecycleLock) {
                 while (continuationMailbox.drainOne(continuation -> {
                     releaseMailboxSlot(true);
@@ -14198,18 +14250,26 @@ public final class ActorRuntime implements AutoCloseable {
             }
             while (mailbox.drainOne(envelope -> {
                 releaseMailboxSlot(false);
-                envelope.close();
+                envelope.releaseResources();
+                if (envelope.sourceReply() != null) retiredReplies.add(envelope.sourceReply());
             })) {
                 // STOP discards user mail but preserves SourceTask unwind.
             }
-            if (!reentrantSourceReceives) {
-                sourceReceiveSuspended = false;
-                activeMail = null;
+            SourceReplyReceipt abandoned = null;
+            synchronized (lifecycleLock) {
+                if (!reentrantSourceReceives) {
+                    sourceReceiveSuspended = false;
+                    abandoned = activeMail == null ? null : activeMail.sourceReply();
+                    activeMail = null;
+                }
             }
+            if (abandoned != null) retiredReplies.add(abandoned);
         }
 
         private void drainMailboxReservations() {
-            drainOrdinaryMailboxReservations();
+            List<SourceReplyReceipt> impossible = new ArrayList<>();
+            drainOrdinaryMailboxReservations(impossible);
+            if (!impossible.isEmpty()) throw new IllegalStateException("source reply survived STOP drain");
             while (sourceTaskMailbox.drainOne(continuation -> {
                 releaseMailboxSlot(true);
                 continuation.close();
@@ -14294,6 +14354,7 @@ public final class ActorRuntime implements AutoCloseable {
             List<ActorCell<?>> descendants;
             List<OresFuture<?>> pending;
             List<DrainWaiter> failedDrainWaiters;
+            List<SourceReplyReceipt> abandonedReplies = new ArrayList<>();
             OresScheduler cleanupScheduler;
             Runnable cancellationSnapshot;
             boolean scheduleTeardown;
@@ -14350,7 +14411,8 @@ public final class ActorRuntime implements AutoCloseable {
                 if (cause == null) mailbox.close();
                 else mailbox.close(cause);
                 continuationMailbox.close(cause);
-                drainOrdinaryMailboxReservations();
+                drainOrdinaryMailboxReservations(abandonedReplies);
+                pendingStopDrainNotifications = Math.addExact(pendingStopDrainNotifications, abandonedReplies.size());
                 // Leave sourceTaskMailbox open: the stopped actor's scheduler
                 // still owns authenticated lexical unwind continuations.
                 descendants = List.copyOf(children);
@@ -14596,6 +14658,23 @@ public final class ActorRuntime implements AutoCloseable {
             // notification drains separately from guest resource receipts.
             Throwable drainFailure = cause == null ? terminated(ref) : cause;
             Throwable drainPublishFailure = null;
+            for (SourceReplyReceipt reply : abandonedReplies) {
+                try {
+                    reply.result.whenNotificationsDrainedRuntime(() -> {
+                        synchronized (lifecycleLock) {
+                            if (pendingStopDrainNotifications <= 0) throw new IllegalStateException("source reply STOP receipt underflow");
+                            pendingStopDrainNotifications--;
+                            if (stopped.get() && !sourceStopCleanupPending && !pendingOperationRevocationPending)
+                                finalizeStopLocked();
+                            lifecycleLock.notifyAll();
+                        }
+                        completeFinalizationOutsideLock();
+                    });
+                    reply.failReply("Request actor stopped");
+                } catch (RuntimeException | Error failure) {
+                    drainPublishFailure = accumulateCleanupFailure(drainPublishFailure, failure);
+                }
+            }
             for (DrainWaiter waiter : failedDrainWaiters) {
                 OresFuture<Void> observer = waiter.completion();
                 try {

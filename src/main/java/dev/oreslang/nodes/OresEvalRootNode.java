@@ -1355,9 +1355,7 @@ public final class OresEvalRootNode extends RootNode {
                                 + "' has no receive(ActorMail<T>) handler");
             }
             if (mail.sourceReply() != null) {
-                if (!state.object().klass.actorConcurrency().serialReceive()
-                        || methodContainsPotentialSuspension(receive)
-                        || receive.body().stream().anyMatch(this::containsSourceLoop))
+                if (!state.object().klass.actorConcurrency().serialReceive() || receive.suspends() || receive.async())
                     throw new IllegalStateException("E_TYPED_REQUEST: request receive requires checked synchronous serial turn");
                 Object payload = unpackSourceRequest(receive, mail.value());
                 mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), payload,
@@ -1415,49 +1413,185 @@ public final class OresEvalRootNode extends RootNode {
             };
         }
 
-        private Object packSourceRequest(Object value) {
-            if (!(value instanceof OresObject request) || !request.inAllocationDomain(context))
+        private ClassFacade requestNominal(Ast.TypeRef type) {
+            if (type == null || type.isBorrow() || type.inferArguments() || !type.arguments().isEmpty())
+                throw new IllegalArgumentException("E_TYPED_REQUEST: exact nominal data type required");
+            Ast.ClassDecl local = findClass(type.name());
+            ClassFacade resolved = local != null ? new ClassFacade(this, local) : importedConstructibleClass(type.name());
+            if (resolved == null || resolved.owner().context != context)
+                throw new IllegalArgumentException("E_TYPED_REQUEST: unlinked nominal data type " + type.name());
+            return resolved;
+        }
+
+        private enum RequestWireKind { SCALAR, ARRAY, OPTION, RESULT, RECORD }
+
+        /** Exact source schema. Class facades stay local to the trusted codec and never enter a packet. */
+        private record RequestLayout(RequestWireKind kind, Ast.TypeRef type, ClassFacade record,
+                                     List<RequestLayout> children) { }
+
+        private RequestLayout requestLayout(Ast.TypeRef type, Set<Ast.ClassDecl> path) {
+            if (type == null || type.isBorrow() || type.inferArguments() || path.size() > 32)
+                throw new IllegalArgumentException("E_TYPED_REQUEST: invalid transfer layout");
+            if (type.arguments().isEmpty() && Set.of("int", "bool", "Bool", "String", "string").contains(type.name()))
+                return new RequestLayout(RequestWireKind.SCALAR, type, null, List.of());
+            RequestWireKind kind = switch (type.name()) {
+                case "Array", "List", "Vector" -> RequestWireKind.ARRAY;
+                case "Option" -> RequestWireKind.OPTION;
+                case "Result" -> RequestWireKind.RESULT;
+                default -> RequestWireKind.RECORD;
+            };
+            if (kind != RequestWireKind.RECORD) {
+                int arity = kind == RequestWireKind.RESULT ? 2 : 1;
+                if (type.arguments().size() != arity || findClass(type.name()) != null || findTypeAlias(type.name()) != null)
+                    throw new IllegalArgumentException("E_TYPED_REQUEST: invalid container layout");
+                ArrayList<RequestLayout> children = new ArrayList<>();
+                for (Ast.TypeRef item : type.arguments()) children.add(requestLayout(item, path));
+                return new RequestLayout(kind, type, null, List.copyOf(children));
+            }
+            return requestRecordLayout(requestNominal(type), false, path);
+        }
+
+        private RequestLayout requestRecordLayout(ClassFacade nominal, boolean request, Set<Ast.ClassDecl> path) {
+            Ast.ClassDecl klass = nominal.klass();
+            if (klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract() || !klass.parents().isEmpty()
+                    || !klass.genericParameters().isEmpty() || !klass.methods().isEmpty() || klass.constructor() != null
+                    || (!request && !klass.interfaces().isEmpty()) || !path.add(klass))
+                throw new IllegalArgumentException("E_TYPED_REQUEST: recursive or non-data nominal layout");
+            try {
+                if (request) sourceRequestReplyType(klass);
+                ArrayList<RequestLayout> children = new ArrayList<>();
+                for (Ast.FieldDecl field : klass.fields()) {
+                    if (field.bindingKind() != Ast.BindingKind.VAL || field.visibility() != Ast.Visibility.PUBLIC
+                            || field.initializer() != null)
+                        throw new IllegalArgumentException("E_TYPED_REQUEST: invalid nominal transfer field");
+                    children.add(nominal.owner().requestLayout(field.type(), path));
+                }
+                return new RequestLayout(RequestWireKind.RECORD, Ast.TypeRef.simple(klass.name()), nominal,
+                        List.copyOf(children));
+            } finally { path.remove(klass); }
+        }
+
+        private static final class RequestWireQuotaException extends IllegalArgumentException {
+            RequestWireQuotaException(String message) { super(message); }
+        }
+
+        private static final class RequestWireBudget {
+            private long bytes;
+            private int nodes;
+            private void charge(Object value, int depth) {
+                if (depth > 64 || ++nodes > 100_000) throw new RequestWireQuotaException("Transfer graph quota exceeded");
+                long amount = value instanceof String text ? 32L + 2L * text.length() : 32L;
+                bytes = Math.addExact(bytes, amount);
+                if (bytes > 16L * 1024L * 1024L) throw new RequestWireQuotaException("Transfer byte quota exceeded");
+            }
+            private void elements(int count) {
+                if (count < 0 || count > 100_000 - nodes)
+                    throw new RequestWireQuotaException("Transfer element quota exceeded");
+            }
+        }
+
+        private Object transformRequestData(RequestLayout layout, Object value, boolean encode,
+                                            RequestWireBudget budget, int depth) {
+            budget.charge(value, depth);
+            if (layout.kind() == RequestWireKind.SCALAR) {
+                if (!checkedRequestScalar(layout.type(), value))
+                    throw new IllegalArgumentException("E_TYPED_REQUEST: transfer scalar width/type mismatch");
+                return value;
+            }
+            if (layout.kind() == RequestWireKind.ARRAY) {
+                if (encode) {
+                    if (!(value instanceof NativeAttoSequence sequence) || !sequence.kind().equals(layout.type().name()))
+                        throw new IllegalArgumentException("E_TYPED_REQUEST: owned typed sequence required");
+                    sequence.acquireRead();
+                    try {
+                        budget.elements(sequence.size());
+                        ArrayList<Object> detached = new ArrayList<>(sequence.size());
+                        for (Object item : sequence) detached.add(transformRequestData(layout.children().getFirst(), item,
+                                true, budget, depth + 1));
+                        return List.copyOf(detached);
+                    } finally { sequence.releaseRead(); }
+                }
+                if (!(value instanceof List<?> detached)) throw new IllegalArgumentException("E_TYPED_REQUEST: invalid sequence packet");
+                budget.elements(detached.size());
+                NativeAttoSequence owned = new NativeAttoSequence(layout.type().name());
+                for (Object item : detached) owned.add(transformRequestData(layout.children().getFirst(), item,
+                        false, budget, depth + 1));
+                return owned;
+            }
+            if (layout.kind() == RequestWireKind.RECORD) {
+                ClassFacade nominal = layout.record();
+                List<Ast.FieldDecl> fields = nominal.klass().fields();
+                budget.elements(fields.size());
+                if (encode) {
+                    if (!(value instanceof OresObject object) || object.klass != nominal.klass()
+                            || object.owner != nominal.owner() || !object.inAllocationDomain(context)
+                            || object.fields.size() != fields.size())
+                        throw new IllegalArgumentException("E_TYPED_REQUEST: local owned nominal payload layout mismatch");
+                    ArrayList<Object> detached = new ArrayList<>(fields.size());
+                    for (int i = 0; i < fields.size(); i++) detached.add(transformRequestData(layout.children().get(i),
+                            object.fields.get(fields.get(i).name()), true, budget, depth + 1));
+                    return List.copyOf(detached);
+                }
+                if (!(value instanceof List<?> detached) || detached.size() != fields.size())
+                    throw new IllegalArgumentException("E_TYPED_REQUEST: invalid nominal packet");
+                Map<String,Object> owned = new LinkedHashMap<>();
+                for (int i = 0; i < fields.size(); i++) owned.put(fields.get(i).name(),
+                        transformRequestData(layout.children().get(i), detached.get(i), false, budget, depth + 1));
+                return new OresObject(nominal.owner(), nominal.klass(), owned);
+            }
+            boolean option = layout.kind() == RequestWireKind.OPTION;
+            boolean tag;
+            Object payload;
+            if (encode) {
+                if (option && value instanceof OptionValue sum) {
+                    tag = sum.present();
+                    if (!tag) return List.of(false);
+                    payload = sum.value();
+                } else if (!option && value instanceof ResultValue sum) {
+                    tag = sum.ok(); payload = sum.value();
+                } else throw new IllegalArgumentException("E_TYPED_REQUEST: invalid source sum payload");
+            } else {
+                if (!(value instanceof List<?> sum) || sum.isEmpty() || !(sum.getFirst() instanceof Boolean present))
+                    throw new IllegalArgumentException("E_TYPED_REQUEST: invalid sum packet");
+                tag = present;
+                if (option && !tag && sum.size() == 1) return new OptionValue(false, null);
+                if (sum.size() != 2 || option && !tag) throw new IllegalArgumentException("E_TYPED_REQUEST: invalid sum arity");
+                payload = sum.get(1);
+            }
+            Object item = transformRequestData(layout.children().get(option || tag ? 0 : 1), payload,
+                    encode, budget, depth + 1);
+            if (encode) return List.of(tag, item);
+            return option ? new OptionValue(true, item) : new ResultValue(tag, item);
+        }
+
+        private Object packSourceRequest(OresObject request) {
+            if (!request.inAllocationDomain(context))
                 throw new IllegalArgumentException("E_TYPED_REQUEST: request must be a local nominal owner");
             Ast.ClassDecl klass = request.klass;
-            sourceRequestReplyType(klass);
             String module = request.owner.classModules.get(klass);
-            if (module == null || request.fields.size() != klass.fields().size())
-                throw new IllegalArgumentException("E_TYPED_REQUEST: invalid request layout");
-            ArrayList<Object> fields = new ArrayList<>();
-            for (Ast.FieldDecl field : klass.fields()) {
-                Object item = request.fields.get(field.name());
-                if (field.bindingKind() != Ast.BindingKind.VAL || field.visibility() != Ast.Visibility.PUBLIC
-                        || !checkedRequestScalar(field.type(), item))
-                    throw new IllegalArgumentException("E_TYPED_REQUEST: invalid scalar request field");
-                fields.add(item);
-            }
+            if (module == null) throw new IllegalArgumentException("E_TYPED_REQUEST: invalid request layout");
+            RequestLayout layout = request.owner.requestRecordLayout(new ClassFacade(request.owner, klass), true,
+                    new LinkedHashSet<>());
+            Object fields = transformRequestData(layout, request, true, new RequestWireBudget(), 0);
             return List.of(request.owner.codeUnitId, module, klass.name(), fields);
         }
 
         private Object unpackSourceRequest(Ast.MethodDecl receive, Object packet) {
-            if (!(packet instanceof List<?> parts) || parts.size() != 4 || !Objects.equals(parts.get(0), codeUnitId)
-                    || !(parts.get(1) instanceof String module) || !(parts.get(2) instanceof String name)
-                    || !(parts.get(3) instanceof List<?> fields))
-                throw new IllegalArgumentException("E_TYPED_REQUEST: request packet is not a local typed layout");
-            Ast.ClassDecl klass = findClass(module + "." + name);
-            if (klass == null || !Objects.equals(module, classModules.get(klass)))
-                throw new IllegalArgumentException("E_TYPED_REQUEST: unknown nominal request layout");
-            sourceRequestReplyType(klass);
-            Ast.TypeRef envelope = receive.parameters().getFirst().type();
-            Ast.TypeRef expected = envelope.arguments().getFirst();
+            if (!(packet instanceof List<?> parts) || parts.size() != 4
+                    || !(parts.get(0) instanceof String unit) || !(parts.get(1) instanceof String module)
+                    || !(parts.get(2) instanceof String name))
+                throw new IllegalArgumentException("E_TYPED_REQUEST: invalid nominal request packet");
+            Ast.TypeRef expected = receive.parameters().getFirst().type().arguments().getFirst();
             List<Ast.TypeRef> alternatives = expected.isUnion() ? expected.arguments() : List.of(expected);
-            if (alternatives.stream().noneMatch(type -> findClass(type.name()) == klass)
-                    || fields.size() != klass.fields().size())
-                throw new IllegalArgumentException("E_TYPED_REQUEST: request not admitted by receiver layout");
-            Map<String,Object> owned = new LinkedHashMap<>();
-            for (int i = 0; i < fields.size(); i++) {
-                Ast.FieldDecl field = klass.fields().get(i);
-                if (field.bindingKind() != Ast.BindingKind.VAL || field.visibility() != Ast.Visibility.PUBLIC
-                        || !checkedRequestScalar(field.type(), fields.get(i)))
-                    throw new IllegalArgumentException("E_TYPED_REQUEST: corrupt request field");
-                owned.put(field.name(), fields.get(i));
+            for (Ast.TypeRef alternative : alternatives) {
+                ClassFacade nominal = requestNominal(alternative);
+                if (nominal.owner().codeUnitId.equals(unit) && nominal.klass().name().equals(name)
+                        && module.equals(nominal.owner().classModules.get(nominal.klass()))) {
+                    RequestLayout layout = nominal.owner().requestRecordLayout(nominal, true, new LinkedHashSet<>());
+                    return transformRequestData(layout, parts.get(3), false, new RequestWireBudget(), 0);
+                }
             }
-            return new OresObject(this, klass, owned);
+            throw new IllegalArgumentException("E_TYPED_REQUEST: request not admitted by exact receiver layout");
         }
 
         @Override
@@ -2569,6 +2703,7 @@ public final class OresEvalRootNode extends RootNode {
         private final class SourceTask implements OresScheduler.CleanupAwareTask<Object> {
             // Task-local context captured from the turn that created this
             // task (parent task or awaited caller), re-installed every turn.
+            private final IdentityHashMap<OresFuture<?>, PendingSourceRequest> pendingRequests = new IdentityHashMap<>();
             private dev.oreslang.runtime.TaskContext taskContext =
                     dev.oreslang.runtime.TaskContext.current();
             // The trampoline prevents recursive loop iterations from retaining
@@ -3973,6 +4108,7 @@ public final class OresEvalRootNode extends RootNode {
                 return expressionContainsPotentialSuspension(named.value(), seen);
             }
             if (expr instanceof Ast.CallExpr call) {
+                if (sourceRequestCall(call)) return true;
                 if (bufferedStdioProof != null && bufferedStdioProof.site(program, call) != null) return true;
                 if (linePlanConstructor(call)) return true;
                 // Flow request is immediate but must execute in the owning
@@ -4203,8 +4339,15 @@ public final class OresEvalRootNode extends RootNode {
             // disarms the heap-owned cancellation frame exactly once.
             runStatements(task, statements, env, defers, 0, (owner, flow) -> {
                 owner.disarmSourceCleanup(cleanup);
-                List<SourceLinePlan> plans = owner.scopedLinePlans.get(env);
                 SourceFlow result = flow;
+                for (PendingSourceRequest request : List.copyOf(owner.pendingRequests.values())) {
+                    if (request.scope != env) continue;
+                    try { request.retire(); }
+                    catch (RuntimeException | Error failure) {
+                        result = mergeFinallyFlow(result, SourceFlow.throwing(failure));
+                    }
+                }
+                List<SourceLinePlan> plans = owner.scopedLinePlans.get(env);
                 if (plans != null) {
                     for (SourceLinePlan plan : List.copyOf(plans).reversed()) {
                         try { plan.close(); }
@@ -7307,12 +7450,12 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
 
+            PendingSourceRequest request = task.pendingRequests.get(future);
             if (future.isDone()) {
                 try {
-                    continuation.accept(
-                            task,
-                            future.join(),
-                            null);
+                    Object result = future.join();
+                    continuation.accept(task,
+                            request == null ? result : request.consume(task, result), null);
                 } catch (RuntimeException | Error failure) {
                     continuation.accept(task, null, failure);
                 }
@@ -7328,13 +7471,18 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
 
-            task.suspend(
-                    future,
-                    (t, result, failure) ->
-                            continuation.accept(
-                                    t,
-                                    result,
-                                    failure));
+            task.suspend(future, (t, result, failure) -> {
+                if (request == null) { continuation.accept(t, result, failure); return; }
+                if (failure != null) {
+                    request.retire();
+                    continuation.accept(t, null, failure);
+                    return;
+                }
+                ResultValue decoded;
+                try { decoded = request.consume(t, result); }
+                catch (RuntimeException | Error invalid) { continuation.accept(t, null, invalid); return; }
+                continuation.accept(t, decoded, null);
+            });
         }
 
         private static ResultValue lineResult(SourceStdin.Offer offer) {
@@ -8015,6 +8163,69 @@ public final class OresEvalRootNode extends RootNode {
                     && member.receiver() instanceof Ast.NameExpr root && root.name().equals("SelectPlan");
         }
 
+        private static boolean sourceRequestCall(Ast.CallExpr call) {
+            return call.callee() instanceof Ast.MemberExpr member && member.member().equals("request")
+                    && member.receiver() instanceof Ast.NameExpr;
+        }
+
+        /** A source future result belongs to the creating source task. Only its
+         * resumed carrier can decode detached data and mint its own nominal graph. */
+        private final class PendingSourceRequest {
+            private final SourceTask task;
+            private final Env scope;
+            private final Object domain;
+            private final OresFuture<ActorRuntime.SourceRequestOutcome> future;
+            private final RequestLayout resultLayout;
+            private final SourceCleanupFrame cleanup;
+            private boolean retired;
+
+            PendingSourceRequest(SourceTask task, Env scope, ActorRuntime.ActorRef<Object> actor, OresObject request) {
+                this.task = task;
+                this.scope = scope;
+                domain = Objects.requireNonNull(OresScheduler.currentTaskDomain(), "request requires source task domain");
+                resultLayout = request.owner.requestLayout(sourceRequestReplyType(request.klass), new LinkedHashSet<>());
+                OresFuture<ActorRuntime.SourceRequestOutcome> admitted;
+                try { admitted = context.actors().sourceRequest(actor, packSourceRequest(request)); }
+                catch (RequestWireQuotaException quota) {
+                    admitted = OresFuture.completed(new ActorRuntime.SourceRequestOutcome(false, null,
+                            new ActorRuntime.SourceRequestError(true, quota.getMessage())));
+                }
+                future = admitted;
+                cleanup = task.registerSourceCleanup((owner, done) -> {
+                    try { retire(); done.accept(owner, SourceFlow.normal()); }
+                    catch (RuntimeException | Error failure) { done.accept(owner, SourceFlow.throwing(failure)); }
+                });
+                if (task.pendingRequests.put(future, this) != null) throw new IllegalStateException("duplicate source request future");
+            }
+
+            private ResultValue consume(SourceTask caller, Object result) {
+                if (retired || caller != task || OresScheduler.currentTaskDomain() != domain
+                        || !(result instanceof ActorRuntime.SourceRequestOutcome outcome))
+                    throw new IllegalStateException("E_TYPED_REQUEST: foreign, stale or invalid reply result");
+                try {
+                    if (!outcome.ok()) return new ResultValue(false, outcome.error());
+                    try (ActorRuntime.SourceReplyPacket packet = Objects.requireNonNull(outcome.value())) {
+                        return new ResultValue(true, transformRequestData(resultLayout, packet.data(), false,
+                                new RequestWireBudget(), 0));
+                    }
+                } finally { retire(); }
+            }
+
+            private void retire() {
+                if (retired) return;
+                retired = true;
+                try {
+                    if (!future.cancel(false) && future.isDone() && !future.isCancelled()) {
+                        ActorRuntime.SourceRequestOutcome outcome = future.join();
+                        if (outcome.value() != null) outcome.value().close();
+                    }
+                } finally {
+                    task.pendingRequests.remove(future);
+                    task.disarmSourceCleanup(cleanup);
+                }
+            }
+        }
+
         private void evalSuspendableCall(
                 SourceTask task,
                 Ast.CallExpr call,
@@ -8058,6 +8269,25 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 continuation.accept(task, plan, null);
                 return;
+            }
+            if (sourceRequestCall(call)) {
+                Ast.NameExpr receiver = (Ast.NameExpr)((Ast.MemberExpr)call.callee()).receiver();
+                Object target = env.lookup(receiver.name());
+                if (target instanceof ActorRuntime.ActorRef<?> actor) {
+                    @SuppressWarnings("unchecked") ActorRuntime.ActorRef<Object> ref = (ActorRuntime.ActorRef<Object>) actor;
+                    evalSuspendableArguments(task, call.arguments(), env, (owner, args, failure) -> {
+                        if (failure != null) { continuation.accept(owner, null, failure); return; }
+                        OresFuture<?> pending;
+                        try {
+                            requireOne(args, "ActorRef.request");
+                            if (!(args.getFirst() instanceof OresObject request))
+                                throw new IllegalArgumentException("E_TYPED_REQUEST: owned nominal request required");
+                            pending = new PendingSourceRequest(owner, env, ref, request).future;
+                        } catch (RuntimeException | Error error) { continuation.accept(owner, null, error); return; }
+                        continuation.accept(owner, pending, null);
+                    });
+                    return;
+                }
             }
             var output = bufferedStdioProof == null ? null : bufferedStdioProof.site(program, call);
             if (output != null) {
@@ -14693,17 +14923,7 @@ public final class OresEvalRootNode extends RootNode {
                         return context.actors().ownCurrentActorFuture(
                                 typedRef.sendAsync(args.getFirst()));
                     };
-                    case "request" -> (Invokable) args -> {
-                        requireOne(args, "ActorRef.request");
-                        var pending = context.actors().sourceRequest(typedRef, packSourceRequest(args.getFirst()));
-                        OresFuture<Object> delivered = OresFuture.fromCallback(completion ->
-                                pending.whenCompleteRuntime((outcome, failure) -> {
-                                    if (failure != null) completion.reject(failure);
-                                    else completion.resolve(new ResultValue(outcome.ok(), outcome.ok()
-                                            ? outcome.value() : outcome.error()));
-                                }), () -> pending.cancel(false));
-                        return context.actors().ownCurrentActorFuture(delivered);
-                    };
+                    case "request" -> throw new IllegalStateException("E_TYPED_REQUEST: request requires checked source continuation");
                     case "stop" -> (Invokable) args -> {
                         requireZero(args, "ActorRef.stop");
                         actorRef.stop();
@@ -14746,10 +14966,16 @@ public final class OresEvalRootNode extends RootNode {
                     case "value" -> mail.value();
                     case "respond_with" -> (Invokable) args -> {
                         requireOne(args, "ActorMail.respond_with");
-                        if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request)
-                                || !checkedRequestScalar(sourceRequestReplyType(request.klass), args.getFirst()))
+                        if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request))
                             throw new IllegalArgumentException("E_TYPED_REQUEST: reply layout mismatch");
-                        boolean staged = context.actors().stageSourceReply(mail, args.getFirst());
+                        RequestLayout reply = request.owner.requestLayout(sourceRequestReplyType(request.klass), new LinkedHashSet<>());
+                        boolean staged;
+                        try {
+                            Object packet = transformRequestData(reply, args.getFirst(), true, new RequestWireBudget(), 0);
+                            staged = context.actors().stageSourceReply(mail, packet);
+                        } catch (RequestWireQuotaException quota) {
+                            return new ResultValue(false, new ActorRuntime.SourceRequestError(false, quota.getMessage()));
+                        }
                         return new ResultValue(staged, staged ? null : new ActorRuntime.SourceRequestError(false,
                                 "Reply already staged or unavailable"));
                     };

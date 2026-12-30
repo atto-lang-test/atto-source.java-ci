@@ -246,12 +246,128 @@ public final class TypeChecker {
     }
 
 
+    public enum RequestCallKind { SAFE, FUNCTION, METHOD, CONSTRUCTOR, UNKNOWN }
+    public record RequestCallFact(RequestCallKind kind, String symbol, int arity, String detail) { }
+
+    /** Resolved call facts from this exact successful type check. */
+    public static final class RequestEffectFacts {
+        private final Ast.Program program;
+        private final Map<Ast.Expr, RequestCallFact> resolved;
+        private final Set<Ast.ClassDecl> actors;
+        private RequestEffectFacts(Ast.Program program, Map<Ast.Expr, RequestCallFact> resolved,
+                                   Set<Ast.ClassDecl> actors) {
+            this.program = program;
+            this.resolved = java.util.Collections.unmodifiableMap(new IdentityHashMap<>(resolved));
+            Set<Ast.ClassDecl> identity = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            identity.addAll(actors);
+            this.actors = java.util.Collections.unmodifiableSet(identity);
+        }
+        public boolean belongsTo(Ast.Program checked) { return checked == program; }
+        public Set<Ast.ClassDecl> actors() { return actors; }
+        public RequestCallFact site(Ast.Expr expression) { return resolved.get(expression); }
+    }
+
+    private boolean linkedRequestEffects;
+    private final Map<Ast.Expr, Type> requestExpressionTypes = new IdentityHashMap<>();
+    private final Map<Ast.Expr, RequestCallFact> requestCallFacts = new IdentityHashMap<>();
+    private final Set<Ast.ClassDecl> requestEffectActors = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    private RequestCallFact safeRequestEffect(String label) {
+        return new RequestCallFact(RequestCallKind.SAFE, "", 0, label);
+    }
+    private RequestCallFact unknownRequestEffect(String label) {
+        return new RequestCallFact(RequestCallKind.UNKNOWN, "", 0, label);
+    }
+
+    private RequestCallFact methodRequestEffect(Ast.ClassDecl klass, String method, int arity) {
+        if (klass == null || !klass.parents().isEmpty() || !klass.genericParameters().isEmpty())
+            return unknownRequestEffect("unproved virtual method " + method);
+        if (klass.methods().stream().noneMatch(m -> m.name().equals(method) && m.arity() == arity))
+            return unknownRequestEffect("unresolved nominal method " + method);
+        return new RequestCallFact(RequestCallKind.METHOD, qualifiedClassName(klass), arity, method);
+    }
+
+    private RequestCallFact classifyRequestCall(Ast.CallExpr call, Env env) {
+        int arity = call.arguments().size();
+        if (call.arguments().stream().anyMatch(a -> a instanceof Ast.SpreadExpr)) return unknownRequestEffect("spread call");
+        if (call.callee() instanceof Ast.NameExpr name) {
+            if (env.lookup(name.name()) != null) return unknownRequestEffect("callable value " + name.name());
+            if (lexicalMethodOwnsCallName(call, env, name.name()))
+                return methodRequestEffect(currentInstanceMethodOwner, name.name(), arity);
+            Ast.FunctionDecl target = findFunction(name.name(), arity);
+            if (target != null) {
+                String owner = unqualifiedFunctionOwners.get(target.name());
+                if (owner != null) return new RequestCallFact(RequestCallKind.FUNCTION,
+                        owner + "." + target.name(), arity, target.name());
+                return unknownRequestEffect("unresolved function owner " + name.name());
+            }
+            if (Set.of("Some", "None", "Ok", "Err").contains(name.name())) return safeRequestEffect("core sum constructor");
+            return unknownRequestEffect("unresolved callable " + name.name());
+        }
+        if (!(call.callee() instanceof Ast.MemberExpr member)) return unknownRequestEffect("dynamic call");
+        if (member.receiver() instanceof Ast.NameExpr namespace && env.lookup(namespace.name()) == null) {
+            String qualified = namespace.name() + "." + member.member();
+            if (findQualifiedFunction(qualified, arity) != null)
+                return new RequestCallFact(RequestCallKind.FUNCTION, qualified, arity, member.member());
+            if (canonicalStdoutRoot(namespace.name(), env)) {
+                if (namespace.name().equals("String") && member.member().equals("from_codepoints"))
+                    return safeRequestEffect("String.from_codepoints");
+                if (Set.of("Array", "List", "Vector").contains(namespace.name())
+                        && Set.of("of", "new").contains(member.member())) return safeRequestEffect("core sequence creation");
+            }
+        }
+        Type typed = requestExpressionTypes.get(member.receiver());
+        Type receiver = typed == null ? Unknown.INSTANCE : receiverDispatchType(deref(typed));
+        String method = member.member();
+        if (receiver instanceof ClassNamespace namespace) {
+            Ast.ClassDecl klass = findClass(namespace.className());
+            if (klass != null) return methodRequestEffect(klass, method, arity);
+        }
+        if (receiver instanceof Named nominal) {
+            if (nominal.name().equals("ActorMail") && method.equals("respond_with") && checkedReplySites.contains(call))
+                return safeRequestEffect("checked correlated reply stage");
+            Ast.ClassDecl klass = findClass(nominal.name());
+            if (klass != null) return methodRequestEffect(klass, method, arity);
+            if (Set.of("Option", "Result").contains(nominal.name()) && Set.of("is_some", "is_none", "is_ok", "is_err",
+                    "unwrap", "unwrap_safe", "unwrap_err", "unwrap_or", "expect", "ok", "err", "transpose").contains(method))
+                return safeRequestEffect("core sum operation " + method);
+            if (Set.of("Array", "List", "Vector").contains(nominal.name()) && safeSequenceEffect(method))
+                return safeRequestEffect("core sequence operation " + method);
+        }
+        if (receiver instanceof ListType && safeSequenceEffect(method)) return safeRequestEffect("core sequence operation " + method);
+        if ((receiver == Primitive.STRING || receiver instanceof StringLiteral)
+                && Set.of("codepoints", "starts_with", "ends_with", "length", "size", "contains", "slice", "substring",
+                        "index_of", "byte_at", "to_lower", "to_upper", "trim", "replace", "split").contains(method))
+            return safeRequestEffect("core string operation " + method);
+        return unknownRequestEffect("unproved member " + receiver + "." + method);
+    }
+
+    private static boolean safeSequenceEffect(String method) {
+        return Set.of("size", "length", "add", "set", "get", "get_copy", "pop", "remove", "clear", "is_empty", "contains").contains(method);
+    }
+
+    private RequestCallFact classifyRequestConstructor(Ast.NewExpr created, Type type) {
+        if (type instanceof Named named) {
+            Ast.ClassDecl klass = findClass(named.name());
+            if (klass != null) return new RequestCallFact(RequestCallKind.CONSTRUCTOR,
+                    qualifiedClassName(klass), created.arguments().size(), klass.name());
+        }
+        if (type instanceof ListType && Set.of("Array", "List", "Vector").contains(created.type().name()))
+            return safeRequestEffect("core sequence allocation");
+        return unknownRequestEffect("unproved constructor " + created.type().name());
+    }
+
     /** Non-fatal compiler diagnostics, detached from mutable checker state. */
     public record TypeCheckResult(
             Ast.Program program,
             List<String> warnings,
             Map<Ast.BindingStmt, String> shortInferredAliases,
-            BufferedStdioParkingProof typedStdioSites) {
+            BufferedStdioParkingProof typedStdioSites,
+            RequestEffectFacts requestEffects) {
+        public TypeCheckResult(Ast.Program program, List<String> warnings,
+                               Map<Ast.BindingStmt, String> aliases, BufferedStdioParkingProof typedSites) {
+            this(program, warnings, aliases, typedSites, null);
+        }
         public TypeCheckResult(Ast.Program program, List<String> warnings,
                                Map<Ast.BindingStmt, String> shortInferredAliases) {
             this(program, warnings, shortInferredAliases, null);
@@ -928,6 +1044,18 @@ public final class TypeChecker {
             Map<String, Ast.FunctionDecl> linkedImportFunctions,
             boolean strictAttoEquality, boolean checkedI64Arithmetic,
             boolean linkedSuspendingStdio) {
+        return checkTypesWithLinkedMetadataWithDiagnostics(program, linkedClasses, linkedAliases, linkedContracts,
+                linkedModules, linkedImportFunctions, strictAttoEquality, checkedI64Arithmetic, linkedSuspendingStdio, false);
+    }
+
+    public static TypeCheckResult checkTypesWithLinkedMetadataWithDiagnostics(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<String, Map<String, Ast.TypeAliasDecl>> linkedAliases,
+            Map<String, Ast.InterfaceDecl> linkedContracts,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedImportFunctions,
+            boolean strictAttoEquality, boolean checkedI64Arithmetic,
+            boolean linkedSuspendingStdio, boolean linkedRequestEffects) {
         if (linkedImportFunctions == null) {
             throw new IllegalArgumentException("linked import functions cannot be null");
         }
@@ -973,6 +1101,7 @@ public final class TypeChecker {
         checker.checkedI64Arithmetic = checkedI64Arithmetic || strictAttoEquality;
         checker.canonicalStdoutCheckOnly = linkedSuspendingStdio;
         checker.linkedSuspendingStdio = linkedSuspendingStdio;
+        checker.linkedRequestEffects = linkedRequestEffects;
         checker.validateImports(program);
         checker.collect(program);
         for (Map.Entry<String, Ast.ModuleDecl> entry : linkedModules.entrySet()) {
@@ -1234,7 +1363,9 @@ public final class TypeChecker {
         BufferedStdioParkingProof typedSites = linkedSuspendingStdio && !checker.canonicalStdoutSites.isEmpty()
                 ? new BufferedStdioParkingProof(program, checker.canonicalStdoutSites, false, true)
                 : null;
-        return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames, typedSites);
+        RequestEffectFacts effects = linkedRequestEffects ? new RequestEffectFacts(program, checker.requestCallFacts,
+                checker.requestEffectActors) : null;
+        return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames, typedSites, effects);
     }
 
     private final Set<String> opaqueJsonBindings = new HashSet<>();
@@ -2548,7 +2679,15 @@ public final class TypeChecker {
                 throw new IllegalArgumentException("E_ACTOR_EMITS: " + failure.getMessage(), failure);
             }
         }
-        if (!unaryHttp && protocol.sends() != null && !provablySendsNothing(klass)) {
+        boolean linkedRequestActor = false;
+        if (linkedRequestEffects && !unaryHttp && protocol.receives() != null && protocol.sends() != null
+                && klass.actorKind() == Ast.ActorKind.SHARED && klass.actorConcurrency().serialReceive()) {
+            Type received = resolve(protocol.receives(), Set.copyOf(klass.genericParameters()), nominalClassType(klass));
+            List<Type> alternatives = received instanceof Union union ? union.options() : List.of(received);
+            linkedRequestActor = alternatives.stream().allMatch(option -> unaryRequestReply(option) != null);
+            if (linkedRequestActor) requestEffectActors.add(klass);
+        }
+        if (!unaryHttp && protocol.sends() != null && !linkedRequestActor && !provablySendsNothing(klass)) {
             // Direct calls are already checked against the receiver's
             // ActorRef<ActorClass>, but a complete sends effect must also
             // account for helper calls, callbacks, inherited methods and
@@ -3401,7 +3540,7 @@ public final class TypeChecker {
                     } else {
                         Type received = mail.arguments().getFirst();
                         List<Type> cases = received instanceof Union u ? u.options() : List.of(received);
-                        boolean requestProtocol = cases.stream().anyMatch(t -> scalarUnaryRequestReply(t) != null);
+                        boolean requestProtocol = cases.stream().anyMatch(t -> unaryRequestReply(t) != null);
                         if (requestProtocol) {
                             Named actorRef = new Named("ActorRef", List.of(nominalClassType(klass)));
                             for (Type option : cases) checkedUnaryRequestActorReply(actorRef, option);
@@ -3479,7 +3618,7 @@ public final class TypeChecker {
                 continue; // Static factory witness is not an instance shape.
             }
             if (builtinUnaryRequestMarker(interfaceRef)) {
-                scalarUnaryRequestReply(nominalClassType(klass));
+                unaryRequestReply(nominalClassType(klass));
                 continue;
             }
             if (interfaceRef.name().equals("StreamOperator")) {
@@ -3684,7 +3823,7 @@ public final class TypeChecker {
     }
 
     private void rejectUnimportedTypeDependency(String name) {
-        if (!insideActorLexicalBoundary()) return;
+        if (!insideActorLexicalBoundary() || checkingRequestLayout) return;
 
         Ast.ClassDecl localClass = findClass(name);
         if (localClass != null) {
@@ -3698,7 +3837,7 @@ public final class TypeChecker {
                     && lexicalClassOrigin.actorConcurrency().serialReceive()
                     && (receives.isUnion() ? receives.arguments() : List.of(receives)).stream()
                             .anyMatch(member -> findClass(member.name()) == localClass)
-                    && scalarUnaryRequestReply(nominalClassType(localClass)) != null) return;
+                    && unaryRequestReply(nominalClassType(localClass)) != null) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file type '" + name
@@ -4803,6 +4942,24 @@ public final class TypeChecker {
     }
 
     private Type typeOf(Ast.Expr expr, Env env, Set<String> generics, Type self) {
+        Type result = typeOfImpl(expr, env, generics, self);
+        if (linkedRequestEffects) {
+            requestExpressionTypes.put(expr, result);
+            RequestCallFact fact;
+            try {
+                fact = expr instanceof Ast.CallExpr call ? classifyRequestCall(call, env)
+                        : expr instanceof Ast.NewExpr created ? classifyRequestConstructor(created, result) : null;
+            } catch (IllegalArgumentException unresolved) { fact = unknownRequestEffect("unresolved checked effect surface"); }
+            if (fact != null) {
+                RequestCallFact previous = requestCallFacts.putIfAbsent(expr, fact);
+                if (previous != null && !previous.equals(fact)) requestCallFacts.put(expr,
+                        unknownRequestEffect("ambiguous checked call effect"));
+            }
+        }
+        return result;
+    }
+
+    private Type typeOfImpl(Ast.Expr expr, Env env, Set<String> generics, Type self) {
         if (expr instanceof Ast.ClosedRecurExpr) {
             if (currentFunction == null || !currentFunction.name().equals("main")
                     || currentClassOwner != null || currentActorKind != Ast.ActorKind.NONE
@@ -7302,7 +7459,9 @@ public final class TypeChecker {
                     }
                     return switch (member.member()) {
                         case "request" -> {
-                            if (call.arguments().size() != 1) throw new IllegalArgumentException("E_TYPED_REQUEST: one owned message required");
+                            if (!currentMaySuspend || !(member.receiver() instanceof Ast.NameExpr)
+                                    || call.arguments().size() != 1)
+                                throw new IllegalArgumentException("E_TYPED_REQUEST: request requires a suspending source function, named ActorRef and one owned message");
                             Type message = typeOf(call.arguments().getFirst(), env, generics, self);
                             Type response = checkedUnaryRequestActorReply(actorRef, message);
                             yield new Named("Future", List.of(new Named("Result", List.of(response,
@@ -11283,8 +11442,11 @@ public final class TypeChecker {
                 && findInterface("UnaryRequest") == null && findTypeAlias("UnaryRequest") == null;
     }
 
-    /** Initial trusted local request transfer profile: an exact, closed nominal record of Copy fields. */
-    private Type scalarUnaryRequestReply(Type payload) {
+    private boolean checkingRequestLayout;
+
+    /** Closed typed data layouts. No method, constructor, capability, FFI or identity-bearing
+     * behavior crosses this boundary, and recursive schemas are rejected before emission. */
+    private Type unaryRequestReply(Type payload) {
         if (!(payload instanceof Named named) || !named.arguments().isEmpty()) return null;
         Ast.ClassDecl declaration = findClass(named.name());
         if (declaration == null) return null;
@@ -11292,26 +11454,75 @@ public final class TypeChecker {
                 .findFirst().orElse(null);
         if (marker == null) return null;
         if (marker.arguments().size() != 1 || marker.inferArguments()
-                || declaration.actorKind() != Ast.ActorKind.NONE || declaration.isAbstract()
-                || !declaration.parents().isEmpty() || !declaration.genericParameters().isEmpty()
-                || !declaration.methods().isEmpty() || declaration.constructor() != null
-                || declaration.interfaces().size() != 1) {
+                || !plainRequestRecord(declaration) || declaration.interfaces().size() != 1) {
             throw new IllegalArgumentException("E_TYPED_REQUEST: expected a concrete leaf request with one UnaryRequest<R> marker");
         }
-        Type result = resolve(marker.arguments().getFirst(), Set.of(), named);
-        if (!requestScalar(result)) throw new IllegalArgumentException("E_TYPED_REQUEST: unsupported non-scalar reply layout");
-        for (Ast.FieldDecl field : declaration.fields()) {
-            if (field.bindingKind() != Ast.BindingKind.VAL
-                    || field.visibility() != Ast.Visibility.PUBLIC
-                    || !requestScalar(resolve(field.type(), Set.of(), named))) {
-                throw new IllegalArgumentException("E_TYPED_REQUEST: request fields must be fixed public int/bool/String");
-            }
-        }
-        return result;
+        boolean prior = checkingRequestLayout;
+        checkingRequestLayout = true;
+        try {
+            verifyRequestSpelling(marker.arguments().getFirst());
+            Type reply = resolve(marker.arguments().getFirst(), Set.of(), named);
+            verifyRequestData(reply, new LinkedHashSet<>());
+            Set<Ast.ClassDecl> seen = new LinkedHashSet<>();
+            seen.add(declaration);
+            verifyRequestFields(declaration, seen);
+            return reply;
+        } finally { checkingRequestLayout = prior; }
     }
 
-    private static boolean requestScalar(Type value) {
-        return value == Primitive.INT || value == Primitive.BOOL || value == Primitive.STRING;
+    private static boolean plainRequestRecord(Ast.ClassDecl declaration) {
+        return declaration.actorKind() == Ast.ActorKind.NONE && !declaration.isAbstract()
+                && declaration.parents().isEmpty() && declaration.genericParameters().isEmpty()
+                && declaration.methods().isEmpty() && declaration.constructor() == null;
+    }
+
+    private void verifyRequestFields(Ast.ClassDecl declaration, Set<Ast.ClassDecl> seen) {
+        for (Ast.FieldDecl field : declaration.fields()) {
+            if (field.bindingKind() != Ast.BindingKind.VAL || field.visibility() != Ast.Visibility.PUBLIC
+                    || field.type() == null || field.initializer() != null)
+                throw new IllegalArgumentException("E_TYPED_REQUEST: transfer fields require explicit fixed public data slots");
+            verifyRequestSpelling(field.type());
+            verifyRequestData(classFieldType(declaration, field), seen);
+        }
+    }
+
+    private void verifyRequestSpelling(Ast.TypeRef type) {
+        if (type == null || type.isBorrow() || type.inferArguments())
+            throw new IllegalArgumentException("E_TYPED_REQUEST: exact owned transfer type required");
+        String name = type.name();
+        if (Set.of("int", "bool", "Bool", "String", "string").contains(name) && type.arguments().isEmpty()) return;
+        int arity = switch (name) { case "Array", "List", "Vector", "Option" -> 1; case "Result" -> 2; default -> -1; };
+        if (arity >= 0 && type.arguments().size() == arity && findClass(name) == null && findTypeAlias(name) == null) {
+            for (Ast.TypeRef argument : type.arguments()) verifyRequestSpelling(argument);
+            return;
+        }
+        if (arity < 0 && type.arguments().isEmpty() && findClass(name) != null && findTypeAlias(name) == null) return;
+        throw new IllegalArgumentException("E_TYPED_REQUEST: unsupported transfer type spelling or width " + name);
+    }
+
+    private void verifyRequestData(Type type, Set<Ast.ClassDecl> seen) {
+        if (type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING) return;
+        if (type instanceof ListType list) {
+            verifyRequestData(list.element(), seen);
+            return;
+        }
+        if (type instanceof Named named) {
+            String name = named.name();
+            int arity = switch (name) { case "Array", "Option" -> 1; case "Result" -> 2; default -> -1; };
+            if (arity >= 0 && named.arguments().size() == arity && findClass(name) == null
+                    && findInterface(name) == null && findTypeAlias(name) == null) {
+                for (Type argument : named.arguments()) verifyRequestData(argument, seen);
+                return;
+            }
+            Ast.ClassDecl record = findClass(name);
+            if (record != null && named.arguments().isEmpty() && plainRequestRecord(record)
+                    && record.interfaces().isEmpty() && seen.size() < 32 && seen.add(record)) {
+                try { verifyRequestFields(record, seen); }
+                finally { seen.remove(record); }
+                return;
+            }
+        }
+        throw new IllegalArgumentException("E_TYPED_REQUEST: unsupported or recursive transfer layout " + type);
     }
 
     private Type checkedUnaryRequestActorReply(Named actorRef, Type payload) {
@@ -11330,7 +11541,7 @@ public final class TypeChecker {
                 && m.parameters().size() == 1).findFirst().orElseThrow();
         if (receive.suspends() || receive.async())
             throw new IllegalArgumentException("E_TYPED_REQUEST: suspending receive is not yet admitted by this request profile");
-        Type result = scalarUnaryRequestReply(payload);
+        Type result = unaryRequestReply(payload);
         if (result == null) throw new IllegalArgumentException("E_TYPED_REQUEST: message needs a checked UnaryRequest<R> marker");
         requireAssignable(payload, actorMailboxPayloadType(actorRef), "typed request message");
         Type sends = resolve(actor.actorMessageContract().sends(), Set.of(), nominalClassType(actor));
@@ -12644,7 +12855,7 @@ public final class TypeChecker {
             if (isDirectMailMatch(matched.subject(), env) && arm.pattern() instanceof Ast.TypePattern pattern
                     && !pattern.type().isComplement() && pattern.binding() != null && arm.guard() == null) {
                 Type request = resolve(pattern.type(), generics, self);
-                Type response = scalarUnaryRequestReply(request);
+                Type response = unaryRequestReply(request);
                 if (response != null) {
                     Named actor = new Named("ActorRef", List.of(nominalClassType(currentClassOwner)));
                     narrowedRequestReply = checkedUnaryRequestActorReply(actor, request);

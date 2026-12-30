@@ -2493,6 +2493,13 @@ public final class OwnershipChecker {
             throw error(E_LIFETIME, "line selection plan: close the plan before leaving its scope");
     }
 
+    private Ast.CallExpr admittedRequestCall;
+
+    private boolean directSourceRequest(Ast.Expr value, Scope scope) {
+        return value instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                && member.member().equals("request") && isVerifiedActorReference(syntacticType(member.receiver(), scope));
+    }
+
     private void checkBinding(Ast.BindingStmt binding, Scope scope) {
         if (binding.initializer() instanceof Ast.RuntimeCallExpr runtime
                 && runtime.operation().equals("$stdin_flow_subscribe")) {
@@ -2541,7 +2548,15 @@ public final class OwnershipChecker {
             }
         }
         ValueInfo value;
-        if (binding.initializer() instanceof Ast.RuntimeCallExpr runtime
+        boolean requestFuture = directSourceRequest(binding.initializer(), scope);
+        if (requestFuture) {
+            if (binding.kind() != Ast.BindingKind.VAL || binding.declaredType() != null)
+                throw error(E_LIFETIME, "E_TYPED_REQUEST: pending request requires an inferred fixed val");
+            Ast.CallExpr previous = admittedRequestCall;
+            admittedRequestCall = (Ast.CallExpr) binding.initializer();
+            try { value = checkExpr(binding.initializer(), scope, true); }
+            finally { admittedRequestCall = previous; }
+        } else if (binding.initializer() instanceof Ast.RuntimeCallExpr runtime
                 && runtime.operation().equals("borrow")) {
             if (runtime.arguments().size() != 1) {
                 throw error(E_ARITY, "rt borrow expects exactly one argument");
@@ -2683,6 +2698,7 @@ public final class OwnershipChecker {
                 Origin.LOCAL);
         state.borrowSource = value.borrowSource;
         state.borrowLease = value.borrowLease;
+        state.sourceRequestFuture = requestFuture;
         state.taskResultTaken = priorTaskOwner != null && ownershipRoot(priorTaskOwner).taskResultTaken;
         state.taskResultReceipt = storedType.name().equals("Future") && (explicitReceipt
                 || sourceExpression instanceof Ast.TaskExpr task && !task.typedCountedSelectI64()
@@ -2860,6 +2876,8 @@ public final class OwnershipChecker {
             }
             if (state == null) return new ValueInfo(Ast.TypeRef.inferred(), ValueKind.COPY, null); // function/module/global
             state.debugName = name.name();
+            if (state.sourceRequestFuture) throw error(E_LIFETIME,
+                    "E_TYPED_REQUEST: pending reply can only be awaited by its owning source task");
             requireUsable(state, name.name(), false);
             if (consuming && state.type.name().equals("$TelemetrySpan")) {
                 throw error(E_LIFETIME, "lexical telemetry span handle cannot escape via assignment, return, or ownership transfer");
@@ -3823,6 +3841,23 @@ public final class OwnershipChecker {
                 throw error(E_LOAN_SUSPEND, "cannot await Future containing borrowed data");
             }
             checkExplicitSuspension(scope, "await");
+            if (directSourceRequest(awaited.expression(), scope)) {
+                Ast.CallExpr previous = admittedRequestCall;
+                admittedRequestCall = (Ast.CallExpr) awaited.expression();
+                try {
+                    ValueInfo request = checkExpr(awaited.expression(), scope, true);
+                    Ast.TypeRef result = request.type.arguments().getFirst();
+                    return new ValueInfo(result, kindOfType(result), null);
+                } finally { admittedRequestCall = previous; }
+            }
+            if (awaited.expression() instanceof Ast.NameExpr name) {
+                VarState owner = scope.lookup(name.name());
+                if (owner != null && owner.sourceRequestFuture) {
+                    move(owner, name.name());
+                    Ast.TypeRef result = owner.type.arguments().getFirst();
+                    return new ValueInfo(result, kindOfType(result), null);
+                }
+            }
             // HasFuture.get_future() is a synchronous immutable receiver loan,
             // not an implicit ownership transfer of the capability object.
             // Preserve reusability of named capabilities across two awaits.
@@ -4264,6 +4299,8 @@ public final class OwnershipChecker {
         if (call.callee() instanceof Ast.MemberExpr member && call.arguments().size() == 1) {
             Ast.TypeRef owner = syntacticType(member.receiver(), scope);
             if (member.member().equals("request") && isVerifiedActorReference(owner)) {
+                if (admittedRequestCall != call || !(member.receiver() instanceof Ast.NameExpr))
+                    throw error(E_LIFETIME, "E_TYPED_REQUEST: directly await a request or retain one task-local pending val");
                 checkExpr(member.receiver(), scope, false);
                 if (call.arguments().getFirst() instanceof Ast.NameExpr)
                     throw error(E_MOVE_UNPROVEN, "typed request: transfer a named request owner with take!");
@@ -7463,6 +7500,7 @@ public final class OwnershipChecker {
                 VarState state = outer.lookup(name.name());
                 if (state != null) {
                     requireNoLinePlanAlias(state, outer);
+                    if (state.sourceRequestFuture) throw error(E_LIFETIME, "E_TYPED_REQUEST: pending reply cannot escape its task");
                     captures.add(name.name(), state, write);
                 }
             }
@@ -8680,6 +8718,7 @@ public final class OwnershipChecker {
         if (state == null) throw error(E_UNKNOWN, "unknown owned binding '" + name + "'");
         state.debugName = name;
         requireNoLinePlanAlias(state, scope);
+        if (state.sourceRequestFuture) throw error(E_LIFETIME, "E_TYPED_REQUEST: pending reply cannot be borrowed or transferred");
         return state;
     }
 
@@ -10379,6 +10418,7 @@ public final class OwnershipChecker {
         private boolean linePlan, lineStdin;
         private int linePlanLoopDepth;
         private List<VarState> linePlanSources = List.of();
+        private boolean sourceRequestFuture;
         private int immutableBorrows;
         private boolean mutableBorrowed;
         private VarState borrowSource;
