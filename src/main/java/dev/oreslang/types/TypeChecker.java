@@ -64,6 +64,7 @@ public final class TypeChecker {
             "SelectCase", "SelectSet", "SelectPlan", "DynamicSelectPlan", "SelectResult",
             "Generator", "AsyncGenerator", "AsyncIterator", "IteratorResult",
             "File", "BinaryFile", "ChildProcess", "ExitStatus", "ProcessOutput", "ProcessError",
+            "SqliteNativeHandle",
             "HttpServer", "HttpExchange", "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
             "TcpConnection", "UdpSocket", "UdpPacket",
             "NioConnection", "NioListener", "NioReader", "NioWriter");

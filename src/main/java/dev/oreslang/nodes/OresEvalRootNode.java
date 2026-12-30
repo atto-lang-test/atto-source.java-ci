@@ -1673,6 +1673,11 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Invocation functionInvocation(Ast.FunctionDecl fn, List<?> args) {
+            if (codeUnitId.equals("@std/db/sqlite.atto") && fn.name().equals("open_readonly")
+                    && "sqlite".equals(declarationModules.get(fn))) {
+                return invokableInvocation(values -> sqliteResult(context.sourceSqlite().openReadonly(
+                        requireStringArg(values, "sqlite.open_readonly"))), args);
+            }
             return new Invocation(this, InvocationKind.FUNCTION, null, fn, objectArguments(args));
         }
 
@@ -1682,7 +1687,85 @@ public final class OresEvalRootNode extends RootNode {
 
         private Invocation methodInvocation(OresObject receiver, Ast.MethodDecl method, List<?> args) {
             requireSnapshotDispatchReceiver(receiver, method);
+            if (codeUnitId.equals("@std/db/sqlite.atto") && receiver.owner == this
+                    && Set.of("Connection", "Statement").contains(receiver.klass.name())) {
+                return invokableInvocation(values -> sqliteMethod(receiver, method.name(), values), args);
+            }
             return new Invocation(this, InvocationKind.METHOD, receiver, method, objectArguments(args));
+        }
+
+        private boolean isSqliteCapability(Object value) {
+            return value instanceof OresObject object
+                    && object.owner.context == context
+                    && object.owner.codeUnitId.equals("@std/db/sqlite.atto")
+                    && Set.of("Connection", "Statement").contains(object.klass.name());
+        }
+
+        private Object sqliteMethod(OresObject receiver, String method, List<Object> arguments) {
+            Object handle = receiver.fields.get("handle");
+            dev.oreslang.runtime.SourceSqlite.Operation operation;
+            if (handle instanceof dev.oreslang.runtime.SourceSqlite.Connection connection) {
+                operation = switch (method) {
+                    case "prepare" -> connection.prepare(requireStringArg(arguments, "sqlite.Connection.prepare"));
+                    case "close" -> {
+                        requireZero(arguments, "sqlite.Connection.close");
+                        yield connection.retire();
+                    }
+                    default -> throw new IllegalArgumentException("unknown SQLite connection operation");
+                };
+            } else if (handle instanceof dev.oreslang.runtime.SourceSqlite.Statement statement) {
+                operation = switch (method) {
+                    case "bind_text" -> {
+                        requireTwo(arguments, "sqlite.Statement.bind_text");
+                        yield statement.bindText(sqliteIndex(arguments.getFirst()),
+                                requireString(arguments.get(1), "sqlite.Statement.bind_text"));
+                    }
+                    case "step" -> {
+                        requireZero(arguments, "sqlite.Statement.step");
+                        yield statement.step();
+                    }
+                    case "column_text" -> {
+                        requireOne(arguments, "sqlite.Statement.column_text");
+                        yield statement.columnText(sqliteIndex(arguments.getFirst()));
+                    }
+                    case "close" -> {
+                        requireZero(arguments, "sqlite.Statement.close");
+                        yield statement.retire();
+                    }
+                    default -> throw new IllegalArgumentException("unknown SQLite statement operation");
+                };
+            } else {
+                throw new SecurityException("SQLite operation has no authenticated native handle");
+            }
+            return sqliteResult(operation);
+        }
+
+        private long sqliteIndex(Object value) {
+            if (!(value instanceof Number number) || !isIntegral(number)) {
+                throw new IllegalArgumentException("SQLite index must be integral");
+            }
+            return number.longValue();
+        }
+
+        private Object sqliteResult(dev.oreslang.runtime.SourceSqlite.Operation operation) {
+            if (operation.error() != null) {
+                var error = operation.error();
+                return new ResultValue(false, sqliteObject("DbError", Map.of(
+                        "code", error.code(), "message", error.message())));
+            }
+            Object value = operation.value();
+            if (value instanceof dev.oreslang.runtime.SourceSqlite.Connection) {
+                value = sqliteObject("Connection", Map.of("handle", value));
+            } else if (value instanceof dev.oreslang.runtime.SourceSqlite.Statement) {
+                value = sqliteObject("Statement", Map.of("handle", value));
+            }
+            return new ResultValue(true, value);
+        }
+
+        private OresObject sqliteObject(String type, Map<String, Object> fields) {
+            Ast.ClassDecl klass = findClass("sqlite." + type);
+            if (klass == null) throw new IllegalStateException("missing checked SQLite nominal type " + type);
+            return new OresObject(this, klass, new LinkedHashMap<>(fields));
         }
 
         private Invocation staticFunctionInvocation(Ast.MethodDecl fn, List<?> args) {
@@ -7772,6 +7855,19 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 SourceValueCont continuation,
                 boolean tail) {
+            // A checked ordinary callable borrowing an opaque database handle
+            // must retain the caller's logical execution authority. Its
+            // continuation may park, but it cannot become an independent
+            // task. Imported callables use their declaring evaluator.
+            if (!declaredFuture && invocation.kind() == InvocationKind.FUNCTION
+                    && invocation.target() instanceof Ast.FunctionDecl function
+                    && !function.async() && !function.trapped()
+                    && function.actorKind() == Ast.ActorKind.NONE
+                    && invocation.arguments().stream().anyMatch(this::isSqliteCapability)
+                    && invocation.owner().functionContainsPotentialSuspension(function)) {
+                invocation.owner().runInlineSuspendsFunction(task, function, invocation.arguments(), continuation);
+                return;
+            }
             // Separate callee exceptions from consumer exceptions. Dispatching
             // the consumer within an invocation catch would deliver a failure
             // twice if downstream threw during synchronous completion.

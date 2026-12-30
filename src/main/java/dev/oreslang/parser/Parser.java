@@ -1740,7 +1740,7 @@ public final class Parser {
         if (check(IDENT) && isLibraryLayer(peek().lexeme()) && current + 1 < tokens.size()
                 && tokens.get(current + 1).type() == DOT) {
             String path = libraryPath(parseLibraryName());
-            String unit = path.substring(path.indexOf('/') + 1);
+            String unit = path.substring(path.lastIndexOf('/') + 1);
             String alias = match(AS) ? consumeImportAlias("expected namespace alias") : unit;
             consume(SEMICOLON, "expected ';' after library import");
             return new Ast.ImportDecl(Ast.ImportKind.MODULE, List.of(unit), false,
@@ -1841,16 +1841,21 @@ public final class Parser {
     private String parseLibraryName() {
         String layer = consume(IDENT, "expected library layer").lexeme();
         consume(DOT, "expected '.' after library layer");
-        return layer + "." + consume(IDENT, "expected library unit").lexeme();
+        StringBuilder path = new StringBuilder(layer).append('.').append(
+                consume(IDENT, "expected library unit").lexeme());
+        while (match(DOT)) {
+            path.append('.').append(consume(IDENT, "expected library unit segment").lexeme());
+        }
+        return path.toString();
     }
 
     /** {@code core.num} and {@code "core.num"} name the same unit as {@code "atto.core/num"}. */
     private String libraryPath(String name) {
         int dot = name.indexOf('.');
         String unit = name.substring(dot + 1);
-        if (!unit.matches("[a-z][a-z0-9_]{0,63}"))
+        if (!unit.matches("[a-z][a-z0-9_]{0,63}(\\.[a-z][a-z0-9_]{0,63}){0,31}"))
             throw error(previous(), "invalid library unit '" + name + "'");
-        return "atto." + name.substring(0, dot) + "/" + unit;
+        return "atto." + name.substring(0, dot) + "/" + unit.replace('.', '/');
     }
 
     /**
@@ -1867,7 +1872,7 @@ public final class Parser {
             return null;
         }
         String path = libraryPath(name);
-        String unit = path.substring(path.indexOf('/') + 1);
+        String unit = path.substring(path.lastIndexOf('/') + 1);
         if (!selected.equals(unit))
             throw error(previous(), "library '" + name + "' has no namespace '" + selected + "'");
         consume(SEMICOLON, "expected ';' after library import");
