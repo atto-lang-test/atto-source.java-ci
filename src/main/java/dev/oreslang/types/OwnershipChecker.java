@@ -298,7 +298,7 @@ public final class OwnershipChecker {
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions) {
         return checkWithImportedClasses(program, linkedClasses, validatedShortAliases, linkedModules,
-                linkedFunctions, Map.of(), Set.of(), Set.of(), null);
+                linkedFunctions, Map.of(), Set.of(), Set.of(), Set.of(), null);
     }
 
     /** The importer must use the same readonly slots and writing methods that the defining unit checks. */
@@ -307,7 +307,8 @@ public final class OwnershipChecker {
             Map<Ast.BindingStmt, String> validatedShortAliases,
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
-            Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, List<Boolean> exportedModes) {
+            Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
+            List<Boolean> exportedModes) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -316,6 +317,9 @@ public final class OwnershipChecker {
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
         checker.importedInterfaces.putAll(linkedInterfaces);
+        forEachMethod(program, (key, method) -> {
+            if (ownWriters.contains(key)) checker.importedWriters.add(method);
+        });
         for (Map.Entry<String, Ast.ClassDecl> entry : linkedClasses.entrySet()) {
             String name = entry.getKey();
             Ast.ClassDecl declaration = entry.getValue();
@@ -398,6 +402,28 @@ public final class OwnershipChecker {
             }
         }
         return found;
+    }
+
+    private static void forEachMethod(
+            Ast.Program program, java.util.function.BiConsumer<String, Ast.MethodDecl> action) {
+        for (Ast.ModuleDecl module : program.modules()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (!(declaration instanceof Ast.ClassDecl klass)) continue;
+                for (Ast.MethodDecl method : klass.methods()) {
+                    action.accept(module.name() + "/" + klass.name() + "." + method.name() + "#" + method.arity()
+                            + (method.isStatic() ? " static" : ""), method);
+                }
+            }
+        }
+    }
+
+    /** Names the methods of {@code program} in {@code writers}: type checking copies the declarations. */
+    public static Set<String> writerKeys(Ast.Program program, Set<Ast.MethodDecl> writers) {
+        Set<String> keys = new HashSet<>();
+        forEachMethod(program, (key, method) -> {
+            if (writers.contains(method)) keys.add(key);
+        });
+        return keys;
     }
 
     /** Public signatures of imported modules, by local alias. Their bodies are not checked here. */
@@ -748,7 +774,10 @@ public final class OwnershipChecker {
                 Ast.ClassDecl base = readonlySlotOwner(klass, method);
                 if (base != null) {
                     throw error(E_MUTABILITY, "method '" + klass.name() + "." + method.name()
-                            + "' writes its object, but it overrides '" + base.name() + "." + method.name()
+                            + (importedWriters.contains(method)
+                                    ? "' has an override in another file that writes its object, but it overrides '"
+                                    : "' writes its object, but it overrides '")
+                            + base.name() + "." + method.name()
                             + "', which is declared read-only with (self)");
                 }
             }
@@ -903,7 +932,8 @@ public final class OwnershipChecker {
      */
     public static final class MethodExports {
         private final OwnershipChecker checker;
-        private final List<Ast.MethodDecl> linked = new ArrayList<>();
+        /** Of this unit and of the classes it imports. */
+        private final List<Ast.MethodDecl> methods = new ArrayList<>();
         private final List<Ast.Param> linkedParams = new ArrayList<>();
         private boolean readsKnown;
 
@@ -915,33 +945,31 @@ public final class OwnershipChecker {
                     source.namespace(), source.imports(), source.modules(), source.exports()));
             checker.importedInterfaces.putAll(linkedInterfaces);
             linkedClasses.forEach(checker.classes::putIfAbsent);
-            linkedClasses.values().forEach(klass -> linked.addAll(klass.methods()));
+            linkedClasses.values().forEach(klass -> methods.addAll(klass.methods()));
             // A method that forwards an array to an imported read-only formal reads it too.
             checker.linkModules(linkedModules);
-            linked.forEach(method -> linkedParams.addAll(method.parameters()));
+            methods.forEach(method -> linkedParams.addAll(method.parameters()));
+            forEachMethod(checker.checkedProgram, (key, method) -> methods.add(method));
             linkedFunctions(linkedModules, Map.of()).forEach(fn -> linkedParams.addAll(fn.parameters()));
         }
 
         /**
-         * Adds to {@code writers} each method of this unit that writes its object, given
-         * the imported ones already there. Returns whether it added any. Repeat over all
-         * units until none does: units may import each other.
+         * Adds to {@code writers} each method that this unit shows to write its object, given
+         * those already there. An override here also makes its imported base method a writer,
+         * so answers travel both ways along an import. Returns whether it added any. Repeat
+         * over all units until none does.
          */
         public boolean addWriters(Set<Ast.MethodDecl> writers) {
             boolean news = checker.receiverWriters == null;
-            for (Ast.MethodDecl method : linked) {
-                if (writers.contains(method)) news |= checker.importedWriters.add(method);
+            for (Ast.MethodDecl method : methods) {
+                if (writers.contains(method) && (checker.receiverWriters == null
+                        || !checker.receiverWriters.contains(method))) news |= checker.importedWriters.add(method);
             }
             if (!news) return false;
             checker.computeReceiverWriters();
             boolean added = false;
-            for (Ast.ModuleDecl module : checker.checkedProgram.modules()) {
-                for (Ast.Decl declaration : module.declarations()) {
-                    if (!(declaration instanceof Ast.ClassDecl klass)) continue;
-                    for (Ast.MethodDecl method : klass.methods()) {
-                        if (checker.receiverWriters.contains(method)) added |= writers.add(method);
-                    }
-                }
+            for (Ast.MethodDecl method : methods) {
+                if (checker.receiverWriters.contains(method)) added |= writers.add(method);
             }
             return added;
         }
