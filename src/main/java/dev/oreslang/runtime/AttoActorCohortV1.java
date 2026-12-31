@@ -446,6 +446,8 @@ public final class AttoActorCohortV1 {
                             failure != null ? null : result.outcome(),
                             failure != null ? failure.toString() : result.outcome() + " " + result.failureType()));
         } catch (ActorRuntime.ActorTerminatedException ended) {
+            // Dead before the image reached it: neither this death nor the restart is the candidate's.
+            synchronized (this) { slot.faultCounted |= canary != null && target.id == canary.image; }
             settled(slot, target, ActorUpgrade.Outcome.ABORTED_ACTOR_TERMINATED, ended.toString());
         } catch (RuntimeException refused) {
             settled(slot, target, null, refused.toString());
