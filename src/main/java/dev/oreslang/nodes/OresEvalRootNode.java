@@ -3105,7 +3105,9 @@ public final class OresEvalRootNode extends RootNode {
                     if (countedGuestPlan != null) {
                         runCountedGuest(this, countedGuestPlan, params);
                     } else {
-                        runCallableBlock(this, function, body, params, this::finishSourceFlow);
+                        runCallableBlock(this, function, function != null ? function.returnType()
+                                        : method != null ? method.returnType() : null,
+                                body, params, this::finishSourceFlow);
                     }
                 } else if (!cancellationUnwinding
                         && resume.failure() instanceof java.util.concurrent.CancellationException
@@ -8928,7 +8930,7 @@ public final class OresEvalRootNode extends RootNode {
             task.inlineSuspendsDepth++;
             final boolean[] delivered = { false };
             try {
-                runCallableBlock(task, function, function.body(), params, (owner, flow) -> {
+                runCallableBlock(task, function, function.returnType(), function.body(), params, (owner, flow) -> {
                     if (owner != task) {
                         throw new SecurityException(
                                 "suspends continuation resumed on a different SourceTask");
@@ -10791,6 +10793,7 @@ public final class OresEvalRootNode extends RootNode {
         private void runCallableBlock(
                 SourceTask task,
                 Ast.FunctionDecl function,
+                Ast.TypeRef returnType,
                 List<Ast.Stmt> body,
                 Env params,
                 SourceFlowCont continuation) {
@@ -10799,7 +10802,11 @@ public final class OresEvalRootNode extends RootNode {
             // owns a separate result receipt. Retire before returning to the
             // caller, using the same scheduler continuation as an explicit
             // structured scope. Allocate the backing scope only on admission.
-            if (!ActorRuntime.inActorExecution()) {
+            // A callable that returns a Future hands its tasks to its caller,
+            // so retiring them here would cancel the result it returns.
+            boolean handsBackTasks = returnType != null
+                    && (returnType.name().equals("Future") || returnType.name().equals("TaskFuture"));
+            if (!handsBackTasks && !ActorRuntime.inActorExecution()) {
                 params.structuredTaskScope = null;
                 ImplicitSourceTaskScope lexical = new ImplicitSourceTaskScope();
                 params.implicitTaskScope = lexical;

@@ -186,7 +186,7 @@ public final class TypeChecker {
     /** Expected return type of the innermost enclosing callable body (for postfix `?`). */
     private Type currentReturnScope;
     private boolean currentMaySuspend;
-    /** A lambda body whose result may be a Future: the caller receives the task it starts. */
+    /** The callable's result may be a Future: its caller receives the tasks it starts. */
     private boolean currentTaskHandoff;
     private boolean canonicalStdoutCheckOnly;
     private boolean linkedSuspendingStdio;
@@ -2318,6 +2318,8 @@ public final class TypeChecker {
         Ast.TypeRef previousStrictReturnSource = strictCallableReturnSource;
         strictCallableReturnSource = strictAttoEquality && !fn.generator() ? fn.returnType() : null;
         currentMaySuspend = fn.async() || fn.suspends();
+        boolean previousTaskHandoff = currentTaskHandoff;
+        currentTaskHandoff = handsBackTasks(returns);
         Ast.FunctionDecl previousFunction = currentFunction;
         currentFunction = fn;
         currentGenericCaller = fn;
@@ -2331,6 +2333,7 @@ public final class TypeChecker {
             currentGenerator = previousGenerator;
             currentAsyncCallable = previousAsync;
             currentMaySuspend = previousMaySuspend;
+            currentTaskHandoff = previousTaskHandoff;
         }
 
         if (!fn.generator() && returns != Primitive.VOID && !definitelyReturns(fn.body())) {
@@ -3631,6 +3634,8 @@ public final class TypeChecker {
             Ast.TypeRef previousStrictReturnSource = strictCallableReturnSource;
             strictCallableReturnSource = strictAttoEquality ? method.returnType() : null;
             currentMaySuspend = method.async() || method.suspends();
+            boolean previousTaskHandoff = currentTaskHandoff;
+            currentTaskHandoff = handsBackTasks(returns);
             Set<Ast.CallExpr> previousReplySites = checkedReplySites;
             try {
                 checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
@@ -3656,6 +3661,7 @@ public final class TypeChecker {
                 currentInstanceMethodOwner = previousInstanceMethodOwner;
                 lexicalClassOrigin = previousLexicalClass;
                 currentMaySuspend = previousMaySuspend;
+                currentTaskHandoff = previousTaskHandoff;
             }
             if (!method.isAbstract() && returns != Primitive.VOID && !definitelyReturns(method.body())) {
                 String label = method.isStatic() ? "static function" : "method";
@@ -4160,6 +4166,7 @@ public final class TypeChecker {
         if (stmt instanceof Ast.BindingStmt binding) {
             if (binding.kind() == Ast.BindingKind.CONST && (binding.initializer() instanceof Ast.TaskExpr task
                     && !task.typedDefaultSelectI64() && !task.typedCountedSelectI64()
+                    && binding.declaredType() == null
                     || binding.declaredType() != null && binding.declaredType().name().equals("TaskFuture"))) {
                 throw new IllegalArgumentException("E_CONST: task control capability cannot be const");
             }
@@ -10862,7 +10869,7 @@ public final class TypeChecker {
         }
         // A task needs an owner that outlives it. A suspending callable retires
         // its children before it returns, an actor owns the tasks its handlers
-        // start, and a lambda may hand its task back as the Future it returns.
+        // start, and a callable that returns a Future hands them to its caller.
         if (!currentMaySuspend && !currentTaskHandoff && currentActorKind == Ast.ActorKind.NONE
                 && !task.typedDefaultSelectI64() && !task.typedCountedSelectI64()) {
             throw new IllegalArgumentException(
@@ -11840,7 +11847,7 @@ public final class TypeChecker {
         }
         // The child awaits one returned Future layer.
         Type result = deref(callable.result());
-        return streamValueType(result instanceof Named future && future.name().equals("Future")
+        return streamValueType(result instanceof Named future && handsBackTasks(future)
                 && future.arguments().size() == 1 ? deref(future.arguments().getFirst()) : result);
     }
 
@@ -11861,8 +11868,12 @@ public final class TypeChecker {
             return !(lambda.blockBody() != null && lambda.blockBody().size() == 1
                     && lambda.blockBody().getFirst() instanceof Ast.ReturnStmt bare && bare.value() == null);
         }
-        return result == Unknown.INSTANCE
-                || result instanceof Named named && (named.name().equals("Future") || named.name().equals("TaskFuture"));
+        return result == Unknown.INSTANCE || handsBackTasks(result);
+    }
+
+    private static boolean handsBackTasks(Type result) {
+        return result instanceof Named named
+                && (named.name().equals("Future") || named.name().equals("TaskFuture"));
     }
 
     /** The one lambda a suspending slot is typing now; any other keeps its effect and is rejected. */
