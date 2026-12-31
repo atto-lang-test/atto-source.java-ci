@@ -105,7 +105,7 @@ public final class CompiledHttpGuest {
              OresVM vm = OresVM.create(Runnable::run)) {
             ActorRuntime actors = vm.createActorRuntime(policy, ActorRuntime.DispatcherConfig.defaults(),
                     ActorRuntime.TurnExecutor.direct());
-            try (NativeHttp transport = new NativeHttp(actors, permissions, vm.rootScheduler())) {
+            try (NativeHttp transport = new NativeHttp(actors, permissions, vm)) {
                 CompiledHttpGuest host = new CompiledHttpGuest(vm.rootScheduler(), transport, images,
                         List.copyOf(descriptors));
                 TaskScope scope = vm.rootScheduler().newTaskScope();
