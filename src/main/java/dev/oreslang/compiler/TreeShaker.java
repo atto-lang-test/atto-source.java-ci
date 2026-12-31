@@ -459,7 +459,8 @@ public final class TreeShaker {
                         substitute(lambda.expressionBody(), substitutions, nestedShadowed),
                         lambda.blockBody(),
                         lambda.nonLexical(),
-                        lambda.declaredReturnType());
+                        lambda.declaredReturnType(),
+                        lambda.suspends());
             }
             throw new IllegalStateException(
                     "unhandled expression during specialization " + expression.getClass().getSimpleName());
@@ -692,7 +693,8 @@ public final class TreeShaker {
                         // contract: shaking only prunes unreachable members.
                         klass.sealedStateFields(),
                         klass.annotations(),
-                        klass.actorMessageContract());
+                        klass.actorMessageContract(),
+                        klass.migrations());
             }
             return declaration;
         }
@@ -1119,7 +1121,8 @@ public final class TreeShaker {
                                 ? null
                                 : rewriteStatements(lambda.blockBody(), module, lambdaLocals),
                         lambda.nonLexical(),
-                        lambda.declaredReturnType());
+                        lambda.declaredReturnType(),
+                        lambda.suspends());
             }
             throw new IllegalStateException("unhandled expression " + expression.getClass().getSimpleName());
         }

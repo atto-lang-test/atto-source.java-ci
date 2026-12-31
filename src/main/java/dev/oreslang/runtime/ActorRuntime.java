@@ -3751,6 +3751,21 @@ public final class ActorRuntime implements AutoCloseable {
             throw new UnsupportedOperationException(
                     "actor executor does not support state migration");
         }
+
+        /**
+         * Rebuild a checkpoint of this executor's own schema as one of an older
+         * schema, with this version's {@code downgrade to} block for it. Runs
+         * under this executor's code image; the older executor then restores the
+         * result like its own checkpoint.
+         */
+        default byte[] downgradeActorState(
+                String actorTypeName,
+                String toStateDescriptor,
+                byte[] snapshot,
+                ActorContext<Object> context) throws Exception {
+            throw new UnsupportedOperationException(
+                    "actor executor does not support state downgrade");
+        }
     }
 
     /**
@@ -3764,6 +3779,11 @@ public final class ActorRuntime implements AutoCloseable {
      * byte-identical to LLVM's {@code state_schema_canonical}) and the new-field
      * names whose initializer is a compile-time constant. Without them, any
      * schema change is refused.</p>
+     *
+     * <p>{@code upgradesFrom} and {@code downgradesTo} hold the fields, by name
+     * and type, that each {@code upgrade from} and {@code downgrade to} block of
+     * this version names. A block that names exactly the other version's fields
+     * replaces the derived migration.</p>
      */
     public record SourceUpgradeIdentity(
             String codeSha256,
@@ -3771,8 +3791,12 @@ public final class ActorRuntime implements AutoCloseable {
             String messageAbiSha256,
             String controlContractSha256,
             String stateDescriptor,
-            Set<String> constantInitializedFields) {
+            Set<String> constantInitializedFields,
+            Set<Map<String, String>> upgradesFrom,
+            Set<Map<String, String>> downgradesTo) {
         public SourceUpgradeIdentity {
+            upgradesFrom = Set.copyOf(upgradesFrom);
+            downgradesTo = Set.copyOf(downgradesTo);
             for (String digest : new String[]{
                     codeSha256, stateSchemaSha256, messageAbiSha256, controlContractSha256}) {
                 if (digest == null || !digest.matches("[0-9a-f]{64}")) {
@@ -3783,6 +3807,30 @@ public final class ActorRuntime implements AutoCloseable {
             if (stateDescriptor != null) AttoActorStateMigratorV1.Descriptor.parse(stateDescriptor);
             constantInitializedFields = constantInitializedFields == null
                     ? Set.of() : Set.copyOf(constantInitializedFields);
+        }
+
+        /** Identity of a version without migration blocks. */
+        public SourceUpgradeIdentity(String codeSha256, String stateSchemaSha256,
+                                     String messageAbiSha256, String controlContractSha256,
+                                     String stateDescriptor, Set<String> constantInitializedFields) {
+            this(codeSha256, stateSchemaSha256, messageAbiSha256, controlContractSha256,
+                    stateDescriptor, constantInitializedFields, Set.of(), Set.of());
+        }
+
+        /** The declared state fields, name to type; empty without a descriptor. */
+        private Map<String, String> stateFields() {
+            return stateDescriptor == null ? Map.of()
+                    : AttoActorStateMigratorV1.Descriptor.parse(stateDescriptor).types();
+        }
+
+        /** Whether the candidate has an {@code upgrade from} block for this version's state. */
+        boolean upgradesByBlockTo(SourceUpgradeIdentity candidate) {
+            return stateDescriptor != null && candidate.upgradesFrom.contains(stateFields());
+        }
+
+        /** Whether this version has a {@code downgrade to} block for the candidate's state. */
+        boolean downgradesByBlockTo(SourceUpgradeIdentity candidate) {
+            return candidate.stateDescriptor != null && downgradesTo.contains(candidate.stateFields());
         }
 
         /** Same-schema-only identity: no descriptor, so schema changes are refused. */
@@ -3828,6 +3876,7 @@ public final class ActorRuntime implements AutoCloseable {
             var from = AttoActorStateMigratorV1.Descriptor.parse(stateDescriptor);
             var to = AttoActorStateMigratorV1.Descriptor.parse(candidate.stateDescriptor);
             if (!from.actorType().equals(to.actorType())) return "state schema (actor type changed)";
+            if (upgradesByBlockTo(candidate) || downgradesByBlockTo(candidate)) return null;
             List<AttoActorStateMigratorV1.Step> steps = AttoActorStateMigratorV1.plan(from, to).steps();
             // Removal and retype first: a rename is a removal plus a new field,
             // and the removal is the real reason it cannot be derived.
@@ -9372,6 +9421,27 @@ public final class ActorRuntime implements AutoCloseable {
         sendWithHotRoutePermit(ref, message, null);
     }
 
+    // Host calls have no actor kind. A private endpoint in either direction
+    // requires an independent snapshot, regardless of the receiver's ledger.
+    private static boolean needsPrivateCopy(ActorKind sender, ActorKind receiver) {
+        return isPrivateKind(sender) || isPrivateKind(receiver);
+    }
+
+    private Object prepareMailboxSnapshot(ActorCell<?> cell, Object message, boolean privateCopy) {
+        Object prepared = privateCopy ? isolateCopy(message) : freezeForTransport(message);
+        // Validate what will actually be delivered, including after backpressure.
+        validateMessageGraph(prepared);
+        if (cell.kind == ActorKind.UNTRUSTED) {
+            rejectUntrustedInboundCapabilities(prepared, new IdentityHashMap<>(), 0);
+        }
+        requireMutexTransport(cell, prepared, new IdentityHashMap<>(), 0);
+        requireOwnedActorRefs(prepared, new IdentityHashMap<>(), 0);
+        if (cell.kind == ActorKind.SHARED) {
+            requireOwnedSharedHandles(prepared, new IdentityHashMap<>(), 0);
+        }
+        return prepared;
+    }
+
     @SuppressWarnings("unchecked")
     private <M> void sendWithHotRoutePermit(
             ActorRef<M> ref, M message,
@@ -9396,6 +9466,7 @@ public final class ActorRuntime implements AutoCloseable {
                 throw new ActorMailboxFullException(ref.id());
             }
         }
+        final boolean privateCopy = needsPrivateCopy(currentActorKind(), cell.kind);
         boolean mailboxSlotTransferred = false;
         try {
         validateMessageGraph(message);
@@ -9410,7 +9481,11 @@ public final class ActorRuntime implements AutoCloseable {
             long actorRemaining = cell.actorChargeLedger.remaining();
             long allowed = Math.min(actorRemaining, runtimeRemaining);
             try {
-                estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                if (privateCopy) {
+                    estimatePrivateTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                } else {
+                    estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                }
             } catch (IllegalStateException tooLarge) {
                 throw new IllegalStateException(
                         "shared actor mailbox memory limit exceeded for " + ref.id() + ": " + tooLarge.getMessage(),
@@ -9437,18 +9512,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         if (closed.get()) throw new IllegalStateException("actor runtime is closed");
 
-        Object prepared = isPrivateKind(cell.kind) ? isolateCopy(message) : freezeForTransport(message);
-        // Only the detached snapshot is admitted; caller-owned source data
-        // can change while it is copied.
-        validateMessageGraph(prepared);
-        if (cell.kind == ActorKind.UNTRUSTED) {
-            rejectUntrustedInboundCapabilities(prepared, new IdentityHashMap<>(), 0);
-        }
-        requireMutexTransport(cell, prepared, new IdentityHashMap<>(), 0);
-        requireOwnedActorRefs(prepared, new IdentityHashMap<>(), 0);
-        if (cell.kind == ActorKind.SHARED) {
-            requireOwnedSharedHandles(prepared, new IdentityHashMap<>(), 0);
-        }
+        Object prepared = prepareMailboxSnapshot(cell, message, privateCopy);
         Runnable release;
         if (isPrivateKind(cell.kind)) {
             MemoryReservation reservation;
@@ -9596,6 +9660,7 @@ public final class ActorRuntime implements AutoCloseable {
             return OresFuture.failed(failure);
         }
 
+        final boolean privateCopy = needsPrivateCopy(currentActorKind(), cell.kind);
         // Snapshot ownership at call time. A producer must not mutate an object
         // graph after requesting an async send and thereby change what is
         // eventually admitted.
@@ -9613,8 +9678,11 @@ public final class ActorRuntime implements AutoCloseable {
                 long actorRemaining = cell.actorChargeLedger.remaining();
                 long allowed = Math.min(actorRemaining, runtimeRemaining);
                 try {
-                    estimateSharedTransportBytes(
-                            message, new IdentityHashMap<>(), 0, allowed);
+                    if (privateCopy) {
+                        estimatePrivateTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                    } else {
+                        estimateSharedTransportBytes(message, new IdentityHashMap<>(), 0, allowed);
+                    }
                 } catch (IllegalStateException tooLarge) {
                     sendLoan.close();
                     return OresFuture.failed(new IllegalStateException(
@@ -9644,8 +9712,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         final Object prepared;
         try {
-            prepared = isPrivateKind(cell.kind)
-                    ? isolateCopy(message) : freezeForTransport(message);
+            prepared = prepareMailboxSnapshot(cell, message, privateCopy);
         } catch (Throwable failure) {
             sendLoan.close();
             return OresFuture.failed(failure);
@@ -10883,24 +10950,25 @@ public final class ActorRuntime implements AutoCloseable {
      * shared wrappers are unwrapped and copied into the private message graph.
      */
     private static Object isolateCopy(Object value) {
-        return isolateCopy(value, new IdentityHashMap<>(), 0);
+        return isolateCopy(value, new PrivateCopyState(), 0);
     }
 
-    private static Object isolateCopy(
-            Object value,
-            IdentityHashMap<Object, Boolean> visiting,
-            int depth) {
-        return isolateCopy(value, visiting, depth, new long[]{0L});
+    // Per delivery only. Count expanded paths even when reusing a completed
+    // immutable copy, so aliases cannot weaken the depth or node limits.
+    private record PrivateCopyEntry(Object copy, long nodes, int height) {}
+
+    private static final class PrivateCopyState {
+        final IdentityHashMap<Object, Boolean> active = new IdentityHashMap<>();
+        final IdentityHashMap<Object, PrivateCopyEntry> completed = new IdentityHashMap<>();
+        long visited;
+        int deepest;
     }
 
-    private static Object isolateCopy(
-            Object value,
-            IdentityHashMap<Object, Boolean> visiting,
-            int depth,
-            long[] budget) {
+    private static Object isolateCopy(Object value, PrivateCopyState state, int depth) {
         requireGraphDepth(depth);
-        requireGraphNodeCapacity(budget[0], 1L);
-        budget[0]++;
+        requireGraphNodeCapacity(state.visited, 1L);
+        state.visited++;
+        state.deepest = Math.max(state.deepest, depth);
         if (isScalar(value)) return value;
         if (value instanceof ActorRuntime.SyncCell<?>) {
             throw new IllegalArgumentException("private actors cannot receive shared SyncCell values");
@@ -10911,7 +10979,7 @@ public final class ActorRuntime implements AutoCloseable {
         if (value instanceof OresMutex.Local<?> || value instanceof OresMutex.Guard<?>) {
             throw new IllegalArgumentException("actor-local mutex state cannot cross actor boundaries");
         }
-        if (value instanceof Shared<?> shared) return isolateCopy(shared.value(), visiting, depth + 1, budget);
+        if (value instanceof Shared<?> shared) return isolateCopy(shared.value(), state, depth + 1);
         if (value instanceof ActorRuntime.ActorRef<?> ref) return ref;
         if (value instanceof ActorRuntime.ActorGroupJoinCapability) {
             throw new IllegalArgumentException(
@@ -10919,51 +10987,65 @@ public final class ActorRuntime implements AutoCloseable {
                             + "use a target-bound CONTROL invitation");
         }
 
-        if (visiting.put(value, Boolean.TRUE) != null) {
+        PrivateCopyEntry prior = state.completed.get(value);
+        if (prior != null) {
+            requireGraphDepth(depth + prior.height());
+            requireGraphNodeCapacity(state.visited, prior.nodes() - 1L);
+            state.visited += prior.nodes() - 1L;
+            state.deepest = Math.max(state.deepest, depth + prior.height());
+            return prior.copy();
+        }
+        if (state.active.put(value, Boolean.TRUE) != null) {
             throw new IllegalArgumentException("cyclic values cannot cross private actor boundaries");
         }
+        long start = state.visited;
+        int outerDepth = state.deepest;
+        state.deepest = depth;
         try {
+            Object result;
             if (value instanceof List<?> list) {
                 List<Object> copy = new ArrayList<>();
-                for (Object item : list) copy.add(isolateCopy(item, visiting, depth + 1, budget));
-                return Collections.unmodifiableList(copy);
-            }
-            if (value instanceof Set<?> set) {
+                for (Object item : list) copy.add(isolateCopy(item, state, depth + 1));
+                result = Collections.unmodifiableList(copy);
+            } else if (value instanceof Set<?> set) {
                 LinkedHashSet<Object> copy = new LinkedHashSet<>();
                 for (Object item : set) {
-                    Object detached = isolateCopy(item, visiting, depth + 1, budget);
+                    Object detached = isolateCopy(item, state, depth + 1);
                     if (!copy.add(detached)) {
                         throw new IllegalArgumentException(
                                 "duplicate logical Set element during private actor copy");
                     }
                 }
-                return Collections.unmodifiableSet(copy);
-            }
-            if (value instanceof Map<?, ?> map) {
+                result = Collections.unmodifiableSet(copy);
+            } else if (value instanceof Map<?, ?> map) {
                 Map<Object, Object> copy = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    Object detachedKey = isolateCopy(entry.getKey(), visiting, depth + 1, budget);
-                    Object detachedValue = isolateCopy(entry.getValue(), visiting, depth + 1, budget);
+                    Object detachedKey = isolateCopy(entry.getKey(), state, depth + 1);
+                    Object detachedValue = isolateCopy(entry.getValue(), state, depth + 1);
                     if (copy.containsKey(detachedKey)) {
                         throw new IllegalArgumentException(
                                 "duplicate logical Map key during private actor copy");
                     }
                     copy.put(detachedKey, detachedValue);
                 }
-                return Collections.unmodifiableMap(copy);
-            }
-            if (value.getClass().isArray()) {
+                result = Collections.unmodifiableMap(copy);
+            } else if (value.getClass().isArray()) {
                 int length = Array.getLength(value);
                 List<Object> copy = new ArrayList<>(length);
                 for (int i = 0; i < length; i++) {
-                    copy.add(isolateCopy(Array.get(value, i), visiting, depth + 1, budget));
+                    copy.add(isolateCopy(Array.get(value, i), state, depth + 1));
                 }
-                return Collections.unmodifiableList(copy);
+                result = Collections.unmodifiableList(copy);
+            } else {
+                throw new IllegalArgumentException("value of type " + value.getClass().getName()
+                        + " is not Sendable; mutable host objects cannot cross actor boundaries");
             }
-            throw new IllegalArgumentException("value of type " + value.getClass().getName()
-                    + " is not Sendable; mutable host objects cannot cross actor boundaries");
+            state.completed.put(value, new PrivateCopyEntry(
+                    result, state.visited - start + 1L, state.deepest - depth));
+            return result;
         } finally {
-            visiting.remove(value);
+            state.active.remove(value);
+            state.deepest = Math.max(outerDepth, state.deepest);
         }
     }
 
@@ -12097,7 +12179,8 @@ public final class ActorRuntime implements AutoCloseable {
             try {
                 requireCompatibleSourceCandidate(previous, candidate);
                 SourceUpgradeIdentity installedIdentity = previous.upgradeIdentity(codeActorType);
-                boolean migrates = installedIdentity.migratesStateTo(candidate.upgradeIdentity(codeActorType));
+                SourceUpgradeIdentity candidateIdentity = candidate.upgradeIdentity(codeActorType);
+                boolean migrates = installedIdentity.migratesStateTo(candidateIdentity);
                 Objects.requireNonNull(previousState, "source actor state");
                 byte[] checkpoint = Objects.requireNonNull(
                         previous.snapshotActorState(codeActorType, previousState, sourceContext),
@@ -12105,6 +12188,16 @@ public final class ActorRuntime implements AutoCloseable {
                 if (checkpoint.length > MAX_SOURCE_CHECKPOINT_BYTES) {
                     throw new IllegalStateException(
                             "source actor checkpoint exceeds " + MAX_SOURCE_CHECKPOINT_BYTES + " bytes");
+                }
+                if (migrates && !installedIdentity.upgradesByBlockTo(candidateIdentity)
+                        && installedIdentity.downgradesByBlockTo(candidateIdentity)) {
+                    checkpoint = previous.downgradeActorState(codeActorType,
+                            candidateIdentity.stateDescriptor(), checkpoint.clone(), sourceContext);
+                    migrates = false; // the checkpoint now has the candidate's own schema
+                    if (checkpoint.length > MAX_SOURCE_CHECKPOINT_BYTES) {
+                        throw new IllegalStateException(
+                                "source actor checkpoint exceeds " + MAX_SOURCE_CHECKPOINT_BYTES + " bytes");
+                    }
                 }
                 SharedCodeImageStore.CodeImage candidateImage = candidate.codeImage();
                 ActorContext<Object> restoreContext = new ActorContext<>() {

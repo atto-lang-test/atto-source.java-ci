@@ -49,8 +49,8 @@ define serial actor WorkflowCoordinator as
     // Explicit fixed-run admission only. Real multi-tenant authority MUST use
     // authenticated sender and capability checks before admitting messages.
     if mail.value == "tenant-a:run-1:start"; do
-      if self.compatibility_phase == "created"; do
-        self.compatibility_phase = "validating";
+      if self.handle_state(critical-read |s| -> s.compatibility_phase) == "created"; do
+        self.handle_state(critical-write |s| -> { s.compatibility_phase = "validating"; });
         self.send("dispatch-validation");
       else
         self.send("duplicate-start");
@@ -59,8 +59,8 @@ define serial actor WorkflowCoordinator as
     fi
 
     if mail.value == "tenant-a:run-1:validated"; do
-      if self.compatibility_phase == "validating"; do
-        self.compatibility_phase = "forked";
+      if self.handle_state(critical-read |s| -> s.compatibility_phase) == "validating"; do
+        self.handle_state(critical-write |s| -> { s.compatibility_phase = "forked"; });
         self.send("dispatch-parallel");
       else
         self.send("out-of-order");
@@ -69,17 +69,17 @@ define serial actor WorkflowCoordinator as
     fi
 
     if mail.value == "tenant-a:run-1:inventory-reserved"; do
-      if self.compatibility_phase != "forked"; do
+      if self.handle_state(critical-read |s| -> s.compatibility_phase) != "forked"; do
         self.send("out-of-order");
         return;
       fi
-      if self.inventory_done; do
+      if self.handle_state(critical-read |s| -> s.inventory_done); do
         self.send("duplicate-receipt");
         return;
       fi
-      self.inventory_done = true;
-      if self.payment_done; do
-        self.compatibility_phase = "completed";
+      self.handle_state(critical-write |s| -> { s.inventory_done = true; });
+      if self.handle_state(critical-read |s| -> s.payment_done); do
+        self.handle_state(critical-write |s| -> { s.compatibility_phase = "completed"; });
         self.send("complete");
         self.end();
       else
@@ -89,17 +89,17 @@ define serial actor WorkflowCoordinator as
     fi
 
     if mail.value == "tenant-a:run-1:payment-authorized"; do
-      if self.compatibility_phase != "forked"; do
+      if self.handle_state(critical-read |s| -> s.compatibility_phase) != "forked"; do
         self.send("out-of-order");
         return;
       fi
-      if self.payment_done; do
+      if self.handle_state(critical-read |s| -> s.payment_done); do
         self.send("duplicate-receipt");
         return;
       fi
-      self.payment_done = true;
-      if self.inventory_done; do
-        self.compatibility_phase = "completed";
+      self.handle_state(critical-write |s| -> { s.payment_done = true; });
+      if self.handle_state(critical-read |s| -> s.inventory_done); do
+        self.handle_state(critical-write |s| -> { s.compatibility_phase = "completed"; });
         self.send("complete");
         self.end();
       else
