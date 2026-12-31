@@ -20,6 +20,7 @@ public final class NativeHttp implements AutoCloseable {
     private final ActorRuntime actorRuntime;
     private final RuntimePermissions compiledPermissions;
     private final OresScheduler compiledRoot;
+    private final OresVM compiledVm;
     private final Object hostOwner;
     private final Set<Server> servers = ConcurrentHashMap.newKeySet();
     private final Map<String, Exchange> transfers = new ConcurrentHashMap<>();
@@ -55,6 +56,7 @@ public final class NativeHttp implements AutoCloseable {
                        RuntimePermissions compiledPermissions, OresVM compiledVm) {
         this.context = context;
         this.compiledPermissions = compiledPermissions;
+        this.compiledVm = compiledVm;
         this.compiledRoot = compiledVm == null ? null : compiledVm.rootScheduler();
         this.actorRuntime = context == null ? Objects.requireNonNull(actorRuntime) : null;
         this.hostOwner = context == null ? new Object() : context;
@@ -99,15 +101,14 @@ public final class NativeHttp implements AutoCloseable {
             context.requirePermission(RuntimePermissions.Permission.NET,
                     host.toLowerCase(Locale.ROOT) + ":" + port, "http.listen");
         }
-        configureTransportDefaults();
         try {
-            Server server = new Server(HttpServer.create(new InetSocketAddress(host, port), capacity),
-                    capacity, bodyLimit, deadlineMillis);
+            Server server = new Server(new InetSocketAddress(host, port), capacity, bodyLimit, deadlineMillis);
             servers.add(server);
-            server.transport.start();
+            if (server.carrier != null) server.carrier.start();
+            else server.transport.start();
             CorePerf.end(CorePerf.HTTP_LISTEN, perf);
             if (CoreDebug.enabled()) {
-                CoreDebug.event(CoreDebug.HTTP_LISTENER_READY, server.transport.getAddress().getPort());
+                CoreDebug.event(CoreDebug.HTTP_LISTENER_READY, server.port());
             }
             return server;
         } catch (IOException e) { throw new IllegalStateException("HTTP listen failed", e); }
@@ -731,6 +732,8 @@ public final class NativeHttp implements AutoCloseable {
         public boolean ownsHandler(Handler handler) { return handler.ownerHttp() == NativeHttp.this; }
         private static final int MAX_DISPATCH_LANES = 16;
         private final HttpServer transport;
+        private final CarrierHttpServer carrier;
+        private final OresVM vm;
         private final Semaphore admission;
         private final HttpResponseBodyOpenGate bodyOpenGate;
         private final int bodyLimit, deadlineMillis;
@@ -747,13 +750,23 @@ public final class NativeHttp implements AutoCloseable {
         // the exchange. Pool warmup has no listener and stays handler-local.
         private final AtomicLong pooledCreated = new AtomicLong(), pooledReused = new AtomicLong();
 
-        private Server(HttpServer transport, int capacity, int bodyLimit, int deadlineMillis) {
-            this.transport = transport; this.admission = new Semaphore(capacity);
+        private Server(InetSocketAddress address, int capacity, int bodyLimit, int deadlineMillis) throws IOException {
+            this.admission = new Semaphore(capacity);
             this.bodyLimit = bodyLimit; this.deadlineMillis = deadlineMillis;
             // A timed-out host Supplier can ignore interrupts. Retain its
             // opener slot until it *actually returns*, even after HTTP admission
             // is released, so hostile suppliers cannot create unbounded tasks.
             this.bodyOpenGate = new HttpResponseBodyOpenGate(Math.min(32, capacity), io);
+            vm = context == null ? compiledVm : context.vm();
+            if (vm != null) {
+                carrier = new CarrierHttpServer(vm, address, capacity, bodyLimit, deadlineMillis, this::receive);
+                transport = null;
+                return;
+            }
+            // Trusted standalone host fixtures have no VM.
+            carrier = null;
+            configureTransportDefaults();
+            transport = HttpServer.create(address, capacity);
             // Preserve the original executor when diagnostics are off. In
             // diagnostic mode, measure the JDK-to-virtual-thread handoff.
             if (CorePerf.enabled() || CoreDebug.enabled()) {
@@ -775,7 +788,7 @@ public final class NativeHttp implements AutoCloseable {
         private void supervisor() {
             if (ActorRuntime.inActorExecution()) throw new SecurityException("HTTP server is supervisor-owned");
         }
-        public int port() { supervisor(); return transport.getAddress().getPort(); }
+        public int port() { supervisor(); return carrier != null ? carrier.port() : transport.getAddress().getPort(); }
         public long accepted() { supervisor(); return accepted.get(); }
         public long rejected() { supervisor(); return rejected.get(); }
         public long completed() { supervisor(); return completed.get(); }
@@ -959,6 +972,15 @@ public final class NativeHttp implements AutoCloseable {
             if (drained != null) return drained;
             drained = new OresFuture<>(() -> false, () -> { });
             stopAccepting();
+            if (carrier != null) {
+                carrier.stop(graceMillis).whenCompleteRuntime((ignored, failure) -> {
+                    synchronized (this) { transportStopped = true; }
+                    for (State state : active) state.abort(503);
+                    servers.remove(this);
+                    completeDrain();
+                });
+                return drained;
+            }
             // Drain must still be driven if the I/O pool was concurrently shut
             // down. A rejected task must not strand the drained Future.
             HttpResponseCleanupDispatcher.dispatch(io, () -> {
@@ -982,7 +1004,9 @@ public final class NativeHttp implements AutoCloseable {
             pending.clear();
         }
         @Override public void close() {
-            stopAccepting(); transport.stop(0);
+            stopAccepting();
+            if (carrier != null) carrier.stop(0);
+            else transport.stop(0);
             synchronized (this) { transportStopped = true; }
             for (State state : active) state.abort(503);
             servers.remove(this); completeDrain();
@@ -1090,6 +1114,11 @@ public final class NativeHttp implements AutoCloseable {
             deadline = timer;
             timer.whenCompleteRuntime((ignored, failure) -> {
                 if (timer.isCancelled()) return;
+                if (server.vm != null) {
+                    try { server.vm.executeTransport(() -> abort(failure == null ? 504 : 503, true, timer)); }
+                    catch (RejectedExecutionException shutdown) { abort(503, true, timer); }
+                    return;
+                }
                 // A carrier timer only publishes host transport work. Legacy
                 // HttpExchange cleanup can block until the transport is replaced.
                 HttpResponseCleanupDispatcher.dispatch(io, () ->
@@ -1102,6 +1131,13 @@ public final class NativeHttp implements AutoCloseable {
             deadline = null;
             if (timer != null) timer.cancel(false);
         }
+        // Keep admission until final bytes have physically drained.
+        volatile boolean awaitingFinalFlush;
+        void carrierRetired() {
+            synchronized (this) { transportClosed = true; awaitingFinalFlush = false; }
+            release();
+        }
+
         void abort(int status) { abort(status, true); }
         void abort(int status, boolean cancelOwner) { abort(status, cancelOwner, null); }
         private void abort(int status, boolean cancelOwner, OresFuture<Void> expectedDeadline) {
@@ -1122,7 +1158,11 @@ public final class NativeHttp implements AutoCloseable {
             }
             // Never perform socket I/O or actor cancellation while holding the ownership monitor.
             if (actor != null && ownsActorLifetime && cancelOwner) actor.cancel();
-            if (alreadyClosed) { release(); return; }
+            if (alreadyClosed) {
+                if (expectedDeadline != null && awaitingFinalFlush) raw.close();
+                release();
+                return;
+            }
             InputStream responseInput = activeResponseInput;
             // A hostile InputStream.close() can block. Never wait for producer
             // cleanup before closing the network exchange or releasing admission.
@@ -1132,7 +1172,14 @@ public final class NativeHttp implements AutoCloseable {
                     catch (IOException ignored) { }
                 });
             }
-            HttpResponseCleanupDispatcher.dispatch(io, () -> {
+            if (raw instanceof CarrierHttpServer.Exchange exchange) {
+                if (send) {
+                    rejectOnCarrier(exchange, status).whenCompleteRuntime((ignored, failed) -> carrierRetired());
+                } else {
+                    exchange.close();
+                    carrierRetired();
+                }
+            } else HttpResponseCleanupDispatcher.dispatch(io, () -> {
                 try {
                     if (send) reject(raw, status); else raw.close();
                 } finally {
@@ -1149,6 +1196,10 @@ public final class NativeHttp implements AutoCloseable {
                 // successful when the request has already been terminated.
                 HttpResponseWirePhase.requireLiveFinish(terminal);
                 terminal = true;
+                if (raw instanceof CarrierHttpServer.Exchange) {
+                    awaitingFinalFlush = true;
+                    return;
+                }
                 // Fresh request actors still owe their physical retirement.
                 // Release revokes the deadline only after that debt is gone.
             }
@@ -1450,7 +1501,7 @@ public final class NativeHttp implements AutoCloseable {
                         state::beginHeaders, state::noteHeadersSent);
                 state.finish();
                 return null;
-            });
+            }, false, draft.streaming());
         }
 
         public OresFuture<Object> respond(int status, String contentType, String body) {
@@ -1529,6 +1580,10 @@ public final class NativeHttp implements AutoCloseable {
             return operation(operation, false);
         }
         private OresFuture<Object> operation(Callable<Object> operation, boolean requestBodyRead) {
+            return operation(operation, requestBodyRead, false);
+        }
+
+        private OresFuture<Object> operation(Callable<Object> operation, boolean requestBodyRead, boolean externalStream) {
             synchronized (state) {
                 checkOwner();
                 if (state.busy) throw new IllegalStateException("await the pending HTTP operation first");
@@ -1537,11 +1592,31 @@ public final class NativeHttp implements AutoCloseable {
             OresFuture<Object> result = new OresFuture<>(() -> false, () -> { });
             long queued = CorePerf.start();
             try {
-                io.execute(() -> {
+                // Only an external host InputStream supplier may block.
+                Executor executor = state.server.vm == null || externalStream
+                        ? io : state.server.vm::executeTransport;
+                executor.execute(() -> {
                     CorePerf.end(CorePerf.HTTP_IO_QUEUE, queued);
                     long workPerf = CorePerf.start();
                     try {
                         Object value = operation.call();
+                        if (state.raw instanceof CarrierHttpServer.Exchange transport) {
+                            boolean last = state.awaitingFinalFlush;
+                            Runnable flush = () -> transport.flush(last).whenCompleteRuntime((ignored, error) -> {
+                                synchronized (state) { state.busy = false; }
+                                if (last) {
+                                    state.carrierRetired();
+                                    transport.retire(error == null);
+                                }
+                                if (error != null) {
+                                    if (!last) state.abort(500);
+                                    result.failFromRuntime(error);
+                                } else result.completeFromRuntime(value);
+                            });
+                            if (externalStream) state.server.vm.executeTransport(flush);
+                            else flush.run();
+                            return;
+                        }
                         synchronized (state) { state.busy = false; }
                         result.completeFromRuntime(value);
                     } catch (Throwable failure) {
@@ -1616,7 +1691,23 @@ public final class NativeHttp implements AutoCloseable {
         try { return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString(); }
         catch (CharacterCodingException invalid) { throw new IllegalArgumentException("invalid UTF-8", invalid); }
     }
+    private static OresFuture<Void> rejectOnCarrier(CarrierHttpServer.Exchange exchange, int status) {
+        try {
+            exchange.sendResponseHeaders(status, -1);
+            OresFuture<Void> sent = exchange.flush(true);
+            sent.whenCompleteRuntime((ignored, error) -> exchange.retire(error == null));
+            return sent;
+        } catch (IOException failure) {
+            exchange.close();
+            return OresFuture.failed(failure);
+        }
+    }
+
     private static void reject(HttpExchange raw, int status) {
+        if (raw instanceof CarrierHttpServer.Exchange exchange) {
+            rejectOnCarrier(exchange, status);
+            return;
+        }
         try { raw.sendResponseHeaders(status, -1); } catch (IOException ignored) { } finally { raw.close(); }
     }
     @Override public synchronized void close() {

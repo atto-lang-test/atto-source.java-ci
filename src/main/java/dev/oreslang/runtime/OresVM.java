@@ -364,6 +364,12 @@ public final class OresVM implements AutoCloseable {
     }
 
     /** Trusted runtime-only shared readiness domain; guest access is permission-gated above it. */
+    /** Nonblocking host transport turns only. No guest callback or private executor. */
+    void executeTransport(Runnable task) {
+        if (!started()) throw new RejectedExecutionException("VM transport closed");
+        controlExecutor.execute(task);
+    }
+
     NioReadinessGroup nioReadiness() {
         if (!started()) throw new IllegalStateException("Oreslang VM is not running");
         return nioReadiness;
