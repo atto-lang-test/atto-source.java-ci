@@ -5,7 +5,9 @@ import dev.oreslang.runtime.LinkedProgramRunner;
 
 import javax.lang.model.SourceVersion;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -14,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.regex.Pattern;
 
 /** Closed synchronous nominal/classfile lowering of production-checked source.
  * Fixed nominal layouts, direct call identities, move slots and lexical
@@ -68,12 +71,47 @@ public final class StaticNominalAotCompiler {
     public static Generated compileExecutable(
             Path entry, Map<String, String> environment, Path output) throws IOException {
         Generated generated = generate(entry, "main", environment);
-        if (!generated.returnKind().equals("INT") || !generated.parameterKinds().isEmpty()) {
-            throw unsupported("executable entry must return int and accept no arguments");
-        }
+        requireExecutable(generated);
         StaticJavaAotSupport.compile(generated.binaryName(), generated.javaSource(), output);
         return generated;
     }
+
+    private static void requireExecutable(Generated generated) {
+        if (!generated.returnKind().equals("INT") || !generated.parameterKinds().isEmpty()) {
+            throw unsupported("executable entry must return int and accept no arguments");
+        }
+    }
+
+    /**
+     * The same executable with one compiled counter per coverage site, and its
+     * atto-coverage map. {@code unit} is the logical source path in the keys.
+     *
+     * <p>Every build is checked twice: each site of each compiled function has
+     * exactly one probe, and removing the probes gives the ordinary code.
+     */
+    public static Generated compileExecutableWithCoverage(Path entry, Map<String, String> environment,
+                                                          String unit, Path output, Path map) throws IOException {
+        if (Files.exists(map, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new IllegalArgumentException("ATTO_STATIC_AOT: coverage map already exists");
+        String id = entry.toAbsolutePath().normalize().toString().replace('\\', '/');
+        var graph = LinkedProgramRunner.validateStaticSourceGraph(entry, environment);
+        var ordinary = new StaticNominalAotCompiler(graph);
+        requireExecutable(ordinary.generate(id, "main"));
+        var source = graph.build().units().get(id);
+        var covered = new StaticNominalAotCompiler(graph);
+        covered.probes = AttoCoverageV1.plan(source.program(), unit, source.sourceText()).aotProbes();
+        covered.coverageBuild = covered.probes.buildDigest();
+        Generated generated = covered.generate(id, "main");
+        covered.probes.requireComplete();
+        if (!withoutProbes(covered.methods).equals(withoutProbes(ordinary.methods)))
+            throw AttoCoverageV1.inventory("probes changed the compiled program");
+        StaticJavaAotSupport.compile(generated.binaryName(), generated.javaSource(), output);
+        Files.writeString(map, covered.probes.map(output), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        return generated;
+    }
+
+    private static final Pattern PROBE = Pattern.compile("(?m)^ *(?:else )?\\$cover\\(\\d+\\);\\n|\\$cover\\(\\d+\\), ");
+    private static String withoutProbes(CharSequence java) { return PROBE.matcher(java).replaceAll(""); }
 
     record Module(String unit, Ast.ModuleDecl ast) { }
     private record ClassId(Module module, Ast.ClassDecl ast) { }
@@ -157,6 +195,9 @@ public final class StaticNominalAotCompiler {
     private final StringBuilder methods = new StringBuilder();
     private final Map<String, String> digests = new LinkedHashMap<>();
     private int statements;
+    /** Null in an ordinary build, which then contains no trace of coverage. */
+    private AttoCoverageV1.AotProbes probes;
+    private String coverageBuild;
 
     private StaticNominalAotCompiler(LinkedProgramRunner.StaticSourceGraph graph) {
         this(graph, null, null);
@@ -287,7 +328,16 @@ public final class StaticNominalAotCompiler {
         String call = callCode(code, true, arguments.toString());
         String wrapper = "    public static " + javaType(code.result) + " run(" + parameters + ") {\n"
                 + "        " + (code.result == VOID ? "" : "return ") + call + ";\n    }\n";
-        if (functionName.equals("main") && code.params.isEmpty() && code.result == INT) {
+        if (probes != null) {
+            wrapper += "    private static final dev.oreslang.runtime.AttoCoverageCountersV1 COVERAGE =\n"
+                    + "            new dev.oreslang.runtime.AttoCoverageCountersV1(" + probes.size() + ", \"" + coverageBuild + "\");\n"
+                    + "    private static void $cover(int site) { COVERAGE.hit(site); }\n"
+                    + "    /** Arguments: MAP.json RUN.json TEST_ID. */\n"
+                    + "    public static int runCovered(String[] args) throws java.io.IOException {\n"
+                    + "        return COVERAGE.run(args, () -> run());\n    }\n"
+                    + "    public static void main(String[] args) throws java.io.IOException {\n"
+                    + "        System.exit(runCovered(args));\n    }\n";
+        } else if (functionName.equals("main") && code.params.isEmpty() && code.result == INT) {
             wrapper += "    public static void main(String[] args) {\n"
                     + "        if (args.length != 0) throw new IllegalArgumentException(\"guest arguments unsupported\");\n"
                     + "        System.exit(Math.toIntExact(run()));\n    }\n";
@@ -682,6 +732,7 @@ public final class StaticNominalAotCompiler {
                     slot, slot && param.mutable() || param.type().isBorrow() && param.type().mutableBorrow()
                             || param.mutable() && !param.consuming(), false)) != null) throw unsupported("duplicate formal");
         }
+        if (probes != null) frame.cover(probes.function(callable.body()));
         frame.block(callable.body(), 0);
         if (callable.constructor != null) {
             if (!frame.initializedFields.equals(layout(callable.owner).fields.keySet()))
@@ -772,6 +823,7 @@ public final class StaticNominalAotCompiler {
         int loopDepth;
         boolean selfTail;
         Frame(Callable callable, Code function) { this.callable = callable; this.function = function; }
+        void cover(int site) { line("$cover(" + site + ");"); }
         void line(String text) { java.append("            ").append(text).append('\n'); }
         Local local(String name) {
             Local local = locals.get(name);
@@ -782,6 +834,8 @@ public final class StaticNominalAotCompiler {
             if (depth > MAX_DEPTH) throw unsupported("block nesting budget");
             for (Ast.Stmt stmt : body) {
                 if (++statements > MAX_STATEMENTS) throw unsupported("statement budget");
+                // A block is not a site; the statements in it are.
+                if (probes != null && !(stmt instanceof Ast.BlockStmt)) cover(probes.statement(stmt));
                 if (callable.constructor != null && !(stmt instanceof Ast.BindingStmt)
                         && !(stmt instanceof Ast.ExprStmt))
                     throw unsupported("constructor currently requires unconditional initialization");
@@ -839,9 +893,14 @@ public final class StaticNominalAotCompiler {
                     for (Ast.IfBranch branch : conditional.branches()) {
                         Value test = expression(branch.condition(), false, depth + 1); require(BOOL, test.type);
                         line((first ? "if (" : "else if (") + test.code + ") {");
+                        if (probes != null) cover(probes.arm(branch.body()));
                         scoped(branch.body(), depth + 1); line("}"); first = false;
                     }
-                    if (!conditional.elseBody().isEmpty()) { line("else {"); scoped(conditional.elseBody(), depth + 1); line("}"); }
+                    if (!conditional.elseBody().isEmpty()) {
+                        line("else {");
+                        if (probes != null) cover(probes.arm(conditional.elseBody()));
+                        scoped(conditional.elseBody(), depth + 1); line("}");
+                    } else if (probes != null) line("else $cover(" + probes.implicitElse(conditional) + ");");
                 } else if (stmt instanceof Ast.ForOfStmt loop) {
                     if (loop.asyncIteration() || loop.bindingKind() != Ast.BindingKind.CONST || loop.mutableReferent()
                             || locals.containsKey(loop.bindingName())) throw unsupported("only readonly array iteration");
@@ -868,7 +927,8 @@ public final class StaticNominalAotCompiler {
                     Value test = expression(loop.condition(), false, depth + 1); require(BOOL, test.type);
                     Value advance = expression(transferOperand(update.value()), false, depth + 1);
                     require(INT, advance.type);
-                    line("for (; " + test.code + "; " + counter.code + " = " + advance.code + ") {");
+                    String probe = probes == null ? "" : "$cover(" + probes.statement(update) + "), ";
+                    line("for (; " + test.code + "; " + probe + counter.code + " = " + advance.code + ") {");
                     loopDepth++;
                     scoped(loop.body(), depth + 1);
                     loopDepth--;
