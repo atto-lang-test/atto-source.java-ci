@@ -1183,9 +1183,9 @@ final class ParserTest {
     }
 
     @Test
-    void stopDoAndDoneAreReservedButMayNameCallables() {
+    void doAndDoneAreReservedButMayNameCallablesLikeStop() {
         var tokens = new Lexer("stop do done").scan();
-        assertEquals(Token.Type.STOP, tokens.get(0).type());
+        assertEquals(Token.Type.IDENT, tokens.get(0).type());
         assertEquals(Token.Type.DO, tokens.get(1).type());
         assertEquals(Token.Type.DONE, tokens.get(2).type());
 
@@ -1225,8 +1225,8 @@ final class ParserTest {
     }
 
     @Test
-    void stopDoAndDoneCannotBeUsedAsOrdinaryIdentifiers() {
-        for (String keyword : List.of("stop", "do", "done")) {
+    void doAndDoneCannotBeUsedAsOrdinaryIdentifiers() {
+        for (String keyword : List.of("do", "done")) {
             assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
                     define module app
                       fnc main(): void {
