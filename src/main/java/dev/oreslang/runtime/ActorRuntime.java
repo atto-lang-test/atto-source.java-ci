@@ -14023,13 +14023,17 @@ public final class ActorRuntime implements AutoCloseable {
                     java.util.concurrent.atomic.AtomicBoolean received =
                             new java.util.concurrent.atomic.AtomicBoolean();
                     Thread submittingThread = Thread.currentThread();
+                    // Only the submitting thread reads or writes this.
+                    boolean[] submitting = {true};
                     Runnable teardown = () -> {
                         Throwable failure = null;
                         try {
                             // Reject a host dispatcher that runs physical
                             // revokers inline. It could otherwise block the
                             // actor or the VM's CONTROL scheduler indefinitely.
-                            if (Thread.currentThread() == submittingThread) {
+                            // A pool worker that queued this job while stopping
+                            // its parent may run it later; that is not inline.
+                            if (Thread.currentThread() == submittingThread && submitting[0]) {
                                 throw new IllegalStateException(
                                         "physical STOP dispatcher executed teardown on submitting thread");
                             }
@@ -14074,6 +14078,8 @@ public final class ActorRuntime implements AutoCloseable {
                         } else {
                             quarantineChildStopFailure(admissionFailure);
                         }
+                    } finally {
+                        submitting[0] = false;
                     }
                 }
             } else {
