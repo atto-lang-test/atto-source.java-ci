@@ -15,6 +15,7 @@ SPEC = importlib.util.spec_from_file_location("atto_static_actor_aot_hardened", 
 atto = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(atto)
 ORIGINAL = (ROOT / "fixtures/m4/shared_actor_counter.atto").read_text()
+COUNTER = ROOT / "fixtures/actor_counter.atto"
 ACTOR = ORIGINAL.split("pub fnc main()", 1)[0]
 
 def program(actors=2, messages=(("a0", 7), ("a1", 9), ("a0", 8)),
@@ -78,6 +79,18 @@ class HardenedStaticCompilerTests(unittest.TestCase):
         kinds, actions, _, sends = atto.parse_atto(source)
         self.assertEqual(sends, atto.MAX_SENDS)
         self.assertEqual(sum(op[0] == "stop" for op in actions), 1)
+
+    def test_stop_is_an_ordinary_name(self):
+        source = COUNTER.read_text()
+        self.assertIn("stop! first;", source)
+        expected = atto.parse_atto(source)[1]
+        renamed = atto.parse_atto(re.sub(r"\bfirst\b", "stop", source))[1]
+        self.assertEqual([op[0] for op in renamed], [op[0] for op in expected])
+        self.assertIn(("stop", "stop", None), renamed)
+
+    def test_stop_bang_needs_whitespace(self):
+        with self.assertRaisesRegex(atto.CompileError, "E_BANG_KEYWORD_WHITESPACE"):
+            atto.parse_atto(COUNTER.read_text().replace("stop! first;", "stop!first;"))
 
     def test_unicode_identifier_spoofing_deny(self):
         self.rejects(ORIGINAL.replace("increment", "incrеment"), "unsupported AttoLang token")
