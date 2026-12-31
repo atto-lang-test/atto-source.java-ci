@@ -23,6 +23,11 @@ on:
     branches: ['formal/2673-eager-immutable-local-reference-20261203', 'integration/2672-mir-budget-branch-stack-20261203', 'formal/2748-stack-heap-placement-20261203', 'refactor/2654-verified-scalar-mir-20261203', 'fix/2684-constant-v-runtime-overflow-fixture-20261203']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: linked-scalar-offline-guest-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   guest:
     runs-on: ubuntu-24.04
