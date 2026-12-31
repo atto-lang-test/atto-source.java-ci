@@ -1230,7 +1230,7 @@ public final class OwnershipChecker {
         }
         // Shared<T> is one owner of a frozen value. Reading it needs no new owner.
         boolean shared = isFrozenSharedType(type);
-        if (!shared && (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
+        if (!shared && (type.isRecordType() || type.isUnion()
                 || type.isTupleType() || type.inferArguments())) return;
         Ast.ClassDecl klass = shared ? null : findClass(type.name());
         Ast.InterfaceDecl iface = shared || klass != null ? null : findInterface(type.name());
@@ -1243,6 +1243,9 @@ public final class OwnershipChecker {
         // destructure, aggregate element) declares an owned formal.
         if (consumesName(body, param.name())) return;
         boolean mutable = !shared && mutatesThrough(body, param.name(), klass, new HashSet<>());
+        // A body that writes through a plain generic formal still owns it, so that
+        // calls by name keep compiling. The spec wants such a formal marked mut.
+        if (mutable && !type.arguments().isEmpty()) return;
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param,
                 new Ast.Param(Ast.TypeRef.borrowed(type, mutable), param.name(), false, false));

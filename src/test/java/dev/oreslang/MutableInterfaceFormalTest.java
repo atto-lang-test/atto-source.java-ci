@@ -220,4 +220,57 @@ final class MutableInterfaceFormalTest {
                 .units().get("a.atto").abiDigest();
         assertNotEquals(read, write, "callers in other files must be checked again");
     }
+
+    private static final String GENERIC = """
+            define pub interface Items<T> as
+              count(): int;
+              total(): int;
+            end
+            define pub class Pair<T> implements Items<T> as
+              pub let T item;
+              pub let int size;
+              pub constructor(T item, int size) { self.item = item; self.size = size; }
+              pub count(): int { return 2; }
+              pub total(): int { return self.size + 22; }
+              pub shrink(mut self)(): int { self.size = 1; return self.size; }
+            end
+            """;
+
+    @Test
+    void plainGenericParameterReadsAndTheCallerKeepsTheOwner() throws Exception {
+        assertEquals("42 42 2", run(GENERIC + """
+                fnc total(Items<int> items): int { return items.total(); }
+                fnc direct(Pair<int> pair): int { return total(pair); }
+                pub fnc main(): void {
+                  let Pair<int> pair = new Pair<int>(7, 20);
+                  stdio.stdout.write(total(pair));
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(direct(pair));
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(pair.count());
+                  return;
+                }
+                """));
+    }
+
+    @Test
+    void plainGenericParameterThatIsKeptOrWrittenStillTakesTheOwner() throws Exception {
+        rejects("E_MOVED", GENERIC + """
+                fnc keep(Pair<int> pair): Pair<int> { return pair; }
+                pub fnc main(): void {
+                  let Pair<int> pair = new Pair<int>(7, 20);
+                  let Pair<int> kept = keep(pair);
+                  stdio.stdout.write(pair.count());
+                  return;
+                }
+                """);
+        assertEquals("1", run(GENERIC + """
+                fnc spend(Pair<int> pair): int { return pair.shrink(); }
+                pub fnc main(): void {
+                  let mut Pair<int> pair = new Pair<int>(7, 20);
+                  stdio.stdout.write(spend(pair));
+                  return;
+                }
+                """));
+    }
 }
