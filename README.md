@@ -1,8 +1,18 @@
 # atto-source.graal
 
-**The Atto compiler and runtime built on Truffle and Graal.** It runs Atto programs with a Truffle interpreter that Graal optimizes while the program runs. The goal is one Native Image that starts fast and still optimizes hot code.
+**The Atto compiler and runtime built on Truffle and Graal.** It runs Atto programs with a Truffle interpreter that Graal optimizes while the program runs.
 
 Its sibling, [atto-source.java](https://github.com/atto-lang/atto-source.java), compiles Atto programs directly instead, before they run. The two split from one repository on 2026-12-31.
+
+## Goal: Native Image and JIT together
+
+One executable that is compiled ahead of time with Native Image, starts fast, and still gets faster because Graal optimizes Atto programs as they run.
+
+| Part | When it is compiled | Today |
+| --- | --- | --- |
+| Atto runtime and Truffle interpreter | Ahead of time, by Native Image | **Works.** The image builds, includes Graal's optimizer and runs Atto programs |
+| Hot Atto code | While the program runs, by Graal's JIT | **Not yet.** Graal can't see into the evaluator, so Atto code is only interpreted |
+| The Atto program itself, before it starts | Not compiled ahead of time by Truffle | Use [atto-source.java](https://github.com/atto-lang/atto-source.java) when you need this |
 
 | | **atto-source.graal** (this repo) | [**atto-source.java**](https://github.com/atto-lang/atto-source.java) |
 | --- | --- | --- |
