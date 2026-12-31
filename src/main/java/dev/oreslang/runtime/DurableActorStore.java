@@ -5,8 +5,9 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Experimental persistence port for future durable actors. No implementation is
- * installed by ActorRuntime yet. Storage drivers must provide atomic fencing,
+ * Experimental persistence port for durable actors, used by
+ * {@link AttoDurableKeyedActorsV1}. ActorRuntime itself installs no
+ * implementation. Storage drivers must provide atomic fencing,
  * inbox consumption, state CAS and outbox creation in ONE transaction.
  * Events and durable timers are deliberately outside this v0 API until their
  * typed payload and cancellation semantics are specified.

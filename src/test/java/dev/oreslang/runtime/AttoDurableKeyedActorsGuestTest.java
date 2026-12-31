@@ -47,7 +47,7 @@ final class AttoDurableKeyedActorsGuestTest {
             define actor Counter as
               state { let int count = 0; }
 
-              receive(ActorMail<int> mail): void using state.read, state.write {
+              receive(ActorMail<int> mail): void {
                 val int add = mail.value;
                 let int i = 0 - add;
                 loop {
@@ -360,14 +360,14 @@ final class AttoDurableKeyedActorsGuestTest {
         int killed = 0;
         for (int round = 0; round <= rounds; round++) {
             boolean last = round == rounds;
+            Path errors = folder.resolve("child-" + round + ".err");
             Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "--enable-native-access=ALL-UNNAMED", "-cp",
                     System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                     Child.class.getName(), db.toString(), log.toString())
-                    .redirectError(folder.resolve("child-" + round + ".err").toFile()).start();
+                    .redirectError(errors.toFile()).start();
             try (var in = child.inputReader(); var out = child.outputWriter()) {
-                assertEquals("ready", in.readLine(), () -> assertDoesNotThrow(() ->
-                        Files.readString(folder.resolve("child-" + (killedRound(folder)) + ".err"))));
+                assertEquals("ready", in.readLine(), () -> assertDoesNotThrow(() -> Files.readString(errors)));
                 CompletableFuture<Void> killer = last ? null : CompletableFuture.runAsync(child::destroyForcibly,
                         CompletableFuture.delayedExecutor(20 + random.nextInt(600), TimeUnit.MILLISECONDS));
                 // Send the unanswered number again after a kill, as a caller would. The last round sends 30 more.
@@ -406,12 +406,6 @@ final class AttoDurableKeyedActorsGuestTest {
             assertEquals(List.copyOf(expected.entrySet()), List.copyOf(totals.get("k" + k).entrySet()), "seed " + seed);
         }
         System.out.println("ATTO_DURABLE_KILLS kills=" + killed + " messages=" + (next - 1) + " seed=" + seed);
-    }
-
-    private static int killedRound(Path folder) {
-        int round = 0;
-        while (Files.exists(folder.resolve("child-" + (round + 1) + ".err"))) round++;
-        return round;
     }
 
     /** First delivery of each output, per key. A repeat must carry the same value. */
