@@ -4877,6 +4877,7 @@ public final class TypeChecker {
             Ast.FunctionDecl fn = findSingleFunction(name.name());
             if (fn != null) {
                 rejectImplicitClassCallable(name.name());
+                requireBareModuleFunctionVisible(fn);
                 if (fn.actorKind() != Ast.ActorKind.NONE) {
                     throw new IllegalArgumentException("actor callable '" + fn.name()
                             + "' is an actor entry point, not an ordinary function value; spawn it through the actor runtime");
@@ -5940,6 +5941,7 @@ public final class TypeChecker {
                 Ast.FunctionDecl target = findFunction(functionName.name(), arity);
                 if (target != null) {
                     rejectImplicitClassCallable(functionName.name());
+                    requireBareModuleFunctionVisible(target);
                     if (target.actorKind() != Ast.ActorKind.NONE
                             && currentActorKind != Ast.ActorKind.NONE) {
                         throw new IllegalArgumentException(
@@ -6098,6 +6100,7 @@ public final class TypeChecker {
                 Ast.FunctionDecl target = findQualifiedFunction(
                         moduleName + "." + qualifiedCall.member(), arity);
                 if (target != null) {
+                    requireQualifiedModuleFunctionVisible(moduleName, target);
                     if (pkgRoot && target.actorKind() != Ast.ActorKind.NONE) {
                         throw new IllegalArgumentException(
                                 "pkg::" + target.name() + " cannot invoke an actor entry point");
@@ -7740,6 +7743,7 @@ public final class TypeChecker {
                 Ast.FunctionDecl moduleFunction = findSingleQualifiedFunction(
                         namespace.name() + "." + member.member());
                 if (moduleFunction != null) {
+                    requireQualifiedModuleFunctionVisible(namespace.name(), moduleFunction);
                     if (moduleFunction.kind() == Ast.CallableKind.ROUTINE) {
                         throw new IllegalArgumentException("routine '" + namespace.name() + "." + member.member()
                                 + "' is direct-call-only and cannot be used as a first-class callable value; "
@@ -15746,6 +15750,41 @@ public final class TypeChecker {
             if (parent != null) collectInterfaceMethodNames(parent, names, seen);
         }
         // Keep completed ancestors visited: this traversal accumulates a set of names.
+    }
+
+    /**
+     * Module members are private unless exported. A bare name reaches a private
+     * function only from the module that declares it. File-root functions and
+     * imported bindings have no enclosing module to be private to.
+     */
+    private void requireBareModuleFunctionVisible(Ast.FunctionDecl fn) {
+        if (fn.visibility() == Ast.Visibility.PUBLIC || currentLexicalModule == null
+                || importedFunctions.containsKey(fn.name())) return;
+        String owner = unqualifiedFunctionOwners.get(fn.name());
+        if (owner == null || owner.equals(currentLexicalModule) || !isDeclaredModule(owner)) return;
+        throw new IllegalArgumentException(privateModuleFunction(owner, fn));
+    }
+
+    /**
+     * `module.name` selects exports only, even inside that module. The runtime
+     * namespace has the same rule, so rejecting here only moves the error to
+     * before any guest code runs.
+     */
+    private void requireQualifiedModuleFunctionVisible(String owner, Ast.FunctionDecl fn) {
+        if (fn.visibility() == Ast.Visibility.PUBLIC || !isDeclaredModule(owner)) return;
+        throw new IllegalArgumentException(privateModuleFunction(owner, fn)
+                + (owner.equals(currentLexicalModule)
+                        ? "; inside the module, call " + fn.name() + "(...) without the prefix" : ""));
+    }
+
+    private boolean isDeclaredModule(String owner) {
+        return modules.containsKey(owner) && !owner.equals(Parser.ROOT_MODULE)
+                && !owner.equals(Parser.IMPORTS_NAMESPACE);
+    }
+
+    private String privateModuleFunction(String owner, Ast.FunctionDecl fn) {
+        return (strictAttoEquality ? "E_PRIVATE: " : "") + "module '" + owner
+                + "' does not export '" + fn.name() + "'; it is private to that module";
     }
 
     private void requireClassMemberVisible(
