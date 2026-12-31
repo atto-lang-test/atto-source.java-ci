@@ -91,7 +91,8 @@ final class ActorChargeLedgerConcurrentRetirementCheck {
                 }
             }
         }
-        check(races == 288 && successes == 144 && denials == 144 && failedRefunds == 144);
+        // Four limits, seven source categories, seven destination categories.
+        check(races == 392 && successes == 196 && denials == 196 && failedRefunds == 196);
         System.out.printf("JAVA_CHARGE_CONCURRENT_PASS races=%d admitted=%d denied=%d failed_refunds=%d%n",
             races, successes, denials, failedRefunds);
     }

@@ -3,8 +3,38 @@ import java.util.Arrays;
 final class ActorFrameArenaHostCheck {
     static void check(boolean b){if(!b)throw new AssertionError();}
     static void reject(Class<? extends Throwable> type,Runnable r){try{r.run();}catch(Throwable e){if(type.isInstance(e))return;throw new AssertionError(e);}throw new AssertionError("accepted invalid action");}
+    private static void sourceAdmission(ExecutionContext origin, int maxFrames, int bytes) {
+        var ledger = new ActorChargeLedger(128);
+        var arena = new ActorFrameArena(origin.allocationDomain(), maxFrames, bytes,
+                ledger, n -> {}, n -> {}, 1);
+        long scheduler = ExecutionContext.allocateRuntimeDomain();
+        var parent = arena.newActorTaskExecution(scheduler);
+        var root = arena.admitSourceRoot(parent, 64);
+        arena.write(parent, root, 1, new byte[]{42});
+        arena.suspend(parent, root);
+        var child = arena.newActorTaskExecution(scheduler, parent);
+        reject(LogicalStackOverflowException.class, () -> arena.admitSourceRoot(child, 64));
+        check(!arena.isPoisoned() && arena.liveFrames()==1 && arena.usedBytes()==64);
+        check(ledger.used(ActorChargeLedger.Kind.FRAME)==64 && arena.pendingBytes()==0);
+        arena.resume(parent, root);
+        check(arena.read(parent, root, 1, 1)[0]==42);
+        arena.cancel(parent);
+        // Freed capacity cannot resurrect the rejected admission.
+        reject(SecurityException.class, () -> arena.admitSourceRoot(child, 64));
+        reject(SecurityException.class, () -> arena.newActorTaskExecution(scheduler, child));
+        arena.cancel(child);
+        check(arena.usedBytes()==0 && arena.liveFrames()==0 && ledger.remaining()==128);
+        var fresh = arena.newActorTaskExecution(scheduler);
+        var ref = arena.admitSourceRoot(fresh, 64);
+        check(arena.read(fresh, ref, 1, 1)[0]==0);
+        arena.cancel(fresh);
+        arena.retireQuiesced();
+        check(ledger.remaining()==128 && arena.isRetired());
+    }
     public static void main(String[] args){
         var origin=ExecutionContext.actor(20,1,30,7,1,0,0);
+        sourceAdmission(origin, 1, 128);
+        sourceAdmission(origin, 2, 64);
         var a=new ActorFrameArena(origin.allocationDomain(),4,64);
         int stale=0,forged=0;
         // Structural reference audit, not a nondeterministic GC timing test.

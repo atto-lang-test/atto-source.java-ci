@@ -81,7 +81,7 @@ final class ActorSourceTaskFrame {
         requireOwnerTurn();
         if (retired) throw new IllegalStateException("retired actor task frame");
         if (frame == null) {
-            frame = arena.push(execution, FRAME_CHARGE_BYTES);
+            frame = arena.admitSourceRoot(execution, FRAME_CHARGE_BYTES);
             return;
         }
         if (!waiting) throw new IllegalStateException("actor task frame resumed twice");
