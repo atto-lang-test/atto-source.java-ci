@@ -12581,14 +12581,21 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        /**
+         * Work a new turn could actually do. A turn that ends without counting a
+         * ready upgrade strands it: its own schedule() saw this turn still running.
+         */
         private boolean hasQueuedWorkLocked() {
             return !sourceTaskMailbox.isEmpty()
                     || (!stopped.get() && (!continuationMailbox.isEmpty()
                             || (!sourceReceiveSuspended && childControl.hasPending())
-                            || (sourceDataAdmissibleLocked() && !mailbox.isEmpty())
-                            // Requested while this turn was ending: schedule() saw the
-                            // actor still claimed, so only this check can wake it again.
+                            || userMailRunnableLocked()
                             || (pendingUpgrade != null && generationDrainedLocked())));
+        }
+
+        /** A pending upgrade freezes user mail, so queued mail is not work until it settles. */
+        private boolean userMailRunnableLocked() {
+            return sourceDataAdmissibleLocked() && pendingUpgrade == null && !mailbox.isEmpty();
         }
 
         private void mintTerminalNoticeIfAbsent() {
@@ -13681,7 +13688,7 @@ public final class ActorRuntime implements AutoCloseable {
                         if (envelope == null && !stopped.get()) {
                             boolean ordinaryRunnable =
                                     !continuationMailbox.isEmpty()
-                                    || (sourceDataAdmissibleLocked() && !mailbox.isEmpty());
+                                    || userMailRunnableLocked();
                             boolean fairnessYield =
                                     consecutiveSupervisorControls >= MAX_SUPERVISOR_CONTROL_BURST
                                     && ordinaryRunnable;

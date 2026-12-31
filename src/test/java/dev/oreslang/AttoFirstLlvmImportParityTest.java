@@ -71,10 +71,10 @@ final class AttoFirstLlvmImportParityTest {
     void legacyOnlyImportCannotEnterCheckedAttoGraph(@TempDir Path work) throws Exception {
         Files.copy(FIXTURES.resolve("main.atto"), work.resolve("main.atto"));
         Files.copy(FIXTURES.resolve("math.atto"), work.resolve("math.ores"));
-        // .ores arithmetic wraps, so a checked .atto caller must not reach it.
+        // .ores arithmetic wraps, so an .atto import never falls back to it.
         var refused = assertThrows(IllegalArgumentException.class,
                 () -> assertGuestReturns42(work.resolve("main.atto")));
-        assertTrue(refused.getMessage().contains("ATTO_CHECKED_I64_IMPORT_GRAPH_UNSUPPORTED"),
+        assertTrue(refused.getMessage().contains("does not resolve to a file"),
                 refused::getMessage);
     }
 
