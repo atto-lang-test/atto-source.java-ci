@@ -114,7 +114,7 @@ final class StaticNominalAotCoverageTest {
             """);
         String name = build(entry).binaryName();
         var failure = assertThrows(InvocationTargetException.class, () -> execute(entry, name, map(entry)));
-        assertInstanceOf(ArithmeticException.class, failure.getCause());
+        assertInstanceOf(dev.oreslang.runtime.GuestOrdinaryThrow.class, failure.getCause());
         assertTrue(Files.readString(run(entry)).contains("\"passed\":false"));
         assertEquals(1, counts(entry).get("big/1/site/0"));
     }
