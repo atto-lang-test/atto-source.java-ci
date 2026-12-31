@@ -218,6 +218,27 @@ public final class ActorPersistenceBridge {
     public static void onCommandRecoveryInCurrentActor(
             Activation activation, SqliteCommandPersistence provider,
             BiConsumer<? super SqliteCommandPersistence.Recovery, ? super Throwable> continuation) {
+        onRead(activation, provider, id -> provider.loadFencedAsync(id, activation.epoch), continuation);
+    }
+
+    /** The newest command only. Its result can hold the state after it. */
+    public static void onCommandHeadInCurrentActor(
+            Activation activation, SqliteCommandPersistence provider,
+            BiConsumer<? super SqliteCommandPersistence.Head, ? super Throwable> continuation) {
+        onRead(activation, provider, id -> provider.loadHeadAsync(id, activation.epoch), continuation);
+    }
+
+    /** One bounded page of the events after a version. */
+    public static void onCommandReplayPageInCurrentActor(
+            Activation activation, SqliteCommandPersistence provider, long after,
+            BiConsumer<? super SqliteCommandPersistence.Recovery, ? super Throwable> continuation) {
+        onRead(activation, provider, id -> provider.loadPageAsync(id, activation.epoch, after), continuation);
+    }
+
+    private static <T> void onRead(
+            Activation activation, SqliteCommandPersistence provider,
+            java.util.function.Function<SqliteCommandPersistence.Identity, java.util.concurrent.CompletionStage<T>> read,
+            BiConsumer<? super T, ? super Throwable> continuation) {
         Objects.requireNonNull(activation);
         Objects.requireNonNull(provider);
         Objects.requireNonNull(continuation);
@@ -225,8 +246,7 @@ public final class ActorPersistenceBridge {
         SqliteCommandPersistence.Identity id = commandIdentity(activation);
         ActorRuntime.ContinuationTarget target =
             activation.runtime.captureCurrentContinuationTarget();
-        OresFuture<SqliteCommandPersistence.Recovery> future =
-            OresFuture.from(provider.loadFencedAsync(id, activation.epoch));
+        OresFuture<T> future = OresFuture.from(read.apply(id));
         activation.runtime.enqueueOnCompletion(future, target, (result, failure) -> {
             assertBoundTurn(activation);
             continuation.accept(result, failure);
