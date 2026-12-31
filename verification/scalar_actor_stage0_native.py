@@ -28,11 +28,11 @@ with tempfile.TemporaryDirectory() as tmp:
          'verification/scalar_actor_stage0_emit.cpp', '-o', str(emitter)])
     run([a.cc, '-std=c11', *flags, '-c', 'runtime/arena/ActorOwnedI64Heap.c', '-o', str(heap)])
     def source(initial, op):
-        return f'define actor Counter as let int total: {initial} receive(int msg) -> int :: total = total {op} msg; return total; end end\n'
+        return f'define actor Counter as let int total: {initial} receive(ActorMail<int> msg) -> int :: total = total {op} msg.value; return total; end end\n'
     def sealed_source(initial, op):
-        return f'define actor Counter as state {{ let int total: {initial}; }} receive(int msg) -> int :: return state_w(|s| -> {{ s.total = s.total {op} msg; return s.total; }}); end end\n'
+        return f'define actor Counter as state {{ let int total: {initial}; }} receive(ActorMail<int> msg) -> int :: return state_w(|s| -> {{ s.total = s.total {op} msg.value; return s.total; }}); end end\n'
     def read_source():
-        return 'define actor Counter as state { let int total: 42; } receive(int msg) -> int :: return state_ro(|s| -> s.total); end end\n'
+        return 'define actor Counter as state { let int total: 42; } receive(ActorMail<int> msg) -> int :: return state_ro(|s| -> s.total); end end\n'
     def boundary(cpp, label, initial, expected, overflow, protected, readonly, mutation=False):
         binary = work / (label + '-fuel-boundary')
         macros = [f'-D{k}={v}' for k,v in zip(
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 if got.stdout != expected_cpp:
                     raise RuntimeError('alias changed verified native output')
     for bad in [sealed_source(0, '+').replace('state_w', 'state_ro'),
-                sealed_source(0, '+').replace('s.total = s.total + msg', 'total = total + msg'),
+                sealed_source(0, '+').replace('s.total = s.total + msg.value', 'total = total + msg.value'),
                 sealed_source(0, '+').replace('return s.total;', 'return s;'),
                 sealed_source(0, '+').replace('|s|', '|msg|'),
                 sealed_source(0, '+').replace('return s.total;', 'await msg; return s.total;'),
@@ -114,8 +114,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 sealed_source(0, '+').replace('|s|', '|Counter|').replace('s.total', 'Counter.total'),
                 read_source().replace('state_ro(', 'handle_state(critical-write '),
                 source(2**63, '+'), source(-2**63-1, '-'), source(0, '+') + ' junk',
-                source(0, '+').replace('total + msg','await msg'),
+                source(0, '+').replace('total + msg.value','await msg'),
                 source(0, '+').replace('Counter','await'), ' ' * 8193,
+                # receive takes only ActorMail<T>, and the message is its value.
+                source(0, '+').replace('ActorMail<int> msg', 'int msg'),
+                source(0, '+').replace('ActorMail<int> msg', 'int msg').replace('msg.value', 'msg'),
+                sealed_source(0, '+').replace('ActorMail<int> msg', 'int msg').replace('msg.value', 'msg'),
+                read_source().replace('ActorMail<int> msg', 'int msg'),
+                source(0, '+').replace('ActorMail<int>', 'ActorMail<bool>'),
+                source(0, '+').replace('msg.value', 'msg'),
+                sealed_source(0, '+').replace('msg.value', 'msg'),
                 *[source(0, '+').replace('Counter', word) for word in ('panic', 'raise', 'throw', 'trap')]]:
         src = work / 'denied.atto'
         src.write_text(bad, encoding='ascii')
@@ -185,4 +193,4 @@ int main(int argc, char** argv) {
         result = subprocess.run([str(binary), mode], capture_output=True, timeout=10)
         if result.returncode != -6 or result.stdout or b'ERROR: AddressSanitizer' in result.stderr or b'runtime error:' in result.stderr:
             raise RuntimeError('expected native invariant abort: ' + mode)
-    print('FORGE_STAGE0_NATIVE: 5 standalone guests, 14 alias emission controls, 22 source denials, 12 heap authority controls PASS')
+    print('FORGE_STAGE0_NATIVE: 5 standalone guests, 14 alias emission controls, 29 source denials, 12 heap authority controls PASS')
