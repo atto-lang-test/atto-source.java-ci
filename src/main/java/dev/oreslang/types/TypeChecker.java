@@ -423,9 +423,8 @@ public final class TypeChecker {
     }
 
     /**
-     * All checked entrypoints MUST reject unlowered sealed state before any
-     * macro/annotation expansion can project or rebuild an actor ClassDecl
-     * with legacy 11-parameter constructors. This is not runtime lowering.
+     * Entrypoints lower sealed state first. Expansion must not reintroduce an
+     * unlowered schema, which would otherwise be dropped without a check.
      */
     private static void rejectUnloweredSealedActorState(Ast.Program program) {
         for (Ast.ModuleDecl module : program.modules()) {
@@ -436,7 +435,7 @@ public final class TypeChecker {
                         throw new IllegalArgumentException(
                                 "ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: actor '"
                                         + actor.name() + "' requires compiler-sealed state ownership "
-                                        + "and handle_state lowering; not yet enabled");
+                                        + "and handle_state lowering");
                     }
                 }
             }
@@ -2389,7 +2388,7 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     "ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: actor '"
                     + klass.name() + "' requires compiler-sealed state ownership "
-                    + "and handle_state lowering; not yet enabled");
+                    + "and handle_state lowering");
         Ast.ActorMessageContract protocol = klass.actorMessageContract();
         if (protocol.receives() != null) {
             if (protocol.receives().name().equals("never"))
@@ -7552,6 +7551,12 @@ public final class TypeChecker {
                 };
             }
             Type sumReceiver = receiverDispatchType(deref(receiver));
+            if (sumReceiver instanceof Named nominal
+                    && dev.oreslang.ast.SealedActorState.seals(findClass(nominal.name()), member.member())) {
+                throw new IllegalArgumentException("ACTOR_STATE_GUARD: sealed state '" + member.member()
+                        + "' of actor '" + nominal.name()
+                        + "' is reachable only through self.handle_state(critical-read|critical-write |s| -> ...)");
+            }
             if (sumReceiver instanceof Named processType
                     && processType.arguments().isEmpty()) {
                 if (processType.name().equals("ChildProcess")) {

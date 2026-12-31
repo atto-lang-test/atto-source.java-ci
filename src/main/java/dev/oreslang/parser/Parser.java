@@ -3355,8 +3355,7 @@ public final class Parser {
         List<Ast.MethodDecl> methods = new ArrayList<>();
         // Sealed actor state is typed, private AST metadata: NEVER an
         // ordinary Actor/Class field, mutable Java object or user-visible
-        // state-loan capability. TypeChecker must reject until runtime
-        // allocation and critical loan lowering are proven.
+        // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
         Token machineStart = null;

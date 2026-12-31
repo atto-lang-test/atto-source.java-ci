@@ -25,7 +25,12 @@ public final class SealedActorState {
 
     private SealedActorState() { }
 
-    static String hiddenField(String field) { return PREFIX + field; }
+    private static String hiddenField(String field) { return PREFIX + field; }
+
+    /** Whether {@code field} is part of the sealed state of a lowered {@code actor}. */
+    public static boolean seals(Ast.ClassDecl actor, String field) {
+        return actor != null && actor.fields().stream().anyMatch(f -> f.name().equals(hiddenField(field)));
+    }
 
     private static IllegalArgumentException refused(String reason) {
         return new IllegalArgumentException("ACTOR_STATE_GUARD: " + reason);
@@ -168,7 +173,7 @@ public final class SealedActorState {
         if (usesGuard(actor.methods(), true)) {
             throw refused("actor '" + actor.name() + "' uses handle_state inside a closure or task");
         }
-        rejectOtherStateCalls(actor.name(), actor.methods());
+        checkReferences(actor, actor.methods());
         List<Ast.FieldDecl> fields = new ArrayList<>();
         for (Ast.ProtectedStateField field : actor.sealedStateFields()) {
             fields.add(new Ast.FieldDecl(hiddenField(field.name()), Ast.Visibility.PRIVATE,
@@ -188,16 +193,21 @@ public final class SealedActorState {
         return false;
     }
 
-    /** Only the two critical forms are guards; any other handle_state call has no lowering. */
-    private static void rejectOtherStateCalls(String actor, Object node) {
+    /** Guards name declared fields, and no other handle_state call remains: it has no lowering. */
+    private static void checkReferences(Ast.ClassDecl actor, Object node) {
+        if (node instanceof Ast.MemberExpr member && member.member().startsWith(PREFIX)
+                && actor.sealedStateFields().stream().noneMatch(f -> hiddenField(f.name()).equals(member.member()))) {
+            throw refused("actor '" + actor.name() + "' has no state field '"
+                    + member.member().substring(PREFIX.length()) + "'");
+        }
         if (node instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
                 && member.member().equals("handle_state")
                 && !(member.receiver() instanceof Ast.NameExpr owner && owner.name().equals("$imports$"))) {
-            throw new IllegalArgumentException("ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: actor '" + actor
-                    + "' must call handle_state as a statement or value with critical-read |s| -> ... "
-                    + "or as a statement with critical-write |s| -> ...");
+            throw new IllegalArgumentException("ACTOR_SEALED_STATE_LOWERING_UNSUPPORTED: actor '" + actor.name()
+                    + "' must call self.handle_state(critical-read |s| -> ...) or, as a statement, "
+                    + "self.handle_state(critical-write |s| -> ...)");
         }
-        for (Object child : children(node)) rejectOtherStateCalls(actor, child);
+        for (Object child : children(node)) checkReferences(actor, child);
     }
 
     private static List<?> children(Object node) {

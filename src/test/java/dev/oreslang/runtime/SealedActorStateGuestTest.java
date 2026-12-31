@@ -109,9 +109,9 @@ final class SealedActorStateGuestTest {
 
     @Test
     void stateIsReachableOnlyThroughAGuard() {
-        refused("val x = self.count;", "count");
+        refused("val x = self.count;", "is reachable only through");
         refused("self.count = 1;", "count");
-        refused("val me = self; val x = me.count;", "count");
+        refused("val me = self; val x = me.count;", "is reachable only through");
         refused("self.handle_state(critical-write |s| -> { self.count = 1; });", "ACTOR_STATE_GUARD");
         refused("self.handle_state(critical-read |s| -> s.missing);", "missing");
         refused("self.handle_state(critical |s| -> { s.count = 1; });", "handle_state");
@@ -138,7 +138,7 @@ final class SealedActorStateGuestTest {
         refused("self.handle_state(critical-write |s| -> { val int s = 1; });", "cannot reuse the guard name");
         refused("self.handle_state(critical-write |s| -> { self.handle_state(critical-read |t| -> t.count); });",
                 "ACTOR_STATE_GUARD");
-        refused("var int out = 0; self.handle_state(critical-write |s| -> { out = s.count; });",
+        refused("let int out = 0; self.handle_state(critical-write |s| -> { out = s.count; });",
                 "only its state fields and its own locals");
         refused("val x = self.handle_state(critical-write |s| -> s.count);", "only critical-read");
         refused("val f = || -> self.handle_state(critical-read |s| -> s.count);", "inside a closure or task");
