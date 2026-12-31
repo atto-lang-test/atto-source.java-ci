@@ -168,15 +168,17 @@ fn java_manifest_declares_partial_index_and_coverage_without_error_hooks() {
 }
 
 #[test]
-fn cranelift_manifest_declares_aot_coverage_without_error_hooks() {
-    // Real `--instrument-capabilities` output of atto-source.cranelift (#1206).
+fn cranelift_manifest_declares_aot_coverage_and_call_counts() {
+    // Real `--instrument-capabilities` output of atto-source.cranelift (#1206, #1239, #1248).
     let m = json("cranelift-capabilities.json");
     let (r, ok) = check_capabilities(&m);
     assert!(ok, "{r:#}");
     assert_eq!(m["tools"]["coverage"]["modes"], serde_json::json!(["aot"]));
     assert_eq!(r["tools"]["index"]["manifest_supports"], "L1");
     assert_eq!(r["tools"]["coverage"]["manifest_supports"], "L1");
-    for t in ["profiler", "debugger", "tracer"] {
+    assert_eq!(m["tools"]["profiler"]["modes"], serde_json::json!(["aot"]));
+    assert_eq!(r["tools"]["profiler"]["manifest_supports"], "L1");
+    for t in ["debugger", "tracer"] {
         assert_eq!(r["tools"][t]["manifest_supports"], "L0", "{t}");
     }
 }
