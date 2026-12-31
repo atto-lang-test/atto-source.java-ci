@@ -432,6 +432,53 @@ public final class Parser {
         }
     }
 
+    /** Whether `(critical-read|critical-write |s| ->` starts at {@code open}. */
+    private boolean actorGuardAt(int open) {
+        if (open + 7 >= tokens.size() || tokens.get(open).type() != LPAREN
+                || tokens.get(open - 1).type() != IDENT
+                || !tokens.get(open - 1).lexeme().equals("handle_state")) return false;
+        Token.Type[] shape = {IDENT, MINUS, IDENT, PIPE, IDENT, PIPE, ARROW};
+        for (int i = 0; i < shape.length; i++) {
+            if (tokens.get(open + 1 + i).type() != shape[i]) return false;
+        }
+        String mode = tokens.get(open + 3).lexeme();
+        return tokens.get(open + 1).lexeme().equals("critical") && (mode.equals("read") || mode.equals("write"));
+    }
+
+    private boolean guardWrites(int open) {
+        return tokens.get(open + 3).lexeme().equals("write");
+    }
+
+    /**
+     * One `self.handle_state(...)` guard, from its '('. The body is checked and
+     * rewritten by {@link dev.oreslang.ast.SealedActorState}; the actor's sealed
+     * schema stays separate metadata until TypeChecker admits it.
+     */
+    private Object parseActorGuard(boolean statementPosition) {
+        Token open = peek();
+        boolean writes = guardWrites(current);
+        String binder = tokens.get(current + 5).lexeme();
+        current += 8;
+        dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
+        try {
+            if (!statementPosition) {
+                if (writes || check(LBRACE)) {
+                    throw error(open, "ACTOR_STATE_GUARD: only critical-read |" + binder
+                            + "| -> expression yields a value");
+                }
+                Ast.Expr value = guard.value(parseExpression());
+                consume(RPAREN, "expected ')' after handle_state callback");
+                return value;
+            }
+            List<Ast.Stmt> body = check(LBRACE) ? parseBlock() : List.of(new Ast.ExprStmt(parseExpression()));
+            consume(RPAREN, "expected ')' after handle_state callback");
+            return guard.statement(body);
+        } catch (IllegalArgumentException refused) {
+            if (!refused.getMessage().startsWith("ACTOR_STATE_GUARD")) throw refused;
+            throw error(open, refused.getMessage());
+        }
+    }
+
     /** Declared `external fnc` symbols and every direct `name(...)` call site. */
     private final java.util.LinkedHashMap<String, Token> externalFunctions = new java.util.LinkedHashMap<>();
     private final List<java.util.Map.Entry<String, Token>> directCallSites = new ArrayList<>();
@@ -1102,6 +1149,8 @@ public final class Parser {
                 if (checkNext(ACTOR) || ((checkNext(PUB) || checkNext(PRIVATE))
                         && current + 2 < tokens.size() && tokens.get(current + 2).type() == ACTOR)) {
                     rootDeclarations.add(parseDeclaredActor(annotations, modifiers));
+                } else if (completeTypeAliasAhead()) {
+                    rootDeclarations.add(parseCompleteDeclaredAlias(annotations, modifiers));
                 } else {
                     rootForwards.add(parseForwardType(annotations, modifiers));
                 }
@@ -1942,6 +1991,7 @@ public final class Parser {
         }
 
         if (isContextualIdentifier("declare")) {
+            if (completeTypeAliasAhead()) return parseCompleteDeclaredAlias(annotations, modifiers);
             if (moduleForwards == null) throw error(peek(), "forward declaration outside module scope");
             moduleForwards.add(parseForwardType(annotations, modifiers));
             return null;
@@ -3349,8 +3399,7 @@ public final class Parser {
         List<Ast.MethodDecl> methods = new ArrayList<>();
         // Sealed actor state is typed, private AST metadata: NEVER an
         // ordinary Actor/Class field, mutable Java object or user-visible
-        // state-loan capability. TypeChecker must reject until runtime
-        // allocation and critical loan lowering are proven.
+        // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
         Token machineStart = null;
@@ -4351,6 +4400,33 @@ public final class Parser {
         List<Ast.TypeRef> interfaces = match(IMPLEMENTS, IMPL) ? parseTypeRefList() : List.of();
         consume(SEMICOLON, "declared actor must end with ';' and cannot supply a body");
         return new Ast.StandaloneActorDecl(name, null, after.visibility, Ast.ActorKind.SHARED, interfaces);
+    }
+
+    // Complete non-generic alias declarations use the same AST and checker
+    // as define type. Keep legacy semicolon-only forwards on their own path.
+    private boolean completeTypeAliasAhead() {
+        int i = current + 1;
+        if (i < tokens.size() && (tokens.get(i).type() == PUB || tokens.get(i).type() == PRIVATE)) i++;
+        return i + 2 < tokens.size() && tokens.get(i).type() == TYPE
+                && tokens.get(i + 1).type() == IDENT && tokens.get(i + 2).type() == EQUAL;
+    }
+
+    private Ast.TypeAliasDecl parseCompleteDeclaredAlias(List<Ast.Annotation> annotations, Modifiers before) {
+        Token start = advance();
+        if (!annotations.isEmpty() || before.visibilitySeen || before.async || before.suspends
+                || before.generator || before.structural || before.nonLexical || before.trapped
+                || before.isStatic || before.isAbstract || before.shared || before.untrusted) {
+            throw error(start, "complete type declarations must start with 'declare'; visibility follows it");
+        }
+        Modifiers after = parseModifiers();
+        validateOnlyVisibilityModifiers(after, "complete type declarations");
+        consume(TYPE, "expected type after declare");
+        String name = consumeTypeDeclarationName("expected declared alias name");
+        consume(EQUAL, "expected '=' in complete type declaration");
+        Ast.TypeRef target = parseTypeRef();
+        // Strict terminator: never discard refinements or attached bodies.
+        consume(SEMICOLON, "complete type declaration must end with ';'");
+        return recordVisibility(new Ast.TypeAliasDecl(name, after.visibility, List.of(), target), after);
     }
 
     private ForwardType parseForwardType(List<Ast.Annotation> annotations, Modifiers before) {
@@ -6257,6 +6333,13 @@ public final class Parser {
             Object lowered = parseHandleState(true);
             match(SEMICOLON);
             return lowered instanceof Ast.Stmt statement ? statement : new Ast.ExprStmt((Ast.Expr) lowered);
+        }
+        if (check(SELF) && actorGuardAt(current + 3) && (guardWrites(current + 3)
+                || tokens.get(current + 11).type() == LBRACE)) {
+            current += 3; // self.handle_state
+            Ast.Stmt guard = (Ast.Stmt) parseActorGuard(true);
+            match(SEMICOLON);
+            return guard;
         }
         if (explicitLocalUpdateHere()) {
             Ast.Expr update = parseExplicitLocalUpdate();
@@ -11905,6 +11988,10 @@ public final class Parser {
             } else if (canonicalOfFactory(expr) != null && check(LPAREN)) {
                 advance(); // '('
                 expr = parseCanonicalOf(canonicalOfFactory(expr));
+            } else if (expr instanceof Ast.MemberExpr guard && guard.member().equals("handle_state")
+                    && guard.receiver() instanceof Ast.NameExpr owner && owner.name().equals("self")
+                    && actorGuardAt(current)) {
+                expr = (Ast.Expr) parseActorGuard(false);
             } else if (match(LPAREN)) {
                 expr = parseOrdinaryCall(expr, RPAREN, previous());
                 consume(RPAREN, "expected ')' after arguments");
