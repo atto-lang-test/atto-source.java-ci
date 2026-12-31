@@ -911,8 +911,8 @@ public final class OresEvalRootNode extends RootNode {
             if (ambiguousInterfaces.contains(name)) throw new IllegalArgumentException("ambiguous interface " + name + "; qualify it with its module");
             Ast.InterfaceDecl local = interfaces.get(name);
             if (local != null) return local;
-            int separator = name.indexOf('.');
-            if (separator <= 0 || separator != name.lastIndexOf('.') || separator == name.length() - 1)
+            int separator = name.lastIndexOf('.');
+            if (separator <= 0 || separator == name.length() - 1)
                 return null;
             String alias = name.substring(0, separator);
             ImportedBinding binding = namedImports.get(alias);
@@ -15123,17 +15123,16 @@ public final class OresEvalRootNode extends RootNode {
          * local class name and must never fall through to an unrelated class
          * in the current unit or another imported module.
          *
-         * Qualified resolution deliberately permits one imported module
-         * boundary only: this does not invent new nested namespace aliases,
+         * The text before the last dot must be one exact import binding, which
+         * may be a dotted module name: this does not invent new nested namespace aliases,
          * turn type-only imports into runtime values, or bypass visibility.
          */
         private ClassFacade importedConstructibleClass(String name) {
             Object direct = importedValue(name);
             if (direct instanceof ClassFacade klass) return klass;
 
-            int separator = name.indexOf('.');
-            if (separator <= 0 || separator != name.lastIndexOf('.')
-                    || separator == name.length() - 1) {
+            int separator = name.lastIndexOf('.');
+            if (separator <= 0 || separator == name.length() - 1) {
                 return null;
             }
             String binding = name.substring(0, separator);
