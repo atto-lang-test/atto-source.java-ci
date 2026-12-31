@@ -103,6 +103,7 @@ final class ActorGroupMailmanTest {
                                 null,
                                 new AssertionError("Mailman execution marker is missing"));
                     }
+                    // CONTROL has its own lane; it never borrows the guest root scheduler.
                     if (OresScheduler.current() != control.get()) {
                         callbackFailure.compareAndSet(
                                 null,
