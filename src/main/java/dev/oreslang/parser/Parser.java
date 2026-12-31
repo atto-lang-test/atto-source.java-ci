@@ -630,7 +630,7 @@ public final class Parser {
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
-        this.tokens = List.copyOf(lowerStateContainers(tokens, stateContainerRanges));
+        this.tokens = new ArrayList<>(lowerStateContainers(tokens, stateContainerRanges)); // see renameReceiver
         // A public parser must not trust an externally supplied Token stream to
         // have come from Lexer. In particular, a synthesized IDENT("unsafe")
         // must not bypass the same G0 admission gate as ordinary source text.
@@ -4347,6 +4347,57 @@ public final class Parser {
 
     private Ast.MethodDecl parseMethod(List<Ast.Annotation> annotations, Modifiers mods,
                                        boolean enclosingAbstractClass, boolean allowWrapped) {
+        java.util.NavigableMap<Integer, Token> outer = renamedReceiver;
+        renamedReceiver = null;
+        int start = current;
+        try {
+            Ast.MethodDecl method = parseMethodDeclaration(
+                    annotations, mods, enclosingAbstractClass, allowWrapped);
+            if (renamedReceiver != null) rejectSelfInRenamedMethod(start);
+            return method;
+        } finally {
+            // Tokens after this method belong to other declarations.
+            if (renamedReceiver != null) renamedReceiver.tailMap(current, true).forEach(tokens::set);
+            renamedReceiver = outer;
+        }
+    }
+
+    /** Original tokens of the method being parsed when its receiver is renamed, by index. */
+    private java.util.NavigableMap<Integer, Token> renamedReceiver;
+
+    /**
+     * {@code name(mut this)(params)} names the receiver {@code this}. The
+     * receiver name is local to the method (atto-spec
+     * field-sensitive-borrow-effects-v1, receiver binding), so its uses are
+     * read as the receiver token and every rule for {@code self} applies.
+     * A declaration of the same name is then not an identifier, which is how
+     * shadowing the receiver is rejected.
+     */
+    private void renameReceiver(Token name) {
+        if (name.lexeme().equals("_")) throw error(name, "'_' cannot name a mutable receiver");
+        renamedReceiver = new java.util.TreeMap<>();
+        for (int i = current; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (token.type() != IDENT || !token.lexeme().equals(name.lexeme())) continue;
+            Token.Type before = tokens.get(i - 1).type();
+            if (before == DOT || before == DOUBLE_COLON) continue; // a member with the same name
+            renamedReceiver.put(i, token);
+            tokens.set(i, new Token(SELF, token.lexeme(), token.line(), token.column()));
+        }
+    }
+
+    /** Renaming the receiver does not leave {@code self} behind as a second name for it. */
+    private void rejectSelfInRenamedMethod(int start) {
+        for (int i = start; i < current; i++) {
+            if (tokens.get(i).type() == SELF && !renamedReceiver.containsKey(i)) {
+                throw error(tokens.get(i), "this method names its receiver '"
+                        + renamedReceiver.firstEntry().getValue().lexeme() + "'; 'self' is not bound here");
+            }
+        }
+    }
+
+    private Ast.MethodDecl parseMethodDeclaration(List<Ast.Annotation> annotations, Modifiers mods,
+                                       boolean enclosingAbstractClass, boolean allowWrapped) {
         CallableStructural structural = normalizeCallableStructural(annotations, mods.structural);
         annotations = structural.annotations();
         Ast.TypeRef prefixReturnType = parseReturnFirstTypeIfPresent(allowWrapped);
@@ -4356,6 +4407,11 @@ public final class Parser {
 
         Ast.TypeRef receiverType = null;
         List<Ast.Param> params;
+        // `mut name` followed by `)(` has no type, so it cannot be a parameter.
+        if (check(MUT) && checkNext(IDENT) && current + 3 < tokens.size()
+                && tokens.get(current + 2).type() == RPAREN && tokens.get(current + 3).type() == LPAREN) {
+            renameReceiver(tokens.get(current + 1));
+        }
         boolean mutableReceiver = check(MUT) && checkNext(SELF);
         if (mods.isStatic && (check(SELF) || mutableReceiver)) {
             throw error(peek(), "static class functions do not have a self receiver");
@@ -4367,6 +4423,7 @@ public final class Parser {
         //   method(mut self, Type value)   -> mutable receiver
         // Legacy two-parenthesis forms remain supported:
         //   method(mut self)(params)       -> mutable receiver
+        //   method(mut this)(params)       -> mutable receiver named 'this'
         //   method(self Foo)(params)       -> explicitly typed receiver
         // Ordinary instance methods without a receiver marker also receive self.
         int parameterStart = current;
