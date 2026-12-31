@@ -267,7 +267,7 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
      */
     int executeOnLane(int lane, Runnable command) {
         Objects.requireNonNull(command);
-        return executeOnLane(lane, ignored -> command.run(), command);
+        return executeOnLane(lane, ignored -> command.run(), command, false);
     }
 
     /**
@@ -278,18 +278,32 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
      * not by a submitting or completion thread. This is no ownership token.
      */
     int executeOnLane(int lane, IntConsumer command) {
-        return executeOnLane(lane, command, null);
+        return executeOnLane(lane, command, null, false);
+    }
+
+    /**
+     * Dispatch the next turn of an actor whose turn is ending on {@code lane},
+     * from that lane's own carrier. The lane counts as busy only because of the
+     * ending turn, so with nothing queued there the carrier takes this turn
+     * next. Moving it would wake another carrier for every turn of an actor
+     * that has more work.
+     */
+    int continueOnLane(int lane, IntConsumer command) {
+        return executeOnLane(lane, command, null, true);
     }
 
     /** Preserve the original Runnable for legacy shutdownNow() callers only. */
-    private int executeOnLane(int lane, IntConsumer command, Runnable legacyCommand) {
+    private int executeOnLane(int lane, IntConsumer command, Runnable legacyCommand,
+                              boolean endingTurn) {
         Objects.requireNonNull(command);
         if (closed.get() || !queueSlots.tryAcquire()) throw new RejectedExecutionException("actor lane queue unavailable");
         // This is a dispatch-placement choice, not an ownership transfer:
         // ActorCell's physical execution lease still guards serial entry.
+        boolean stay = endingTurn && queuedByLane.get(lane * PAD) == 0
+                && runningByLane.get(lane * PAD) == 1;
         int target;
         try {
-            target = selectLane(lane);
+            target = stay ? lane : selectLane(lane);
         } catch (RuntimeException | Error failure) {
             queueSlots.release();
             throw failure;
@@ -297,7 +311,7 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         QueuedTurn task = new QueuedTurn(command, target, legacyCommand);
         // Sample busyness before this turn is counted, so it reflects only
         // work already ahead of it on the target lane.
-        boolean behindOtherWork = stealGraceNanos >= 0
+        boolean behindOtherWork = !stay && stealGraceNanos >= 0
                 && (queuedByLane.get(target * PAD) > 0 || runningByLane.get(target * PAD) > 0);
         queuedByLane.incrementAndGet(target * PAD);
         try {

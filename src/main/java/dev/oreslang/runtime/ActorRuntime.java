@@ -13907,6 +13907,11 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         private void schedule() {
+            schedule(false);
+        }
+
+        /** {@code endingTurn}: called by this actor's carrier as its turn ends. */
+        private void schedule(boolean endingTurn) {
             final Object dispatchTicket;
             synchronized (lifecycleLock) {
                 // A stopped actor still dispatches graceful teardown AND the
@@ -13932,7 +13937,7 @@ public final class ActorRuntime implements AutoCloseable {
                         // stealing. Only the winning physical QueuedTurn supplies
                         // the next soft home hint; the queued target is NOT the
                         // carrier that warmed this actor's cache.
-                        lanes.executeOnLane(dispatchLane, actualLane -> {
+                        java.util.function.IntConsumer entry = actualLane -> {
                             if (lanes.rehomesOnSpill()) {
                                 synchronized (lifecycleLock) {
                                     // A stale or rejected dispatch cannot rehome
@@ -13946,7 +13951,9 @@ public final class ActorRuntime implements AutoCloseable {
                             // The gate wrapper (when present) still owns its
                             // permit, cancellation and exactly-once claim.
                             runnable.run();
-                        });
+                        };
+                        if (endingTurn) lanes.continueOnLane(dispatchLane, entry);
+                        else lanes.executeOnLane(dispatchLane, entry);
                     } else {
                         dispatcher.execute(runnable);
                     }
@@ -14091,7 +14098,7 @@ public final class ActorRuntime implements AutoCloseable {
                     }
                 }
                 completeFinalizationOutsideLock();
-                if (reschedule) schedule();
+                if (reschedule) schedule(carrierEntered);
             }
         }
 
