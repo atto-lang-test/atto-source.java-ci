@@ -23,13 +23,13 @@ final class SourceActorHotUpgradeGuestTest {
               let int count;
 
               on_start(): void {
-                self.count = 5;
+                self.handle_state(critical-write |s| -> { s.count = 5; });
                 return;
               }
 
               receive(ActorMail<int> mail): void {
-                self.count = self.count + mail.value;
-                self.send(self.count);
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count));
                 return;
               }
             end
@@ -44,13 +44,13 @@ final class SourceActorHotUpgradeGuestTest {
               let int count;
 
               on_start(): void {
-                self.count = 999;
+                self.handle_state(critical-write |s| -> { s.count = 999; });
                 return;
               }
 
               receive(ActorMail<int> mail): void {
-                self.count = self.count + mail.value + 100;
-                self.send(self.count);
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + 100; });
+                self.send(self.handle_state(critical-read |s| -> s.count));
                 return;
               }
             end
@@ -67,14 +67,14 @@ final class SourceActorHotUpgradeGuestTest {
               let int seen;
 
               on_start(): void {
-                self.count = 0;
-                self.seen = 0;
+                self.handle_state(critical-write |s| -> { s.count = 0; });
+                self.handle_state(critical-write |s| -> { s.seen = 0; });
                 return;
               }
 
               receive(ActorMail<int> mail): void {
-                self.count = self.count + mail.value;
-                self.send(self.count);
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count));
                 return;
               }
             end
@@ -91,13 +91,13 @@ final class SourceActorHotUpgradeGuestTest {
               let int bonus = 1000;
 
               on_start(): void {
-                self.count = 999;
+                self.handle_state(critical-write |s| -> { s.count = 999; });
                 return;
               }
 
               receive(ActorMail<int> mail): void {
-                self.count = self.count + mail.value;
-                self.send(self.count + self.bonus);
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count) + self.handle_state(critical-read |s| -> s.bonus));
                 return;
               }
             end
@@ -114,18 +114,18 @@ final class SourceActorHotUpgradeGuestTest {
                       let int count;
                       let int bonus = 500 + 500;
                       receive(ActorMail<int> mail): void {
-                        self.count = self.count + mail.value;
-                        self.send(self.count);
+                        self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                        self.send(self.handle_state(critical-read |s| -> s.count));
                         return;
                       }
                     end
                     pub routine main(): void { return; }
                     """, "compile-time constant initializer"},
-            {"new field assigned by on_start", V2_CONSTANT_FIELD.replace("self.count = 999;", "self.bonus = 7;"),
+            {"new field assigned by on_start", V2_CONSTANT_FIELD.replace("s.count = 999;", "s.bonus = 7;"),
                     "on_start assigns it"},
             {"new field assigned by a method on_start calls", V2_CONSTANT_FIELD
-                    .replace("self.count = 999;", "self.prepare();")
-                    .replace("  receive(", "  prepare(): void {\n    self.bonus = 7;\n    return;\n  }\n\n  receive("),
+                    .replace("self.handle_state(critical-write |s| -> { s.count = 999; });", "self.prepare();")
+                    .replace("  receive(", "  prepare(): void {\n    self.handle_state(critical-write |s| -> { s.bonus = 7; });\n    return;\n  }\n\n  receive("),
                     "on_start assigns it"},
             {"new sealed field assigned by on_start", """
                     define serial actor Counter as
@@ -146,12 +146,12 @@ final class SourceActorHotUpgradeGuestTest {
                     define serial actor Counter as
                       let int total;
                       on_start(): void {
-                        self.total = 0;
+                        self.handle_state(critical-write |s| -> { s.total = 0; });
                         return;
                       }
                       receive(ActorMail<int> mail): void {
-                        self.total = self.total + mail.value;
-                        self.send(self.total);
+                        self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; });
+                        self.send(self.handle_state(critical-read |s| -> s.total));
                         return;
                       }
                     end
@@ -161,7 +161,7 @@ final class SourceActorHotUpgradeGuestTest {
                     define serial actor Counter as
                       let bool count;
                       on_start(): void {
-                        self.count = false;
+                        self.handle_state(critical-write |s| -> { s.count = false; });
                         return;
                       }
                       receive(ActorMail<int> mail): void {
@@ -346,7 +346,7 @@ final class SourceActorHotUpgradeGuestTest {
               val int count;
 
               receive(ActorMail<int> mail): void {
-                self.send(self.count + mail.value);
+                self.send(self.handle_state(critical-read |s| -> s.count) + mail.value);
                 return;
               }
             end
@@ -362,7 +362,7 @@ final class SourceActorHotUpgradeGuestTest {
               let int count;
 
               on_start(): void {
-                self.count = 0;
+                self.handle_state(critical-write |s| -> { s.count = 0; });
                 return;
               }
 

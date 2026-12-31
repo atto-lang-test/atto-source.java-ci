@@ -22,12 +22,12 @@ final class SourceActorSpawnExecutionTest {
                   let int started;
 
                   on_start(): void {
-                    self.started = 1;
+                    self.handle_state(critical-write |s| -> { s.started = 1; });
                     return;
                   }
 
                   receive(ActorMail<String> mail): void {
-                    if self.started != 1; do
+                    if self.handle_state(critical-read |s| -> s.started) != 1; do
                       return;
                     fi
                     if mail.value == "stop"; do
@@ -83,13 +83,13 @@ final class SourceActorSpawnExecutionTest {
                   let int count;
 
                   on_start(): void {
-                    self.count = 0;
+                    self.handle_state(critical-write |s| -> { s.count = 0; });
                     return;
                   }
 
                   receive(ActorMail<String> mail): void {
-                    self.count = self.count + 1;
-                    self.send(self.count);
+                    self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
+                    self.send(self.handle_state(critical-read |s| -> s.count));
                     self.end();
                     return;
                   }
@@ -128,7 +128,7 @@ final class SourceActorSpawnExecutionTest {
     void actorPrivateActorRefFieldOwnsChildAndSurvivesReceiveAwait() throws Exception {
         String program = resource("/parity/actorref-child-capability-v1.ores");
         assertEquals(
-                "fc3e9b4f9e195e774eb45d29a07ebdab9845f4f9d591ebc933f992068098c024",
+                "7293f6edd004667099ac7034da559f87ee84ae04eba1a8c53bab6832479b9226",
                 sha256(program),
                 "fixture bytes: ActorRef child capability v1, with Producer marked serial");
 
@@ -204,28 +204,28 @@ final class SourceActorSpawnExecutionTest {
                   let int phase;
 
                   on_start(): void {
-                    self.phase = 0;
+                    self.handle_state(critical-write |s| -> { s.phase = 0; });
                     return;
                   }
 
                   receive(ActorMail<String> mail): void {
                     if mail.value == "first"; do
-                      self.phase = 1;
+                      self.handle_state(critical-write |s| -> { s.phase = 1; });
                       self.send("before");
                       rt cooperate;
 
-                      if self.phase != 1; do
+                      if self.handle_state(critical-read |s| -> s.phase) != 1; do
                         self.send("interleaved");
                         return;
                       fi
 
-                      self.phase = 2;
+                      self.handle_state(critical-write |s| -> { s.phase = 2; });
                       self.send("after");
                       return;
                     fi
 
                     if mail.value == "second"; do
-                      if self.phase == 2; do
+                      if self.handle_state(critical-read |s| -> s.phase) == 2; do
                         self.send("second");
                       else
                         self.send("interleaved");
@@ -270,12 +270,12 @@ final class SourceActorSpawnExecutionTest {
                   let int initialized;
 
                   on_start(): void {
-                    self.initialized = 1;
+                    self.handle_state(critical-write |s| -> { s.initialized = 1; });
                     return;
                   }
 
                   receive(ActorMail<String> mail): void {
-                    if self.initialized == 1; do
+                    if self.handle_state(critical-read |s| -> s.initialized) == 1; do
                       self.send("ready");
                     fi
                     self.end();
@@ -455,11 +455,11 @@ final class SourceActorSpawnExecutionTest {
                 define serial actor Worker as
                   let int initialized;
                   on_start(): void {
-                    self.initialized = 42;
+                    self.handle_state(critical-write |s| -> { s.initialized = 42; });
                     return;
                   }
                   receive(ActorMail<String> mail): void {
-                    self.send(self.initialized);
+                    self.send(self.handle_state(critical-read |s| -> s.initialized));
                     self.end();
                     return;
                   }
