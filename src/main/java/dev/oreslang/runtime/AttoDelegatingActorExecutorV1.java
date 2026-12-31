@@ -11,6 +11,8 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
 
     @Override public SharedCodeImageStore.CodeImage codeImage() { return delegate.codeImage(); }
 
+    @Override public boolean servesUnaryHttp(String type) { return delegate.servesUnaryHttp(type); }
+
     @Override public ActorRuntime.SourceUpgradeIdentity upgradeIdentity(String type) {
         return delegate.upgradeIdentity(type);
     }
