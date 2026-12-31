@@ -34,6 +34,12 @@ import java.util.function.LongSupplier;
  * incarnations the supervisor already selected for retirement are stale
  * and ignored, so cancelling a sibling never triggers a second restart.</p>
  *
+ * <p>Mail that was queued but never started carries over to the replacement in
+ * order (spec chapter 18). {@link Children#instance} is the address that stays
+ * valid across restarts. When no replacement follows, that mail is dropped and
+ * counted in {@link Children#abandonedMail}. The runtime ends every instance
+ * when its supervisor stops, so a dying supervisor strands none.</p>
+ *
  * <p>Whether a terminated child is replaced at all depends on its
  * {@link Restart} type. A {@link ActorRuntime.ActorFailureKind#HOST_FATAL}
  * failure is never restarted: it escalates immediately.</p>
@@ -168,6 +174,8 @@ public final class SupervisorStrategy {
         private final AtomicLong restartEvents = new AtomicLong();
         private final AtomicLong staleNotices = new AtomicLong();
         private final AtomicLong incompleteCleanups = new AtomicLong();
+        private final Map<String, ActorRuntime.ActorInstance<?>> instances = new ConcurrentHashMap<>();
+        private final AtomicLong abandonedMail = new AtomicLong();
 
         /** The live incarnation's ref, if the child is currently running. */
         public Optional<ActorRuntime.ActorRef<?>> current(String name) {
@@ -178,6 +186,19 @@ public final class SupervisorStrategy {
         public <C> Optional<ActorRuntime.ActorRef<C>> current(String name, Class<C> ignoredMessageType) {
             return Optional.ofNullable((ActorRuntime.ActorRef<C>) current.get(name));
         }
+
+        /**
+         * The address of this child across restarts. Prefer it to
+         * {@link #current}: that ref names one incarnation and dies with it.
+         * An instance that has ended stays here until the slot starts a new one.
+         */
+        @SuppressWarnings("unchecked")
+        public <C> Optional<ActorRuntime.ActorInstance<C>> instance(String name, Class<C> ignoredMessageType) {
+            return Optional.ofNullable((ActorRuntime.ActorInstance<C>) instances.get(name));
+        }
+
+        /** Accepted messages that never started and were dropped because their child's instance ended. */
+        public long abandonedMail() { return abandonedMail.get(); }
 
         /** How many incarnations of this child have been started, including the first. */
         public long starts(String name) {
@@ -338,6 +359,8 @@ public final class SupervisorStrategy {
         private long retirementTimer;
         private int pendingRestarts;
         private final SourceSlot[] sourceSlots;
+        /** Per declaration: the address senders keep while its incarnations change. */
+        private final ActorRuntime.ActorInstance<?>[] instances;
         private long inventoryEpoch;
         private volatile Inventory inventory;
 
@@ -356,6 +379,7 @@ public final class SupervisorStrategy {
             this.live = new ActorRuntime.ActorHandle<?>[specs.size()];
             this.retiring = new ActorRuntime.ActorRef<?>[specs.size()];
             this.sourceSlots = new SourceSlot[specs.size()];
+            this.instances = new ActorRuntime.ActorInstance<?>[specs.size()];
         }
 
         void startAll(ActorRuntime.ActorContext<M> context) {
@@ -397,11 +421,25 @@ public final class SupervisorStrategy {
                 handle = context.runtime().spawnChild(spec.kind(), spec.policy(), spec.factory());
             }
             live[index] = handle;
+            bindInstance(index, spec, handle.ref(), context); // carried mail goes in before the ref is known
             children.current.put(spec.name(), handle.ref());
             children.starts.computeIfAbsent(spec.name(), ignored -> new AtomicLong()).incrementAndGet();
             // Construct the child now (a nested supervisor starts its own children),
             // so a child that cannot start fails here rather than on its first mail.
             handle.ref().ready();
+        }
+
+        private <C> void bindInstance(int index, ChildSpec<?> spec, ActorRuntime.ActorRef<C> ref,
+                                      ActorRuntime.ActorContext<M> context) {
+            @SuppressWarnings("unchecked")
+            var instance = (ActorRuntime.ActorInstance<C>) instances[index];
+            if (instance == null || instance.ended()) {
+                instance = context.runtime().openInstance(
+                        spec.kind(), spec.policy(), children.abandonedMail::addAndGet);
+                instances[index] = instance;
+            }
+            instance.bind(ref);
+            children.instances.put(spec.name(), instance);
         }
 
         private void retireSibling(int index) {
@@ -415,6 +453,7 @@ public final class SupervisorStrategy {
             quarantined[index] = false;
             retireBy[index] = System.nanoTime() + retirementLimit.toNanos();
             pendingRestarts++;
+            if (specs.get(index).restart() == Restart.TEMPORARY) instances[index].end(); // no successor
             handle.cancel();
         }
 
@@ -467,6 +506,7 @@ public final class SupervisorStrategy {
                 case TEMPORARY -> false;
             };
             if (!replace) {
+                instances[failed].end();
                 publishInventory();
                 return;
             }
