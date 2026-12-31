@@ -2,6 +2,7 @@ package dev.oreslang.parser;
 
 import dev.oreslang.ast.Ast;
 import dev.oreslang.ast.StaticProxySynthesis;
+import dev.oreslang.types.OwnershipChecker;
 import dev.oreslang.types.RefinementProofs.Interval;
 
 import java.util.ArrayList;
@@ -150,6 +151,8 @@ public final class Parser {
     }
 
     private final List<Token> tokens;
+    /** Dotted module names of this file. Template interpolations are parsed separately and need them. */
+    private java.util.Set<String> modulePaths;
     private final Map<String, VerifiedQuantityUnit> dimensions = new HashMap<>();
     private final Map<String, VerifiedQuantityUnit> units = new HashMap<>();
     private final Set<String> canonicalUnitDimensions = new HashSet<>();
@@ -436,6 +439,60 @@ public final class Parser {
         }
     }
 
+    /**
+     * The method being parsed declares {@code using state.read/write}. Its
+     * guards run on the leased state region (SealedScalarState); without the
+     * clause a guard is lowered in place by SealedActorState.
+     */
+    private boolean declaresStateAuthority;
+
+    /** Whether `(critical-read|critical-write |s| ->` starts at {@code open}. */
+    private boolean actorGuardAt(int open) {
+        if (open + 7 >= tokens.size() || tokens.get(open).type() != LPAREN
+                || tokens.get(open - 1).type() != IDENT
+                || !tokens.get(open - 1).lexeme().equals("handle_state")) return false;
+        Token.Type[] shape = {IDENT, MINUS, IDENT, PIPE, IDENT, PIPE, ARROW};
+        for (int i = 0; i < shape.length; i++) {
+            if (tokens.get(open + 1 + i).type() != shape[i]) return false;
+        }
+        String mode = tokens.get(open + 3).lexeme();
+        return tokens.get(open + 1).lexeme().equals("critical") && (mode.equals("read") || mode.equals("write"));
+    }
+
+    private boolean guardWrites(int open) {
+        return tokens.get(open + 3).lexeme().equals("write");
+    }
+
+    /**
+     * One `self.handle_state(...)` guard, from its '('. The body is checked and
+     * rewritten by {@link dev.oreslang.ast.SealedActorState}; the actor's sealed
+     * schema stays separate metadata until TypeChecker admits it.
+     */
+    private Object parseActorGuard(boolean statementPosition) {
+        Token open = peek();
+        boolean writes = guardWrites(current);
+        String binder = tokens.get(current + 5).lexeme();
+        current += 8;
+        dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
+        try {
+            if (!statementPosition) {
+                if (writes || check(LBRACE)) {
+                    throw error(open, "ACTOR_STATE_GUARD: only critical-read |" + binder
+                            + "| -> expression yields a value");
+                }
+                Ast.Expr value = guard.value(parseExpression());
+                consume(RPAREN, "expected ')' after handle_state callback");
+                return value;
+            }
+            List<Ast.Stmt> body = check(LBRACE) ? parseBlock() : List.of(new Ast.ExprStmt(parseExpression()));
+            consume(RPAREN, "expected ')' after handle_state callback");
+            return guard.statement(body);
+        } catch (IllegalArgumentException refused) {
+            if (!refused.getMessage().startsWith("ACTOR_STATE_GUARD")) throw refused;
+            throw error(open, refused.getMessage());
+        }
+    }
+
     /** Declared `external fnc` symbols and every direct `name(...)` call site. */
     private final java.util.LinkedHashMap<String, Token> externalFunctions = new java.util.LinkedHashMap<>();
     private final List<java.util.Map.Entry<String, Token>> directCallSites = new ArrayList<>();
@@ -507,12 +564,47 @@ public final class Parser {
         return new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations);
     }
 
+    /**
+     * {@code declare actor Name;} announces an actor that the same module
+     * defines. The definition completes it, so only the definition is kept. A
+     * header with a contract list, or a second header, stays and is refused later.
+     */
+    private static Ast.ModuleDecl completeForwardActors(Ast.ModuleDecl module) {
+        java.util.Map<String, Ast.ClassDecl> defined = new java.util.HashMap<>();
+        for (Ast.Decl declaration : module.declarations()) {
+            if (declaration instanceof Ast.ClassDecl actor && actor.actorKind() != Ast.ActorKind.NONE) {
+                defined.put(actor.name(), actor);
+            }
+        }
+        List<Ast.Decl> declarations = new ArrayList<>();
+        for (Ast.Decl declaration : module.declarations()) {
+            if (declaration instanceof Ast.StandaloneActorDecl forward && forward.receiverName() == null
+                    && forward.implementedContracts().isEmpty()) {
+                Ast.ClassDecl definition = defined.remove(forward.name());
+                if (definition != null) {
+                    if (definition.visibility() != forward.visibility()) {
+                        throw new IllegalArgumentException(
+                                "forward actor '" + forward.name() + "' has a visibility mismatch with its definition");
+                    }
+                    continue;
+                }
+            }
+            declarations.add(declaration);
+        }
+        return declarations.size() == module.declarations().size() ? module
+                : new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations, module.visibility());
+    }
+
+    /** Entry points and intrinsics with admission rules of their own in an actor body. */
+    private static final java.util.Set<String> RESERVED_ACTOR_METHODS = java.util.Set.of(
+            "receive", "on_start", "tear_down", "handle_state", "handle_state_ro", "handle_state_w",
+            "state_ro", "state_w", "on_panic", "on_throw", "on_throws", "on_raise", "on_recover");
+
     private Ast.ModuleDecl applyTraitDefaults(Ast.ModuleDecl module) {
         List<Ast.Decl> declarations = new ArrayList<>(module.declarations().size());
         boolean changed = false;
         for (Ast.Decl declaration : module.declarations()) {
             List<Ast.MethodDecl> outOfLine = declaration instanceof Ast.ClassDecl owner
-                    && owner.actorKind() == Ast.ActorKind.NONE
                     ? outOfLineMethods.getOrDefault(owner.name(), List.of()) : List.of();
             if (!(declaration instanceof Ast.ClassDecl klass)
                     || (klass.interfaces().isEmpty() && outOfLine.isEmpty())) {
@@ -521,6 +613,10 @@ public final class Parser {
             }
             List<Ast.MethodDecl> methods = new ArrayList<>(klass.methods());
             for (Ast.MethodDecl attached : outOfLine) {
+                if (klass.actorKind() != Ast.ActorKind.NONE && RESERVED_ACTOR_METHODS.contains(attached.name())) {
+                    throw new IllegalArgumentException("actor method '" + attached.name()
+                            + "' is reserved and must be declared inside actor " + klass.name());
+                }
                 boolean duplicate = methods.stream().anyMatch(own ->
                         own.name().equals(attached.name())
                                 && own.parameters().size() == attached.parameters().size());
@@ -556,7 +652,8 @@ public final class Parser {
             declarations.add(new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
                     klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
                     klass.fields(), klass.constructor(), methods, klass.actorConcurrency(),
-                    klass.sealedStateFields(), klass.annotations(), klass.actorMessageContract()));
+                    klass.sealedStateFields(), klass.annotations(), klass.actorMessageContract(),
+                    klass.migrations()));
         }
         return changed
                 ? new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations)
@@ -580,7 +677,9 @@ public final class Parser {
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
-        this.tokens = List.copyOf(lowerStateContainers(tokens, stateContainerRanges));
+        DottedModuleNames.Joined joined = DottedModuleNames.join(tokens);
+        this.modulePaths = joined.paths();
+        this.tokens = new ArrayList<>(lowerStateContainers(joined.tokens(), stateContainerRanges)); // see renameReceiver
         // A public parser must not trust an externally supplied Token stream to
         // have come from Lexer. In particular, a synthesized IDENT("unsafe")
         // must not bypass the same G0 admission gate as ordinary source text.
@@ -809,10 +908,6 @@ public final class Parser {
                         + token.line() + ":" + token.column()
                         + ": source trap/throw requires checked Error identity and ordinary throw lowering");
             }
-            if (token.type() == EQUAL_EQUAL || token.type() == BANG_EQUAL) {
-                throw new IllegalArgumentException("ATTO_STRICT_INVALID_EQUALITY_TOKEN at "
-                        + token.line() + ":" + token.column() + ": use eq / neq / !eq");
-            }
         }
         Parser parser = new Parser(LocalConstantPair.lower(scanned), null, true, false);
         parser.strictStaticTemplateKeys = true;
@@ -826,12 +921,20 @@ public final class Parser {
     }
 
 
+    static Ast.Expr parseInterpolatedExpression(String source) {
+        return parseInterpolatedExpression(source, null, java.util.Set.of());
+    }
+
     /**
      * Parse one entire interpolation as an expression, never a statement.
      * Nested cpu/gpu domains cannot bypass the compilation-unit preflight.
+     * {@code receiver} is the enclosing method's name for its receiver, or null for {@code self}.
      */
-    static Ast.Expr parseInterpolatedExpression(String source) {
-        Parser parser = new Parser(new Lexer(source).scan());
+    private static Ast.Expr parseInterpolatedExpression(
+            String source, String receiver, java.util.Set<String> modulePaths) {
+        Parser parser = new Parser(DottedModuleNames.joinInterpolation(new Lexer(source).scan(), modulePaths));
+        parser.modulePaths = modulePaths; // for a template inside this interpolation
+        if (receiver != null) parser.renameReceiver(receiver);
         for (Token token : parser.tokens) {
             if (token.type() == UNSAFE) {
                 throw parser.error(token, "unsafe is reserved until checked unsafe effects and backend lowering exist");
@@ -842,7 +945,49 @@ public final class Parser {
         }
         Ast.Expr result = parser.parseExpression();
         parser.consume(EOF, "expected end of template interpolation expression");
+        if (receiver != null) parser.rejectSelfInRenamedMethod(0);
         return result;
+    }
+
+    /**
+     * Trusted GPU declaration AST admission. The existing full-source
+     * parse(String) entry point intentionally rejects accelerator execution;
+     * callers must opt into this compile-only effect domain explicitly.
+     */
+    /**
+     * Typed source-level ActorStream admission shared with LLVM.
+     * This is a restricted compile-only host execution plan; arbitrary
+     * guest actor methods and hardware dispatch are NOT enabled here.
+     */
+    public static dev.oreslang.runtime.accel.PipelineSourceLowering.Plan
+    parseTrustedPipelineSource(String source,
+            dev.oreslang.runtime.DataOrientedLayout.Plan layout,
+            dev.oreslang.runtime.accel.DopKernelIR.GpuTarget target) {
+        return dev.oreslang.runtime.accel.PipelineSourceLowering
+                .compile(source, layout, target);
+    }
+
+    public static Ast.GpuF32Decl parseTrustedGpuDeclaration(
+            String source, dev.oreslang.runtime.DataOrientedLayout.Plan layout) {
+        var result = dev.oreslang.runtime.accel.AcceleratorSourceLowering.compileGpu(source, layout);
+        var kernel = result.kernel();
+        return new Ast.GpuF32Decl(result.name(), result.parameter(),
+                Ast.GpuF32Op.valueOf(kernel.operation().name()),
+                kernel.scale(), kernel.bias());
+    }
+
+    /** Strict compile-only source -> immutable quantum AST. Never submits work. */
+    public static Ast.QuantumCircuitDecl parseTrustedQuantumDeclaration(String source) {
+        var result = dev.oreslang.runtime.accel.AcceleratorSourceLowering.compileQuantum(source);
+        var circuit = result.circuit();
+        java.util.List<Ast.QuantumGate> gates = new java.util.ArrayList<>();
+        for (var gate : circuit.gates()) {
+            gates.add(new Ast.QuantumGate(
+                    Ast.QuantumGateKind.valueOf(gate.op().name()),
+                    gate.target(), gate.control(), gate.classicalBit()));
+        }
+        return new Ast.QuantumCircuitDecl(result.name(), circuit.qubits(),
+                circuit.classicalBits(), gates);
     }
 
     public static ParseResult parseWithWarnings(String source) {
@@ -1075,6 +1220,8 @@ public final class Parser {
                 if (checkNext(ACTOR) || ((checkNext(PUB) || checkNext(PRIVATE))
                         && current + 2 < tokens.size() && tokens.get(current + 2).type() == ACTOR)) {
                     rootDeclarations.add(parseDeclaredActor(annotations, modifiers));
+                } else if (completeTypeAliasAhead()) {
+                    rootDeclarations.add(parseCompleteDeclaredAlias(annotations, modifiers));
                 } else {
                     rootForwards.add(parseForwardType(annotations, modifiers));
                 }
@@ -1212,7 +1359,7 @@ public final class Parser {
                         klass = new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
                                 klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
                                 klass.fields(), klass.constructor(), klass.methods(), klass.actorConcurrency(),
-                                klass.sealedStateFields(), marked, klass.actorMessageContract());
+                                klass.sealedStateFields(), marked, klass.actorMessageContract(), klass.migrations());
                     }
                     rootDeclarations.add(recordVisibility(klass, modifiers));
                     continue;
@@ -1341,17 +1488,25 @@ public final class Parser {
             if (isContextualIdentifier("mtd") && checkNext(LPAREN) && current + 2 < tokens.size()
                     && (tokens.get(current + 2).type() == SELF
                         || (tokens.get(current + 2).type() == MUT && current + 3 < tokens.size()
-                            && tokens.get(current + 3).type() == SELF))) {
+                            && tokens.get(current + 3).type() == SELF)
+                        || typeFirstReceiverAhead())) {
                 // Out-of-line receiver method: `mtd (self: Owner) name(...) ...`
-                // attaches an ordinary instance method to the nominal class Owner.
+                // or `mtd (Owner self) name(...) ...` attaches an ordinary
+                // instance method to the nominal class or actor Owner.
                 Token head = advance(); // contextual mtd
                 consume(LPAREN, "expected '(' before out-of-line method receiver");
-                match(MUT); // `mut self`: an exclusive receiver (also inferred for field-mutating bodies)
-                if (!match(SELF)) {
-                    throw error(peek(), "out-of-line method receiver must be named 'self'");
+                String owner;
+                if (check(IDENT)) {
+                    owner = consumeTypeDeclarationName("expected receiver class name");
+                    consume(SELF, "out-of-line method receiver must be named 'self'");
+                } else {
+                    match(MUT); // `mut self`: an exclusive receiver (also inferred for field-mutating bodies)
+                    if (!match(SELF)) {
+                        throw error(peek(), "out-of-line method receiver must be named 'self'");
+                    }
+                    consume(COLON, "expected ':' after receiver name");
+                    owner = consumeTypeDeclarationName("expected receiver class name");
                 }
-                consume(COLON, "expected ':' after receiver name");
-                String owner = consumeTypeDeclarationName("expected receiver class name");
                 consume(RPAREN, "expected ')' after out-of-line method receiver");
                 Ast.MethodDecl method = parseMethod(annotations, modifiers);
                 outOfLineMethods.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(method);
@@ -1377,7 +1532,7 @@ public final class Parser {
                                     klass.actorKind(), klass.genericParameters(), klass.parents(),
                                     klass.interfaces(), klass.fields(), klass.constructor(), klass.methods(),
                                     klass.actorConcurrency(), klass.sealedStateFields(), marked,
-                                    klass.actorMessageContract());
+                                    klass.actorMessageContract(), klass.migrations());
                         }
                         rootDeclarations.add(declaration);
                     }
@@ -1430,6 +1585,7 @@ public final class Parser {
                         + unresolved.getKey() + "' does not name a class declared in this file");
             }
         }
+        modules = modules.stream().map(Parser::completeForwardActors).toList();
         return StaticProxySynthesis.expand(
                 FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports)),
                         explicitlySuspendingLambdas), staticProxyTargets, staticProxyInterceptors);
@@ -1953,18 +2109,19 @@ public final class Parser {
 
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         rejectModuleCompilerAnnotations(annotations);
-        String name = consume(IDENT, "expected flat module name").lexeme();
+        // DottedModuleNames has already joined `foo.bar.baz` into one IDENT.
+        String name = consume(IDENT, "expected module name").lexeme();
         if (ROOT_MODULE.equals(name)) {
             throw error(previous(), "module name '" + ROOT_MODULE + "' is reserved for file-root declarations");
         }
-        if (name.equals(ROOT_MODULE)) {
-            throw error(previous(), "module name '" + ROOT_MODULE + "' is reserved for file-root declarations");
+        if (check(DOT)) throw error(peek(), "expected an identifier after '.' in module name");
+        if (name.chars().filter(c -> c == '.').count() >= DottedModuleNames.MAX_COMPONENTS) {
+            throw error(previous(), "module name exceeds " + DottedModuleNames.MAX_COMPONENTS + " components");
         }
-        if (check(DOT)) throw error(peek(), "modules cannot be nested or dotted");
         List<Ast.TypeRef> contracts = match(CONFORMS) ? parseTypeRefList() : List.of();
-        // Canonical module syntax is "define module Name as ... end".
+        // "define module Name as ... end" or "define module Name { ... }".
         // Keep the pre-"as" spelling accepted while existing source migrates.
-        match(AS);
+        Token.Type closing = !match(AS) && match(LBRACE) ? RBRACE : END;
         List<Ast.Decl> declarations = new ArrayList<>();
         List<ForwardType> enclosing = moduleForwards;
         List<ForwardType> forwards = new ArrayList<>();
@@ -1974,11 +2131,11 @@ public final class Parser {
         var outerProducts = usedPreludeProducts;
         usedPreludeProducts = new java.util.LinkedHashSet<>();
         try {
-            while (!check(END) && !check(EOF)) {
+            while (!check(closing) && !check(EOF)) {
                 Ast.Decl declaration = parseModuleMember();
                 if (declaration != null) declarations.add(declaration);
             }
-            consume(END, "expected 'end' to close module " + name);
+            consume(closing, "expected '" + (closing == END ? "end" : "}") + "' to close module " + name);
             validateForwardTypes(forwards, declarations, "module " + name);
             for (String product : usedPreludeProducts) {
                 if (!declaresProduct(declarations, product)) outerProducts.add(product);
@@ -2047,6 +2204,7 @@ public final class Parser {
         }
 
         if (isContextualIdentifier("declare")) {
+            if (completeTypeAliasAhead()) return parseCompleteDeclaredAlias(annotations, modifiers);
             if (moduleForwards == null) throw error(peek(), "forward declaration outside module scope");
             moduleForwards.add(parseForwardType(annotations, modifiers));
             return null;
@@ -2602,6 +2760,28 @@ public final class Parser {
             else if ((type == RPAREN || type == GT) && depth > 0) depth--;
             else if (depth == 0 && (type == SEMICOLON || type == END || type == EOF)) return false;
             else if (depth == 0 && type == LBRACE) return true;
+        }
+        return false;
+    }
+
+    /**
+     * `mtd (Owner self)` whose Owner this file defines. With an Owner from
+     * another file the method stays on the cross-file binding path.
+     */
+    private boolean typeFirstReceiverAhead() {
+        if (current + 4 >= tokens.size() || tokens.get(current + 2).type() != IDENT
+                || tokens.get(current + 3).type() != SELF || tokens.get(current + 4).type() != RPAREN) return false;
+        String owner = tokens.get(current + 2).lexeme();
+        for (int i = 1; i + 1 < tokens.size(); i++) {
+            Token.Type kind = tokens.get(i).type();
+            if ((kind != CLASS && kind != ACTOR) || !tokens.get(i + 1).lexeme().equals(owner)) continue;
+            if (tokens.get(i - 1).lexeme().equals("on")) continue; // define state on actor Owner
+            int end = i + 2;
+            while (end < tokens.size() && tokens.get(end).type() != SEMICOLON
+                    && tokens.get(end).type() != AS && tokens.get(end).type() != LBRACE) end++;
+            if (end < tokens.size() && tokens.get(end).type() != SEMICOLON
+                    && !(tokens.get(end).type() == AS && end + 2 < tokens.size()
+                        && tokens.get(end + 1).type() == IDENT && tokens.get(end + 2).type() == SEMICOLON)) return true;
         }
         return false;
     }
@@ -3546,10 +3726,10 @@ public final class Parser {
         List<Ast.MethodDecl> methods = new ArrayList<>();
         // Sealed actor state is typed, private AST metadata: NEVER an
         // ordinary Actor/Class field, mutable Java object or user-visible
-        // state-loan capability. TypeChecker must reject until runtime
-        // allocation and critical loan lowering are proven.
+        // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
+        List<PendingMigration> pendingMigrations = new ArrayList<>();
         Token machineStart = null;
         FlatActorMachine machine = null;
         int requestConcurrency = 1;
@@ -3576,6 +3756,16 @@ public final class Parser {
                     throw error(peek(), "E_MACHINE_GRAPH: duplicate state machine");
                 machineStart = peek();
                 machine = parseFlatActorMachine();
+                continue;
+            }
+            if (isContextualIdentifier("upgrade") && nextLexemeIs("from")
+                    || isContextualIdentifier("downgrade") && nextLexemeIs("to")) {
+                if (!annotations.isEmpty() || mods.visibilitySeen || mods.async
+                        || mods.suspends || mods.generator || mods.isStatic || mods.isAbstract
+                        || mods.shared || mods.untrusted || mods.structural
+                        || mods.nonLexical || mods.trapped)
+                    throw error(peek(), "a migration block cannot have modifiers or annotations");
+                pendingMigrations.add(parseActorMigration());
                 continue;
             }
             if (isContextualIdentifier("state") && checkNext(LBRACE)) {
@@ -3847,6 +4037,17 @@ public final class Parser {
         }
         if (declaredSealedState && !fields.isEmpty())
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
+        List<Ast.MethodDecl> ownMethods = List.copyOf(methods);
+        List<dev.oreslang.ast.ActorMigration> migrations = new ArrayList<>();
+        for (PendingMigration pending : pendingMigrations) {
+            try {
+                migrations.add(lowerActorMigration(pending, migrations.size(), fields, sealedStateFields,
+                        ownMethods, methods));
+                dev.oreslang.ast.ActorMigration.requireDistinct(migrations);
+            } catch (IllegalArgumentException refused) {
+                throw error(pending.start(), refused.getMessage());
+            }
+        }
         if (inspectMachines) {
             if (machine != null || declaredSealedState)
                 machineInspections.add(new ActorMachineInspection(name, declaredSealedState, sealedStateFields, machine));
@@ -3857,7 +4058,110 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, new Ast.ActorMessageContract(receives, emits, sends));
+                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, emits, sends), migrations);
+    }
+
+    /** A migration block as written. It is checked once the actor's own fields and on_start are known. */
+    private record PendingMigration(Token start, boolean reverse, List<dev.oreslang.ast.ActorMigration.Field> header,
+                                    String from, String to, List<Object> steps) { }
+
+    private PendingMigration parseActorMigration() {
+        Token start = advance();
+        boolean reverse = start.lexeme().equals("downgrade");
+        String title = dev.oreslang.ast.ActorMigration.title(reverse);
+        advance(); // from, to
+        List<dev.oreslang.ast.ActorMigration.Field> header = new ArrayList<>();
+        java.util.Set<String> names = new java.util.HashSet<>();
+        consume(LPAREN, "expected '(' after " + title);
+        do {
+            Token at = peek();
+            String type = dev.oreslang.ast.ActorMigration.fieldType(parseTypeRef());
+            if (type == null) throw error(at, title + ": state fields are int, bool or String here");
+            String name = consume(IDENT, "expected a field name").lexeme();
+            if (!names.add(name)) throw error(previous(), title + ": duplicate field '" + name + "'");
+            header.add(new dev.oreslang.ast.ActorMigration.Field(name, type));
+        } while (match(COMMA));
+        consume(RPAREN, "expected ')' after the fields of the other version");
+        consume(AS, "expected 'as' after the fields of the other version");
+        consume(PIPE, "expected '|'");
+        String from = consume(IDENT, "expected a name for the state being read").lexeme();
+        consume(COMMA, "expected ','");
+        String to = consume(IDENT, "expected a name for the state being built").lexeme();
+        consume(PIPE, "expected '|'");
+        consume(ARROW, "expected '->'");
+        consume(LBRACE, "expected '{'");
+        List<Object> steps = new ArrayList<>();
+        while (!check(RBRACE) && !check(EOF)) {
+            if (peek().lexeme().equals("drop") && nextLexemeIs("!") || peek().lexeme().equals("drop!")) {
+                if (advance().lexeme().equals("drop")) advance();
+                if (!isContextualIdentifier(from)) throw error(peek(), title + ": drop! takes a field of '" + from + "'");
+                advance();
+                consume(DOT, "expected '.'");
+                steps.add(consume(IDENT, "expected a field name").lexeme());
+            } else if (isContextualIdentifier(to) && checkNext(DOT)) {
+                advance();
+                advance();
+                String field = consume(IDENT, "expected a field name").lexeme();
+                consume(EQUAL, "expected '='");
+                steps.add(new dev.oreslang.ast.ActorMigration.Assignment(field, parseExpression()));
+            } else {
+                throw error(peek(), "E_UPGRADE_MIGRATE_IMPURE: a migration block may only assign fields of '" + to
+                        + "' and drop! fields of '" + from + "'");
+            }
+            consume(SEMICOLON, "expected ';'");
+        }
+        consume(RBRACE, "unterminated migration block");
+        return new PendingMigration(start, reverse, header, from, to, steps);
+    }
+
+    private static dev.oreslang.ast.ActorMigration lowerActorMigration(
+            PendingMigration block, int index, List<Ast.FieldDecl> fields,
+            List<Ast.ProtectedStateField> sealed, List<Ast.MethodDecl> own, List<Ast.MethodDecl> functions) {
+        String title = dev.oreslang.ast.ActorMigration.title(block.reverse());
+        List<dev.oreslang.ast.ActorMigration.Field> ownFields = dev.oreslang.ast.ActorMigration.fields(fields, sealed);
+        if (ownFields == null || ownFields.isEmpty()) {
+            throw new IllegalArgumentException(title + ": the actor needs state fields of type int, bool or String");
+        }
+        var ownSchema = dev.oreslang.ast.ActorMigration.schema(ownFields);
+        var otherSchema = dev.oreslang.ast.ActorMigration.schema(block.header());
+        if (ownSchema.equals(otherSchema)) {
+            throw new IllegalArgumentException(title
+                    + ": these are the actor's own fields, so there is nothing to migrate");
+        }
+        if (block.from().equals(block.to()) || java.util.stream.Stream.of(block.from(), block.to())
+                .anyMatch(name -> ownSchema.containsKey(name) || otherSchema.containsKey(name))) {
+            throw new IllegalArgumentException(title + ": the two binders need names of their own");
+        }
+        var source = block.reverse() ? ownFields : block.header();
+        var target = block.reverse() ? otherSchema : ownSchema;
+        java.util.Set<String> readable = dev.oreslang.ast.ActorMigration.schema(source).keySet();
+        java.util.Set<String> read = new java.util.HashSet<>();
+        List<String> dropped = new ArrayList<>();
+        java.util.LinkedHashMap<String, Ast.Expr> computed = new java.util.LinkedHashMap<>();
+        for (Object step : block.steps()) {
+            if (step instanceof dev.oreslang.ast.ActorMigration.Assignment assignment) {
+                String field = assignment.field();
+                if (!target.containsKey(field)) throw new IllegalArgumentException("unknown actor field '" + field + "'");
+                if (computed.containsKey(field)) {
+                    throw new IllegalArgumentException(
+                            "E_UPGRADE_STATE_DUPLICATED: field '" + field + "' is assigned twice");
+                }
+                computed.put(field, dev.oreslang.ast.ActorMigration.pure(
+                        assignment.value(), block.from(), readable, dropped, read));
+            } else {
+                String field = (String) step;
+                if (!readable.contains(field)) throw new IllegalArgumentException("unknown actor field '" + field + "'");
+                if (dropped.contains(field)) throw new IllegalArgumentException("field '" + field + "' is dropped twice");
+                dropped.add(field);
+            }
+        }
+        var migration = new dev.oreslang.ast.ActorMigration(index, block.reverse(), block.header(),
+                List.copyOf(computed.keySet()), dropped);
+        migration.requireDisposed(ownFields, read, block.from());
+        migration.requireSourced(ownFields, dev.oreslang.ast.ActorMigration.literals(fields, sealed, own));
+        computed.forEach((field, value) -> functions.add(dev.oreslang.ast.ActorMigration.function(
+                migration.function(field), source, target.get(field), value)));
+        return migration;
     }
 
     private void validateActorFieldModifiers(Modifiers modifiers) {
@@ -4083,6 +4387,7 @@ public final class Parser {
                         : consumeCallableName("expected interface function name");
                 List<String> memberGenerics = parseGenericParameters();
                 consume(LPAREN, "expected '(' after interface function name");
+                boolean mutableReceiver = !moduleContract && parseInterfaceReceiver();
                 List<Ast.Param> params = parseParametersUntil(RPAREN);
                 consume(RPAREN, "expected ')' after interface parameters");
                 Ast.TypeRef returns = prefixResult != null
@@ -4094,7 +4399,8 @@ public final class Parser {
                 } else {
                     consumeMemberTerminator(terminator, "interface function signature should end with ';'");
                 }
-                members.add(new Ast.InterfaceFunctionDecl(memberName, callableStructural.enabled(), memberGenerics, params, returns, effects));
+                members.add(new Ast.InterfaceFunctionDecl(memberName, callableStructural.enabled(), memberGenerics, params, returns, effects,
+                        mutableReceiver));
                 continue;
             }
 
@@ -4113,7 +4419,9 @@ public final class Parser {
                 Ast.MethodDecl method = parseMethod(memberAnnotations, methodModifiers, true, false);
                 members.add(new Ast.InterfaceFunctionDecl(method.name(), method.structural(),
                         method.genericParameters(), method.parameters(), method.returnType(),
-                        method.effects()));
+                        method.effects(), OwnershipChecker.declaresWritableReceiver(method)
+                                || OwnershipChecker.infersReceiver(method)
+                                        && OwnershipChecker.assignsSelfField(method.body())));
                 if (!method.isAbstract()) {
                     traitDefaults.computeIfAbsent(name, ignored -> new ArrayList<>()).add(method);
                 }
@@ -4167,6 +4475,36 @@ public final class Parser {
         if (isContextualIdentifier("method") && looksLikeInterfaceMethodHead(current + 1)) {
             throw error(peek(), "OBSOLETE_METHOD_INTRODUCER: obsolete method introducer; use mtd");
         }
+    }
+
+    /**
+     * The receiver of an interface signature: {@code (self)(...)}, {@code (mut self)(...)}
+     * or {@code (mut self, ...)}. A signature has no body, so it can't rename the receiver.
+     * Returns whether the method may write its object. There is no body to infer that from.
+     */
+    private boolean parseInterfaceReceiver() {
+        int start = current;
+        boolean mutable = match(MUT);
+        boolean ownList = checkNext(RPAREN) && current + 2 < tokens.size()
+                && tokens.get(current + 2).type() == LPAREN;
+        if (mutable && ownList && check(IDENT)) {
+            throw error(peek(), "an interface method names its receiver 'self', not '" + peek().lexeme() + "'");
+        }
+        if (!check(SELF) || !checkNext(RPAREN) && !checkNext(COMMA)) {
+            current = start;
+            return false;
+        }
+        advance();
+        if (match(COMMA)) {
+            if (check(RPAREN)) {
+                throw error(peek(), "receiver 'self' must be followed by a value parameter after ','");
+            }
+        } else if (ownList) {
+            advance();
+            advance();
+        }
+        rejectSecondReceiver(current);
+        return mutable;
     }
 
     private boolean looksLikeNominalInterfaceCallableHead(int index) {
@@ -4334,6 +4672,84 @@ public final class Parser {
 
     private Ast.MethodDecl parseMethod(List<Ast.Annotation> annotations, Modifiers mods,
                                        boolean enclosingAbstractClass, boolean allowWrapped) {
+        java.util.NavigableMap<Integer, Token> outer = renamedReceiver;
+        String outerName = receiverName;
+        renamedReceiver = null;
+        receiverName = null;
+        int start = current;
+        try {
+            Ast.MethodDecl method = parseMethodDeclaration(
+                    annotations, mods, enclosingAbstractClass, allowWrapped);
+            if (renamedReceiver != null) rejectSelfInRenamedMethod(start);
+            return method;
+        } finally {
+            // Tokens after this method belong to other declarations.
+            if (renamedReceiver != null) renamedReceiver.tailMap(current, true).forEach(tokens::set);
+            renamedReceiver = outer;
+            receiverName = outerName;
+        }
+    }
+
+    /** Original tokens of the method being parsed when its receiver is renamed, by index. */
+    private java.util.NavigableMap<Integer, Token> renamedReceiver;
+    /** The receiver's name in that method; null while it is {@code self}. */
+    private String receiverName;
+
+    /**
+     * {@code name(mut this)(params)} names the receiver {@code this}. The
+     * receiver name is local to the method (atto-spec
+     * field-sensitive-borrow-effects-v1, receiver binding), so its uses are
+     * read as the receiver token and every rule for {@code self} applies.
+     * A declaration of the same name is then not an identifier, which is how
+     * shadowing the receiver is rejected.
+     */
+    private void renameReceiver(String name) {
+        receiverName = name;
+        renamedReceiver = new java.util.TreeMap<>();
+        for (int i = current; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (token.type() != IDENT || !token.lexeme().equals(name)) continue;
+            Token.Type before = i == 0 ? null : tokens.get(i - 1).type();
+            if (before == DOT || before == DOUBLE_COLON) continue; // a member with the same name
+            renamedReceiver.put(i, token);
+            tokens.set(i, new Token(SELF, token.lexeme(), token.line(), token.column()));
+        }
+    }
+
+    /**
+     * A method has one receiver. In the parameter list starting at {@code at},
+     * {@code mut self}, or {@code self} with no name after it, is a second one;
+     * {@code self other} is a parameter of the enclosing class type.
+     */
+    private void rejectSecondReceiver(int at) {
+        int depth = 0;
+        for (int i = at; i < tokens.size(); i++) {
+            Token.Type type = tokens.get(i).type();
+            if (type == EOF || type == RPAREN && depth == 0) return;
+            if (type == LPAREN || type == LBRACKET || type == LBRACE) depth++;
+            if (type == RPAREN || type == RBRACKET || type == RBRACE) depth--;
+            if (type != SELF || depth != 0 || i + 1 >= tokens.size()) continue;
+            Token.Type next = tokens.get(i + 1).type();
+            boolean starts = i == at || tokens.get(i - 1).type() == COMMA || tokens.get(i - 1).type() == MUT;
+            if (starts && (next == COMMA || next == RPAREN)) {
+                throw error(tokens.get(i), "a method has one receiver; '" + tokens.get(i).lexeme()
+                        + "' is a second one");
+            }
+        }
+    }
+
+    /** Renaming the receiver does not leave {@code self} behind as a second name for it. */
+    private void rejectSelfInRenamedMethod(int start) {
+        for (int i = start; i < current; i++) {
+            if (tokens.get(i).type() == SELF && !renamedReceiver.containsKey(i)) {
+                throw error(tokens.get(i), "this method names its receiver '"
+                        + receiverName + "'; 'self' is not bound here");
+            }
+        }
+    }
+
+    private Ast.MethodDecl parseMethodDeclaration(List<Ast.Annotation> annotations, Modifiers mods,
+                                       boolean enclosingAbstractClass, boolean allowWrapped) {
         CallableStructural structural = normalizeCallableStructural(annotations, mods.structural);
         annotations = structural.annotations();
         Ast.TypeRef prefixReturnType = parseReturnFirstTypeIfPresent(allowWrapped);
@@ -4343,6 +4759,13 @@ public final class Parser {
 
         Ast.TypeRef receiverType = null;
         List<Ast.Param> params;
+        // `mut name` followed by `)(` has no type, so it cannot be a parameter.
+        if (check(MUT) && checkNext(IDENT) && current + 3 < tokens.size()
+                && tokens.get(current + 2).type() == RPAREN && tokens.get(current + 3).type() == LPAREN) {
+            Token receiver = tokens.get(current + 1);
+            if (receiver.lexeme().equals("_")) throw error(receiver, "'_' cannot name a mutable receiver");
+            renameReceiver(receiver.lexeme());
+        }
         boolean mutableReceiver = check(MUT) && checkNext(SELF);
         if (mods.isStatic && (check(SELF) || mutableReceiver)) {
             throw error(peek(), "static class functions do not have a self receiver");
@@ -4352,8 +4775,10 @@ public final class Parser {
         //   method(self, Type value)       -> default read-only receiver
         //   method(self)                   -> default read-only receiver, zero args
         //   method(mut self, Type value)   -> mutable receiver
-        // Legacy two-parenthesis forms remain supported:
+        // The receiver may have its own parentheses:
+        //   method(self)(params)           -> default read-only receiver
         //   method(mut self)(params)       -> mutable receiver
+        //   method(mut this)(params)       -> mutable receiver named 'this'
         //   method(self Foo)(params)       -> explicitly typed receiver
         // Ordinary instance methods without a receiver marker also receive self.
         int parameterStart = current;
@@ -4381,8 +4806,12 @@ public final class Parser {
             if (match(COMMA)) {
                 inlineReceiver = true;
                 inlineReceiverComma = true;
-            } else if (check(RPAREN) && !checkNext(LPAREN)) {
+            } else if (check(RPAREN)) {
                 inlineReceiver = true;
+                if (checkNext(LPAREN)) { // method(self)(params) is method(self, params)
+                    advance();
+                    advance();
+                }
             } else {
                 Ast.TypeRef candidateReceiver = parseTypeRef();
                 if (check(RPAREN) && checkNext(LPAREN)) {
@@ -4394,6 +4823,7 @@ public final class Parser {
             }
         }
 
+        if (inlineReceiver || explicitReceiver) rejectSecondReceiver(explicitReceiver ? current + 2 : current);
         if (inlineReceiver) {
             if (inlineReceiverComma && check(RPAREN)) {
                 throw error(peek(), "receiver 'self' must be followed by a value parameter after ','");
@@ -4420,7 +4850,8 @@ public final class Parser {
                 ? parseReturnType(annotations)
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
-        if (matchContextualIdentifier("using")) {
+        declaresStateAuthority = matchContextualIdentifier("using");
+        if (declaresStateAuthority) {
             annotations = new ArrayList<>(annotations);
             java.util.Set<String> modes = new java.util.HashSet<>();
             do {
@@ -4581,6 +5012,33 @@ public final class Parser {
         List<Ast.TypeRef> interfaces = match(IMPLEMENTS, IMPL) ? parseTypeRefList() : List.of();
         consume(SEMICOLON, "declared actor must end with ';' and cannot supply a body");
         return new Ast.StandaloneActorDecl(name, null, after.visibility, Ast.ActorKind.SHARED, interfaces);
+    }
+
+    // Complete non-generic alias declarations use the same AST and checker
+    // as define type. Keep legacy semicolon-only forwards on their own path.
+    private boolean completeTypeAliasAhead() {
+        int i = current + 1;
+        if (i < tokens.size() && (tokens.get(i).type() == PUB || tokens.get(i).type() == PRIVATE)) i++;
+        return i + 2 < tokens.size() && tokens.get(i).type() == TYPE
+                && tokens.get(i + 1).type() == IDENT && tokens.get(i + 2).type() == EQUAL;
+    }
+
+    private Ast.TypeAliasDecl parseCompleteDeclaredAlias(List<Ast.Annotation> annotations, Modifiers before) {
+        Token start = advance();
+        if (!annotations.isEmpty() || before.visibilitySeen || before.async || before.suspends
+                || before.generator || before.structural || before.nonLexical || before.trapped
+                || before.isStatic || before.isAbstract || before.shared || before.untrusted) {
+            throw error(start, "complete type declarations must start with 'declare'; visibility follows it");
+        }
+        Modifiers after = parseModifiers();
+        validateOnlyVisibilityModifiers(after, "complete type declarations");
+        consume(TYPE, "expected type after declare");
+        String name = consumeTypeDeclarationName("expected declared alias name");
+        consume(EQUAL, "expected '=' in complete type declaration");
+        Ast.TypeRef target = parseTypeRef();
+        // Strict terminator: never discard refinements or attached bodies.
+        consume(SEMICOLON, "complete type declaration must end with ';'");
+        return recordVisibility(new Ast.TypeAliasDecl(name, after.visibility, List.of(), target), after);
     }
 
     private ForwardType parseForwardType(List<Ast.Annotation> annotations, Modifiers before) {
@@ -6420,12 +6878,24 @@ public final class Parser {
                 && adjacent(peek(), tokens.get(current + 1));
     }
 
+    // Decimal magnitude 2^63 is valid only with a preceding minus.
+    // Preserve the separator checks before stripping padding and grouping.
+    private static boolean isMinI64Magnitude(String literal) {
+        if (literal.startsWith("_") || literal.endsWith("_") || literal.contains("__")) return false;
+        // Leading zeros are legal in decimal runs, so compare the numeric
+        // magnitude and not one canonical spelling.
+        String digits = literal.replace("_", "");
+        int first = 0;
+        while (first < digits.length() && digits.charAt(first) == '0') first++;
+        return digits.substring(first).equals("9223372036854775808");
+    }
+
     private Object conditionalReturnSelector() {
         if (match(TRUE)) return Boolean.TRUE;
         if (match(FALSE)) return Boolean.FALSE;
         boolean negative = match(MINUS);
         Token number = consume(INT, "conditional return selector requires a scalar literal");
-        if (negative && number.lexeme().equals("9223372036854775808")) return Long.MIN_VALUE;
+        if (negative && isMinI64Magnitude(number.lexeme())) return Long.MIN_VALUE;
         long value = parseSignedI64(number);
         if (!negative) return value;
         if (value == Long.MIN_VALUE) throw error(number, "conditional return selector overflows i64");
@@ -6449,10 +6919,15 @@ public final class Parser {
         }
         if (operand instanceof Ast.LiteralExpr literal && literal.value() instanceof Boolean)
             return "bool";
+        // Preserve the candidate restriction for ambiguous names and calls.
+        if (operand instanceof Ast.UnaryExpr unary && unary.operator().equals("-"))
+            return "int".equals(conditionalScalarCandidate(unary.operand(), depth + 1)) ? "int" : null;
         if (colonSwitchInteger(operand) != null) return "int";
         if (operand instanceof Ast.BinaryExpr binary) {
-            return switch (binary.operator()) {
-                case "+", "-", "*", "^^" -> "int";
+            return switch (binary.valueOperator()) {
+                // Integer division is an int candidate in checked units. The
+                // typed binding still rejects float and legacy real division.
+                case "+", "-", "*", "/", "^^" -> "int";
                 case "eq", "neq", "<", "<=", ">", ">=", "&&", "||" -> "bool";
                 default -> null;
             };
@@ -6513,6 +6988,13 @@ public final class Parser {
             Object lowered = parseHandleState(true);
             match(SEMICOLON);
             return lowered instanceof Ast.Stmt statement ? statement : new Ast.ExprStmt((Ast.Expr) lowered);
+        }
+        if (!declaresStateAuthority && check(SELF) && actorGuardAt(current + 3) && (guardWrites(current + 3)
+                || tokens.get(current + 11).type() == LBRACE)) {
+            current += 3; // self.handle_state
+            Ast.Stmt guard = (Ast.Stmt) parseActorGuard(true);
+            match(SEMICOLON);
+            return guard;
         }
         if (explicitLocalUpdateHere()) {
             Ast.Expr update = parseExplicitLocalUpdate();
@@ -7668,8 +8150,11 @@ public final class Parser {
                 // ownership checks own write authority. No transfer is implied.
                 value = rhs;
             } else {
-                // Fresh operator results have no binding to retire. For
-                // other sources prove the transfer without requesting a copy.
+                // A literal or an operator result is already a fresh value, so
+                // there is no source binding to retire. Every other source goes
+                // through the checked intrinsic transfer lane: a transfer arrow
+                // neither requests nor implies a deep copy, and affine/nominal
+                // local transfer remains separately gated.
                 value = isFreshUpdateValue(rhs)
                         ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
             }
@@ -7688,7 +8173,7 @@ public final class Parser {
                             || literal.value() instanceof String;
             // Only operators that compute a new scalar or string. An operator
             // that can yield one of its operands must stay on the copy lane.
-            case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.operator());
+            case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.valueOperator());
             case Ast.UnaryExpr unary -> java.util.Set.of("-", "!", "~").contains(unary.operator());
             // A new object, a call result, a received message and an explicit
             // `take!` already hand over the value, so the ordinary assignment
@@ -10278,7 +10763,7 @@ public final class Parser {
 
     private static boolean colonSwitchComparison(Ast.Expr expr) {
         return expr instanceof Ast.BinaryExpr binary
-                && java.util.Set.of("eq", "neq", "<", "<=", ">", ">=").contains(binary.operator())
+                && java.util.Set.of("eq", "neq", "<", "<=", ">", ">=").contains(binary.valueOperator())
                 && colonSwitchScalarOperand(binary.left()) && colonSwitchScalarOperand(binary.right());
     }
 
@@ -10708,8 +11193,10 @@ public final class Parser {
             String op = previous().lexeme();
             return new Ast.BinaryExpr(op, receiver, parseShift());
         }
-        if (match(EQ, EQUAL_EQUAL)) return new Ast.BinaryExpr("eq", receiver, parseComparison());
-        if (match(NEQ, BANG_EQUAL)) return new Ast.BinaryExpr("neq", receiver, parseComparison());
+        if (match(EQ)) return new Ast.BinaryExpr("eq", receiver, parseComparison());
+        if (match(EQUAL_EQUAL)) return new Ast.BinaryExpr("==", receiver, parseComparison());
+        if (match(NEQ)) return new Ast.BinaryExpr("neq", receiver, parseComparison());
+        if (match(BANG_EQUAL)) return new Ast.BinaryExpr("!=", receiver, parseComparison());
         return receiver;
     }
 
@@ -11009,8 +11496,10 @@ public final class Parser {
         Ast.Expr expr = parseComparison();
         while (true) {
             String op;
-            if (match(EQ, EQUAL_EQUAL)) op = "eq";
-            else if (match(NEQ, BANG_EQUAL)) op = "neq";
+            if (match(EQ)) op = "eq";
+            else if (match(EQUAL_EQUAL)) op = "==";
+            else if (match(NEQ)) op = "neq";
+            else if (match(BANG_EQUAL)) op = "!=";
             else if (matchAdjacentBangEqKeyword()) op = "neq";
             else if (!suppressRefinementOperators && check(IS) && isTypeTestAfterIs()) {
                 advance();
@@ -11267,20 +11756,9 @@ public final class Parser {
         // token sequence as a single negative literal, without broadening
         // positive literal admission or accepting malformed separators.
         if (match(MINUS)) {
-            if (check(INT)) {
-                String literal = peek().lexeme();
-                // Leading zeros are legal in decimal runs. Compare the
-                // numeric magnitude, not one canonical textual spelling.
-                // Malformed separators must never be normalized into validity.
-                if (!literal.endsWith("_") && !literal.contains("__")) {
-                    String digits = literal.replace("_", "");
-                    int first = 0;
-                    while (first < digits.length() && digits.charAt(first) == '0') first++;
-                    if (digits.substring(first).equals("9223372036854775808")) {
-                        advance();
-                        return new Ast.LiteralExpr(Long.MIN_VALUE);
-                    }
-                }
+            if (check(INT) && isMinI64Magnitude(peek().lexeme())) {
+                advance();
+                return new Ast.LiteralExpr(Long.MIN_VALUE);
             }
             return new Ast.UnaryExpr("-", parseUnary());
         }
@@ -12142,7 +12620,7 @@ public final class Parser {
         rejectUnsupportedActorFactory(callee);
         if (callee instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
                 && owner.name().equals("self") && member.member().equals("handle_state")
-                && matchContextualIdentifier("critical")) {
+                && declaresStateAuthority && matchContextualIdentifier("critical")) {
             consume(MINUS, "state guard requires critical-read or critical-write");
             String mode = consumeMemberName();
             if (!mode.equals("read") && !mode.equals("write")) throw error(previous(), "invalid critical state mode");
@@ -12164,7 +12642,44 @@ public final class Parser {
                         !name.name().equals("Error")), arguments);
             }
         }
-        return new Ast.CallExpr(callee, parseCallArgumentsUntil(terminator));
+        return new Ast.CallExpr(callee, lowerSuspendingWorkers(callee, parseCallArgumentsUntil(terminator)));
+    }
+
+    /**
+     * A std.async worker slot admits suspension. Lower `susp |x| -> body` there to
+     * `|x| -> task { return body; }`: the worker child awaits the handle it
+     * returns, owns it, and cancels it when the child is cancelled.
+     */
+    private static List<Ast.Expr> lowerSuspendingWorkers(Ast.Expr callee, List<Ast.Expr> arguments) {
+        if (!(callee instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr factory) || !factory.name().equals("Future")) {
+            return arguments;
+        }
+        int slot = switch (member.member()) {
+            case "map_limit" -> 2;
+            case "parallel_limit" -> 0;
+            default -> -1;
+        };
+        if (slot < 0 || arguments.size() <= slot) return arguments;
+        List<Ast.Expr> lowered = new ArrayList<>(arguments);
+        Ast.Expr worker = arguments.get(slot);
+        if (slot == 0 && worker instanceof Ast.ListExpr steps) {
+            lowered.set(slot, new Ast.ListExpr(
+                    steps.elements().stream().map(Parser::lowerSuspendingWorker).toList(),
+                    steps.explicitArrayConstructor()));
+        } else {
+            lowered.set(slot, lowerSuspendingWorker(worker));
+        }
+        return lowered;
+    }
+
+    private static Ast.Expr lowerSuspendingWorker(Ast.Expr worker) {
+        if (!(worker instanceof Ast.LambdaExpr lambda) || !lambda.suspends()) return worker;
+        List<Ast.Stmt> body = lambda.blockBody() != null
+                ? lambda.blockBody() : List.of(new Ast.ReturnStmt(lambda.expressionBody()));
+        Ast.TaskExpr task = new Ast.TaskExpr(Ast.ExecutionDomain.CPU, body, false, false, false,
+                null, null, List.of(), lambda.declaredReturnType());
+        return new Ast.LambdaExpr(lambda.parameters(), task, null, lambda.nonLexical(), null, true);
     }
 
     // Bounded literal-led direct and one-member invocation in explicit
@@ -12248,7 +12763,7 @@ public final class Parser {
                 rejectUnsupportedActorFactory(expr);
                 List<Ast.Expr> args = parseCallArgumentsUntil(RPAREN);
                 consume(RPAREN, "expected ')' after arguments");
-                expr = new Ast.CallExpr(expr, typeArguments, args);
+                expr = new Ast.CallExpr(expr, typeArguments, lowerSuspendingWorkers(expr, args));
             } else if (check(QUESTION) && adjacent(previous(), peek()) && current + 1 < tokens.size()
                     && java.util.Set.of(SEMICOLON, RPAREN, COMMA, RBRACKET, RBRACE)
                             .contains(tokens.get(current + 1).type())) {
@@ -12258,6 +12773,10 @@ public final class Parser {
             } else if (canonicalOfFactory(expr) != null && check(LPAREN)) {
                 advance(); // '('
                 expr = parseCanonicalOf(canonicalOfFactory(expr));
+            } else if (expr instanceof Ast.MemberExpr guard && guard.member().equals("handle_state")
+                    && guard.receiver() instanceof Ast.NameExpr owner && owner.name().equals("self")
+                    && !declaresStateAuthority && actorGuardAt(current)) {
+                expr = (Ast.Expr) parseActorGuard(false);
             } else if (match(LPAREN)) {
                 expr = parseOrdinaryCall(expr, RPAREN, previous());
                 consume(RPAREN, "expected ')' after arguments");
@@ -13491,7 +14010,9 @@ public final class Parser {
         if (match(TEMPLATE_LITERAL)) {
             if (strictStaticTemplateKeys) throw error(previous(),
                     "ATTO_STRICT_TEMPLATE_UNSUPPORTED: only static Record template labels are supported");
-            return TemplateLiterals.lower(previous().lexeme());
+            String receiver = receiverName;
+            return TemplateLiterals.lower(previous().lexeme(),
+                    source -> parseInterpolatedExpression(source, receiver, modulePaths));
         }
         if (match(SYMBOL_LITERAL)) return new Ast.LiteralExpr(dev.oreslang.runtime.OresSymbol.process(previous().lexeme()));
         if (match(TRUE)) return new Ast.LiteralExpr(Boolean.TRUE);
@@ -13676,10 +14197,13 @@ public final class Parser {
             return parseLambda(false, true);
         }
         if (check(SUSPENDS) && checkNext(PIPE)) {
-            // Record source effect provenance for the bounded fused stream
-            // lowerer. Other lambda consumers retain their existing checks.
+            // `susp |x| -> e` keeps its marker, so the checker can reject it in
+            // every slot that excludes suspension (atto-spec EFFECT-001..005). The
+            // bounded fused stream lowerer also reads this source provenance.
             advance();
-            Ast.LambdaExpr lambda = parsePipeLambda(false);
+            Ast.LambdaExpr plain = parsePipeLambda(false);
+            Ast.LambdaExpr lambda = new Ast.LambdaExpr(plain.parameters(), plain.expressionBody(), plain.blockBody(),
+                    plain.nonLexical(), plain.declaredReturnType(), true);
             explicitlySuspendingLambdas.add(lambda);
             return lambda;
         }
@@ -14406,8 +14930,10 @@ public final class Parser {
         // A failed type probe cannot consume an expression-bodied lambda.
         int start = current;
         Ast.TypeRef resultType = null;
+        // `|x| -> task { ... }` returns a task handle; `task` is not a result type.
+        boolean taskBody = check(IDENT) && peek().lexeme().equals("task") && checkNext(LBRACE);
         try {
-            resultType = parseTypeRef();
+            if (!taskBody) resultType = parseTypeRef();
         } catch (IllegalArgumentException ignored) {
             // Not a type header: parse the existing expression-body grammar.
         }
@@ -15045,6 +15571,10 @@ public final class Parser {
     private boolean checkNextLexeme(String lexeme) {
         return current + 1 < tokens.size() && tokens.get(current + 1).type() == IDENT
                 && tokens.get(current + 1).lexeme().equals(lexeme);
+    }
+    /** Like {@link #checkNextLexeme}, for a word that is a keyword elsewhere. */
+    private boolean nextLexemeIs(String lexeme) {
+        return current + 1 < tokens.size() && tokens.get(current + 1).lexeme().equals(lexeme);
     }
     private Token advance() { if (!check(EOF)) current++; return previous(); }
     private Token peek() { return tokens.get(current); }

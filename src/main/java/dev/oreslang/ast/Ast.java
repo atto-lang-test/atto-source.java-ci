@@ -280,6 +280,41 @@ public final class Ast {
         }
     }
 
+    /**
+     * Compiler-only accelerator declarations. These are deliberately NOT Decl
+     * nodes in an executable Program: all existing guest evaluation, imports
+     * and generic type checking continue to reject GPU/QPU declarations
+     * until a device-aware effect checker and ownership lowering are wired.
+     */
+    public sealed interface AcceleratorDecl permits GpuF32Decl, QuantumCircuitDecl {
+        String name();
+    }
+    public enum GpuF32Op { SCALE, BIAS, SCALE_BIAS }
+    public record GpuF32Decl(
+            String name, String scalarParameter, GpuF32Op operation,
+            float scale, float bias) implements AcceleratorDecl {
+        public GpuF32Decl {
+            if (name == null || name.isBlank() || scalarParameter == null || scalarParameter.isBlank())
+                throw new IllegalArgumentException("accelerator function and parameter names required");
+            java.util.Objects.requireNonNull(operation);
+            if (!Float.isFinite(scale) || !Float.isFinite(bias))
+                throw new IllegalArgumentException("nonfinite accelerator scalar coefficient");
+        }
+    }
+    public enum QuantumGateKind { X, H, CX, MEASURE }
+    public record QuantumGate(QuantumGateKind operation, int target, int control, int classicalBit) {
+        public QuantumGate { java.util.Objects.requireNonNull(operation); }
+    }
+    public record QuantumCircuitDecl(
+            String name, int qubits, int classicalBits,
+            List<QuantumGate> gates) implements AcceleratorDecl {
+        public QuantumCircuitDecl {
+            if (name == null || name.isBlank()) throw new IllegalArgumentException("circuit name required");
+            gates = List.copyOf(gates);
+        }
+    }
+
+
     public enum Visibility { PRIVATE, PUBLIC }
     public enum CallableKind { FNC, ROUTINE }
     public enum ActorKind { NONE, PRIVATE, SHARED, UNTRUSTED }
@@ -742,8 +777,12 @@ public final class Ast {
             ActorConcurrency actorConcurrency,
             List<ProtectedStateField> sealedStateFields,
             List<Annotation> annotations,
-            ActorMessageContract actorMessageContract) implements Decl {
+            ActorMessageContract actorMessageContract,
+            List<ActorMigration> migrations) implements Decl {
         public ClassDecl {
+            migrations = List.copyOf(migrations);
+            if (actorKind == ActorKind.NONE && !migrations.isEmpty())
+                throw new IllegalArgumentException("ordinary classes cannot declare state migrations");
             actorConcurrency = java.util.Objects.requireNonNull(actorConcurrency);
             annotations = List.copyOf(annotations);
             actorMessageContract = java.util.Objects.requireNonNull(actorMessageContract);
@@ -763,6 +802,19 @@ public final class Ast {
                 if (!fields.isEmpty())
                     throw new IllegalArgumentException("sealed actor state cannot mix ordinary actor fields");
             }
+        }
+
+        /** Declarations without {@code upgrade from} or {@code downgrade to} blocks. */
+        public ClassDecl(String name, Visibility visibility, boolean isAbstract,
+                         ActorKind actorKind, List<String> genericParameters,
+                         List<TypeRef> parents, List<TypeRef> interfaces,
+                         List<FieldDecl> fields, ConstructorDecl constructor,
+                         List<MethodDecl> methods, ActorConcurrency actorConcurrency,
+                         List<ProtectedStateField> sealedStateFields,
+                         List<Annotation> annotations, ActorMessageContract actorMessageContract) {
+            this(name, visibility, isAbstract, actorKind, genericParameters,
+                    parents, interfaces, fields, constructor, methods, actorConcurrency,
+                    sealedStateFields, annotations, actorMessageContract, List.of());
         }
 
         /** Annotated call sites (main) default to no receives/sends contract. */
@@ -902,11 +954,19 @@ public final class Ast {
             List<String> genericParameters,
             List<Param> parameters,
             TypeRef returnType,
-            EffectSpec effects) implements InterfaceMember {
+            EffectSpec effects,
+            boolean mutableReceiver) implements InterfaceMember {
         public InterfaceFunctionDecl {
             genericParameters = List.copyOf(genericParameters);
             parameters = List.copyOf(parameters);
             java.util.Objects.requireNonNull(effects, "interface checked effects");
+        }
+
+        /** A signature whose method only reads its object. */
+        public InterfaceFunctionDecl(String name, boolean structural,
+                                     List<String> genericParameters,
+                                     List<Param> parameters, TypeRef returnType, EffectSpec effects) {
+            this(name, structural, genericParameters, parameters, returnType, effects, false);
         }
 
         public InterfaceFunctionDecl(String name, boolean structural,
@@ -1821,7 +1881,20 @@ public final class Ast {
     public record LiteralExpr(Object value) implements Expr { }
     public record Imaginary(double coefficient) { }
     public record NameExpr(String name) implements Expr { }
-    public record BinaryExpr(String operator, Expr left, Expr right) implements Expr { }
+    public record BinaryExpr(String operator, Expr left, Expr right) implements Expr {
+        /**
+         * The operator with {@code ==} and {@code !=} read as {@code eq} and {@code neq}.
+         * Only correct where both operands are proven scalars or strings: on class
+         * instances and arrays {@code ==} compares identity and {@code eq} values.
+         */
+        public String valueOperator() {
+            return switch (operator) {
+                case "==" -> "eq";
+                case "!=" -> "neq";
+                default -> operator;
+            };
+        }
+    }
 
     /** Internal scalar operations produced after quantity checking and unit erasure. */
     public static final class VerifiedI64 {
@@ -3007,8 +3080,9 @@ public final class Ast {
         public boolean explicitStruct() { return kind == ObjectKind.EXPLICIT_STRUCT; }
     }
 
+    /** {@code suspends} records a source {@code susp} marker; a checker must never erase it. */
     public record LambdaExpr(List<Param> parameters, Expr expressionBody, List<Stmt> blockBody,
-                             boolean nonLexical, TypeRef declaredReturnType) implements Expr {
+                             boolean nonLexical, TypeRef declaredReturnType, boolean suspends) implements Expr {
         /** Standalone `_ : T -> e`: accepts and discards any statically resolved arity. */
         public static final String DISCARD_REST = "$discard_rest";
         public boolean discardsRest() {
@@ -3022,6 +3096,10 @@ public final class Ast {
                 throw new IllegalArgumentException(
                         "lambda requires exactly one expression body or block body");
             }
+        }
+        public LambdaExpr(List<Param> parameters, Expr expressionBody, List<Stmt> blockBody,
+                          boolean nonLexical, TypeRef declaredReturnType) {
+            this(parameters, expressionBody, blockBody, nonLexical, declaredReturnType, false);
         }
         public LambdaExpr(List<Param> parameters, Expr expressionBody, List<Stmt> blockBody,
                           boolean nonLexical) {

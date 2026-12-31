@@ -32,7 +32,7 @@ capability or bypass isolation/actor lexical dependency restrictions.
 ## Proposed code
 
 ```ores
-define actor Worker as
+define serial actor Worker as
   let int initial_count = 0;
 
   constructor(int initial_count) {
@@ -69,8 +69,8 @@ is fixed and never a setter parameter.
 
 ```ores
 define http actor HttpWorker as
-  receive_http(HttpMessage message): void {
-    val response = message.get_response();
+  receive_http(ActorMail<HttpMessage> message): void {
+    val response = message.value.get_response();
     // ...
   }
 end

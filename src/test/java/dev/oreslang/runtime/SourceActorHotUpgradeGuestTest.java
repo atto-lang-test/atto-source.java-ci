@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(60)
 final class SourceActorHotUpgradeGuestTest {
     private static final String V1 = """
-            define actor Counter as
+            define serial actor Counter as
               let int count;
 
               on_start(): void {
@@ -40,7 +40,7 @@ final class SourceActorHotUpgradeGuestTest {
             """;
 
     private static final String V2 = """
-            define actor Counter as
+            define serial actor Counter as
               let int count;
 
               on_start(): void {
@@ -62,7 +62,7 @@ final class SourceActorHotUpgradeGuestTest {
 
     /** Same state, same message type; v2 adds a field, so its schema differs. */
     private static final String V2_NEW_FIELD = """
-            define actor Counter as
+            define serial actor Counter as
               let int count;
               let int seen;
 
@@ -86,7 +86,7 @@ final class SourceActorHotUpgradeGuestTest {
 
     /** v2 adds a constant-initialized field and reports both: a derived migration. */
     private static final String V2_CONSTANT_FIELD = """
-            define actor Counter as
+            define serial actor Counter as
               let int count;
               let int bonus = 1000;
 
@@ -110,7 +110,7 @@ final class SourceActorHotUpgradeGuestTest {
     /** Each of these v2 schema changes needs more than a derived migration. */
     private static final String[][] REFUSED_SCHEMA_CHANGES = {
             {"non-constant initializer", """
-                    define actor Counter as
+                    define serial actor Counter as
                       let int count;
                       let int bonus = 500 + 500;
                       receive(ActorMail<int> mail): void {
@@ -121,8 +121,29 @@ final class SourceActorHotUpgradeGuestTest {
                     end
                     pub routine main(): void { return; }
                     """, "compile-time constant initializer"},
+            {"new field assigned by on_start", V2_CONSTANT_FIELD.replace("self.count = 999;", "self.bonus = 7;"),
+                    "on_start assigns it"},
+            {"new field assigned by a method on_start calls", V2_CONSTANT_FIELD
+                    .replace("self.count = 999;", "self.prepare();")
+                    .replace("  receive(", "  prepare(): void {\n    self.bonus = 7;\n    return;\n  }\n\n  receive("),
+                    "on_start assigns it"},
+            {"new sealed field assigned by on_start", """
+                    define serial actor Counter as
+                      state { let int count: 0; let int bonus: 5; }
+                      on_start(): void {
+                        self.handle_state(critical-write |s| -> { s.bonus = 7; });
+                        return;
+                      }
+                      receive(ActorMail<int> mail): void {
+                        self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + s.bonus; });
+                        self.send(self.handle_state(critical-read |s| -> s.count));
+                        return;
+                      }
+                    end
+                    pub routine main(): void { return; }
+                    """, "on_start assigns it"},
             {"removed field", """
-                    define actor Counter as
+                    define serial actor Counter as
                       let int total;
                       on_start(): void {
                         self.total = 0;
@@ -137,7 +158,7 @@ final class SourceActorHotUpgradeGuestTest {
                     pub routine main(): void { return; }
                     """, "removed field count"},
             {"retyped field", """
-                    define actor Counter as
+                    define serial actor Counter as
                       let bool count;
                       on_start(): void {
                         self.count = false;
@@ -173,7 +194,11 @@ final class SourceActorHotUpgradeGuestTest {
                           ActorRuntime.ActorCodeExecutor v2) { }
 
     private static Linked link(Context context, String v2Source) {
-        context.eval(Source.newBuilder(OresLanguage.ID, V1, "counter-v1.atto").buildLiteral());
+        return link(context, V1, v2Source);
+    }
+
+    private static Linked link(Context context, String v1Source, String v2Source) {
+        context.eval(Source.newBuilder(OresLanguage.ID, v1Source, "counter-v1.atto").buildLiteral());
         context.eval(Source.newBuilder(OresLanguage.ID, v2Source, "counter-v2.atto").buildLiteral());
         context.enter();
         try {
@@ -259,9 +284,65 @@ final class SourceActorHotUpgradeGuestTest {
         }
     }
 
+    /** The same field in the spec's sealed form (atto-spec chapter 05); adds 100 per message. */
+    private static final String SEALED = """
+            define serial actor Counter as
+              state {
+                let int count: 0
+              }
+
+              receive(ActorMail<int> mail): void {
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + 100; });
+                self.send(self.handle_state(critical-read |s| -> s.count));
+                return;
+              }
+            end
+
+            pub routine main(): void {
+              return;
+            }
+            """;
+
+    private static final String SEALED_NEW_FIELD = SEALED
+            .replace("let int count: 0", "let int count: 0\n    let int bonus: 1000")
+            .replace("-> s.count)", "-> s.count + s.bonus)");
+
+    /** How a field is declared is not part of its identity, as on LLVM. */
+    @Test
+    void sealedStateHasTheSourceFieldNamesAndCarriesAcrossUpgrades() throws Exception {
+        record Step(String from, String to, boolean sameSchema, long before, long after) { }
+        for (Step step : new Step[]{
+                new Step(V1, SEALED, true, 6, 107),                      // 5 + 1, then + 1 + 100
+                new Step(SEALED, V1, true, 101, 102),
+                new Step(SEALED, SEALED_NEW_FIELD, false, 101, 1202),    // 101 + 1 + 100, plus bonus 1000
+                new Step(V1, SEALED_NEW_FIELD, false, 6, 1107)}) {
+            Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
+            ActorRuntime.ActorRef<Object> spawned = null;
+            try {
+                Linked linked = link(context, step.from(), step.to());
+                var v1 = linked.v1().upgradeIdentity("Counter");
+                assertEquals("atto.actor.state.v1|Counter|0:count:int:mut|", v1.stateDescriptor());
+                assertEquals(step.sameSchema(),
+                        v1.stateSchemaSha256().equals(linked.v2().upgradeIdentity("Counter").stateSchemaSha256()));
+                ActorRuntime.ActorRef<Object> ref = linked.runtime().actors().spawnCodeActor(
+                        ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), linked.v1(), "Counter");
+                spawned = ref;
+                ref.ready().get(10, TimeUnit.SECONDS);
+                ref.send(1L);
+                assertEquals(step.before(), nextOutput(ref), step::toString);
+                assertEquals(ActorUpgrade.Outcome.COMMITTED,
+                        ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+                ref.send(1L);
+                assertEquals(step.after(), nextOutput(ref), step::toString);
+            } finally {
+                shutDown(context, spawned);
+            }
+        }
+    }
+
     /** Golden case 2: a let -> val flip changes the descriptor but still carries. */
     private static final String V2_FLIPPED_MUTABILITY = """
-            define actor Counter as
+            define serial actor Counter as
               val int count;
 
               receive(ActorMail<int> mail): void {
@@ -277,7 +358,7 @@ final class SourceActorHotUpgradeGuestTest {
 
     /** Golden case 8: the actor type is gone from the candidate. */
     private static final String V2_OTHER_ACTOR_TYPE = """
-            define actor Gauge as
+            define serial actor Gauge as
               let int count;
 
               on_start(): void {
