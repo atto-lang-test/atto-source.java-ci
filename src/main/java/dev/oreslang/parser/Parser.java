@@ -2482,9 +2482,6 @@ public final class Parser {
         }
         if (modifiers.isStatic) throw error(previous(), "'static fnc' is only valid inside a class");
         if (modifiers.isAbstract) throw error(previous(), "top-level/module callables cannot be abstract");
-        if (modifiers.trapped && modifiers.suspends) {
-            throw error(previous(), "suspending trap fnc/routine is not enabled until trap spans every await suspension");
-        }
         if (modifiers.trapped && modifiers.generator) {
             throw error(previous(), "trap generator fnc/routine is not enabled until trap spans generator suspension");
         }
@@ -2546,6 +2543,14 @@ public final class Parser {
             modifiers = new Modifiers(m.visibility(), m.visibilitySeen(),
                     m.async() || (asyncGenerator && m.suspends()), asyncGenerator ? false : m.suspends(),
                     true, true, m.structural(), m.nonLexical(), m.trapped(), m.isStatic(),
+                    m.isAbstract(), m.shared(), m.untrusted());
+        }
+        if (modifiers.generator && modifiers.suspends) {
+            // A suspending generator is one protocol (AsyncIterator) in every spelling:
+            // `susp gen*`, `async gen*`, `async generator`.
+            Modifiers m = modifiers;
+            modifiers = new Modifiers(m.visibility(), m.visibilitySeen(), true, false,
+                    true, m.generatorStarred(), m.structural(), m.nonLexical(), m.trapped(), m.isStatic(),
                     m.isAbstract(), m.shared(), m.untrusted());
         }
         List<Ast.Stmt> body;
@@ -3676,6 +3681,7 @@ public final class Parser {
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
         List<PendingMigration> pendingMigrations = new ArrayList<>();
+        List<String> initInts = new ArrayList<>();
         Token machineStart = null;
         FlatActorMachine machine = null;
         int requestConcurrency = 1;
@@ -3712,6 +3718,27 @@ public final class Parser {
                         || mods.nonLexical || mods.trapped)
                     throw error(peek(), "a migration block cannot have modifiers or annotations");
                 pendingMigrations.add(parseActorMigration());
+                continue;
+            }
+            if (isContextualIdentifier("init") && checkNext(LBRACE)) {
+                if (!initInts.isEmpty() || !annotations.isEmpty() || mods.visibilitySeen || mods.async
+                        || mods.suspends || mods.generator || mods.isStatic || mods.isAbstract
+                        || mods.shared || mods.untrusted || mods.structural || mods.nonLexical || mods.trapped)
+                    throw error(peek(), "E_INIT_SCHEMA: duplicate or modified init schema");
+                advance();
+                consume(LBRACE, "expected '{' after init");
+                while (!check(RBRACE) && !check(EOF)) {
+                    if (initInts.size() >= 256) throw error(peek(), "E_SPAWN_OPTION_LIMIT");
+                    if (!isContextualIdentifier("int"))
+                        throw error(peek(), "E_INIT_TYPE: only int startup fields are supported");
+                    advance();
+                    String field = consume(IDENT, "expected init field").lexeme();
+                    if (initInts.contains(field)) throw error(previous(), "E_INIT_DUPLICATE: " + field);
+                    initInts.add(field);
+                    consume(SEMICOLON, "expected ';' after init field");
+                }
+                consume(RBRACE, "unterminated init schema");
+                if (initInts.isEmpty()) throw error(previous(), "E_INIT_SCHEMA: empty declaration");
                 continue;
             }
             if (isContextualIdentifier("state") && checkNext(LBRACE)) {
@@ -3974,6 +4001,15 @@ public final class Parser {
                 : "expected 'end' to close actor " + name);
         plainActorFields = List.of();
         declaredGuards = null;
+        if (methods.stream().anyMatch(m -> m.name().equals("take_init")))
+            throw error(previous(), "E_INIT_TAKE: take_init is reserved for actor startup");
+        if (!initInts.isEmpty()) {
+            if (!parents.isEmpty() || !generics.isEmpty() || prefix.transport() != Ast.ActorTransport.GENERIC
+                    || actorKind == Ast.ActorKind.UNTRUSTED)
+                throw error(previous(), "E_INIT_SCHEMA: unsupported actor profile");
+            if (methods.stream().filter(m -> m.name().equals("on_start")).count() != 1)
+                throw error(previous(), "E_INIT_SCHEMA: expected one on_start");
+        }
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
@@ -4000,7 +4036,7 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, sends), migrations);
+                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, sends, initInts), migrations);
     }
 
     /** A migration block as written. It is checked once the actor's own fields and on_start are known. */
@@ -5424,7 +5460,6 @@ public final class Parser {
         boolean shared = false;
         boolean untrusted = false;
         boolean visibilitySeen = false;
-        boolean asyncSeen = false;
         boolean suspendsSeen = false;
         boolean generatorSeen = false;
         boolean structuralSeen = false;
@@ -5502,17 +5537,13 @@ public final class Parser {
                 visibilitySeen = true;
                 visibility = Ast.Visibility.PRIVATE;
             } else if (match(ASYNC)) {
-                // The explicitly canonical Atto profile uses the suspension
-                // effect marker, not the legacy async callable modifier.
-                // Preserve the unversioned migration parser's Task/Future
-                // semantics; never silently rewrite async into susp.
-                if (canonicalAttoSource)
-                    throw error(previous(), "E_LEGACY_ASYNC: async modifier is forbidden in canonical Atto; use susp or suspends");
-                if (asyncSeen) throw error(previous(), "duplicate 'async' modifier");
-                asyncSeen = true;
-                async = true;
+                // `async` is an alias of `susp`: a call yields T, not Future<T>.
+                // Decision 2026-12-31 in atto-spec. The formatter prefers `susp`.
+                if (suspendsSeen) throw error(previous(), "duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
+                suspendsSeen = true;
+                suspends = true;
             } else if (match(SUSPENDS) || matchContextualSuspendModifier()) {
-                if (suspendsSeen) throw error(previous(), "duplicate 'suspends' modifier");
+                if (suspendsSeen) throw error(previous(), "duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
                 suspendsSeen = true;
                 suspends = true;
             } else if (match(GENERATOR)) {
@@ -5571,7 +5602,7 @@ public final class Parser {
             throw error(previous(), "duplicate/conflicting visibility modifier");
         }
         if (before.async && after.async) throw error(previous(), "duplicate 'async' modifier");
-        if (before.suspends && after.suspends) throw error(previous(), "duplicate 'suspends' modifier");
+        if (before.suspends && after.suspends) throw error(previous(), "duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
         if (before.async && after.suspends || before.suspends && after.async)
             throw error(previous(), "'async suspends' is redundant; choose one");
         if (before.generator && after.generator) throw error(previous(), "duplicate 'generator' modifier");
@@ -14103,8 +14134,18 @@ public final class Parser {
             if (isContextualIdentifier("with") && checkNext(LBRACE)) {
                 Token site = peek();
                 var options = parseGroupedSpawnOptions();
-                if (options.groups().stream().anyMatch(group -> !group.entries().isEmpty())) {
-                    throw error(site, "E_SPAWN_OPTIONS_UNSUPPORTED: grouped actor spawn requires typed initialization, resource admission and runtime lowering");
+                List<Ast.ObjectField> fields = new ArrayList<>();
+                for (var group : options.groups()) {
+                    for (var entry : group.entries()) {
+                        if (!(entry instanceof GroupedSpawnOptions.InitEntry<Ast.Expr> init))
+                            throw error(site, "E_SPAWN_OPTIONS_UNSUPPORTED: scheduling and resources require admission");
+                        fields.add(new Ast.ObjectField(init.field(), init.expression(), false));
+                    }
+                }
+                if (!fields.isEmpty()) {
+                    if (!args.isEmpty()) throw error(site, "E_INIT_SCHEMA: positional and named startup data");
+                    return new Ast.RuntimeCallExpr("spawn", List.of(new Ast.NewExpr(type, args),
+                            new Ast.ObjectExpr(fields, Ast.ObjectKind.RECORD, List.of())));
                 }
             }
             // Keep actor creation semantically distinct from ordinary class construction.
