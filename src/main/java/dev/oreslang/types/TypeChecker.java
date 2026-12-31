@@ -3371,7 +3371,13 @@ public final class TypeChecker {
             try {
                 currentGenericCaller = method;
                 try {
-                    checkBlock(method.body(), env, generics, returns, callableSelf);
+                    String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
+                    try {
+                        checkBlock(method.body(), env, generics, returns, callableSelf);
+                    } catch (IllegalArgumentException refused) {
+                        if (migrated == null) throw refused;
+                        throw new IllegalArgumentException(migrated + ": " + refused.getMessage(), refused);
+                    }
                 } finally {
                     currentGenericCaller = null;
                 }
