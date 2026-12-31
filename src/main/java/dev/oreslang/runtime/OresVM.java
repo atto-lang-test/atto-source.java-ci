@@ -105,6 +105,7 @@ public final class OresVM implements AutoCloseable {
 
     /** Independent ROOT and CONTROL admission domains. */
     private final LocalityCarrierPool controlExecutor;
+    private final JavaPoolReceipt topologyReceipt;
     private final LocalityCarrierPool rootExecutor;
     private final OresScheduler controlScheduler;
     private final ThreadPoolExecutor physicalStopExecutor;
@@ -141,6 +142,12 @@ public final class OresVM implements AutoCloseable {
 
     private OresVM(int controlParallelism, OresScheduler.TurnExecutor turnExecutor,
             Executor rootAdmission, int physicalParallelism, int physicalQueue) {
+        this(controlParallelism, turnExecutor, rootAdmission, physicalParallelism, physicalQueue, null);
+    }
+
+    private OresVM(int controlParallelism, OresScheduler.TurnExecutor turnExecutor,
+            Executor rootAdmission, int physicalParallelism, int physicalQueue, JavaPoolReceipt receipt) {
+        this.topologyReceipt = receipt;
         ActorHeapAdmission.requireSupportedJvmMode(
                 System.getProperty("ores.runtime.gc.mode", "hybrid"));
         ActorHeapAdmission.requireSupportedTenantIsolationMode(
@@ -160,6 +167,7 @@ public final class OresVM implements AutoCloseable {
 
         this.controlExecutor = new LocalityCarrierPool(
                 controlParallelism, DEFAULT_QUEUE_CAPACITY, factory);
+        if (receipt != null) controlExecutor.receipt = receipt.pool(JavaPoolReceipt.CONTROL);
 
         // Limits are fixed at VM startup; no mutable global/test properties
         // may affect physical STOP capacity after admission.
@@ -188,6 +196,7 @@ public final class OresVM implements AutoCloseable {
                         LogicalStackQuota.CARRIER_STACK_BYTES, runnable));
         this.rootExecutor = rootAdmission == null
                 ? new LocalityCarrierPool(1, DEFAULT_QUEUE_CAPACITY, rootFactory) : null;
+        if (receipt != null && rootExecutor != null) rootExecutor.receipt = receipt.pool(JavaPoolReceipt.ROOT);
         OresScheduler initializedRoot = null;
         OresScheduler initializedControl;
         try {
@@ -249,6 +258,12 @@ public final class OresVM implements AutoCloseable {
         return requested;
     }
 
+    static OresVM createCompiled(JavaPoolReceipt.Layout layout, JavaPoolReceipt receipt) {
+        return new OresVM(layout.control(), Runnable::run, null,
+                Integer.getInteger("ores.runtime.physical-stop.parallelism", DEFAULT_PHYSICAL_STOP_PARALLELISM),
+                Integer.getInteger("ores.runtime.physical-stop.queue-capacity", DEFAULT_PHYSICAL_STOP_QUEUE_CAPACITY), receipt);
+    }
+
     static OresVM create(OresScheduler.TurnExecutor turnExecutor) {
         return create(turnExecutor, null);
     }
@@ -291,7 +306,7 @@ public final class OresVM implements AutoCloseable {
                 Objects.requireNonNull(policy, "policy"),
                 Objects.requireNonNull(config, "config"),
                 Objects.requireNonNull(turn, "turn"),
-                this::executeControl, this::executePhysicalStop);
+                this::executeControl, this::executePhysicalStop, null, topologyReceipt);
         runtime.enableWorkersControl();
         ownedActors = runtime;
         return runtime;

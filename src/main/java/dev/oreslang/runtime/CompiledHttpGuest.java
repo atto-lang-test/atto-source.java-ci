@@ -101,9 +101,12 @@ public final class CompiledHttpGuest {
                 Set.of(IsolatePolicy.Capability.STDOUT, IsolatePolicy.Capability.ACTOR_SPAWN,
                         IsolatePolicy.Capability.SHARED_MEMORY, IsolatePolicy.Capability.NETWORK),
                 512L * 1024 * 1024, 8192, Duration.ofMinutes(10), false);
-        try (SharedCodeImageStore images = new SharedCodeImageStore();
-             OresVM vm = OresVM.create(Runnable::run)) {
-            ActorRuntime actors = vm.createActorRuntime(policy, ActorRuntime.DispatcherConfig.defaults(),
+        JavaPoolReceipt.Layout layout = JavaPoolReceipt.Layout.read(System.getenv());
+        try (JavaPoolReceipt receipt = layout == null || layout.receipt() == null ? null : new JavaPoolReceipt(layout)) {
+            int status;
+            try (SharedCodeImageStore images = new SharedCodeImageStore();
+                 OresVM vm = layout == null ? OresVM.create(Runnable::run) : OresVM.createCompiled(layout, receipt)) {
+            ActorRuntime actors = vm.createActorRuntime(policy, layout == null ? ActorRuntime.DispatcherConfig.defaults() : layout.actorConfig(),
                     ActorRuntime.TurnExecutor.direct());
             try (NativeHttp transport = new NativeHttp(actors, permissions, vm)) {
                 CompiledHttpGuest host = new CompiledHttpGuest(vm.rootScheduler(), transport, images,
@@ -125,7 +128,7 @@ public final class CompiledHttpGuest {
                     scope.getDone().get();
                     if (!scope.cleanupFailures().get().isEmpty())
                         throw new IllegalStateException("compiled root physical cleanup failed");
-                    return switch (root.getDone().get()) {
+                    status = switch (root.getDone().get()) {
                         case TaskHandle.Success<Integer> success -> success.value();
                         case TaskHandle.Cancelled<Integer> cancelled ->
                                 throw new IllegalStateException("compiled root cancelled: " + cancelled.reason());
@@ -141,6 +144,12 @@ public final class CompiledHttpGuest {
                     }
                 }
             }
+            } catch (Exception | Error failure) {
+                if (receipt != null) receipt.write(false);
+                throw failure;
+            }
+            if (receipt != null) receipt.write(true);
+            return status;
         }
     }
 

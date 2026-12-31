@@ -109,6 +109,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
     private final AtomicInteger liveWorkers = new AtomicInteger();
     private final java.util.concurrent.atomic.AtomicBoolean polling = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile CarrierPoller poller;
+    JavaPoolReceipt.Pool receipt;
     private final CountDownLatch terminated;
     // The carrier latch alone does not fence shutdownNow's host retirement callbacks.
     private final CountDownLatch fullyTerminated = new CountDownLatch(1);
@@ -227,6 +228,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         try {
             // Work may have been published between acquiring the polling
             // lease and entering the selector. Never block past a queued turn.
+            if (receipt != null) JavaPoolReceipt.poll();
             current.poll(mayWait && !hasQueued());
             return true;
         } finally {
@@ -479,6 +481,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
         @Override
         public void run() {
             CURRENT.set(this);
+            if (receipt != null) receipt.register();
             try {
                 while (true) {
                     if (runState.get() == STOP) break;
@@ -491,11 +494,12 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                         continue;
                     }
                     if (runState.get() != STOP) Thread.interrupted();
+                    if (receipt != null) receipt.enter();
                     try {
                         task.run();
                     } catch (Throwable failure) {
                         report(failure);
-                    }
+                    } finally { if (receipt != null) receipt.leave(); }
                     if (tick == 0 && runState.get() == RUNNING) pollReady(false);
                 }
             } finally {
@@ -511,6 +515,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                         }
                     }
                 }
+                if (receipt != null) receipt.retire();
                 CURRENT.remove();
                 liveWorkers.decrementAndGet();
                 terminated.countDown();

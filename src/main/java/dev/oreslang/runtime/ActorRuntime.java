@@ -872,12 +872,18 @@ public final class ActorRuntime implements AutoCloseable {
             int privateParallelism,
             int sharedParallelism,
             int throughput,
-            int maxActors) {
+            int maxActors,
+            int untrustedParallelism) {
         public DispatcherConfig {
             if (privateParallelism <= 0) throw new IllegalArgumentException("privateParallelism must be > 0");
             if (sharedParallelism <= 0) throw new IllegalArgumentException("sharedParallelism must be > 0");
             if (throughput <= 0) throw new IllegalArgumentException("throughput must be > 0");
             if (maxActors <= 0) throw new IllegalArgumentException("maxActors must be > 0");
+            if (untrustedParallelism <= 0) throw new IllegalArgumentException("untrustedParallelism must be > 0");
+        }
+
+        public DispatcherConfig(int privateParallelism, int sharedParallelism, int throughput, int maxActors) {
+            this(privateParallelism, sharedParallelism, throughput, maxActors, privateParallelism);
         }
 
         public DispatcherConfig(int privateParallelism, int sharedParallelism, int throughput) {
@@ -1389,6 +1395,12 @@ public final class ActorRuntime implements AutoCloseable {
             ControlDispatcher controlDispatcher,
             PhysicalStopDispatcher physicalStopDispatcher,
             DispatcherFactoryForTesting dispatcherFactoryForTesting) {
+        this(policyCeiling, dispatcherConfig, turnExecutor, controlDispatcher, physicalStopDispatcher, dispatcherFactoryForTesting, null);
+    }
+
+    ActorRuntime(IsolatePolicy policyCeiling, DispatcherConfig dispatcherConfig, TurnExecutor turnExecutor,
+            ControlDispatcher controlDispatcher, PhysicalStopDispatcher physicalStopDispatcher,
+            DispatcherFactoryForTesting dispatcherFactoryForTesting, JavaPoolReceipt receipt) {
         if (dispatcherFactoryForTesting != null && policyCeiling.adversarial()) {
             throw new SecurityException("controlled dispatcher unavailable to adversarial runtime");
         }
@@ -1421,19 +1433,19 @@ public final class ActorRuntime implements AutoCloseable {
         try {
             privatePool = dispatcherFactoryForTesting == null
                     ? newActorDispatcher(dispatcherConfig.privateParallelism(),
-                            dispatcherConfig.maxActors(), "ores-private-actor-dispatcher-")
+                            dispatcherConfig.maxActors(), "ores-private-actor-dispatcher-", receipt == null ? null : receipt.pool(JavaPoolReceipt.PRIVATE))
                     : Objects.requireNonNull(dispatcherFactoryForTesting.create(
                             ActorKind.PRIVATE, dispatcherConfig.privateParallelism(),
                             dispatcherConfig.maxActors()), "test PRIVATE dispatcher");
             sharedPool = dispatcherFactoryForTesting == null
                     ? newActorDispatcher(dispatcherConfig.sharedParallelism(),
-                            dispatcherConfig.maxActors(), "ores-shared-actor-dispatcher-")
+                            dispatcherConfig.maxActors(), "ores-shared-actor-dispatcher-", receipt == null ? null : receipt.pool(JavaPoolReceipt.SHARED))
                     : Objects.requireNonNull(dispatcherFactoryForTesting.create(
                             ActorKind.SHARED, dispatcherConfig.sharedParallelism(),
                             dispatcherConfig.maxActors()), "test SHARED dispatcher");
             // Never inject a test executor into the untrusted carrier lane.
-            untrustedPool = newActorDispatcher(Math.max(1, dispatcherConfig.privateParallelism()),
-                    dispatcherConfig.maxActors(), "ores-untrusted-actor-dispatcher-");
+            untrustedPool = newActorDispatcher(dispatcherConfig.untrustedParallelism(),
+                    dispatcherConfig.maxActors(), "ores-untrusted-actor-dispatcher-", receipt == null ? null : receipt.pool(JavaPoolReceipt.UNTRUSTED));
         } catch (RuntimeException | Error failure) {
             CoreLog.record(CoreLog.Level.ERROR, CoreLog.ACTOR_DISPATCHER_FAILED, 1L);
             if (privatePool != null) privatePool.shutdownNow();
@@ -11971,9 +11983,9 @@ public final class ActorRuntime implements AutoCloseable {
                 || executor instanceof ActorAffinityDispatcher lanes && lanes.nativeCarriers();
     }
 
-    private static ExecutorService newActorDispatcher(int parallelism, int capacity, String prefix) {
+    private static ExecutorService newActorDispatcher(int parallelism, int capacity, String prefix, JavaPoolReceipt.Pool receipt) {
         String mode = System.getProperty("ores.actor.affinity", "lane").trim();
-        if (mode.equals("none")) return newDispatcher(parallelism, capacity, prefix);
+        if (mode.equals("none")) return newDispatcher(parallelism, capacity, prefix, receipt);
         if (!mode.equals("lane") && !mode.equals("cpu")) {
             throw new IllegalArgumentException("ores.actor.affinity must be lane, cpu, or none");
         }
@@ -11987,7 +11999,7 @@ public final class ActorRuntime implements AutoCloseable {
         // Lane carriers start lazily: the first admitted actor starts one,
         // and further lanes start only for runnable work (see dispatcher doc).
         return new ActorAffinityDispatcher(parallelism, capacity, cpus,
-                lane -> newDispatcher(1, capacity, prefix + "lane-" + lane + "-"),
+                lane -> newDispatcher(1, capacity, prefix + "lane-" + lane + "-", receipt),
                 true);
     }
 
@@ -12056,7 +12068,7 @@ public final class ActorRuntime implements AutoCloseable {
     private static ExecutorService newDispatcher(
             int parallelism,
             int readyQueueCapacity,
-            String threadPrefix) {
+            String threadPrefix, JavaPoolReceipt.Pool receipt) {
         String requested = System.getProperty(CARRIER_BACKEND_PROPERTY, "auto")
                 .trim()
                 .toLowerCase(java.util.Locale.ROOT);
@@ -12074,11 +12086,9 @@ public final class ActorRuntime implements AutoCloseable {
                         "native Oreslang carriers currently require Linux or macOS");
             }
             try {
-                return new NativeCarrierExecutor(
-                        parallelism,
-                        parallelism,
-                        readyQueueCapacity,
-                        threadPrefix);
+                var executor = new NativeCarrierExecutor(parallelism, parallelism, readyQueueCapacity, threadPrefix);
+                executor.receipt = receipt;
+                return executor;
             } catch (UnsatisfiedLinkError | SecurityException unavailable) {
                 if (requested.equals("native")) {
                     throw new IllegalStateException(
@@ -12096,8 +12106,18 @@ public final class ActorRuntime implements AutoCloseable {
                 0L,
                 TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(readyQueueCapacity),
-                namedFactory(threadPrefix),
-                new ThreadPoolExecutor.AbortPolicy());
+                receipt == null ? namedFactory(threadPrefix) : task -> namedFactory(threadPrefix).newThread(() -> {
+                    receipt.register();
+                    try { task.run(); } finally { receipt.retire(); }
+                }),
+                new ThreadPoolExecutor.AbortPolicy()) {
+            @Override protected void beforeExecute(Thread thread, Runnable task) {
+                if (receipt != null) receipt.enter();
+            }
+            @Override protected void afterExecute(Runnable task, Throwable failure) {
+                if (receipt != null) receipt.leave();
+            }
+        };
         // JVM workers are a portability fallback, not the preferred Oreslang
         // runtime backend. They are created lazily on first scheduled turn.
         return executor;
@@ -14327,8 +14347,10 @@ public final class ActorRuntime implements AutoCloseable {
                         }
 
                         if (activeEnvelope.isContinuation()) {
+                            JavaPoolReceipt.actorSegment(true);
                             activeEnvelope.continuation().run();
                         } else {
+                            JavaPoolReceipt.actorSegment(false);
                             ActorInboxMail<M> mail = new ActorInboxMail<>(
                                     ref.id(),
                                     Optional.ofNullable(activeEnvelope.sender()),

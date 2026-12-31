@@ -52,6 +52,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
     private final AtomicInteger corePoolSize;
     private final AtomicInteger largestPoolSize;
     private final AtomicInteger activeCount = new AtomicInteger();
+    JavaPoolReceipt.Pool receipt;
     private final AtomicLong completedTaskCount = new AtomicLong();
     private final AtomicReferenceArray<Thread> carrierThreads;
     /** A JNI attach is not yet a Java carrier-loop entry. */
@@ -240,6 +241,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
         CURRENT_SLOT.set(slot);
         CURRENT_NATIVE_THREAD_ID.set(nativeCurrentThreadId());
         carrierThreads.set(slot, Thread.currentThread());
+        if (receipt != null) receipt.register();
         // Publish the Java callback registration before bootstrap can return.
         carrierLoopsEntered.countDown();
         try {
@@ -263,6 +265,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
                 if (task == null) continue;
 
                 activeCount.incrementAndGet();
+                if (receipt != null) receipt.enter();
                 try {
                     task.run();
                 } catch (Throwable failure) {
@@ -271,12 +274,14 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
                     // to a ThreadPoolExecutor worker's uncaught-exception path.
                     dispatchUncaught(failure);
                 } finally {
+                    if (receipt != null) receipt.leave();
                     activeCount.decrementAndGet();
                     completedTaskCount.incrementAndGet();
                     Thread.interrupted();
                 }
             }
         } finally {
+            if (receipt != null) receipt.retire();
             carrierThreads.set(slot, null);
             CURRENT_NATIVE_THREAD_ID.remove();
             CURRENT_SLOT.remove();
