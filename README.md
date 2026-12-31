@@ -11,7 +11,7 @@ One executable that is compiled ahead of time with Native Image, starts fast, an
 | Part | When it is compiled | Today |
 | --- | --- | --- |
 | Atto runtime and Truffle interpreter | Ahead of time, by Native Image | **Works.** The image builds, includes Graal's optimizer and runs Atto programs |
-| Hot Atto code | While the program runs, by Graal's JIT | **Not yet.** Graal can't see into the evaluator, so Atto code is only interpreted |
+| Hot Atto code | While the program runs, by Graal's JIT | **Started.** Loops over numbers, bools and strings, and the plain functions they call, are compiled. Everything else is still interpreted |
 | The Atto program itself, before it starts | Not compiled ahead of time by Truffle | Use [atto-source.java](https://github.com/atto-lang/atto-source.java) when you need this |
 
 | | **atto-source.graal** (this repo) | [**atto-source.java**](https://github.com/atto-lang/atto-source.java) |
@@ -20,15 +20,15 @@ One executable that is compiled ahead of time with Native Image, starts fast, an
 | Output | A Native Image containing the Atto runtime and Graal's optimizer | A Native Image of your program, or a jar |
 | Best for | Full language coverage and long-running programs that benefit from run-time optimization | Native Image: CLIs and Lambda functions. Jar: long-running servers |
 | Works today | Everything the Java backend runs on `main` | Small numeric programs on `main`; HTTP servers on an open branch |
-| Main gap | Graal can't optimize Atto code yet | Covers only part of the language |
+| Main gap | Graal optimizes only simple loops so far | Covers only part of the language |
 
 **Use this repository** for the widest language support. **Use [atto-source.java](https://github.com/atto-lang/atto-source.java)** for small programs that must start fast, once it supports the features you need.
 
 ## Current limits
 
-- **Graal can't optimize Atto code yet.** The evaluator is ordinary Java code behind a Truffle boundary, so Graal never sees the Atto program. In a test with the optimizer on, a hot Atto loop caused zero Graal compilations.
+- **Graal optimizes only simple loops so far.** A loop qualifies when it and the functions it calls use only local numbers, bools and strings. Loops that contain another loop, an await, a method call, a field, a collection or a closure still run in the evaluator, which is ordinary Java code that Graal can't see through.
 - **It is slower than the direct compiler.** On the same Spin server test, the JVM build handled about 13,400 requests a second and the direct compiler about 82,900. The target is 60,000.
-- **The fix is a rewrite of the evaluator's hot paths as Truffle nodes.** That work happens here. The old evaluator keeps running everything not yet converted.
+- **The fix is a rewrite of the evaluator's hot paths as Truffle nodes.** That work happens here. The old evaluator keeps running everything not yet converted. Set `-Dores.scalarLoops=off` to run the converted loops in it too, for comparison.
 - The Spin, CLI, NATS, Pingora and graph demos depend on pull requests that are not on `main` yet.
 
 ## iPhone and Android

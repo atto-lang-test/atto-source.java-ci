@@ -96,6 +96,27 @@ public final class SourceCooperationQuantum {
         return pollDue;
     }
 
+    /**
+     * Back-edges a compiled loop may complete before the one that
+     * {@link #completedBackedgeNeedsCheck()} reports, or zero when a handoff is
+     * already due. The loop must return to the scheduler for that back-edge.
+     */
+    public int backedgesBeforeCheck() {
+        return pendingHandoff ? 0 : LOOP_CHECK_INTERVAL - 1 - pollPhase;
+    }
+
+    /** Charge back-edges a compiled loop completed within {@link #backedgesBeforeCheck()}. */
+    public void completedUncheckedBackedges(int count) {
+        if (count == 0) return;
+        if (count < 0 || count > LOOP_CHECK_INTERVAL - 1 - pollPhase) {
+            throw new IllegalArgumentException("compiled loop ran past its scheduler check");
+        }
+        backedgesThisDispatch = backedgesThisDispatch > Long.MAX_VALUE - count
+                ? Long.MAX_VALUE : backedgesThisDispatch + count;
+        pollPhase += count;
+        pollDue = false;
+    }
+
     /** Slow path only: reduction cap, watchdog request, or active dispatch time.
      * The watchdog cannot force suspension: the caller must already own a
      * post-commit, heap-resumable continuation and be outside no-yield scopes.

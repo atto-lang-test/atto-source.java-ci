@@ -270,6 +270,7 @@ public final class OresEvalRootNode extends RootNode {
                                 checkedI64Arithmetic,
                                 bufferedStdioProof,
                                 coverage);
+                current.language = getLanguage(OresLanguage.class);
             }
             return current;
         }
@@ -3944,6 +3945,218 @@ public final class OresEvalRootNode extends RootNode {
             return false;
         }
 
+        /** Off switch for comparing compiled loops with the evaluator. */
+        private final boolean scalarLoopsEnabled =
+                !"off".equals(System.getProperty("ores.scalarLoops"));
+        private static final int MAX_SCALAR_CHUNK_MISSES = 16;
+
+        private OresLanguage language;
+        private ScalarLoopCompiler scalarLoopCompiler;
+        private final java.util.concurrent.ConcurrentHashMap<NodeId, ScalarLoop> scalarLoops =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** A translated loop, or a loop that stays here when {@code code} is null. */
+        private static final class ScalarLoop {
+            private final ScalarLoopCompiler.Loop code;
+            // Racy on purpose: it only stops retrying a loop over other values.
+            private int misses;
+            private ScalarLoop(ScalarLoopCompiler.Loop code) { this.code = code; }
+        }
+
+        /**
+         * Run this loop's next iterations as Truffle nodes, up to the back-edge
+         * where the scheduler next looks at the task. Returns null, having done
+         * nothing, when the evaluator must run the next iteration itself.
+         */
+        private SourceFlow runScalarChunk(SourceTask task, Ast.Stmt loop, Env env) {
+            if (!scalarLoopsEnabled || coverage != null || language == null) return null;
+            ScalarLoop scalar = scalarLoops.get(new NodeId(loop));
+            if (scalar == null) scalar = translateScalarLoop(loop, env);
+            ScalarLoopCompiler.Loop code = scalar.code;
+            if (code == null || scalar.misses >= MAX_SCALAR_CHUNK_MISSES) return null;
+            // Untrusted fuel is charged on every back-edge and statement, call
+            // tracing sees every call, and a call past the stack quota must fail
+            // at its own site. The evaluator keeps all three.
+            if (ActorRuntime.currentActorKind() == ActorRuntime.ActorKind.UNTRUSTED
+                    || context.autoTrace().enterCall() != 0L
+                    || !dev.oreslang.runtime.LogicalStackQuota.hasHeadroom(code.callDepth())) return null;
+
+            String[] names = code.names();
+            Slot[] slots = new Slot[names.length];
+            Object[] values = new Object[names.length];
+            for (int i = 0; i < names.length; i++) {
+                slots[i] = env.lookupSlot(names[i]);
+                values[i] = slots[i] == null ? null : slots[i].value;
+                if (!ScalarLoopCompiler.isScalar(values[i])) {
+                    scalar.misses++;
+                    return null;
+                }
+            }
+            ScalarNodes.Chunk chunk = new ScalarNodes.Chunk(
+                    values, task.cooperationQuantum.backedgesBeforeCheck());
+            int outcome;
+            Throwable failed = null;
+            try {
+                outcome = (Integer) code.target().call(chunk);
+            } catch (RuntimeException | Error failure) {
+                outcome = ScalarNodes.NORMAL;
+                failed = failure;
+            }
+            task.cooperationQuantum.completedUncheckedBackedges(chunk.completedBackedges);
+            for (int i = 0; i < slots.length; i++) {
+                if (code.assigned()[i]) slots[i].value = values[i];
+            }
+            context.recordScalarLoopChunk();
+            if (failed != null) return SourceFlow.throwing(failed);
+            return switch (outcome) {
+                case ScalarNodes.RETURN -> SourceFlow.returning(chunk.returned);
+                case ScalarNodes.MORE -> SourceFlow.continuing();
+                default -> SourceFlow.normal();
+            };
+        }
+
+        /**
+         * Deliver a chunk's result. CONTINUE means the loop goes on, through the
+         * same scheduled continuation as an interpreted iteration.
+         */
+        private void finishScalarChunk(
+                SourceTask task, SourceFlow flow, Env env,
+                java.util.function.Consumer<SourceTask> nextIteration,
+                SourceFlowCont continuation) {
+            if (flow.kind() != SourceFlowKind.CONTINUE) {
+                continuation.accept(task, flow);
+                return;
+            }
+            task.scheduleLoopContinuation(env, (resumed, ignored, failure) -> {
+                if (failure != null) continuation.accept(resumed, SourceFlow.throwing(failure));
+                else nextIteration.accept(resumed);
+            });
+        }
+
+        private synchronized ScalarLoop translateScalarLoop(Ast.Stmt loop, Env env) {
+            NodeId key = new NodeId(loop);
+            ScalarLoop known = scalarLoops.get(key);
+            if (known != null) return known;
+            ScalarNames names = new ScalarNames();
+            names.env = env;
+            if (scalarLoopCompiler == null) {
+                scalarLoopCompiler = new ScalarLoopCompiler(
+                        language, new ScalarSemantics(), checkedI64Arithmetic);
+            }
+            ScalarLoopCompiler.Loop code = scalarLoopCompiler.compile(names, switch (loop) {
+                case Ast.ForStmt ignored -> "for";
+                case Ast.DoWhileStmt ignored -> "do while";
+                default -> "loop";
+            }, loop instanceof Ast.ForStmt counted ? counted.condition() : null,
+                    switch (loop) {
+                        case Ast.ForStmt counted -> counted.body();
+                        case Ast.DoWhileStmt tested -> tested.body();
+                        case Ast.LoopStmt endless -> endless.body();
+                        default -> throw new IllegalArgumentException("not a scalar loop form");
+                    },
+                    loop instanceof Ast.ForStmt counted ? counted.update() : null,
+                    loop instanceof Ast.DoWhileStmt tested ? tested.condition() : null);
+            ScalarLoop translated = new ScalarLoop(code);
+            scalarLoops.put(key, translated);
+            return translated;
+        }
+
+        /** The evaluator's own operations, called for every uncommon case. */
+        private final class ScalarSemantics implements ScalarNodes.Semantics {
+            @Override @TruffleBoundary
+            public Object binary(String operator, Object left, Object right) {
+                return switch (operator) {
+                    case "rem", "mod", "div_trunc", "bitXor" ->
+                            applyIntegerIntrinsic("Integer", operator, List.of(left, right));
+                    default -> binaryValue(operator, left, right);
+                };
+            }
+            @Override @TruffleBoundary
+            public Object unary(String operator, Object value) { return unaryValue(operator, value); }
+            @Override @TruffleBoundary
+            public boolean truth(Object value) { return Evaluator.this.truth(value); }
+            @Override @TruffleBoundary
+            public Object checkReturn(Ast.FunctionDecl function, Object value) {
+                return shapeReturnedValue(function.returnType(), value, "function " + function.name());
+            }
+            @Override @TruffleBoundary
+            public RuntimeException failedIn(Ast.FunctionDecl function, RuntimeException failure) {
+                return dev.oreslang.runtime.SourceBoundaryTrace.record(
+                        failure, codeUnitId, function.name(), "function");
+            }
+        }
+
+        private final class ScalarNames implements ScalarLoopCompiler.Names {
+            private Env env;
+
+            @Override public Ast.BindingKind binding(String name) {
+                Slot slot = env.lookupSlot(name);
+                return slot == null ? null : slot.kind;
+            }
+
+            @Override public Ast.FunctionDecl loopCall(Ast.CallExpr call) { return plainTarget(call, env); }
+
+            @Override public Ast.FunctionDecl nestedCall(Ast.FunctionDecl caller, Ast.CallExpr call) {
+                // The environment callFunctionBodyUnchecked gives the caller's body.
+                return plainTarget(call, bodyScope(caller));
+            }
+
+            private Env bodyScope(Ast.FunctionDecl function) {
+                return new Env(null, function.nonLexical(), null, null, declarationModules.get(function));
+            }
+
+            @Override public String integerOperation(Ast.FunctionDecl caller, Ast.CallExpr call) {
+                String operation = integerIntrinsicName(call, caller == null ? env : bodyScope(caller));
+                if (operation == null) return null;
+                return switch (operation) {
+                    case "rem", "mod", "div_trunc", "bitXor" -> operation;
+                    default -> null;
+                };
+            }
+
+            private Ast.FunctionDecl plainTarget(Ast.CallExpr call, Env scope) {
+                if (!(call.callee() instanceof Ast.NameExpr name)
+                        || scope.lookup(name.name()) != Env.MISSING
+                        // An instance method or an actor boundary may decide the call.
+                        || scope.instanceMethodOwner() != null
+                        || isActorLexicalBoundary(scope.lexicalContainerClass())
+                        || isBooleanIntrinsicCall(call, scope)
+                        || ambiguousFunctions.contains(name.name())) return null;
+                CheckedDispatchPlansV1.Plan plan = checkedDispatchPlans.get(call);
+                int arity = call.arguments().size();
+                Ast.FunctionDecl target = plan != null
+                        && plan.kind() == AotDispatchPlannerV1.CallKind.FREE_FUNCTION
+                        && plan.strategy() == AotDispatchPlannerV1.Strategy.DIRECT_SYMBOL
+                        && plan.name().equals(name.name())
+                        && plan.arity() == arity
+                        ? plan.function() : findFunction(name.name(), arity);
+                if (target == null || target.name().equals("init")
+                        || target.kind() != Ast.CallableKind.FNC
+                        || target.actorKind() != Ast.ActorKind.NONE
+                        || target.async() || target.generator() || target.trapped()
+                        || !target.genericParameters().isEmpty()
+                        // Recursion counts as suspension, so call depth is finite.
+                        || functionContainsPotentialSuspension(target)) return null;
+                requireUnqualifiedRootCallNotShadowed(call, scope);
+                return target;
+            }
+
+            @Override public Class<?> scalar(Ast.TypeRef type) {
+                if (type == null || !type.arguments().isEmpty()
+                        || ambiguousTypeAliases.contains(type.name())
+                        || findTypeAlias(type.name()) != null || findClass(type.name()) != null
+                        || findInterface(type.name()) != null
+                        || nominalEnums.enums().containsKey(type.name())) return null;
+                return switch (type.name()) {
+                    case "int", "i64" -> Long.class;
+                    case "float", "f64" -> Double.class;
+                    case "bool" -> Boolean.class;
+                    case "string" -> String.class;
+                    default -> null;
+                };
+            }
+        }
+
         /** Cached: may this statement run on the synchronous fast path? */
         private boolean statementRunsInline(Ast.Stmt stmt) {
             NodeId key = new NodeId(stmt);
@@ -5701,6 +5914,12 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ForStmt loop,
                 Env loopEnv,
                 SourceFlowCont continuation) {
+            SourceFlow chunk = runScalarChunk(task, loop, loopEnv);
+            if (chunk != null) {
+                finishScalarChunk(task, chunk, loopEnv,
+                        resumed -> runForIteration(resumed, loop, loopEnv, continuation), continuation);
+                return;
+            }
             if (loop.condition() == null) {
                 runForBody(
                         task,
@@ -5799,6 +6018,12 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.DoWhileStmt loop,
                 Env env,
                 SourceFlowCont continuation) {
+            SourceFlow chunk = runScalarChunk(task, loop, env);
+            if (chunk != null) {
+                finishScalarChunk(task, chunk, env,
+                        resumed -> runDoWhileSuspendable(resumed, loop, env, continuation), continuation);
+                return;
+            }
             runBlock(
                     task,
                     loop.body(),
@@ -5856,6 +6081,12 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.LoopStmt loop,
                 Env env,
                 SourceFlowCont continuation) {
+            SourceFlow chunk = runScalarChunk(task, loop, env);
+            if (chunk != null) {
+                finishScalarChunk(task, chunk, env,
+                        resumed -> runLoopSuspendable(resumed, loop, env, continuation), continuation);
+                return;
+            }
             runBlock(
                     task,
                     loop.body(),
@@ -11838,10 +12069,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 Object left = eval(binary.left(), env);
                 Object right = eval(binary.right(), env);
-                if (binary.operator().equals("|") && left instanceof Boolean lb && right instanceof Boolean rb) {
-                    return lb || rb;
-                }
-                return binary(binary.operator(), left, right);
+                return binaryValue(binary.operator(), left, right);
             }
             if (expr instanceof Ast.TypeTestExpr test) {
                 Object value = eval(test.value(), env);
@@ -16413,6 +16641,12 @@ public final class OresEvalRootNode extends RootNode {
         private record ConditionResult(boolean matched, Map<String, Object> bindings) {
             private static ConditionResult match() { return new ConditionResult(true, Map.of()); }
             private static ConditionResult noMatch() { return new ConditionResult(false, Map.of()); }
+        }
+
+        /** A binary operator on two evaluated operands, as {@code eval} applies it. */
+        private Object binaryValue(String op, Object left, Object right) {
+            if (op.equals("|") && left instanceof Boolean lb && right instanceof Boolean rb) return lb || rb;
+            return binary(op, left, right);
         }
 
         private Object binary(String op, Object left, Object right) {

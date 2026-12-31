@@ -1,0 +1,287 @@
+package dev.oreslang;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import org.graalvm.polyglot.Context;
+import org.graalvm.polyglot.Engine;
+import org.graalvm.polyglot.PolyglotException;
+import org.graalvm.polyglot.Source;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+
+/** Loops run as Truffle nodes must behave exactly as they do in the evaluator. */
+@Timeout(120)
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+final class ScalarLoopNodesTest {
+    private enum Mode { EVALUATOR, NODES, COMPILED }
+
+    private record Outcome(String output, String failure) { }
+
+    @Test
+    void loopsAndTheirCallsRunAsTruffleNodes() throws Exception {
+        String program = """
+                fnc step(int x): int { return x + 3; }
+                pub fnc main(): void {
+                  let int total = 0;
+                  for (let int i = 0; i < 1000; i = i + 1) { total = step(total); }
+                  stdio.stdout.write(total);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(process.descriptor.scalar_loop_chunks);
+                  return;
+                }
+                """;
+        assertEquals("3000|8", run(program, Mode.NODES).output());
+        assertEquals("3000|0", run(program, Mode.EVALUATOR).output());
+    }
+
+    @Test
+    void theSchedulerStillInterruptsALongLoop() throws Exception {
+        String output = run("""
+                pub fnc main(): void {
+                  let int total = 0;
+                  for (let int i = 0; i < 20000; i = i + 1) { total = total + i; }
+                  stdio.stdout.write(process.descriptor.source_loop_cooperates);
+                  return;
+                }
+                """, Mode.NODES).output();
+        // One handoff per 512 back-edges at most, and never fewer than that.
+        assertTrue(Long.parseLong(output) >= 20000 / 512 - 1, output);
+    }
+
+    @Test
+    void controlFlowAndBindingsMatchTheEvaluator() throws Exception {
+        Outcome ran = same("""
+                fnc pick(int x): int { if Integer.rem(x, 3) == 0; do return -x; fi if Integer.mod(x, 5) == 0; do return x * 2; fi return x; }
+                fnc nothing(int x): void { val int y = x; }
+                fnc find(int wanted): int {
+                  for (let int i = 0; i < 5000; i = i + 1) { if i * i >= wanted; do return i; fi }
+                  return -1;
+                }
+                fnc skip(): int {
+                  let int seen = 0;
+                  let int i = 0;
+                  loop do
+                    i = i + 1;
+                    if Integer.rem(i, 2) == 0; do continue; fi
+                    if i > 700; do break; fi
+                    val int i2 = i + 1;
+                    if true; do val int i2 = i * 3; seen = seen + i2; fi
+                    seen = seen + i2;
+                    nothing(seen);
+                  done
+                  return seen + i;
+                }
+                fnc nested(): int {
+                  let int total = 0;
+                  for (let int i = 0; i < 40; i = i + 1) {
+                    for (let int j = 0; j < 40; j = j + 1) {
+                      if j == 30; do break; fi
+                      total = total + pick(i * j);
+                    }
+                  }
+                  return total;
+                }
+                pub fnc main(): void {
+                  stdio.println(find(1000000));
+                  stdio.println(find(-1));
+                  stdio.println(skip());
+                  stdio.println(nested());
+                  return;
+                }
+                """);
+        assertTrue(ran.output().startsWith("1000\n0\n"), ran.toString());
+    }
+
+    @Test
+    void everyScalarTypeMatchesTheEvaluator() throws Exception {
+        Outcome ran = same("""
+                pub fnc main(): void {
+                  let float f = 1.5;
+                  let bool flip = false;
+                  let string text = "";
+                  let int bits = 1;
+                  for (let int i = 0; i < 300; i = i + 1) {
+                    f = f * 1.01 - 0.25;
+                    flip = !flip && (f > 0.0 || i < 3);
+                    if Integer.rem(i, 50) == 0; do text = text + "x"; fi
+                    bits = ((bits <<< 1) ^^ i) & 65535;
+                  }
+                  stdio.println(f);
+                  stdio.println(flip);
+                  stdio.println(text);
+                  stdio.println(bits);
+                  return;
+                }
+                """);
+        assertTrue(ran.output().contains("xxxxxx"), ran.toString());
+    }
+
+    @Test
+    void failuresLeaveTheSameBindingsAndMessage() throws Exception {
+        String loop = """
+                fnc risky(int x): int { return 1000 / (200 - x); }
+                fnc run(): void {
+                  let int reached = 0;
+                  try {
+                    for (let int i = 0; i < 1000; i = i + 1) { reached = i; %s }
+                  } catch (e) { stdio.println("caught"); } finally { stdio.println(reached); }
+                  return;
+                }
+                pub fnc main(): void { run(); %s return; }
+                """;
+        for (String fault : List.of("val int q = risky(i);", "val int q = Integer.rem(5, 300 - i);",
+                "val int q = 4611686018427387904 + (i * 46116860184273879);",
+                "val int q = 1 <<< (i - 0);")) {
+            assertTrue(same(loop.formatted(fault, "")).output().startsWith("caught"), fault);
+        }
+        // Uncaught, so the message and source trace reach the host.
+        Outcome uncaught = same("""
+                fnc risky(int x): int { return Integer.mod(1000, 200 - x); }
+                fnc outer(int x): int { val int y = risky(x); return y; }
+                pub fnc main(): void {
+                  let int total = 0;
+                  for (let int i = 0; i < 1000; i = i + 1) { total = total + outer(i); }
+                  return;
+                }
+                """);
+        assertTrue(uncaught.failure().contains("DIVISION_BY_ZERO"), uncaught.failure());
+    }
+
+    /** Random programs over the accepted grammar, compared one by one. */
+    @Test
+    void generatedLoopsMatchTheEvaluator() throws Exception { generated(0, 150, Mode.NODES); }
+
+    /** The same comparison with every loop compiled by Graal before it first runs. */
+    @Test
+    void compiledLoopsMatchTheEvaluator() throws Exception {
+        try (Engine engine = Engine.create()) {
+            assumeTrue(engine.getOptions().get("engine.CompileImmediately") != null,
+                    "this JDK runs Truffle without Graal");
+        }
+        generated(150, 190, Mode.COMPILED);
+    }
+
+    private static void generated(int from, int to, Mode mode) throws Exception {
+        long withNodes = 0;
+        for (int seed = from; seed < to; seed++) {
+            String program = new Generator(seed).program();
+            Outcome nodes = run(program, mode);
+            final Outcome evaluator = run(program, Mode.EVALUATOR);
+            assertTrue(!evaluator.output().isEmpty(), () -> "seed did not run: " + evaluator + "\n" + program);
+            int split = nodes.output().lastIndexOf('#');
+            if (split >= 0) {
+                withNodes += Long.parseLong(nodes.output().substring(split + 1).trim());
+            }
+            assertEquals(withoutCount(evaluator), withoutCount(nodes), "seed " + seed + "\n" + program);
+        }
+        assertTrue(withNodes > to - from, "generated loops must reach the nodes, got " + withNodes);
+    }
+
+    private static Outcome withoutCount(Outcome outcome) {
+        int split = outcome.output().lastIndexOf('#');
+        return split < 0 ? outcome : new Outcome(outcome.output().substring(0, split), outcome.failure());
+    }
+
+    private static final class Generator {
+        private final Random random;
+        private int names;
+        private Generator(int seed) { random = new Random(seed); }
+
+        private String program() {
+            String helper = "fnc h(int p, int q): int { if " + bool(2, List.of("p", "q")) + "; do return "
+                    + number(2, List.of("p", "q")) + "; fi return " + number(1, List.of("p", "q")) + "; }\n";
+            StringBuilder body = new StringBuilder();
+            List<String> variables = new ArrayList<>(List.of("a", "b", "i"));
+            for (int i = 0; i < 4; i++) body.append(statement(2, variables));
+            int rounds = 1 + random.nextInt(400);
+            return helper + "fnc run(): void { let int a = " + random.nextInt(9) + "; let int b = 7;\n try {\n"
+                    + "for (let int i = 0; i < " + rounds + "; i = i + 1) {\n" + body + "}\n"
+                    + "} catch (e) { stdio.println(\"caught\"); }\n"
+                    + "stdio.println(a); stdio.println(b); return; }\n"
+                    + "pub fnc main(): void { run(); stdio.stdout.write(\"#\");"
+                    + " stdio.stdout.write(process.descriptor.scalar_loop_chunks); return; }\n";
+        }
+
+        private String statement(int depth, List<String> variables) {
+            return switch (random.nextInt(depth == 0 ? 3 : 6)) {
+                case 0 -> "a = " + call(variables) + ";\n";
+                case 1 -> "b = " + number(2, variables) + ";\n";
+                case 2 -> {
+                    String name = "v" + names++;
+                    String text = "val int " + name + " = " + number(1, variables) + ";\n";
+                    variables.add(name);
+                    yield text;
+                }
+                case 3 -> "if " + bool(1, variables) + "; do\n" + statement(depth - 1, new ArrayList<>(variables))
+                        + "else\n" + statement(depth - 1, new ArrayList<>(variables)) + "fi\n";
+                case 4 -> "if " + bool(1, variables) + "; do " + (random.nextInt(4) == 0 ? "break" : "continue") + "; fi\n";
+                default -> "if true; do\n" + statement(depth - 1, new ArrayList<>(variables)) + "fi\n";
+            };
+        }
+
+        private String call(List<String> variables) {
+            return "Integer.rem(h(" + number(1, variables) + ", " + number(1, variables) + "), 100003)";
+        }
+
+        private String number(int depth, List<String> variables) {
+            if (depth == 0 || random.nextInt(4) == 0) {
+                return random.nextInt(3) == 0
+                        ? Integer.toString(random.nextInt(20)) : variables.get(random.nextInt(variables.size()));
+            }
+            // Division by zero and overflow happen here on purpose; both must match.
+            if (random.nextInt(4) == 0) {
+                return "Integer." + List.of("rem", "mod", "div_trunc", "bitXor").get(random.nextInt(4)) + "("
+                        + number(depth - 1, variables) + ", " + number(depth - 1, variables) + ")";
+            }
+            String operator = List.of("+", "-", "*", "&", "^^").get(random.nextInt(5));
+            return "(" + number(depth - 1, variables) + " " + operator + " " + number(depth - 1, variables) + ")";
+        }
+
+        private String bool(int depth, List<String> variables) {
+            if (depth > 0 && random.nextInt(2) == 0) {
+                return "(" + bool(depth - 1, variables) + (random.nextBoolean() ? " && " : " || ")
+                        + bool(depth - 1, variables) + ")";
+            }
+            String operator = List.of("<", "<=", ">", ">=", "==", "!=").get(random.nextInt(6));
+            return "(" + number(1, variables) + " " + operator + " " + number(1, variables) + ")";
+        }
+    }
+
+    /** Both ways, and the program must really have run rather than been rejected. */
+    private static Outcome same(String program) throws Exception {
+        Outcome evaluator = run(program, Mode.EVALUATOR);
+        assertEquals(evaluator, run(program, Mode.NODES), program);
+        return evaluator;
+    }
+
+    private static Outcome run(String program, Mode mode) throws Exception {
+        String previous = System.getProperty("ores.scalarLoops");
+        System.setProperty("ores.scalarLoops", mode == Mode.EVALUATOR ? "off" : "on");
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        String failure = "";
+        Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output);
+        if (mode == Mode.COMPILED) {
+            builder.allowExperimentalOptions(true)
+                    .option("engine.CompileImmediately", "true")
+                    .option("engine.BackgroundCompilation", "false");
+        }
+        try (Context context = builder.build()) {
+            context.eval(Source.newBuilder(OresLanguage.ID, program, "scalar-loop.atto").build());
+        } catch (PolyglotException failed) {
+            failure = failed.getMessage();
+        } finally {
+            if (previous == null) System.clearProperty("ores.scalarLoops");
+            else System.setProperty("ores.scalarLoops", previous);
+        }
+        return new Outcome(output.toString(StandardCharsets.UTF_8), failure);
+    }
+}
