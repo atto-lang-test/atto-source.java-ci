@@ -194,6 +194,34 @@ final class PackageGraphTest {
     }
 
     @Test
+    void lockedDepsMayStartWithEachOther() throws IOException {
+        // '-' and digits sort before '@', so the lock's order of these ids is not name order.
+        List<String> names = List.of("@acme.net.http", "@acme.net.http-x", "@acme.net.http2");
+        List<String> ids = List.of("@acme.net.http-x@1.0.0", "@acme.net.http2@1.0.0", "@acme.net.http@1.0.0");
+        Path app = temp.toRealPath().resolve("prefix");
+        StringBuilder wanted = new StringBuilder();
+        for (String name : names) {
+            write(app.resolve("vendor").resolve(name.substring(10)).resolve(".atto.pkg.toml"),
+                    "[package]\nname = " + quoted(name) + "\nversion = \"1.0.0\"\n");
+            wanted.append(quoted(name)).append(" = \"1.0.0\"\n");
+        }
+        write(app.resolve("vendor/client/.atto.pkg.toml"),
+                "[package]\nname = \"@acme.net.client\"\nversion = \"1.0.0\"\n[dependencies]\n" + wanted);
+        write(app.resolve(".atto.pkg.toml"), "[package]\nname = \"@acme.net.app\"\nversion = \"1.0.0\"\n"
+                + "[dependencies]\n\"@acme.net.client\" = \"1.0.0\"\n");
+        List<Object> packages = new ArrayList<>();
+        packages.add(Map.of("name", "@acme.net.client", "version", "1.0.0", "source", "vendor:vendor/client", "deps", ids));
+        for (String name : names) {
+            packages.add(Map.of("name", name, "version", "1.0.0", "source", "vendor:vendor/" + name.substring(10),
+                    "deps", List.of()));
+        }
+        write(app.resolve(".atto.lock"), lock(app, Map.of("root", "@acme.net.app@1.0.0", "packages", packages)));
+        var order = new ArrayList<>(names);
+        order.addAll(List.of("@acme.net.client", "@acme.net.app"));
+        assertEquals(order, load(app).order());
+    }
+
+    @Test
     void treeDigestMatchesTheSharedVector() throws IOException {
         Map<String, Object> vector = map(cases().get("treeDigest"));
         TreeMap<String, String> files = new TreeMap<>();
