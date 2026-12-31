@@ -4502,19 +4502,6 @@ public final class OwnershipChecker {
                     new Ast.TypeRef("Future", List.of(Ast.TypeRef.simple("void")), false),
                     ValueKind.MOVE_ONLY, null);
         }
-        if (call.callee() instanceof Ast.MemberExpr conversion
-                && conversion.member().equals("from_codepoints")
-                && conversion.receiver() instanceof Ast.NameExpr factory
-                && factory.name().equals("String") && scope.lookup("String") == null
-                && findClass("String") == null && !hasLocalTypeAliasNamed("String")
-                && !modules.contains("String")) {
-            Ast.TypeRef points = new Ast.TypeRef("Array", List.of(Ast.TypeRef.simple("int")), false);
-            checkArguments(call.arguments(), List.of(new Ast.Param(Ast.TypeRef.borrowed(points, false), "points")),
-                    scope, "String.from_codepoints", false);
-            Ast.TypeRef result = new Ast.TypeRef("Result",
-                    List.of(Ast.TypeRef.simple("String"), Ast.TypeRef.simple("Error")), false);
-            return new ValueInfo(result, kindOfType(result), null);
-        }
         // Bytes v1 constructors return a fresh, uniquely owned immutable value.
         if (call.callee() instanceof Ast.MemberExpr bytesCtor
                 && bytesCtor.receiver() instanceof Ast.NameExpr bytesName
@@ -5860,6 +5847,10 @@ public final class OwnershipChecker {
                 || !(member.receiver() instanceof Ast.NameExpr owner) || !owner.name().equals("String")
                 || scope.lookup("String") != null || modules.contains("String")
                 || importedFncs.contains("String") || findClass("String") != null) return null;
+        if (arguments.getFirst() instanceof Ast.RuntimeCallExpr transfer
+                && (transfer.operation().equals("take") || transfer.operation().equals("move"))) {
+            throw error(E_BORROW, "String.from_codepoints only reads its argument; pass it with borrow!");
+        }
         checkExpr(arguments.getFirst(), scope, false);
         Ast.TypeRef result = new Ast.TypeRef("Result",
                 List.of(Ast.TypeRef.simple("String"), Ast.TypeRef.simple("Error")), false);

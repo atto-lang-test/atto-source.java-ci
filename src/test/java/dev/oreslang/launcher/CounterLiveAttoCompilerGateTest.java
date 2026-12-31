@@ -183,6 +183,8 @@ final class CounterLiveAttoCompilerGateTest {
         try (Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).out(output).build()) {
             context.eval(Source.newBuilder(OresLanguage.ID, program, "counter-live-run.atto")
                     .mimeType(OresLanguage.MIME_TYPE).buildLiteral());
+            // The two actors outlive main and may still be on a carrier thread.
+            context.close(true);
         }
         assertEquals("2|42|5", output.toString(StandardCharsets.UTF_8));
     }

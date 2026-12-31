@@ -11696,8 +11696,6 @@ public final class OresEvalRootNode extends RootNode {
                     return new ModuleFacade(this, modules.get("process"));
                 }
                 if (name.name().equals("process")) return new ProcessFacade(context);
-                if (name.name().equals("String") && findClass("String") == null
-                        && !modules.containsKey("String")) return StringNamespace.INSTANCE;
                 if (name.name().equals("int")) return IntNamespace.INSTANCE;
                 if (name.name().equals("actor")) return new ActorFacade(context);
                 if (name.name().equals("Mutex")) return new MutexFactory(false, context);
@@ -13562,21 +13560,6 @@ public final class OresEvalRootNode extends RootNode {
                         // Authority comes from the namespace: deny before reporting the member.
                         http.context().requireCapability(dev.oreslang.runtime.IsolatePolicy.Capability.NETWORK, "http." + name);
                         throw new IllegalArgumentException("unknown http member " + name);
-                    }
-                };
-            }
-            if (receiver == StringNamespace.INSTANCE && name.equals("from_codepoints")) {
-                return (Invokable) args -> {
-                    requireOne(args, "String.from_codepoints");
-                    if (!(args.getFirst() instanceof List<?> points)) {
-                        throw new IllegalArgumentException("String.from_codepoints requires Array<int>");
-                    }
-                    NativeAttoSequence sequence = points instanceof NativeAttoSequence s ? s : null;
-                    if (sequence != null) sequence.acquireRead();
-                    try {
-                        return decodeScalars(points);
-                    } finally {
-                        if (sequence != null) sequence.releaseRead();
                     }
                 };
             }
@@ -18362,32 +18345,6 @@ public final class OresEvalRootNode extends RootNode {
         }
         return new ResultValue(false, TrapError.of(failure));
     }
-    private enum StringNamespace { INSTANCE }
-
-    /** Validate the complete loan before publishing any text. UTF-8 length
-     * bounds the required host UTF-16 capacity, including surrogate pairs. */
-    private static ResultValue decodeScalars(List<?> points) {
-        long bytes = 0;
-        int units = 0;
-        for (Object item : points) {
-            if (!(item instanceof Long || item instanceof Integer)) {
-                throw new IllegalArgumentException("String.from_codepoints requires integer scalars");
-            }
-            long n = ((Number) item).longValue();
-            if (n < 0 || n > Character.MAX_CODE_POINT || n >= 0xD800 && n <= 0xDFFF) {
-                return new ResultValue(false, new TrapError("UnicodeError", "invalid Unicode scalar"));
-            }
-            bytes += n < 0x80 ? 1 : n < 0x800 ? 2 : n < 0x10000 ? 3 : 4;
-            if (bytes > Integer.MAX_VALUE) {
-                return new ResultValue(false, new TrapError("LengthError", "UTF-8 string too large"));
-            }
-            units += Character.charCount((int) n);
-        }
-        StringBuilder text = new StringBuilder(units);
-        for (Object item : points) text.appendCodePoint(((Number) item).intValue());
-        return new ResultValue(true, text.toString());
-    }
-
     private enum IntNamespace { INSTANCE }
     private record OptionUnwrapError(String reason) {
         @Override public String toString(){return "OptionUnwrapError(" + reason + ")";}
