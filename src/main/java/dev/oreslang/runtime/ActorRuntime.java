@@ -13911,8 +13911,13 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 // A stopped actor still dispatches graceful teardown AND the
                 // authenticated cleanup turns of its suspended source Tasks.
-                if ((stopped.get() && !gracefulTeardownPending && !sourceStopCleanupActive)
-                        || forceKillFenced || closed.get() || scheduled.get()) return;
+                if (forceKillFenced || closed.get() || finalized || scheduled.get()) return;
+                // An open cleanup lane is permission to run, not a work item.
+                // Check the mailbox under the same lock that publishes each
+                // source continuation and claims this ticket. A later enqueue
+                // schedules its own turn. Graceful teardown needs no mail.
+                if (stopped.get() && !gracefulTeardownPending
+                        && (!sourceStopCleanupActive || sourceTaskMailbox.isEmpty())) return;
                 // Atomically claim the actor lane and publish a fresh identity.
                 dispatchTicket = new Object();
                 scheduledDispatchToken = dispatchTicket;
