@@ -6046,6 +6046,9 @@ public final class TypeChecker {
                 }
                 return Primitive.STRING;
             }
+            if (isStringFromCodepoints(call, env)) {
+                return typeStringFromCodepoints(call, env, generics, self);
+            }
             String integerIntrinsic = integerIntrinsicName(call, env);
             if (integerIntrinsic != null) {
                 return typeIntegerIntrinsicCall("Integer", integerIntrinsic, call, env, generics, self);
@@ -9827,6 +9830,36 @@ public final class TypeChecker {
             case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
             default -> null;
         };
+    }
+
+    /**
+     * {@code String.from_codepoints(points)}, a sealed intrinsic. A local,
+     * import, module or class named String takes precedence.
+     */
+    private boolean isStringFromCodepoints(Ast.CallExpr call, Env env) {
+        return call.callee() instanceof Ast.MemberExpr member
+                && member.member().equals("from_codepoints")
+                && member.receiver() instanceof Ast.NameExpr owner
+                && owner.name().equals("String")
+                && env.lookup("String") == null
+                && !importedNames.contains("String")
+                && !modules.containsKey("String")
+                && findClass("String") == null;
+    }
+
+    /** Borrows an {@code Array<int>} and returns {@code Result<String, Error>}. */
+    private Type typeStringFromCodepoints(
+            Ast.CallExpr call, Env env, Set<String> generics, Type self) {
+        if (call.typeArgumentsPresent()) {
+            throw new IllegalArgumentException("String.from_codepoints does not accept type arguments");
+        }
+        if (call.arguments().size() != 1
+                || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
+            throw new IllegalArgumentException("String.from_codepoints expects exactly one Array<int> argument");
+        }
+        requireAssignable(deref(typeOf(call.arguments().getFirst(), env, generics, self)),
+                new ListType(Primitive.INT), "String.from_codepoints argument");
+        return new Named("Result", List.of(Primitive.STRING, new Named("Error", List.of())));
     }
 
     /** Sealed Math unary namespace; lexical/imported/user Math always wins. */
@@ -17959,6 +17992,13 @@ public final class TypeChecker {
         return owner == null || owner.equals("__root__") ? iface.name() : owner + "." + iface.name();
     }
 
+    private boolean hasOnlyMethods(Ast.InterfaceDecl iface, Set<Ast.InterfaceDecl> seen) {
+        if (iface == null || iface.moduleContract()) return false;
+        if (!seen.add(iface)) return true;
+        return iface.members().stream().allMatch(Ast.InterfaceFunctionDecl.class::isInstance)
+                && iface.parents().stream().allMatch(parent -> hasOnlyMethods(findInterface(parent.name()), seen));
+    }
+
     private boolean assignable(Type actual, Type expected) {
         // Any is the open top type for owned values (borrows never widen to Any).
         if (isAnyTop(expected) && !(actual instanceof Borrow)) return true;
@@ -17972,6 +18012,16 @@ public final class TypeChecker {
         }
         if (actual instanceof SelfType actualSelf) {
             return assignable(actualSelf.bound(), expected);
+        }
+        // A loan of an object is also a loan of any interface it implements.
+        // Interface fields stay invariant: a writable view could store a
+        // wider value into the object's narrower field.
+        if (actual instanceof Borrow loan && expected instanceof Borrow formal
+                && (loan.mutable() || !formal.mutable())
+                && loan.target() instanceof Named object && formal.target() instanceof Named view
+                && !object.name().equals(view.name())
+                && hasOnlyMethods(findInterface(view.name()), new HashSet<>())) {
+            return assignable(object, view);
         }
         if (expected instanceof Generic expectedGeneric) {
             return actual instanceof Generic actualGeneric

@@ -3903,6 +3903,21 @@ public final class OresEvalRootNode extends RootNode {
             return false;
         }
 
+        /**
+         * A file that imports this one can implement its public interfaces, and
+         * those bodies may loop. This applies even when this file imports nothing.
+         */
+        private boolean importerMayImplement(String name, int arity) {
+            for (Ast.InterfaceDecl iface : interfaces.values()) {
+                if (iface.visibility() != Ast.Visibility.PUBLIC || iface.moduleContract()) continue;
+                for (Ast.InterfaceMember slot : iface.members()) {
+                    if (slot instanceof Ast.InterfaceFunctionDecl fn
+                            && fn.name().equals(name) && fn.parameters().size() == arity) return true;
+                }
+            }
+            return false;
+        }
+
         /** Cached: may this statement run on the synchronous fast path? */
         private boolean statementRunsInline(Ast.Stmt stmt) {
             NodeId key = new NodeId(stmt);
@@ -4214,7 +4229,8 @@ public final class OresEvalRootNode extends RootNode {
                     // Imported receiver bodies are not in the local index.
                     // A local receiver may shadow a builtin namespace spelling,
                     // so names alone cannot prove a member call non-suspending.
-                    return !namedImports.isEmpty() || !namespaceImports.isEmpty();
+                    return !namedImports.isEmpty() || !namespaceImports.isEmpty()
+                            || importerMayImplement(member.member(), call.arguments().size());
                 }
                 if (call.callee() instanceof Ast.NameExpr name
                         && !functionNameBoundLocally(name.name())) {
@@ -8040,6 +8056,21 @@ public final class OresEvalRootNode extends RootNode {
                         });
                 return;
             }
+            if (isStringFromCodepoints(call, env)) {
+                evalSuspendableArguments(task, call.arguments(), env,
+                        (t, arguments, failure) -> {
+                            if (failure != null) {
+                                continuation.accept(t, null, failure);
+                                return;
+                            }
+                            try {
+                                continuation.accept(t, stringFromCodepoints(arguments), null);
+                            } catch (RuntimeException | Error invalid) {
+                                continuation.accept(t, null, invalid);
+                            }
+                        });
+                return;
+            }
             String integerIntrinsic = integerIntrinsicName(call, env);
             String mathIntrinsic = integerIntrinsic == null ? mathIntrinsicName(call, env) : null;
             String numericIntrinsic = integerIntrinsic != null ? integerIntrinsic : mathIntrinsic;
@@ -10682,6 +10713,11 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 return invokableInvocation(callable, inlinePipelineLambdaArguments(call, args));
             }
+            if (isStringFromCodepoints(call, env)) {
+                return invokableInvocation(
+                        arguments -> stringFromCodepoints(arguments),
+                        evaluateArguments(call.arguments(), env));
+            }
             String integerIntrinsic = integerIntrinsicName(call, env);
             String mathIntrinsic = integerIntrinsic == null ? mathIntrinsicName(call, env) : null;
             String numericIntrinsic = integerIntrinsic != null ? integerIntrinsic : mathIntrinsic;
@@ -11008,6 +11044,46 @@ public final class OresEvalRootNode extends RootNode {
                 case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
                 default -> null;
             };
+        }
+
+        /** The sealed {@code String.from_codepoints}; any guest or imported String shadows it. */
+        private boolean isStringFromCodepoints(Ast.CallExpr call, Env env) {
+            return call.callee() instanceof Ast.MemberExpr member
+                    && member.member().equals("from_codepoints")
+                    && member.receiver() instanceof Ast.NameExpr owner
+                    && owner.name().equals("String")
+                    && env.lookup("String") == Env.MISSING
+                    && !namedImports.containsKey("String")
+                    && !namespaceImports.containsKey("String")
+                    && !modules.containsKey("String")
+                    && findClass("String") == null
+                    && !hostClasses.containsKey("String")
+                    && !hostFunctions.containsKey("String");
+        }
+
+        /**
+         * Builds a String from Unicode scalar values. A negative number, a
+         * surrogate or a number above 0x10FFFF gives an ordinary Err; nothing is
+         * replaced or dropped. The borrowed array is only read.
+         */
+        private ResultValue stringFromCodepoints(List<Object> values) {
+            requireOne(values, "String.from_codepoints");
+            if (!(values.getFirst() instanceof List<?> points)) {
+                throw new IllegalArgumentException("String.from_codepoints expects an Array<int>");
+            }
+            StringBuilder text = new StringBuilder(points.size());
+            int index = 0;
+            for (Object point : points) {
+                long scalar = integralLong(point);
+                if (scalar < 0 || scalar > Character.MAX_CODE_POINT
+                        || (scalar >= Character.MIN_SURROGATE && scalar <= Character.MAX_SURROGATE)) {
+                    return new ResultValue(false, new TrapError("InvalidScalarError",
+                            "element " + index + " is not a Unicode scalar value: " + scalar));
+                }
+                text.appendCodePoint((int) scalar);
+                index++;
+            }
+            return new ResultValue(true, text.toString());
         }
 
         /** Sealed Math unary namespace; any lexical/imported/user Math shadows it. */
