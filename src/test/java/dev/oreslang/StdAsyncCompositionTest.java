@@ -647,7 +647,10 @@ final class StdAsyncCompositionTest {
     }
 
     private static String run(String sourceText) throws Exception {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        return run(sourceText, new ByteArrayOutputStream());
+    }
+
+    private static String run(String sourceText, ByteArrayOutputStream output) throws Exception {
         Source source = Source.newBuilder(
                         OresLanguage.ID, sourceText, "std-async-composition.ores")
                 .mimeType(OresLanguage.MIME_TYPE)
@@ -659,5 +662,154 @@ final class StdAsyncCompositionTest {
             context.eval(source);
         }
         return output.toString(StandardCharsets.UTF_8);
+    }
+
+    private static final String ADD = """
+            susp fnc add(int a, int b): int { rt cooperate; return a + b; }
+            """;
+
+    /**
+     * Composition needs no virtual function member: every ordinary way to name
+     * or capture a suspending operation fills a worker slot directly.
+     */
+    @Test
+    void suspendingWorkersComposeWithoutVirtualFunctionMembers() throws Exception {
+        String module = """
+                define module ops as
+                  pub susp fnc inc(int x): int { rt cooperate; return x + 10; }
+                end
+                """;
+        for (String worker : new String[] {
+                "ops.inc",
+                "susp |int x| : int -> add(x, k)",
+                "suspends |int x| : int -> { return add(x, k); }",
+                "|int x| -> task { return add(x, k); }"}) {
+            assertEquals("[11, 12, 13]", run(ADD + module + """
+                    pub susp fnc main(): void {
+                      const int k = 10;
+                      stdio.stdout.write(await Future.map_limit([1, 2, 3], 2, %s));
+                    }
+                    """.formatted(worker)), worker);
+        }
+        assertEquals("[1, 2, 13]", run(ADD + """
+                susp fnc one(): int { rt cooperate; return 1; }
+                fnc two(): int { return 2; }
+                pub susp fnc main(): void {
+                  const int k = 10;
+                  stdio.stdout.write(await Future.parallel_limit([one, two, susp || : int -> add(3, k)], 2));
+                }
+                """));
+        assertEquals("21112", run(ADD + """
+                pub susp fnc main(): void {
+                  const int k = 10;
+                  val Channel<int> a = Channel.new<int>(4);
+                  val Channel<int> b = Channel.new<int>(4);
+                  writech a, 1; writech a, 2; a.close();
+                  stdio.stdout.write(await Future.map_limit(a, 2, susp |int x| : int -> add(x, k), b));
+                  stdio.stdout.write(readch b);
+                  stdio.stdout.write(readch b);
+                }
+                """));
+    }
+
+    @Test
+    void aFailingSuspendingLambdaRetiresItsSiblingsBeforeAwaitReturns() throws Exception {
+        assertEquals("ddcaught", run("""
+                susp fnc step(int x): int {
+                  defer(-> stdio.stdout.write("d"));
+                  if x eq 2 do throw! new Error("boom"); fi
+                  let mut int i = 0;
+                  while i < 50 { rt cooperate; i = i + 1; }
+                  return x;
+                }
+                pub susp fnc main(): void {
+                  const int k = 0;
+                  try {
+                    stdio.stdout.write(await Future.map_limit([1, 2, 3], 2, susp |int x| : int -> step(x + k)));
+                  } catch (e) { stdio.stdout.write("caught"); }
+                }
+                """));
+    }
+
+    /** Workers run concurrently, so no worker may share a mutable local. */
+    @Test
+    void aSuspendingWorkerCannotShareAMutableCapture() {
+        assertRejectedBeforeRunning("E_MOVED", """
+                pub susp fnc main(): void {
+                  stdio.stdout.write("RAN");
+                  let mut int c = 0;
+                  await Future.map_limit([1, 2], 2, susp |int x| : int -> { rt cooperate; c = c + x; return c; });
+                  stdio.stdout.write(c);
+                }
+                """);
+    }
+
+    /** atto-spec EFFECT-001..005: a marker is never erased to fit an ordinary slot. */
+    @Test
+    void suspendingLambdasAreRejectedWhereSuspensionIsExcluded() {
+        String lambda = "susp |int x| : int -> x + 1";
+        for (String use : new String[] {
+                "const (fnc(int) => int) f = " + lambda + ";",
+                "const f = " + lambda + ";",
+                "stdio.stdout.write(apply(" + lambda + ", 1));",
+                "stdio.stdout.write([1].map(" + lambda + "));",
+                "const Option<int> o = Some(1); stdio.stdout.write(o.map(" + lambda + "));",
+                "let Future<int> f = task { return 1; }; stdio.stdout.write(await f.map(" + lambda + "));",
+                "val Channel<int> c = Channel.new<int>(1);"
+                        + " stdio.stdout.write(await Stream.from_ch(c).map(" + lambda + ").collect(1));"}) {
+            assertRejectedBeforeRunning("E_EFFECT", """
+                    fnc apply(fnc(int) => int f, int x): int { return f(x); }
+                    pub susp fnc main(): void { stdio.stdout.write("RAN"); %s }
+                    """.formatted(use));
+        }
+    }
+
+    @Test
+    void workerInputsAndResultsAreTypedStatically() throws Exception {
+        String fns = """
+                fnc inc(int x): int { return x + 1; }
+                fnc add(int a, int b): int { return a + b; }
+                fnc shout(string s): string { return s; }
+                susp fnc hush(string s): string { rt cooperate; return s; }
+                fnc nop(int x): void { return; }
+                fnc one(): int { return 1; }
+                """;
+        String channels = """
+                val Channel<int> a = Channel.new<int>(1);
+                val Channel<int> b = Channel.new<int>(1);
+                val Channel<string> s = Channel.new<string>(1);
+                """;
+        String[][] cases = {
+                {"has type INT but expected STRING", "await Future.map_limit([1], 1, shout);"},
+                {"has type INT but expected STRING", "await Future.map_limit([1], 1, hush);"},
+                {"must take exactly one parameter; got 2", "await Future.map_limit([1], 1, add);"},
+                {"expected ListType[element=STRING]",
+                        "const List<string> r = await Future.map_limit([1], 1, inc);"},
+                {"expected ListType[element=STRING]",
+                        "const List<string> r = await Future.parallel_limit([one, one], 1);"},
+                {"must take no parameters; got 1", "await Future.parallel_limit([inc], 1);"},
+                {"has type INT but expected STRING", "await Future.map_limit(a, 1, shout, s);"},
+                {"worker result has type INT but expected STRING", "await Future.map_limit(a, 1, inc, s);"},
+                {"worker must return a value", "await Future.map_limit(a, 1, nop, b);"},
+                {"must be distinct channels", "await Future.map_limit(a, 1, inc, a);"}};
+        for (String[] c : cases) {
+            assertRejectedBeforeRunning(c[0], fns
+                    + "pub susp fnc main(): void { stdio.stdout.write(\"RAN\"); " + channels + c[1] + " }");
+        }
+        assertEquals("[2, 3][1, 1]", run(fns + """
+                pub susp fnc main(): void {
+                  const List<int> mapped = await Future.map_limit([1, 2], 2, inc);
+                  const List<int> stepped = await Future.parallel_limit([one, one], 2);
+                  stdio.stdout.write(mapped);
+                  stdio.stdout.write(stepped);
+                }
+                """));
+    }
+
+    private static void assertRejectedBeforeRunning(String diagnostic, String source) {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PolyglotException rejected = assertThrows(PolyglotException.class, () -> run(source, output), source);
+        assertTrue(rejected.getMessage().contains(diagnostic), source + "\n" + rejected.getMessage());
+        assertEquals("", output.toString(StandardCharsets.UTF_8), source);
     }
 }
