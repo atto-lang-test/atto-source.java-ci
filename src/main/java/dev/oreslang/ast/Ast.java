@@ -905,16 +905,17 @@ public final class Ast {
             TypeRef returnType,
             EffectSpec effects,
             boolean mutableReceiver) implements InterfaceMember {
-        public InterfaceFunctionDecl(String name, boolean structural,
-                                     List<String> genericParameters,
-                                     List<Param> parameters, TypeRef returnType, EffectSpec effects) {
-            this(name, structural, genericParameters, parameters, returnType, effects, false);
-        }
-
         public InterfaceFunctionDecl {
             genericParameters = List.copyOf(genericParameters);
             parameters = List.copyOf(parameters);
             java.util.Objects.requireNonNull(effects, "interface checked effects");
+        }
+
+        /** A signature whose method only reads its object. */
+        public InterfaceFunctionDecl(String name, boolean structural,
+                                     List<String> genericParameters,
+                                     List<Param> parameters, TypeRef returnType, EffectSpec effects) {
+            this(name, structural, genericParameters, parameters, returnType, effects, false);
         }
 
         public InterfaceFunctionDecl(String name, boolean structural,
@@ -1827,7 +1828,20 @@ public final class Ast {
     public record LiteralExpr(Object value) implements Expr { }
     public record Imaginary(double coefficient) { }
     public record NameExpr(String name) implements Expr { }
-    public record BinaryExpr(String operator, Expr left, Expr right) implements Expr { }
+    public record BinaryExpr(String operator, Expr left, Expr right) implements Expr {
+        /**
+         * The operator with {@code ==} and {@code !=} read as {@code eq} and {@code neq}.
+         * Only correct where both operands are proven scalars or strings: on class
+         * instances and arrays {@code ==} compares identity and {@code eq} values.
+         */
+        public String valueOperator() {
+            return switch (operator) {
+                case "==" -> "eq";
+                case "!=" -> "neq";
+                default -> operator;
+            };
+        }
+    }
 
     /** Internal scalar operations produced after quantity checking and unit erasure. */
     public static final class VerifiedI64 {
