@@ -74,12 +74,20 @@ final class CompiledActorUpgradeV1Test {
 
     private final class Host implements AutoCloseable {
         final SharedCodeImageStore store = new SharedCodeImageStore();
-        final ActorRuntime runtime = new ActorRuntime();
-        final NativeHttp http = new NativeHttp(runtime);
+        final ActorRuntime runtime;
+        final NativeHttp http;
         final HttpClient client = HttpClient.newHttpClient();
-        final NativeHttp.Server server = http.listen("127.0.0.1", 0, 16, 1024, 10000);
+        final NativeHttp.Server server;
         final List<URLClassLoader> loaders = new ArrayList<>();
         int builds;
+
+        Host() { this(IsolatePolicy.developer()); }
+
+        Host(IsolatePolicy ceiling) {
+            runtime = new ActorRuntime(ceiling);
+            http = new NativeHttp(runtime);
+            server = http.listen("127.0.0.1", 0, 16, 1024, 10000);
+        }
 
         ActorRuntime.ActorCodeExecutor compile(String source, String actor) throws Exception {
             Path entry = root.resolve("unit" + builds + ".atto"), out = root.resolve("classes" + builds++);
@@ -193,6 +201,50 @@ final class CompiledActorUpgradeV1Test {
                 var refused = assertThrows(IllegalArgumentException.class, () -> host.upgrade(actor, bad.getKey()));
                 assertTrue(refused.getMessage().contains(bad.getValue()), refused::getMessage);
             }
+            host.expect(actor, 202, "v1");
+        }
+    }
+
+    @Test @Timeout(60)
+    void repeatedUpgradesFreeTheStateTheyReplace() throws Exception {
+        try (var host = new Host()) {
+            var v2 = host.compile(V2, "Counter");
+            var v3 = host.compile(V3, "Counter");
+            var actor = host.runtime.spawnCodeActor(ActorRuntime.ActorKind.SHARED, v2, "Counter");
+            host.expect(actor, 210, "v2");
+            long before = host.runtime.actorMemoryBytes();
+            assertTrue(before > 0, "the actor's fields are charged to its heap");
+            for (int i = 0; i < 20; i++) {
+                assertEquals(ActorUpgrade.Outcome.COMMITTED, host.upgrade(actor, i % 2 == 0 ? v3 : v2).outcome());
+            }
+            assertEquals(before, host.runtime.actorMemoryBytes());
+            host.expect(actor, 220, "v2");
+        }
+    }
+
+    /** The new state is built next to the old one, so running out of memory must leave the old one alone. */
+    @Test @Timeout(60)
+    void stateThatDoesNotFitLeavesTheOldVersionRunning() throws Exception {
+        var base = IsolatePolicy.developer();
+        var small = new IsolatePolicy(base.capabilities(), 16 * 1024 * 1024, base.maxMailboxMessages(),
+                base.maxWallTime(), base.adversarial());
+        try (var host = new Host(small)) {
+            var v1 = host.compile(V1, "Counter");
+            var large = host.compile(counter(V1_STATE + " let String note = \"" + "x".repeat(60_000) + "\";",
+                    "1", "large"), "Counter");
+            var actor = host.runtime.spawnCodeActor(ActorRuntime.ActorKind.SHARED, v1, "Counter");
+            host.expect(actor, 201, "v1");
+
+            // Another actor takes all but 40 KB of the program's memory.
+            var filled = new java.util.concurrent.CompletableFuture<ActorNativeArena.Region>();
+            int rest = Math.toIntExact(small.maxHeapBytes() - host.runtime.actorMemoryBytes()) - 40 * 1024;
+            host.runtime.<String>spawn(ActorRuntime.ActorKind.SHARED, small,
+                    () -> (message, context) -> filled.complete(context.heap().region(rest))).send("fill");
+            assertNotNull(filled.get(5, TimeUnit.SECONDS));
+
+            long before = host.runtime.actorMemoryBytes();
+            assertEquals(ActorUpgrade.Outcome.ROLLED_BACK_MIGRATION_FAILED, host.upgrade(actor, large).outcome());
+            assertEquals(before, host.runtime.actorMemoryBytes());
             host.expect(actor, 202, "v1");
         }
     }
