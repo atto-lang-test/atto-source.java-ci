@@ -1854,6 +1854,27 @@ public final class OresEvalRootNode extends RootNode {
             return new TailCallable(this, callable, true, false);
         }
 
+        /** A lambda that declares a Future result carries that boundary from birth. */
+        private TailInvokable lambdaCallable(Ast.LambdaExpr lambda, Invokable callable) {
+            return new TailCallable(this, callable, true, lambda.declaredReturnType() != null
+                    && lambda.declaredReturnType().name().equals("Future"));
+        }
+
+        /**
+         * A lambda bound where the checked type is `fnc(...) => Future<T>`
+         * returns that Future as its value, exactly like a named function that
+         * declares it. Without this, calling the lambda from a source task
+         * settles the Future and hands the caller a bare T.
+         */
+        private static Object futureCallableAt(Ast.TypeRef type, Object value) {
+            return type != null && (type.name().equals("Fnc") || type.name().equals("Function"))
+                    && !type.arguments().isEmpty()
+                    && type.arguments().getLast().name().equals("Future")
+                    && value instanceof TailCallable callable && !callable.namedSource()
+                    ? new TailCallable(callable.owner(), callable.delegate(), true, true)
+                    : value;
+        }
+
         private TailInvokable namedFunctionValue(Ast.FunctionDecl fn) {
             // Retain declared result semantics for reified source functions.
             // Only the internal task result of a non-Future source function
@@ -2020,7 +2041,8 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private void defineBinding(Env env, Ast.BindingStmt binding, Object value) {
-            value = admitDeclaredVector(binding.declaredType(), value);
+            value = futureCallableAt(
+                    binding.declaredType(), admitDeclaredVector(binding.declaredType(), value));
             Ast.ClassDecl view = staticClassView(binding.declaredType());
             if (view == null) view = staticClassView(binding.initializer(), env);
             env.define(binding.name(), value, binding.kind(), view);
@@ -2267,7 +2289,8 @@ public final class OresEvalRootNode extends RootNode {
             ArrayList<Object> tuple = new ArrayList<>(args.size());
             for (int i = 0; i < parameters.size(); i++) {
                 Ast.Param param = parameters.get(i);
-                Object value = admitDeclaredVector(param.type(), args.get(i));
+                Object value = futureCallableAt(
+                        param.type(), admitDeclaredVector(param.type(), args.get(i)));
                 Ast.TypeRef readonlyTarget = checkedReadonlyShapeTarget(param);
                 if (readonlyTarget != null) {
                     if (!permitScopedReadonlyShape || param.mutable()) {
@@ -9989,7 +10012,8 @@ public final class OresEvalRootNode extends RootNode {
             if (stmt instanceof Ast.BindingStmt binding) {
                 if (binding.initializer() instanceof Ast.LambdaExpr) {
                     env.reserve(binding.name(), binding.kind());
-                    env.initialize(binding.name(), eval(binding.initializer(), env));
+                    env.initialize(binding.name(), futureCallableAt(
+                            binding.declaredType(), eval(binding.initializer(), env)));
                 } else {
                     Object value = eval(binding.initializer(), env);
                     defineBinding(env, binding, value);
@@ -12431,7 +12455,7 @@ public final class OresEvalRootNode extends RootNode {
                 // nlex discards captured values and private-member authority,
                 // but MUST preserve declaration-origin lexical isolation.
                 Env captured = nonLexical ? env.lexicalBoundaryOnly() : env.snapshot();
-                return tailCallable(given -> {
+                return lambdaCallable(lambda, given -> {
                     List<Object> args = lambda.discardsRest() ? List.of() : given;
                     List<Ast.Param> formals = lambda.discardsRest() ? List.of() : lambda.parameters();
                     if (args.size() != formals.size()) throw new IllegalArgumentException("lambda arity mismatch");

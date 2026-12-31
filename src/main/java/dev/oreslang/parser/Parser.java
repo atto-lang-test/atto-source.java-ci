@@ -12099,7 +12099,44 @@ public final class Parser {
                         !name.name().equals("Error")), arguments);
             }
         }
-        return new Ast.CallExpr(callee, parseCallArgumentsUntil(terminator));
+        return new Ast.CallExpr(callee, lowerSuspendingWorkers(callee, parseCallArgumentsUntil(terminator)));
+    }
+
+    /**
+     * A std.async worker slot admits suspension. Lower `susp |x| -> body` there to
+     * `|x| -> task { return body; }`: the worker child awaits the handle it
+     * returns, owns it, and cancels it when the child is cancelled.
+     */
+    private static List<Ast.Expr> lowerSuspendingWorkers(Ast.Expr callee, List<Ast.Expr> arguments) {
+        if (!(callee instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr factory) || !factory.name().equals("Future")) {
+            return arguments;
+        }
+        int slot = switch (member.member()) {
+            case "map_limit" -> 2;
+            case "parallel_limit" -> 0;
+            default -> -1;
+        };
+        if (slot < 0 || arguments.size() <= slot) return arguments;
+        List<Ast.Expr> lowered = new ArrayList<>(arguments);
+        Ast.Expr worker = arguments.get(slot);
+        if (slot == 0 && worker instanceof Ast.ListExpr steps) {
+            lowered.set(slot, new Ast.ListExpr(
+                    steps.elements().stream().map(Parser::lowerSuspendingWorker).toList(),
+                    steps.explicitArrayConstructor()));
+        } else {
+            lowered.set(slot, lowerSuspendingWorker(worker));
+        }
+        return lowered;
+    }
+
+    private static Ast.Expr lowerSuspendingWorker(Ast.Expr worker) {
+        if (!(worker instanceof Ast.LambdaExpr lambda) || !lambda.suspends()) return worker;
+        List<Ast.Stmt> body = lambda.blockBody() != null
+                ? lambda.blockBody() : List.of(new Ast.ReturnStmt(lambda.expressionBody()));
+        Ast.TaskExpr task = new Ast.TaskExpr(Ast.ExecutionDomain.CPU, body, false, false, false,
+                null, null, List.of(), lambda.declaredReturnType());
+        return new Ast.LambdaExpr(lambda.parameters(), task, null, lambda.nonLexical(), null, true);
     }
 
     // Bounded literal-led direct and one-member invocation in explicit
@@ -12183,7 +12220,7 @@ public final class Parser {
                 rejectUnsupportedActorFactory(expr);
                 List<Ast.Expr> args = parseCallArgumentsUntil(RPAREN);
                 consume(RPAREN, "expected ')' after arguments");
-                expr = new Ast.CallExpr(expr, typeArguments, args);
+                expr = new Ast.CallExpr(expr, typeArguments, lowerSuspendingWorkers(expr, args));
             } else if (check(QUESTION) && adjacent(previous(), peek()) && current + 1 < tokens.size()
                     && java.util.Set.of(SEMICOLON, RPAREN, COMMA, RBRACKET, RBRACE)
                             .contains(tokens.get(current + 1).type())) {
@@ -13599,10 +13636,12 @@ public final class Parser {
             return parseLambda(false, true);
         }
         if (check(SUSPENDS) && checkNext(PIPE)) {
-            // `susp |x| -> e`: the marker is admitted, but lambda bodies are still
-            // checked as non-suspending, so an awaiting body fails closed.
+            // `susp |x| -> e` keeps its marker, so the checker can reject it in
+            // every slot that excludes suspension (atto-spec EFFECT-001..005).
             advance();
-            return parsePipeLambda(false);
+            Ast.LambdaExpr lambda = parsePipeLambda(false);
+            return new Ast.LambdaExpr(lambda.parameters(), lambda.expressionBody(), lambda.blockBody(),
+                    lambda.nonLexical(), lambda.declaredReturnType(), true);
         }
         if (check(PIPE)) return parsePipeLambda(false);
         if (check(LPAREN) && looksLikeLambda()) return parseLambda(false);
@@ -14327,8 +14366,10 @@ public final class Parser {
         // A failed type probe cannot consume an expression-bodied lambda.
         int start = current;
         Ast.TypeRef resultType = null;
+        // `|x| -> task { ... }` returns a task handle; `task` is not a result type.
+        boolean taskBody = check(IDENT) && peek().lexeme().equals("task") && checkNext(LBRACE);
         try {
-            resultType = parseTypeRef();
+            if (!taskBody) resultType = parseTypeRef();
         } catch (IllegalArgumentException ignored) {
             // Not a type header: parse the existing expression-body grammar.
         }

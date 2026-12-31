@@ -3954,7 +3954,7 @@ public final class OwnershipChecker {
             }
             Ast.LambdaExpr contextual = new Ast.LambdaExpr(
                     contextualParams, lambda.expressionBody(),
-                    lambda.blockBody(), lambda.nonLexical(), lambda.declaredReturnType());
+                    lambda.blockBody(), lambda.nonLexical(), lambda.declaredReturnType(), lambda.suspends());
             return checkLambda(contextual, scope, null, false, false, null, true);
         }
         // A constructor owns an unpublished, incompletely initialized object.
@@ -4582,7 +4582,7 @@ public final class OwnershipChecker {
                                     false);
                             Ast.LambdaExpr protectedLambda = new Ast.LambdaExpr(
                                     List.of(protectedParam), lambda.expressionBody(), lambda.blockBody(),
-                                    lambda.nonLexical(), lambda.declaredReturnType());
+                                    lambda.nonLexical(), lambda.declaredReturnType(), lambda.suspends());
                             mutexCriticalSectionDepth++;
                             try {
                                 checkLambda(protectedLambda, scope, null);
@@ -4714,7 +4714,8 @@ public final class OwnershipChecker {
                         original.structural(),
                         false);
                 Ast.LambdaExpr protectedLambda = new Ast.LambdaExpr(
-                        List.of(protectedParam), lambda.expressionBody(), lambda.blockBody());
+                        List.of(protectedParam), lambda.expressionBody(), lambda.blockBody(),
+                        lambda.nonLexical(), lambda.declaredReturnType(), lambda.suspends());
                 mutexCriticalSectionDepth++;
                 try {
                     checkLambda(protectedLambda, scope, null);
@@ -7757,6 +7758,69 @@ public final class OwnershipChecker {
         return List.copyOf(result);
     }
 
+    /** The one ordinary function a name or `module.name` selects, or null. */
+    private Ast.FunctionDecl selectedPlainFunction(Ast.Expr expression, Scope scope) {
+        String key;
+        if (expression instanceof Ast.NameExpr name && scope.lookup(name.name()) == null
+                && !ambiguousFunctions.contains(name.name())) {
+            key = name.name();
+        } else if (expression instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr module
+                && scope.lookup(module.name()) == null && modules.contains(module.name())) {
+            key = module.name() + "." + member.member();
+        } else {
+            return null;
+        }
+        Map<Integer, Ast.FunctionDecl> slots = functions.get(key);
+        if (slots == null || slots.size() != 1) return null;
+        Ast.FunctionDecl fn = slots.values().iterator().next();
+        boolean plain = fn.kind() == Ast.CallableKind.FNC && fn.actorKind() == Ast.ActorKind.NONE
+                && fn.genericParameters().isEmpty()
+                && !fn.async() && !fn.suspends() && !fn.generator() && !fn.trapped();
+        return plain ? fn : null;
+    }
+
+    private Ast.TypeRef namedCallableType(Ast.Expr expression, Scope scope) {
+        Ast.FunctionDecl fn = selectedPlainFunction(expression, scope);
+        if (fn == null || fn.returnType() == null) return Ast.TypeRef.inferred();
+        return Ast.TypeRef.functionType(
+                fn.parameters().stream().map(Ast.Param::type).toList(), fn.returnType());
+    }
+
+    /**
+     * Mirrors the type checker's lambda step with the types this pass can see.
+     * Anything it cannot read stays unbound, and the call is then refused with
+     * a request for explicit type arguments.
+     */
+    private void inferLambdaBindings(
+            Ast.TypeRef pattern, Ast.LambdaExpr lambda, Set<String> genericNames,
+            Map<String, Ast.TypeRef> bindings, Set<String> fixed, Scope scope) {
+        if (pattern == null || !(pattern.name().equals("Fnc") || pattern.name().equals("Function"))
+                || pattern.arguments().size() != lambda.parameters().size() + 1) return;
+        Scope body = new Scope(lambda.nonLexical() ? null : scope, lambda.nonLexical());
+        for (int i = 0; i < lambda.parameters().size(); i++) {
+            Ast.Param parameter = lambda.parameters().get(i);
+            Ast.TypeRef type = parameter.type();
+            if (type.name().equals("$infer$")) {
+                type = substituteType(pattern.arguments().get(i), bindings);
+            } else {
+                inferGenericBindings(pattern.arguments().get(i), type, genericNames, bindings, fixed);
+            }
+            body.define(parameter.name(), new VarState(type, false, kindOfType(type), Origin.PARAM));
+        }
+        Ast.TypeRef result = lambda.declaredReturnType();
+        if (result == null && lambda.expressionBody() != null) {
+            result = syntacticType(lambda.expressionBody(), body);
+            if (result.name().equals("$infer$") && lambda.expressionBody() instanceof Ast.CallExpr inner) {
+                Ast.FunctionDecl callee = selectedPlainFunction(inner.callee(), body);
+                if (callee != null && callee.returnType() != null) result = callee.returnType();
+            }
+        }
+        if (result != null) {
+            inferGenericBindings(pattern.arguments().getLast(), result, genericNames, bindings, fixed);
+        }
+    }
+
     private CallSignature specializeCall(
             List<String> allGenericNames,
             List<String> explicitGenericNames,
@@ -7785,9 +7849,23 @@ public final class OwnershipChecker {
         bindings.putAll(bound.explicitTypes());
         fixed.addAll(bound.explicitTypes().keySet());
         List<Ast.TypeRef> actualTypes = syntacticCallArgumentTypes(call.arguments(), scope);
+        Set<String> genericNames = Set.copyOf(allGenericNames);
+        // Without a spread, argument i is parameter i, so a callable argument
+        // can contribute its own signature. Lambdas are read last, as in the
+        // type checker, because their parameters may come from other arguments.
+        boolean positional = !genericNames.isEmpty()
+                && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance);
         for (int i = 0; i < Math.min(parameters.size(), actualTypes.size()); i++) {
-            inferGenericBindings(parameters.get(i).type(), actualTypes.get(i),
-                    Set.copyOf(allGenericNames), bindings, fixed);
+            Ast.TypeRef actual = actualTypes.get(i);
+            if (positional && actual.name().equals("$infer$")) {
+                actual = namedCallableType(call.arguments().get(i), scope);
+            }
+            inferGenericBindings(parameters.get(i).type(), actual, genericNames, bindings, fixed);
+        }
+        for (int i = 0; positional && i < Math.min(parameters.size(), actualTypes.size()); i++) {
+            if (call.arguments().get(i) instanceof Ast.LambdaExpr lambda) {
+                inferLambdaBindings(parameters.get(i).type(), lambda, genericNames, bindings, fixed, scope);
+            }
         }
         GenericCallArguments.applyDefaults(
                 explicitGenericNames, genericSpecs, bindings, bound.inferenceHoles(),

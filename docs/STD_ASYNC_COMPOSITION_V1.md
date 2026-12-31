@@ -67,6 +67,34 @@ val done  = await Future.parallel_limit([step_a, step_b], 2); // zero-arg callab
 - The operation is not yet admitted inside actor turns. It fails closed with a
   diagnostic there.
 
+### Workers compose without virtual function members
+
+A worker is any ordinary callable. `::partial`, `::curry` and `::ref` are not
+needed, and this backend does not implement them.
+
+```atto
+Future.map_limit(urls, 4, fetch);                                  // function
+Future.map_limit(urls, 4, ops.fetch);                              // module function
+Future.map_limit(urls, 4, susp |string u| : Page -> fetch(u, key)); // extra context
+Future.map_limit(ids, 4, |int id| -> table.lookup(id));            // method
+Future.parallel_limit([load_a, susp || : int -> load(b)], 2);      // steps
+```
+
+- A suspending worker lambda is lowered to `|x| -> task { ... }`. Its child owns
+  that task, so cancellation and retirement follow the rules above.
+- Write the parameter type of a suspending worker lambda. An untyped one is
+  rejected with `E_TASK_CAPTURE`.
+- Workers may not share a mutable local (`E_MOVED`).
+- The checker verifies arity, item type, result type and both channel element
+  types before guest code runs. `map_limit` and `parallel_limit` yield
+  `Future<List<U>>`.
+- A suspending lambda in any slot that excludes suspension, such as `Stream.map`,
+  `Future.map`, `Option.map`, a list `map` or a local binding, fails with `E_EFFECT`.
+
+Not supported yet: a local alias of a `susp fnc`, a `susp fnc(T) => U` type, and
+a callable parameter on a `susp fnc`. Without the last two, a guest library cannot
+define its own asynchronous combinator.
+
 ### Owned suspending callees
 
 A directly invoked suspending worker runs under its owning child. Cancellation
