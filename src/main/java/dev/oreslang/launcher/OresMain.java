@@ -209,6 +209,18 @@ public final class OresMain {
             } finally {Files.deleteIfExists(temp);}
             return 0;
         }
+        if (args.length > 0 && args[0].equals("--event-sourced-actor-v1")) {
+            if (args.length != 4 || !args[2].equals("-o") || !args[1].endsWith(".atto"))
+                throw new UsageException("usage: --event-sourced-actor-v1 input.atto -o DIRECTORY");
+            Path input = Path.of(args[1]), output = Path.of(args[3]).toAbsolutePath();
+            if (!Files.isRegularFile(input, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new UsageException("an event-sourced actor requires a regular .atto source");
+            if (Files.exists(output, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new UsageException("an event-sourced actor requires a new output directory");
+            System.out.println(dev.oreslang.compiler.EventSourcedActorSourceV1.compile(
+                readBoundedOresSource(input), output));
+            return 0;
+        }
         if (args.length > 0 && args[0].equals("--verify=strict")) {
             boolean onlyCheck = args.length == 3 && args[1].equals("--check");
             boolean printValue = args.length == 3 && args[1].equals("--print-i64");
