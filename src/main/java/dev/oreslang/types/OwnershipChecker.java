@@ -7683,7 +7683,7 @@ public final class OwnershipChecker {
         // Equality of authenticated intrinsic scalars also yields an
         // independent bool. The type checker still validates the operation.
         if (Set.of("int", "bool").contains(left.name())
-                && Set.of("eq", "neq").contains(binary.operator())) {
+                && Set.of("eq", "neq").contains(binary.valueOperator())) {
             return Ast.TypeRef.simple("bool");
         }
         return null;
