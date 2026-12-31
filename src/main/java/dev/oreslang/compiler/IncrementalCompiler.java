@@ -345,7 +345,8 @@ public final class IncrementalCompiler {
                 checked = analysis.program();
                 OwnershipChecker.checkWithImportedClasses(
                         checked, linked.ownershipClasses(), analysis.shortInferredAliases(),
-                        linkedImportedModules(id, parsed.get(id), parsed, normalizedImportResolutions));
+                        linkedImportedModules(id, parsed.get(id), parsed, normalizedImportResolutions),
+                        linkedImportedFunctions(id, parsed.get(id), parsed, normalizedImportResolutions));
             } catch (IllegalArgumentException invalid) {
                 Ast.Program sourceProgram = parsed.get(id);
                 String moduleName = sourceProgram.modules().size() == 1
@@ -383,6 +384,18 @@ public final class IncrementalCompiler {
         return result;
     }
 
+    /**
+     * A file whose members all live in `define module ...` has no source file
+     * root; using Error(...) there still makes the parser add its prelude class
+     * to one. That synthetic root must not shadow the file's real modules.
+     */
+    private static boolean onlyPrelude(Ast.ModuleDecl root) {
+        return root.declarations().stream().allMatch(declaration ->
+                declaration instanceof Ast.ClassDecl klass
+                        && klass.annotations().stream()
+                                .anyMatch(annotation -> annotation.name().equals("$Prelude")));
+    }
+
     /** Imported source modules by local alias, from their resolved units. */
     private static Map<String, Ast.ModuleDecl> linkedImportedModules(
             String id, Ast.Program program, Map<String, Ast.Program> parsed,
@@ -409,7 +422,7 @@ public final class IncrementalCompiler {
                             + imported.namespace() + "'");
                 }
                 for (Ast.ModuleDecl module : target.modules()) {
-                    if (!module.name().equals(Parser.ROOT_MODULE)) continue;
+                    if (!module.name().equals(Parser.ROOT_MODULE) || onlyPrelude(module)) continue;
                     Ast.ModuleDecl qualified = ForeignModuleQualifier.qualify(imported.namespace(), module);
                     if (result.putIfAbsent(imported.namespace(), new Ast.ModuleDecl(imported.namespace(),
                             qualified.annotations(), qualified.contracts(), qualified.declarations(),
@@ -592,7 +605,7 @@ public final class IncrementalCompiler {
                                 throw new IllegalArgumentException(
                                         "ambiguous linked public class '" + name + "'");
                             }
-                            resolved = klass;
+                            resolved = dev.oreslang.ast.SealedActorState.lower(klass);
                             LinkedHashMap<String, Ast.TypeAliasDecl> moduleAliases = new LinkedHashMap<>();
                             for (Ast.Decl companion : module.declarations()) {
                                 if (companion instanceof Ast.TypeAliasDecl alias
