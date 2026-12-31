@@ -143,7 +143,7 @@ final class HttpReceiveAotCompilerTest {
                 define actor Worker as
                   susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
-                    val location = request.target;
+                    val location = request.dispatch_handler;
                     await request.respond(200, "text/plain", location);
                     return;
                   }

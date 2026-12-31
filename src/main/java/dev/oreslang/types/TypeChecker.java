@@ -4393,6 +4393,14 @@ public final class TypeChecker {
             }
             env.lookup(binding.name()).strictRecordWidths = Map.copyOf(recordWidths);
             env.lookup(binding.name()).strictTupleWidths = Map.copyOf(tupleWidths);
+            // Inferred fresh literal arrays carry an exact int witness for a
+            // single direct readonly traversal, only while never otherwise
+            // referenced. Do not reconstruct container precision from erased INT.
+            if (closedAotNominals && binding.kind() != Ast.BindingKind.LET
+                    && binding.declaredType() == null && actual instanceof ListType list
+                    && list.element() == Primitive.INT && freshIntArrayLiteral(binding.initializer())) {
+                env.lookup(binding.name()).strictFreshIntArray = true;
+            }
             if (strictAttoEquality) {
                 Ast.TypeRef sourceType = binding.declaredType();
                 if (sourceType == null && binding.kind() == Ast.BindingKind.VAL
@@ -4877,7 +4885,18 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.ForOfStmt loop) {
+            // A same-block fixed literal owner cannot have been observed or
+            // aliased before its first use. The traversal itself may not
+            // refer back to that owner, so later iterations cannot change its
+            // element precision. A direct literal requires no owner witness.
+            Env.Binding freshArray = closedAotNominals && loop.iterable() instanceof Ast.NameExpr name
+                    ? env.bindings.get(name.name()) : null;
+            boolean freshInt = closedAotNominals && !loop.asyncIteration() && !loop.mutableReferent()
+                    && loop.bindingKind() == Ast.BindingKind.CONST
+                    && (freshIntArrayLiteral(loop.iterable()) || freshArray != null
+                        && freshArray.strictFreshIntArray && freshArray.strictArrayReferences == 0);
             Type iterable = typeOf(loop.iterable(), env, generics, self);
+            int referencesAtEntry = freshArray == null ? 0 : freshArray.strictArrayReferences;
             Map<Env.Binding, Set<String>> afterIterable = env.initializationSnapshot();
             Type element;
             if (loop.asyncIteration()) {
@@ -4903,7 +4922,12 @@ public final class TypeChecker {
                     element, loop.mutableReferent(),
                     "for-of binding '" + loop.bindingName() + "'");
             loopEnv.define(loop.bindingName(), element, loop.bindingKind());
+            boolean provedIntElement = freshInt && iterable instanceof ListType list && list.element() == Primitive.INT
+                    && element == Primitive.INT;
+            if (provedIntElement) loopEnv.defineStrictSourceType(loop.bindingName(), Ast.TypeRef.simple("int"));
             checkLoopBlock(loop.body(), loopEnv, generics, expectedReturn, self);
+            if (provedIntElement && freshArray != null && freshArray.strictArrayReferences != referencesAtEntry)
+                throw new IllegalArgumentException("ATTO_STRICT_UNRESOLVED_NUMERIC_WIDTH: fresh literal traversal cannot reference its array owner");
             env.restoreInitialization(afterIterable);
             return;
         }
@@ -5137,6 +5161,7 @@ public final class TypeChecker {
             }
             Env.Binding local = env.lookup(name.name());
             if (local != null) {
+                if (local.strictFreshIntArray) local.strictArrayReferences++;
                 if (local.hasUninitializedFields()) {
                     throw new IllegalArgumentException(
                             "explicit struct binding '" + name.name()
@@ -15711,6 +15736,12 @@ public final class TypeChecker {
         return false;
     }
 
+    private static boolean freshIntArrayLiteral(Ast.Expr expression) {
+        return expression instanceof Ast.ListExpr literal && literal.explicitArrayConstructor()
+                && !literal.elements().isEmpty()
+                && literal.elements().stream().allMatch(element -> contextualIntegerLiteral(element) != null);
+    }
+
     private String strictNumericSource(Ast.Expr expr, Env env) {
         if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
                 && transfer.operation().equals("$binding_transfer") && transfer.arguments().size() == 1) {
@@ -19655,6 +19686,8 @@ public final class TypeChecker {
             private Ast.ClassDecl exactNewClass;
             private Map<String, String> strictRecordWidths = Map.of();
             private Map<Integer, String> strictTupleWidths = Map.of();
+            private boolean strictFreshIntArray;
+            private int strictArrayReferences;
 
             private Binding(Type type, Ast.BindingKind kind, Set<String> uninitializedFields) {
                 this.type = type;

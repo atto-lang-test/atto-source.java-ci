@@ -72,4 +72,44 @@ final class StaticAotScalarProvenanceTest {
                 """);
         assertThrows(RuntimeException.class, () -> LinkedProgramRunner.validateStaticSourceGraph(entry, Map.of()));
     }
+
+    private static final String LITERAL_TRAVERSAL = """
+            pub fnc main(): int {
+              val powers = Array.of(-100, -10, -1);
+              let int remaining = -123;
+              for (const power of powers) {
+                set remaining <- remaining - power;
+              }
+              return remaining;
+            }
+            """;
+
+    @Test
+    void firstReadonlyLiteralTraversalRetainsExactElementWidth() throws Exception {
+        Path entry = source("literal-array.atto", LITERAL_TRAVERSAL);
+        Path output = root.resolve("literal-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            assertEquals(-12L, loader.loadClass(generated.binaryName()).getMethod("run").invoke(null));
+        }
+    }
+
+    @Test
+    void previouslyReferencedArrayCannotAttestLiteralElementWidth() throws Exception {
+        Path entry = source("array-prior-use.atto", LITERAL_TRAVERSAL.replace("let int remaining",
+                "powers.add(7); let int remaining"));
+        var failure = assertThrows(RuntimeException.class,
+                () -> LinkedProgramRunner.validateStaticSourceGraph(entry, Map.of()));
+        assertTrue(failure.getMessage().contains("ATTO_STRICT_UNRESOLVED_NUMERIC_WIDTH"), failure::toString);
+    }
+
+    @Test
+    void loopBodyCannotModifyOwnerAssumedToRetainLiteralWidth() throws Exception {
+        Path entry = source("array-loop-use.atto", LITERAL_TRAVERSAL.replace("set remaining",
+                "powers.add(7); set remaining"));
+        var failure = assertThrows(RuntimeException.class,
+                () -> LinkedProgramRunner.validateStaticSourceGraph(entry, Map.of()));
+        assertTrue(failure.getMessage().contains("ATTO_STRICT_UNRESOLVED_NUMERIC_WIDTH"), failure::toString);
+    }
+
 }

@@ -531,6 +531,14 @@ public final class HttpReceiveAotCompiler {
                 };
                 return expr(kind, value.java());
             }
+            if (e instanceof Ast.CallExpr clock && !clock.typeArgumentsPresent()
+                    && clock.origin() == Ast.CallOrigin.DIRECT && clock.arguments().isEmpty()
+                    && clock.callee() instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr root
+                    && root.name().equals("process") && !locals.containsKey(root.name()) && !mail.equals(root.name())
+                    && !shadowsBuiltin(owner, root.name())) {
+                if (member.member().equals("monotonic_ns")) return expr(Kind.INT, "System.nanoTime()");
+                if (member.member().equals("unix_ms")) return expr(Kind.INT, "System.currentTimeMillis()");
+            }
             if (sealedActor != null && e instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
                     && call.origin() == Ast.CallOrigin.DIRECT) {
                 if (call.callee() instanceof Ast.NameExpr name && name.name().equals("to_string")
@@ -559,8 +567,18 @@ public final class HttpReceiveAotCompiler {
             if (e instanceof Ast.MemberExpr m && m.receiver() instanceof Ast.NameExpr n) {
                 if (receiving && n.name().equals(mail) && m.member().equals("value"))
                     return expr(Kind.TEXT, "token");
-                if (m.member().equals("operation_id") && local(n.name()).kind == Kind.EXCHANGE)
-                    return expr(Kind.TEXT, local(n.name()).javaName + ".operationId()");
+                Local receiver = local(n.name());
+                if (receiver.kind == Kind.EXCHANGE) {
+                    var property = HttpExchangeAotProperties.resolve(m.member());
+                    if (property != null) {
+                        Kind kind = switch (property.scalar()) {
+                            case TEXT -> Kind.TEXT;
+                            case INT -> Kind.INT;
+                            case BOOL -> Kind.BOOL;
+                        };
+                        return expr(kind, property.read(receiver.javaName));
+                    }
+                }
             }
             if (e instanceof Ast.BinaryExpr b && Set.of("eq", "neq").contains(b.operator())) {
                 Expr lhs = expression(b.left(), depth + 1), rhs = expression(b.right(), depth + 1);
@@ -603,8 +621,8 @@ public final class HttpReceiveAotCompiler {
                         return expr(scalarKind(accessor.kind()), exchange.javaName + "." + accessor.javaName() + "()");
                     }
                     if (exchange.kind != Kind.EXCHANGE) throw unsupported("unsupported method receiver");
-                    if (m.member().equals("query") && args.size() == 1)
-                        return expr(Kind.TEXT, exchange.javaName + ".query(" + scalar(args.getFirst(), Kind.TEXT, depth) + ")");
+                    if (Set.of("header", "query").contains(m.member()) && args.size() == 1)
+                        return expr(Kind.TEXT, exchange.javaName + "." + m.member() + "(" + scalar(args.getFirst(), Kind.TEXT, depth) + ")");
                     if (m.member().equals("body_text") && args.isEmpty() && receiving)
                         return expr(Kind.BODY, exchange.javaName + ".bodyText()");
                     if (m.member().equals("set_header") && args.size() == 2)

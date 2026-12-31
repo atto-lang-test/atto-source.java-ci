@@ -28,6 +28,14 @@ final class HttpRootAotCompilerTest {
               susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
                 await sleep(1ms);
+                val int admitted = request.admitted_ns;
+                val int now = process.monotonic_ns();
+                val incoming = request.header("X-Client-Test");
+                request.set_header("X-Client-Echo", incoming);
+                val timing = request.server_timing;
+                val request_id = request.request_id;
+                request.set_header("Server-Timing", timing);
+                request.set_header("X-Request-Id", request_id);
                 request.set_header("X-Actor-Mode", "shared");
                 await request.respond(200, "text/plain", "shared");
                 return;
@@ -102,6 +110,9 @@ final class HttpRootAotCompilerTest {
                 assertEquals(200, shared.statusCode());
                 assertEquals("shared", shared.body());
                 assertEquals("shared", shared.headers().firstValue("X-Actor-Mode").orElseThrow());
+                assertTrue(shared.headers().firstValue("Server-Timing").orElseThrow().contains("move-to-claim;dur="));
+                assertFalse(shared.headers().firstValue("X-Request-Id").orElseThrow().isBlank());
+                assertEquals("client-value", shared.headers().firstValue("X-Client-Echo").orElseThrow());
                 var isolated = client.send(request(port, "/isolated", body), HttpResponse.BodyHandlers.ofString());
                 assertEquals(201, isolated.statusCode());
                 assertEquals(body, isolated.body());
@@ -202,7 +213,7 @@ final class HttpRootAotCompilerTest {
 
     private static HttpRequest request(int port, String path, String body) {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
-                .timeout(Duration.ofSeconds(5));
+                .timeout(Duration.ofSeconds(5)).header("X-Client-Test", "client-value");
         return (body.isEmpty() ? request.GET() : request.POST(HttpRequest.BodyPublishers.ofString(body))).build();
     }
 

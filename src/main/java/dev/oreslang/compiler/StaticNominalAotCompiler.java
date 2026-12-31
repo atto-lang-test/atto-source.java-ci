@@ -1325,14 +1325,14 @@ public final class StaticNominalAotCompiler {
                 case "isolated" -> copy(BOOL, receiver + "isolated()");
                 default -> throw unsupported("unsupported hosted handler property " + name);
             };
-            return switch (name) {
-                case "method", "target" -> copy(TEXT, receiver + name + "()");
-                case "operation_id" -> copy(TEXT, receiver + "operationId()");
-                case "request_id" -> copy(TEXT, receiver + "requestId()");
-                case "path_size" -> copy(INT, "(long)" + receiver + "pathSize()");
-                case "can_respond" -> copy(BOOL, receiver + "canRespond()");
-                default -> throw unsupported("unsupported hosted exchange property " + name);
+            var property = HttpExchangeAotProperties.resolve(name);
+            if (property == null) throw unsupported("unsupported hosted exchange property " + name);
+            Type type = switch (property.scalar()) {
+                case TEXT -> TEXT;
+                case INT -> INT;
+                case BOOL -> BOOL;
             };
+            return copy(type, property.read(value.code));
         }
 
         private Value httpMethod(Ast.Expr receiverExpr, Value value, String name, Ast.CallExpr call, int depth) {
