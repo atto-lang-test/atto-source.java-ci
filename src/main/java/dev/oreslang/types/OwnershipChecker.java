@@ -122,6 +122,8 @@ public final class OwnershipChecker {
     private BorrowMirLoanReplayV3.Collector loanV3;
     private final RuntimeParkingLoanGraph runtimeParking = new RuntimeParkingLoanGraph();
     private Object currentParkingCallable;
+    /** Only this exact expression may discard a freshly staged response receipt. */
+    private Ast.Expr discardedExpression;
     private int lambdaBodyDepth;
     // Conservative stand-in only for unproved call targets in the staged typed lane.
     private final Object unresolvedParkingTarget = new Object();
@@ -1776,7 +1778,14 @@ public final class OwnershipChecker {
             return;
         }
         if (stmt instanceof Ast.ExprStmt expression) {
-            ValueInfo value = checkExpr(expression.expression(), scope, false);
+            Ast.Expr previousDiscard = discardedExpression;
+            discardedExpression = expression.expression();
+            ValueInfo value;
+            try {
+                value = checkExpr(expression.expression(), scope, false);
+            } finally {
+                discardedExpression = previousDiscard;
+            }
             if (containsMutexGuardType(value.type)) {
                 throw error(E_GUARD, "guard-bearing values cannot be discarded; bind the result with val and release/await it");
             }
@@ -3486,6 +3495,9 @@ public final class OwnershipChecker {
             if (concreteReceiver == null) concreteReceiver = receiverValue.type;
             if (concreteReceiver != null && concreteReceiver.isBorrow()) {
                 concreteReceiver = concreteReceiver.borrowedTarget();
+            }
+            if (borrowedHttpResponseReceiver(member, receiverValue, concreteReceiver, scope)) {
+                throw error(E_BORROW, "HTTP response on a borrowed exchange requires a direct discarded call");
             }
             if (concreteReceiver != null
                     && (concreteReceiver.name().equals("QueuePush")
@@ -5320,6 +5332,24 @@ public final class OwnershipChecker {
                 concreteReceiver = receiverValue.type.isBorrow()
                         ? receiverValue.type.borrowedTarget() : receiverValue.type;
             }
+            if (borrowedHttpResponseReceiver(member, receiverValue, concreteReceiver, scope)) {
+                // Staging the response is synchronous. Its affine receipt can
+                // be retired by discarding this direct middleware operation,
+                // but cannot escape the receiver's call-scoped loan.
+                if (discardedExpression != call) {
+                    throw error(E_BORROW, "HTTP response Future from a borrowed exchange cannot escape the call-scoped loan");
+                }
+                ensureMutableReceiver(member.receiver(), scope, "HTTP response");
+                recordUnresolvedRuntimeParkingCall(scope, "HTTP response");
+                for (Ast.Expr argument : call.arguments()) {
+                    ValueInfo checked = checkExpr(argument, scope, true);
+                    if (containsMutexGuardType(checked.type)) {
+                        throw error(E_GUARD, "guard-bearing values cannot cross an HTTP response boundary");
+                    }
+                }
+                return new ValueInfo(new Ast.TypeRef("Future",
+                        List.of(Ast.TypeRef.simple("void")), false), ValueKind.MOVE_ONLY, null);
+            }
             // Do not let a chained factory call or a projected mutex receiver
             // evade the nested-lock gate above, which handles named locals.
             // TypeChecker already recognizes these builtin receiver types.
@@ -7123,6 +7153,25 @@ public final class OwnershipChecker {
         if (isBorrowValue(value) || containsBorrowType(value.type)) {
             throw error(E_LOAN_SUSPEND, operation + "; retained suspension operand requires owned authority");
         }
+    }
+
+    private boolean borrowedHttpResponseReceiver(Ast.MemberExpr member, ValueInfo receiver,
+                                                 Ast.TypeRef concrete, Scope scope) {
+        if (concrete == null || !concrete.equals(Ast.TypeRef.simple("HttpExchange"))
+                || findClass("HttpExchange") != null || hasLocalTypeAliasNamed("HttpExchange")
+                || !Set.of("respond", "respond_bytes", "respond_response").contains(member.member())) {
+            return false;
+        }
+        if (isBorrowValue(receiver)) return true;
+        // A projection must not erase the loan of its containing owner.
+        Ast.Expr base = projectionBase(member.receiver());
+        if (!(base instanceof Ast.NameExpr name)) return false;
+        VarState state = scope.lookup(name.name());
+        if (state == null) return false;
+        return state.kind == ValueKind.IMM_BORROW || state.kind == ValueKind.MUT_BORROW
+                || state.type.isBorrow() || state.aggregateSources.stream().anyMatch(source ->
+                        source.kind == ValueKind.IMM_BORROW || source.kind == ValueKind.MUT_BORROW
+                                || source.type.isBorrow());
     }
 
     private boolean isBorrowValue(ValueInfo value) {
