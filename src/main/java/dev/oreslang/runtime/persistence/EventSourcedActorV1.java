@@ -7,6 +7,7 @@ import java.nio.ByteBuffer;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -18,7 +19,8 @@ import java.util.concurrent.TimeUnit;
  * Runs one event-sourced durable actor. The order of steps is fixed here:
  *
  * <pre>
- * open:    fence older owners, then replay every stored event
+ * open:    fence older owners, then take the state stored with the last
+ *          command, or replay every event if apply_event has changed
  * command: look up the operation, decide, check that the events can be
  *          replayed, store them, publish the new state, reply
  * </pre>
@@ -66,6 +68,7 @@ public final class EventSourcedActorV1 implements AutoCloseable {
     private final SqliteCommandPersistence store;
     private final EventSourcedProgramV1 program;
     private final Probe probe;
+    private final byte[] rules;
     private final CompletableFuture<Reply> ready = new CompletableFuture<>();
     private final CompletableFuture<Void> stopped = new CompletableFuture<>();
 
@@ -85,6 +88,8 @@ public final class EventSourcedActorV1 implements AutoCloseable {
         this.store = Objects.requireNonNull(store);
         this.program = Objects.requireNonNull(program);
         this.probe = Objects.requireNonNull(probe);
+        this.rules = program.replayRules().clone();
+        if (rules.length != 32) throw new IllegalArgumentException("replay rules must be a SHA-256 digest");
     }
 
     /**
@@ -155,18 +160,35 @@ public final class EventSourcedActorV1 implements AutoCloseable {
     }
 
     private void recover() {
-        guarded(() -> ActorPersistenceBridge.onCommandRecoveryInCurrentActor(activation, store,
-            (recovery, error) -> guarded(() -> {
+        guarded(() -> ActorPersistenceBridge.onCommandHeadInCurrentActor(activation, store,
+            (head, error) -> guarded(() -> {
                 if (error != null) { abandon(code(error)); return; }
-                long state = program.initialState();
-                for (SqliteCommandPersistence.Event event : recovery.events()) {
+                if (head.last() != null && currentRules(head.last().resultBytes()))
+                    recovered(state(head.last().resultBytes()), head.version());
+                else replay(program.initialState(), 0);
+            })));
+    }
+
+    /** Folds one page, then asks for the next one, so a stream can be any length. */
+    private void replay(long from, long after) {
+        ActorPersistenceBridge.onCommandReplayPageInCurrentActor(activation, store, after,
+            (page, error) -> guarded(() -> {
+                if (error != null) { abandon(code(error)); return; }
+                long state = from;
+                for (SqliteCommandPersistence.Event event : page.events()) {
                     if (event.schemaVersion() != SCHEMA) throw new IllegalStateException("UNKNOWN_EVENT_SCHEMA");
                     state = program.applyEvent(state, decode(event.payload()));
                 }
-                publish(state, recovery.version());
-                ready.complete(new Reply(Status.COMMITTED, state, recovery.version(), false, ""));
-                next();
-            })));
+                long version = after + page.events().size();
+                if (version < page.version()) replay(state, version);
+                else recovered(state, version);
+            }));
+    }
+
+    private void recovered(long state, long version) {
+        publish(state, version);
+        ready.complete(new Reply(Status.COMMITTED, state, version, false, ""));
+        next();
     }
 
     private void next() {
@@ -224,7 +246,7 @@ public final class EventSourcedActorV1 implements AutoCloseable {
         long next = candidate;
         probe.beforeAppend(request.operation());
         ActorPersistenceBridge.onCommandCompletionInCurrentActor(activation, store, request.operation(),
-            memory.readLong(Long.BYTES), SCHEMA, request.bytes(), events, encode(next),
+            memory.readLong(Long.BYTES), SCHEMA, request.bytes(), events, result(next),
             (receipt, error) -> guarded(() -> {
                 // The error can come from the check after a successful commit.
                 if (error != null) { abandon(code(error)); return; }
@@ -241,7 +263,7 @@ public final class EventSourcedActorV1 implements AutoCloseable {
     }
 
     private static void committed(Request request, SqliteCommandPersistence.Receipt receipt, boolean duplicate) {
-        request.reply().complete(new Reply(Status.COMMITTED, decode(receipt.resultBytes()),
+        request.reply().complete(new Reply(Status.COMMITTED, state(receipt.resultBytes()),
             receipt.lastVersion(), duplicate, ""));
     }
 
@@ -286,6 +308,15 @@ public final class EventSourcedActorV1 implements AutoCloseable {
         return error instanceof SqliteCommandPersistence.CommandError known ? known.code
             : error instanceof ArithmeticException ? "ArithmeticOverflowError"
             : error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+    }
+
+    /** A command's stored result: the state after it, then the rules that produced that state. */
+    private byte[] result(long state) {
+        return ByteBuffer.allocate(Long.BYTES + rules.length).putLong(state).put(rules).array();
+    }
+    private static long state(byte[] result) { return ByteBuffer.wrap(result).getLong(); }
+    private boolean currentRules(byte[] result) {
+        return Arrays.equals(result, Long.BYTES, result.length, rules, 0, rules.length);
     }
 
     private static byte[] encode(long value) { return ByteBuffer.allocate(Long.BYTES).putLong(value).array(); }
