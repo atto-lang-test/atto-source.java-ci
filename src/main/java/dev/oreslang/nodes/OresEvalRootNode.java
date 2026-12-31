@@ -7834,8 +7834,13 @@ public final class OresEvalRootNode extends RootNode {
                                 "suspends continuation resumed on a different SourceTask");
                     }
                     if (delivered[0]) {
+                        // The result was already delivered, so this failure comes from
+                        // the caller's own next step (`a[index()]` out of range) and only
+                        // unwound through the callee's block. Report it unchanged.
+                        if (flow.failure() instanceof RuntimeException failure) throw failure;
+                        if (flow.failure() instanceof Error failure) throw failure;
                         throw new IllegalStateException(
-                                "suspends function continuation delivered twice");
+                                "suspends function continuation delivered twice", flow.failure());
                     }
                     delivered[0] = true;
                     task.inlineSuspendsDepth--;
@@ -12807,8 +12812,8 @@ public final class OresEvalRootNode extends RootNode {
                         if (text.length() > maxCodepoints * 2) {
                             throw new IllegalArgumentException("string.codepoints exceeds 65536 scalar limit");
                         }
-                        java.util.ArrayList<Long> values =
-                                new java.util.ArrayList<>(Math.min(text.length(), maxCodepoints));
+                        NativeAttoSequence values = new NativeAttoSequence("Array");
+                        values.ensureCapacity(Math.min(text.length(), maxCodepoints));
                         for (int offset = 0; offset < text.length();) {
                             if (values.size() == maxCodepoints) {
                                 throw new IllegalArgumentException("string.codepoints exceeds 65536 scalar limit");
