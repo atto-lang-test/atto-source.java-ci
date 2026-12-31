@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.util.LibraryLoaderUtil;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -41,6 +42,12 @@ final class DurableActorCrashTest {
         String source = new String(DurableActorCrashTest.class
             .getResourceAsStream("/durable-actor/bank_account.atto").readAllBytes(), StandardCharsets.UTF_8);
         EventSourcedActorSourceV1.compile(source, guests);
+        // Every owner loads this copy. By default the driver unpacks a new one at
+        // each start, and macOS can take 15 seconds to check a new library.
+        try (var library = DurableActorCrashTest.class.getResourceAsStream(
+                LibraryLoaderUtil.getNativeLibResourcePath() + "/" + LibraryLoaderUtil.getNativeLibName())) {
+            Files.copy(library, guests.resolve(LibraryLoaderUtil.getNativeLibName()));
+        }
     }
 
     @AfterEach
@@ -58,7 +65,9 @@ final class DurableActorCrashTest {
             String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
             errors = folder.resolve("owner-" + epoch + ".err");
             process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-cp", classpath,
+                "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC",
+                "-Dorg.sqlite.lib.path=" + guests, "-Dorg.sqlite.lib.name=" + LibraryLoaderUtil.getNativeLibName(),
+                "-cp", classpath,
                 DurableBankOwnerMain.class.getName(), database().toString(), Long.toString(epoch), guests.toString())
                 .redirectError(errors.toFile()).start();
             owners.add(this);
