@@ -1061,7 +1061,11 @@ public final class OresEvalRootNode extends RootNode {
             return out.toString();
         }
 
-        /** Fields whose declared initializer is a compile-time literal of the field's type. */
+        /**
+         * Fields a live actor can be given in an upgrade: the declared initializer
+         * is a compile-time literal of the field's type, and on_start does not
+         * replace it. An upgraded incarnation never runs the candidate's on_start.
+         */
         private java.util.Set<String> constantInitializedFields(Ast.ClassDecl klass) {
             java.util.Set<String> constant = new java.util.LinkedHashSet<>();
             for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
@@ -1069,6 +1073,8 @@ public final class OresEvalRootNode extends RootNode {
                     constant.add(SealedActorState.sourceName(field.name()));
                 }
             }
+            constant.removeAll(SealedActorState.assignedFields(
+                    findMethod(klass, CallableSelector.instance("on_start", 0)), callableSlots.get(klass).values()));
             return constant;
         }
 
@@ -16301,8 +16307,10 @@ public final class OresEvalRootNode extends RootNode {
                         Ast.VerifiedI64.DIVIDE -> verifiedI64(op, integralLong(left), integralLong(right));
                 case "+" -> add(left, right); case "-" -> numeric(left, right, '-'); case "*" -> numeric(left, right, '*');
                 case "/" -> numeric(left, right, '/'); case "%" -> numeric(left, right, '%');
-                case "eq", "==" -> valueEquals(left, right);
-                case "neq", "!=" -> !valueEquals(left, right);
+                case "eq" -> valueEquals(left, right);
+                case "neq" -> !valueEquals(left, right);
+                case "==" -> sameValueOrObject(left, right);
+                case "!=" -> !sameValueOrObject(left, right);
                 case "is" -> identityEquals(left, right);
                 case "<", "<=", ">", ">=" -> orderedCompare(left, right, op);
                 case "&" -> integralLong(left) & integralLong(right);
@@ -16373,6 +16381,24 @@ public final class OresEvalRootNode extends RootNode {
             return false;
         }
 
+        /**
+         * {@code ==}: the same object for class instances and mutable sequences,
+         * and the same answer as {@code eq} for every type without identity.
+         */
+        private boolean sameValueOrObject(Object left, Object right) {
+            return hasIdentity(left) || hasIdentity(right)
+                    ? identityEquals(left, right)
+                    : valueEquals(left, right);
+        }
+
+        private static boolean hasIdentity(Object value) {
+            return value instanceof OresObject
+                    || value instanceof Object[]
+                    || value instanceof List<?> && !(value instanceof TupleList)
+                    || value instanceof Map<?, ?> && !(value instanceof ReadonlyRecordValue)
+                            && !(value instanceof MutableStructValue);
+        }
+
         private boolean valueEquals(Object left, Object right) {
             return valueEquals(left, right, new IdentityHashMap<>());
         }
@@ -16411,8 +16437,21 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
 
-            // Class/actor instances have identity equality by default.
-            if (left instanceof OresObject || right instanceof OresObject) return false;
+            // Class instances compare field by field. Sealed actor state is not
+            // readable from outside its actor, so it never equals another object.
+            if (left instanceof OresObject || right instanceof OresObject) {
+                if (!(left instanceof OresObject a) || !(right instanceof OresObject b)
+                        || a.klass != b.klass || a.sealed != null || b.sealed != null
+                        || a.fields.size() != b.fields.size()) {
+                    return false;
+                }
+                if (comparisonPairSeen(left, right, seen)) return true;
+                for (Map.Entry<String, Object> field : a.fields.entrySet()) {
+                    if (!b.fields.containsKey(field.getKey())
+                            || !valueEquals(field.getValue(), b.fields.get(field.getKey()), seen)) return false;
+                }
+                return true;
+            }
 
             if (left instanceof ActorRuntime.ActorId || right instanceof ActorRuntime.ActorId) {
                 return left instanceof ActorRuntime.ActorId
