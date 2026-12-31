@@ -7925,7 +7925,14 @@ public final class OwnershipChecker {
         CallSignature signature = specializeCall(
                 generics, method.genericParameters(), method.parameters(), method.returnType(), call, scope,
                 genericBindings(slot.owner().genericParameters(), slot.type().arguments()));
-        List<Ast.Param> parameters = signature.parameters().stream().map(this::lentByInterface).toList();
+        // A `self` formal is an object of the interface type, so it is lent too.
+        // requireLoansKept does not cover it: an implementation may return it.
+        List<Ast.Param> parameters = signature.parameters().stream()
+                .map(param -> param.type() != null && param.type().name().equals("self") && !param.consuming()
+                        && !param.mutable() && !param.type().isBorrow()
+                        ? new Ast.Param(Ast.TypeRef.borrowed(slot.type(), false), param.name(), false, false)
+                        : lentByInterface(param))
+                .toList();
         recordUnresolvedRuntimeParkingCall(scope, "unresolved interface dispatch " + method.name());
 
         VarState receiver = null;
