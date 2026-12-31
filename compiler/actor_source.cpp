@@ -1,4 +1,5 @@
 #include "compiler/actor_source.hpp"
+#include "include/atto/primitive_spelling.hpp"
 #include <charconv>
 #include <set>
 #include <vector>
@@ -51,7 +52,8 @@ class Parser final {
         } else if (std::string_view(":(),;=+-{}|.<>").find(static_cast<char>(c)) == std::string_view::npos) {
             fail("unsupported actor syntax");
         }
-        token_ = source_.substr(token_at_, next_byte_ - token_at_);
+        token_ = atto::forge::resolve_type_word(
+            source_.substr(token_at_, next_byte_ - token_at_), token_ == ".");
     }
     [[noreturn]] void fail(const char* reason) const {
         throw std::runtime_error(std::string("actor source: ") + reason + " at byte " + std::to_string(token_at_));
@@ -79,6 +81,7 @@ class Parser final {
             "then", "trait", "true", "type", "void", "while", "xor",
             "panic", "raise", "throw", "trap"
         };
+        if (atto::forge::primitive_name(name)) fail("reserved actor identifier");
         for (const auto keyword : reserved)
             if (name == keyword) fail("reserved actor identifier");
         return name;

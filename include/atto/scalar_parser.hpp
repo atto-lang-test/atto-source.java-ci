@@ -2,6 +2,7 @@
 #include "measure_prelude.hpp"
 // Restricted native Atto scalar parser: one main() with a scalar return.
 #include "atto/scalar_lexer.hpp"
+#include "atto/primitive_spelling.hpp"
 #include "atto/reusable_slot.hpp"
 #include "atto/point_placement.hpp"
 #include "atto/flat_placement.hpp"
@@ -712,8 +713,14 @@ class Parser {
            a.offset + a.length == b.offset;
   }
   [[nodiscard]] std::string_view text() const {
-    const auto& t = current();
-    return source_.substr(t.offset, t.length);
+    return word_at(pos_);
+  }
+  // Source spelling of a token, with import-free primitive names resolved.
+  [[nodiscard]] std::string_view word_at(std::size_t i) const {
+    const auto& t = tokens_[i];
+    const auto word = source_.substr(t.offset, t.length);
+    return t.kind == Kind::name
+        ? resolve_type_word(word, i > 0 && tokens_[i-1].kind == Kind::dot) : word;
   }
   void fail(ParseError error) {
     if (out_.error == ParseError::none) {
@@ -1409,7 +1416,7 @@ class Parser {
   // Deliberately bounded closed literal subset. All field payloads are
   // typed integer literals; no implicit runtime allocation or owned alias.
   [[nodiscard]] bool record_label(std::string_view n) const {
-    if(n.empty()||n.size()>64||(!(n[0]>='a'&&n[0]<='z')&&!portable_nonascii_name_start(unicode_at(n,0).value))||known_name(n))return false;
+    if(n.empty()||n.size()>64||(!(n[0]>='a'&&n[0]<='z')&&!portable_nonascii_name_start(unicode_at(n,0).value))||known_name(n)||primitive_name(n))return false;
     for(auto s:{"val","let","int","i64","i32","bool","float","string","void","return","self","main","fnc","pub","define","type","where","as","and","units","in","true","false","if","else","end","begin","while","loop","sync","task","await","suspends","infer","new","match","const","mut","using","unit","dimension","with","spawn","actor","class","record","struct","_"})if(n==s)return false;
     return true;
   }
@@ -1428,7 +1435,6 @@ class Parser {
   [[nodiscard]] bool local_pair_ahead() {
     if(current().kind!=Kind::name||text()!="const"||pos_+2>=tokens_.size())return false;
     if(tokens_[pos_+1].kind!=Kind::name)return false;
-    auto word_at=[&](std::size_t n){const auto& t=tokens_[n];return source_.substr(t.offset,t.length);};
     if(word_at(pos_+1)=="Pair"&&tokens_[pos_+2].kind==Kind::lt)return true;
     if(tokens_[pos_+2].kind==Kind::colon_assign)return true;
     return pos_+4<tokens_.size()&&tokens_[pos_+2].kind==Kind::equals&&
@@ -1512,7 +1518,7 @@ class Parser {
       if(local_product_ahead()){found=true;break;}
       auto i=pos_+1;
       if(tokens_[i].kind!=Kind::name)break;
-      if(source_.substr(tokens_[i].offset,tokens_[i].length)=="int")++i;
+      if(word_at(i)=="int")++i;
       if(i+3>=tokens_.size()||tokens_[i].kind!=Kind::name||tokens_[i+1].kind!=Kind::equals)break;
       i+=2;
       if(tokens_[i].kind==Kind::minus)++i;
@@ -1658,7 +1664,7 @@ class Parser {
     return root;
   }
   [[nodiscard]] bool binding_name(std::string_view n) const {
-    if(n.empty()||(!(n[0]>='a'&&n[0]<='z')&&!portable_nonascii_name_start(unicode_at(n,0).value))||known_name(n))return false;
+    if(n.empty()||(!(n[0]>='a'&&n[0]<='z')&&!portable_nonascii_name_start(unicode_at(n,0).value))||known_name(n)||primitive_name(n))return false;
     for(auto s:{"val","let","int","i64","i32","bool","float","string","void","return","self","main","fnc","pub","define","type","where","as","and","units","in","true","false","if","else","end","begin","while","loop","sync","task","await","suspends","infer","new","match","const","mut","using","unit","dimension","_"})if(n==s)return false;
     for(const auto& b:bindings_)if(b.first==n)return false;
     for(const auto& a:strict_arrays_)if(a.first==n)return false;
@@ -2688,7 +2694,7 @@ class Parser {
       const auto& fnc_token=tokens_[fnc_pos];
       if(fnc_token.kind!=Kind::name||source_.substr(fnc_token.offset,fnc_token.length)!="fnc")break;
       const auto& next=tokens_[fnc_pos+1];
-      const auto spelling=source_.substr(next.offset,next.length);
+      const auto spelling=word_at(fnc_pos+1);
       if(spelling=="main"||next.kind==Kind::lt)break;
       if((spelling=="int"||spelling=="infer")&&fnc_pos+2<tokens_.size()&&tokens_[fnc_pos+2].kind==Kind::left_arrow)break;
       // Closed ordinary scalar executable only: do not admit verified/refined
@@ -3762,7 +3768,7 @@ struct ScalarCallableSchedule {
   std::vector<Decl> decls;
   std::size_t p=0;
   auto is=[&](std::size_t i,Kind k,std::string_view word={}) {
-    return i<ts.size()&&ts[i].kind==k&&(word.empty()||src.substr(ts[i].offset,ts[i].length)==word);
+    return i<ts.size()&&ts[i].kind==k&&(word.empty()||resolve_primitive(src.substr(ts[i].offset,ts[i].length))==word);
   };
   auto take=[&](Kind k,std::string_view word={}) {
     if(!is(p,k,word))return false;

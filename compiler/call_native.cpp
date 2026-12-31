@@ -1,6 +1,7 @@
 #include <set>
 #include "compiler/source_utf8.hpp"
 #include "include/atto/portable_unicode_identifier.hpp"
+#include "include/atto/primitive_spelling.hpp"
 #include "compiler/with_source_gate.hpp"
 #include "compiler/topic_publish_source_gate.hpp"
 #include "compiler/call_native.hpp"
@@ -171,7 +172,7 @@ class Parser {
       if(target==names_.end() || writes_.contains(symbol))
         fail("E_IF_EFFECT: unresolved or mutating conditional callee");
       if(!checked.insert(target->second).second) continue;
-      for(const auto& node:module_.functions.at(target->second).nodes)
+      for(const auto& node:module_.functions.at(static_cast<std::size_t>(target->second)).nodes)
         if(node.callee>=0) value_calls_.insert(node.name);
     }
     verify(module_);
@@ -750,7 +751,7 @@ class Parser {
       token_={{},begin};
       fail("invalid character");
     }
-    token_={text_.substr(begin,at_-begin),begin};
+    token_={atto::forge::resolve_type_word(text_.substr(begin,at_-begin),token_.text=="."),begin};
     if (token_.text=="and" || token_.text=="or" || token_.text=="xor")
       fail("reserved logical word; use typed symbolic operators");
     // The native-call profile has no trusted module graph, typed symbol table,
@@ -779,6 +780,7 @@ class Parser {
   std::string identifier() {
     if (!name_start(token_.text)) fail("expected identifier");
     if (reserved_predicate_word(token_.text)) fail("reserved predicate word");
+    if (atto::forge::sized_primitive_name(token_.text)) fail("reserved primitive type name");
     if(matcher_constants_.contains(std::string(token_.text))) fail("compile-time Pattern cannot escape or be shadowed");
     if (token_.text=="return?" || token_.text=="return?=")
       fail("conditional return marker is statement-only");

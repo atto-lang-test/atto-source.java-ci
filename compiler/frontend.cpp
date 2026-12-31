@@ -7,6 +7,7 @@
 #include "compiler/pipe_template_segments_v1.hpp"
 #include "include/atto/portable_unicode_identifier.hpp"
 #include "include/atto/decimal_i64.hpp"
+#include "include/atto/primitive_spelling.hpp"
 #include <algorithm>
 #include <charconv>
 #include <memory>
@@ -282,7 +283,8 @@ class Parser {
           source_.substr(at_,3)!="\xE2\x80\xA2" &&
           !(static_bool_ && source_.substr(at_,2)=="¬"))
         error(source_.substr(at_,2)=="¬" ? "unexpected token: invalid character" : "invalid character");
-      tok_={Kind::Word,source_.substr(start,at_-start),start};
+      tok_={Kind::Word,atto::forge::resolve_type_word(source_.substr(start,at_-start),
+            tok_.kind==Kind::Punct && tok_.text=="."),start};
       if (tok_.text=="with" && source_syntax::with_update_brace_follows(source_,at_))
         error("WITH_BACKEND_UNSUPPORTED: immutable with requires typed ownership, owned layout and checked drop lowering");
       if (tok_.text=="and" || tok_.text=="or" || tok_.text=="xor")
@@ -458,6 +460,8 @@ class Parser {
       error("typed bool lowering unavailable; no implicit bool-to-int conversion");
     if (tok_.text=="guard")
       error("GUARD_BACKEND_UNSUPPORTED: guard is reserved until checked CFG and ownership lowering");
+    if (tok_.text=="bool" || atto::forge::sized_primitive_name(tok_.text))
+      error("reserved primitive type name");
     std::string name(tok_.text);
     next(); return name;
   }
