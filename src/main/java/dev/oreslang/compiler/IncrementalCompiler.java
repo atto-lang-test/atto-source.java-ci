@@ -1251,6 +1251,9 @@ public final class IncrementalCompiler {
             if (param.structural()) abi.append("structural ");
             abi.append(typeRef(param.type()));
             if (param.mutable()) abi.append(" mut");
+            if (param.consuming()) abi.append(" take!");
+            // Decides whether a caller may write `take!`, so callers must be checked again.
+            if (param.receives() != null) abi.append(' ').append(param.receives());
             // Named arguments make source parameter names observable API.
             appendLengthPrefixed(abi, param.name());
             abi.append(',');

@@ -550,7 +550,7 @@ public final class Parser {
                         forwarded.add(new Ast.NameExpr(formal.name()));
                     } else if (i < provided) {
                         params.add(new Ast.Param(formal.type().arguments().getFirst(), formal.name(),
-                                false, formal.mutable(), formal.consuming()));
+                                false, formal.mutable(), formal.consuming(), formal.receives()));
                         forwarded.add(new Ast.CallExpr(new Ast.NameExpr("Some"),
                                 List.of(new Ast.NameExpr(formal.name()))));
                     } else {
@@ -2505,7 +2505,7 @@ public final class Parser {
             Ast.EffectSpec effects = parseCheckedEffects();
             List<Ast.Stmt> body = parseBlock();
             return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind,
-                    generics, params, returnType, annotations, body, specs, effects), modifiers);
+                    generics, settleMutParameters(params, body), returnType, annotations, body, specs, effects), modifiers);
         }
 
         consume(LPAREN, "expected '(' after callable name or '=' for lambda-style declaration");
@@ -2547,7 +2547,7 @@ public final class Parser {
                     ? parseReturnFirstCallableBody(!effects.isEmpty())
                     : parseFreeCallableBody(arrowReturn && actorKind == Ast.ActorKind.NONE);
         }
-        return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, params,
+        return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, settleMutParameters(params, body),
                 returnType, annotations, body, specs, effects), modifiers);
     }
 
@@ -3113,7 +3113,7 @@ public final class Parser {
             throw error(peek(), "constructors do not declare a return type");
         }
         List<Ast.Stmt> body = parseBlock();
-        return new Ast.ConstructorDecl(mods.visibility, params, annotations, body);
+        return new Ast.ConstructorDecl(mods.visibility, settleMutParameters(params, body), annotations, body);
     }
 
     private boolean defineFollowsAfterVisibilityModifiers() {
@@ -4848,7 +4848,7 @@ public final class Parser {
             annotations.add(new Ast.Annotation("$ReadonlySelf", List.of()));
         }
         return new Ast.MethodDecl(name, mods.visibility, mods.isStatic, mods.isAbstract || implicitAbstract, mods.async, mods.suspends, structural.enabled(),
-                receiverType, generics, params, returnType, annotations, body, effects);
+                receiverType, generics, settleMutParameters(params, body), returnType, annotations, body, effects);
     }
 
     private String parseMethodName() {
@@ -5709,6 +5709,15 @@ public final class Parser {
         if (check(PIPE)) return List.of();
         List<Ast.Param> params = new ArrayList<>();
         do {
+            boolean rebind = loanModifier(tokens, current, "rebind") && tokens.get(current + 2).type() != PIPE;
+            if (rebind || check(MUT)) {
+                if (rebind) advance();
+                boolean writes = match(MUT);
+                Ast.TypeRef type = parsePipeParameterType();
+                String name = consume(IDENT, "expected parameter name after type").lexeme();
+                params.add(writes ? writableParameter(type, name, rebind) : rebindParameter(type, name));
+                continue;
+            }
             boolean structural = matchContextualKeyword("structural") || match(TILDE);
 
             // Explicit consuming formal `take! Foo f` (implicit-argument-borrow-v1).
@@ -5880,7 +5889,21 @@ public final class Parser {
                     throw error(peek(), "removed collection alias; '~' denotes structural typing");
                 }
             }
+            Ast.Param.Receives receives = null;
+            if (loanModifier(tokens, current, "rebind")) {
+                advance();
+                receives = Ast.Param.Receives.REBIND;
+            }
+            boolean operator = check(IDENT) && java.util.Set.of("take", "move", "borrow", "share", "copy").contains(peek().lexeme())
+                    && checkNext(BANG);
+            if (receives != null && operator) {
+                throw error(peek(), "E_SIGNATURE: ownership operators belong to call sites; "
+                        + "mark the parameter `mut` or `rebind`");
+            }
             boolean structural = matchContextualKeyword("structural") || match(TILDE);
+            if (structural && receives != null) {
+                throw error(previous(), "E_SIGNATURE: a structural parameter is a read-only view and cannot be `rebind`");
+            }
 
             // `mut Foo f`: an exclusive (writable) loan formal, the same as `borrow mut Foo f`.
             if (!structural && check(MUT) && current + 2 < tokens.size()
@@ -5890,7 +5913,7 @@ public final class Parser {
                 advance();
                 Ast.TypeRef type = parseTypeRef();
                 String name = consume(IDENT, "expected parameter name after mut type").lexeme();
-                params.add(new Ast.Param(Ast.TypeRef.borrowed(type, true), name, false, false));
+                params.add(writableParameter(type, name, receives != null));
                 continue;
             }
 
@@ -5953,6 +5976,12 @@ public final class Parser {
             if (!structural && check(IDENT) && checkNext(COLON)) {
                 String name = advance().lexeme();
                 consume(COLON, "expected ':' after compatibility parameter name");
+                if (check(MUT) || receives != null) {
+                    boolean writes = match(MUT);
+                    Ast.TypeRef type = parseTypeRef();
+                    params.add(writes ? writableParameter(type, name, receives != null) : rebindParameter(type, name));
+                    continue;
+                }
                 boolean consumingFormal = matchTakeBang(); // `f: take! Foo`
                 Ast.TypeRef type = consumingFormal ? parseEnclosedTypeRef() : enclosedType(this::parseFormalTypeRef);
                 boolean mutable = match(MUT);
@@ -5966,7 +5995,8 @@ public final class Parser {
             if (structural && mutable) {
                 throw error(previous(), "structural parameters are read-only borrowed views and cannot be 'mut'");
             }
-            Ast.Param param = new Ast.Param(type, name, structural, mutable);
+            Ast.Param param = receives != null ? rebindParameter(type, name)
+                    : new Ast.Param(type, name, structural, mutable);
             if (check(QUESTION) && adjacent(previous(), peek())) {
                 // `T? name?`: an omittable formal (callers may leave it out).
                 Token marker = advance();
@@ -5997,6 +6027,29 @@ public final class Parser {
         return java.util.Set.copyOf(allowed);
     }
 
+    /** A `mut` or `rebind mut` parameter; see settleMutParameters. */
+    private static Ast.Param writableParameter(Ast.TypeRef type, String name, boolean rebind) {
+        return new Ast.Param(Ast.TypeRef.borrowed(type, true), name, false, false)
+                .withReceives(rebind ? Ast.Param.Receives.REBIND_MUT : Ast.Param.Receives.MUT);
+    }
+
+    /** A `rebind` parameter. A built-in value such as `int` can also be assigned in the body. */
+    private static Ast.Param rebindParameter(Ast.TypeRef type, String name) {
+        boolean builtIn = type.arguments().isEmpty() && type.name().matches("[a-z][a-z0-9]*");
+        return new Ast.Param(type, name, false, builtIn).withReceives(Ast.Param.Receives.REBIND);
+    }
+
+    /**
+     * `mut T x` is an exclusive loan unless the body gives the value away with
+     * `return x` or `take! x`. Then the parameter owns it, and calls must give it up.
+     */
+    private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
+        if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
+        return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
+                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p.name())
+                ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
+    }
+
     private List<Ast.Param> applyStructuralAnnotations(List<Ast.Param> params, List<Ast.Annotation> annotations) {
         java.util.Set<String> allowed = new java.util.HashSet<>(structuralAnnotationNames(annotations));
         if (allowed.isEmpty()) return params;
@@ -6008,7 +6061,7 @@ public final class Parser {
                 throw error(previous(), "structural parameters are read-only borrowed views and cannot be 'mut'");
             }
             if (allowed.contains(param.name())) found.add(param.name());
-            result.add(new Ast.Param(param.type(), param.name(), structural, param.mutable()));
+            result.add(new Ast.Param(param.type(), param.name(), structural, param.mutable(), param.consuming(), param.receives()));
         }
         if (!found.equals(allowed)) {
             java.util.Set<String> missing = new java.util.HashSet<>(allowed);
