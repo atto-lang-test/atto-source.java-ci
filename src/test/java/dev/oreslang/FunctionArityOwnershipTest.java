@@ -64,8 +64,8 @@ final class FunctionArityOwnershipTest {
     void qualifiedModuleOverloadMustUseSelectedArityOwnershipSignature() {
         String source = """
                 define module library as
-                  fnc consume(int marker): void { return; }
-                  fnc consume(take! Resource value, int marker): void { return; }
+                  pub fnc consume(int marker): void { return; }
+                  pub fnc consume(take! Resource value, int marker): void { return; }
                 end
 
                 define class Resource as
