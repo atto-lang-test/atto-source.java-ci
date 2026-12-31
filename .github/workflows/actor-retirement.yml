@@ -1,7 +1,7 @@
-name: java actor mail carry-over
+name: java actor retirement stack
 on:
   push:
-    branches: ["mirror/actor-mail-20261231"]
+    branches: ["mirror/actor-stack-20261231"]
 permissions:
   contents: read
 concurrency:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [b4448ff82fec88d2c9191007cdf74cf9f2ed8ab9]
+        ref: [75c12e5079dae55851d2ea9ad8090437e0e67fe0, c560769635e215687a9096da3cd019dccfd96327, 4028bc37bb3f73f6c89bd67552bafe367974c459]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { repository: atto-lang/atto-source.java, ref: "${{ matrix.ref }}", persist-credentials: false }
@@ -32,12 +32,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        ref: [c560769635e215687a9096da3cd019dccfd96327, 4028bc37bb3f73f6c89bd67552bafe367974c459]
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
-      REF: b4448ff82fec88d2c9191007cdf74cf9f2ed8ab9
+      REF: ${{ matrix.ref }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { repository: atto-lang/atto-source.java, ref: b4448ff82fec88d2c9191007cdf74cf9f2ed8ab9, persist-credentials: false }
+        with: { repository: atto-lang/atto-source.java, ref: "${{ matrix.ref }}", persist-credentials: false }
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with: { distribution: graalvm, java-version: '25' }
       - name: Run this shard's classes
@@ -57,4 +58,4 @@ jobs:
           test "$rc" = 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
-        with: { name: "head-${{ matrix.shard }}", path: out/, retention-days: 3 }
+        with: { name: "${{ matrix.ref }}-${{ matrix.shard }}", path: out/, retention-days: 3 }
