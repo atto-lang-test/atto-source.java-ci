@@ -4378,7 +4378,7 @@ public final class OresEvalRootNode extends RootNode {
                 SourceFlowCont continuation) {
             if (coverage != null) coverage.enterBody(statements);
             Env env = new Env(parent);
-            ArrayDeque<RegisteredDefer> defers = new ArrayDeque<>();
+            ArrayDeque<RegisteredDefer> defers = new ArrayDeque<>(0);
             SourceCleanupFrame cleanup = task.registerSourceCleanup(
                     (owner, finished) -> runOneDefer(
                             owner, env, defers,
@@ -10388,7 +10388,7 @@ public final class OresEvalRootNode extends RootNode {
         private void executeBlock(List<Ast.Stmt> statements, Env parent, boolean inheritedTailBarrier) {
             if (coverage != null) coverage.enterBody(statements);
             Env env = new Env(parent);
-            ArrayDeque<RegisteredDefer> deferred = new ArrayDeque<>();
+            ArrayDeque<RegisteredDefer> deferred = new ArrayDeque<>(0);
             boolean abnormalExit = false;
             Throwable pendingFailure = null;
             try {
@@ -18066,7 +18066,7 @@ public final class OresEvalRootNode extends RootNode {
         private static final Object MOVED_MAP = new Object();
         private static final Object MOVED_PIPE_MAIL = new Object();
         private static final AtomicLong NEXT_SCOPE_EPOCH = new AtomicLong();
-        private final long scopeEpoch;
+        private volatile long scopeEpoch;
         private final Env parent;
         private Evaluator.GuardCallBudget guardBudget;
         private final boolean descendantsNonLexical;
@@ -18078,14 +18078,20 @@ public final class OresEvalRootNode extends RootNode {
         private final Ast.ClassDecl lexicalContainerClass;
         private final String lexicalModule;
         private final OresObject constructingObject;
-        private final Map<String, Slot> slots = new HashMap<>();
-        private final List<Evaluator.ReadonlyShapeLoan> readonlyShapeLoans = new ArrayList<>();
+        // Most control-flow blocks have no declarations, and single-binding
+        // loop frames need only one lexical slot. Allocate a mutable hash
+        // table only when a second distinct binding is introduced.
+        private Map<String, Slot> slots = java.util.Collections.emptyMap();
+        private List<Evaluator.ReadonlyShapeLoan> readonlyShapeLoans;
         private void registerReadonlyShapeLoan(Evaluator.ReadonlyShapeLoan loan) {
+            if (readonlyShapeLoans == null) readonlyShapeLoans = new ArrayList<>();
             readonlyShapeLoans.add(Objects.requireNonNull(loan));
         }
         private void revokeReadonlyShapeLoans() {
+            if (readonlyShapeLoans == null) return;
             for (Evaluator.ReadonlyShapeLoan loan : readonlyShapeLoans) loan.revoke();
             readonlyShapeLoans.clear();
+            readonlyShapeLoans = null;
         }
         // Logical structured scope follows the source continuation and captured
         // child Env across carrier migration; it is never a ThreadLocal token.
@@ -18136,12 +18142,6 @@ public final class OresEvalRootNode extends RootNode {
                 OresObject constructingObject,
                 String lexicalModule,
                 Ast.ClassDecl lexicalContainerClass) {
-            long nextEpoch = NEXT_SCOPE_EPOCH.incrementAndGet();
-            if (nextEpoch <= 0) {
-                throw new IllegalStateException(
-                        "runtime lexical scope epoch space exhausted");
-            }
-            this.scopeEpoch = nextEpoch;
             this.parent = parent;
             this.guardBudget = parent == null ? null : parent.guardBudget;
             this.descendantsNonLexical = descendantsNonLexical;
@@ -18164,7 +18164,21 @@ public final class OresEvalRootNode extends RootNode {
             return new Env(null, true, null, null, lexicalModule,
                     lexicalContainerClass);
         }
-        private long scopeEpoch() { return scopeEpoch; }
+        private long scopeEpoch() {
+            // An epoch authenticates a capture/shape-loan owner by equality,
+            // not by relative creation order. Mint it once at first use;
+            // ordinary transient lexical blocks need no atomic allocation.
+            long existing = scopeEpoch;
+            if (existing != 0) return existing;
+            synchronized (this) {
+                if (scopeEpoch == 0) {
+                    long next = NEXT_SCOPE_EPOCH.incrementAndGet();
+                    if (next <= 0) throw new IllegalStateException("runtime lexical scope epoch space exhausted");
+                    scopeEpoch = next;
+                }
+                return scopeEpoch;
+            }
+        }
         private boolean descendantsNonLexical() { return descendantsNonLexical; }
         private Ast.ClassDecl accessClass() { return accessClass; }
         private Ast.ClassDecl instanceMethodOwner() { return instanceMethodOwner; }
@@ -18188,12 +18202,26 @@ public final class OresEvalRootNode extends RootNode {
                 Object value,
                 Ast.BindingKind kind,
                 Ast.ClassDecl staticClassView) {
-            if (slots.putIfAbsent(name, new Slot(value, kind, staticClassView)) != null) {
-                throw new IllegalArgumentException("duplicate binding " + name);
+            insertSlot(name, new Slot(value, kind, staticClassView));
+        }
+        private void insertSlot(String name, Slot slot) {
+            if (slots.isEmpty()) {
+                slots = java.util.Collections.singletonMap(name, slot);
+                return;
             }
+            if (slots.size() == 1 && !(slots instanceof HashMap)) {
+                if (slots.containsKey(name)) throw new IllegalArgumentException("duplicate binding " + name);
+                Map<String, Slot> multiple = new HashMap<>(4);
+                multiple.putAll(slots);
+                multiple.put(name, slot);
+                slots = multiple;
+                return;
+            }
+            if (slots.putIfAbsent(name, slot) != null)
+                throw new IllegalArgumentException("duplicate binding " + name);
         }
         private void reserve(String name, Ast.BindingKind kind) {
-            if (slots.putIfAbsent(name, new Slot(MISSING, kind, null)) != null) throw new IllegalArgumentException("duplicate binding " + name);
+            insertSlot(name, new Slot(MISSING, kind, null));
         }
         private void initialize(String name, Object value) {
             Slot slot = slots.get(name);
@@ -18275,7 +18303,9 @@ public final class OresEvalRootNode extends RootNode {
                     lexicalModule);
             cp.structuredTaskScope = structuredTaskScope;
             cp.implicitTaskScope = implicitTaskScope;
-            cp.slots.putAll(slots);
+            // The empty/singleton map is immutable; Slot identity remains
+            // shared exactly as in the old shallow lexical snapshot.
+            cp.slots = slots.size() <= 1 ? slots : new HashMap<>(slots);
             return cp;
         }
 
@@ -18327,7 +18357,7 @@ public final class OresEvalRootNode extends RootNode {
                 long expectedParentScopeEpoch) {
             Objects.requireNonNull(admissions, "Task capture admissions");
             if (expectedParentScopeEpoch <= 0
-                    || expectedParentScopeEpoch != scopeEpoch) {
+                    || expectedParentScopeEpoch != scopeEpoch()) {
                 throw new IllegalStateException(
                         "Task capture transfer used a stale parent scope epoch");
             }
@@ -18414,7 +18444,7 @@ public final class OresEvalRootNode extends RootNode {
                     source.value = MOVED_TASK_CAPTURE;
                 }
 
-                cp.slots.put(
+                cp.insertSlot(
                         entry.getKey(),
                         new Slot(
                                 captured,

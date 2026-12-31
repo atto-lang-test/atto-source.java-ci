@@ -163,6 +163,63 @@ final class ActorSourceTaskFrameTest {
     }
 
     @Test
+    void rejectedRootCannotInvalidateAlreadySuspendedTasks() throws Exception {
+        try (ActorRuntime runtime = new ActorRuntime(
+                IsolatePolicy.developer(), new ActorRuntime.DispatcherConfig(1, 1, 8))) {
+            int limit = ActorFrameArena.DEFAULT_MAX_FRAMES;
+            OresFuture<Integer> gate = new OresFuture<>();
+            AtomicReference<ActorFrameArena> arena = new AtomicReference<>();
+            AtomicReference<List<OresFuture<Integer>>> live = new AtomicReference<>();
+            AtomicReference<OresFuture<Integer>> rejected = new AtomicReference<>();
+            AtomicInteger entered = new AtomicInteger();
+            var actor = runtime.<String>spawnSharedTrusted(factory -> (message, turn) -> {
+                if ("stop".equals(message)) { turn.self().stop(); return; }
+                if ("reject".equals(message)) {
+                    rejected.set(runtime.startActorTask(resume -> fail("unadmitted task ran")));
+                    return;
+                }
+                arena.set(ActorRuntime.currentActorFrameArena());
+                var roots = new java.util.ArrayList<OresFuture<Integer>>();
+                for (int i = 0; i < limit; i++) {
+                    int tag = i;
+                    roots.add(runtime.startActorTask(resume -> {
+                        var frame = OresScheduler.currentActorSourceTaskFrame();
+                        if (resume.initial()) {
+                            frame.saveTypedScalars(List.of((long) tag));
+                            entered.incrementAndGet();
+                            return OresScheduler.await(gate);
+                        }
+                        assertEquals(List.of((long) tag), frame.restoreTypedScalars());
+                        return OresScheduler.done(tag);
+                    }));
+                }
+                live.set(List.copyOf(roots));
+            });
+            actor.send("fill");
+            awaitCondition(() -> entered.get() == limit);
+            actor.send("reject");
+            awaitCondition(() -> rejected.get() != null && rejected.get().isDone());
+            var refused = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> rejected.get().get(3, TimeUnit.SECONDS));
+            var overflow = assertInstanceOf(LogicalStackOverflowException.class, refused.getCause());
+            assertEquals(limit, overflow.quota());
+            assertEquals(limit, overflow.depth());
+            assertFalse(overflow.carrierCeiling());
+            assertEquals(limit, arena.get().liveFrames());
+            assertEquals(limit * ActorSourceTaskFrame.FRAME_CHARGE_BYTES, arena.get().usedBytes());
+            assertFalse(arena.get().isPoisoned());
+            gate.completeFromRuntime(1);
+            for (int i = 0; i < limit; i++)
+                assertEquals(i, live.get().get(i).get(3, TimeUnit.SECONDS));
+            assertEquals(0, arena.get().usedBytes());
+            assertEquals(0, arena.get().liveFrames());
+            actor.send("stop");
+            assertTrue(actor.awaitTermination(3, TimeUnit.SECONDS));
+            assertTrue(actor.failure().isEmpty());
+        }
+    }
+
+    @Test
     void cancelledAwaitReleasesActorFrameWithoutRetiringSibling() throws Exception {
         try (ActorRuntime runtime = new ActorRuntime(
                 IsolatePolicy.developer(), new ActorRuntime.DispatcherConfig(1, 1, 8))) {

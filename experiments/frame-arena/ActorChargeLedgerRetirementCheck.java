@@ -53,7 +53,8 @@ final class ActorChargeLedgerRetirementCheck {
                 }
             }
         }
-        check(cycles==9216 && rejected==18432 && failedRefunds==9216 && settlements==18432);
+        // Four limits, all seven-by-seven transfers, 64 cycles per transfer.
+        check(cycles==12544 && rejected==25088 && failedRefunds==12544 && settlements==25088);
         System.out.printf("JAVA_THEATRE_CHARGE_PASS cycles=%d full_denials=%d refund_failures=%d settlements=%d%n",cycles,rejected,failedRefunds,settlements);
     }
 }
