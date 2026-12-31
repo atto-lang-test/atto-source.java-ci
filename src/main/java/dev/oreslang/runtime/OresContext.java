@@ -756,6 +756,21 @@ public final class OresContext implements AutoCloseable {
         }
     }
 
+    // Only fixed host-owned labels cross the isolate error boundary: never
+    // expose an arbitrary cause message, guest string, or host path.
+    static String auxiliaryShutdownStages(int mask) {
+        if (mask <= 0 || (mask & ~15) != 0) {
+            throw new IllegalArgumentException("invalid auxiliary shutdown stage mask");
+        }
+        StringBuilder stages = new StringBuilder();
+        if ((mask & 1) != 0) stages.append("http,");
+        if ((mask & 2) != 0) stages.append("async,");
+        if ((mask & 4) != 0) stages.append("stdio,");
+        if ((mask & 8) != 0) stages.append("vm,");
+        stages.setLength(stages.length() - 1);
+        return stages.toString();
+    }
+
     @Override
     public void close() {
         // Revoke new WAL shard-grant admission before actors/physical I/O
@@ -803,14 +818,17 @@ public final class OresContext implements AutoCloseable {
                     finalFailure);
         }
         Throwable failure = null;
+        int failedAuxiliaryStages = 0;
         try {
             http.close();
         } catch (RuntimeException | Error httpFailure) {
+            failedAuxiliaryStages |= 1;
             failure = CleanupFailurePrecedence.merge(failure, httpFailure);
         }
         try {
             asyncRuntime.close();
         } catch (RuntimeException | Error asyncFailure) {
+            failedAuxiliaryStages |= 2;
             failure = CleanupFailurePrecedence.merge(failure, asyncFailure);
         }
         // Both actor/native-I/O joins completed, and all auxiliary producers
@@ -821,18 +839,24 @@ public final class OresContext implements AutoCloseable {
         // Sealing is a cleanup action too: if it fails, retain that failure,
         // continue with the bounded drain and VM close, and preserve any
         // already-observed fatal failure as the primary throwable.
-        failure = sealBufferedOutput(failure, asyncStdio, asyncStderr);
-        failure = closeBufferedOutput(failure, asyncStdio, asyncStderr);
+        Throwable outputFailure = sealBufferedOutput(null, asyncStdio, asyncStderr);
+        outputFailure = closeBufferedOutput(outputFailure, asyncStdio, asyncStderr);
+        if (outputFailure != null) {
+            failedAuxiliaryStages |= 4;
+            failure = CleanupFailurePrecedence.merge(failure, outputFailure);
+        }
         try {
             vm.close();
         } catch (RuntimeException | Error vmFailure) {
+            failedAuxiliaryStages |= 8;
             failure = CleanupFailurePrecedence.merge(failure, vmFailure);
         }
         if (failure instanceof Error fatal) throw fatal;
         if (failure != null) {
             // Never attempt synchronous reflush after a failed bounded drain.
             throw new IllegalStateException(
-                    "Oreslang context auxiliary shutdown incomplete; context quarantined",
+                    "Oreslang context auxiliary shutdown incomplete; context quarantined; failed_stages="
+                            + auxiliaryShutdownStages(failedAuxiliaryStages),
                     failure);
         }
 
