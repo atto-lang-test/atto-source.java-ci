@@ -6154,6 +6154,20 @@ public final class TypeChecker {
                         "ByteBuffer.allocate size");
                 return new Named("ByteBuffer", List.of());
             }
+            if (call.callee() instanceof Ast.MemberExpr conversion
+                    && conversion.member().equals("from_codepoints")
+                    && conversion.receiver() instanceof Ast.NameExpr factory
+                    && factory.name().equals("String") && env.lookup("String") == null
+                    && findClass("String") == null && findTypeAlias("String") == null
+                    && !modules.containsKey("String")) {
+                if (call.typeArgumentsPresent() || call.arguments().size() != 1) {
+                    throw new IllegalArgumentException("String.from_codepoints requires one Array<int>");
+                }
+                requireAssignable(typeOf(call.arguments().getFirst(), env, generics, self),
+                        new Borrow(new ListType(Primitive.INT), false),
+                        "argument to String.from_codepoints");
+                return new Named("Result", List.of(Primitive.STRING, TRAP_ERROR));
+            }
             if (call.callee() instanceof Ast.MemberExpr bytesCall
                     && bytesCall.receiver() instanceof Ast.NameExpr bytesFactory
                     && bytesFactory.name().equals("Bytes")
