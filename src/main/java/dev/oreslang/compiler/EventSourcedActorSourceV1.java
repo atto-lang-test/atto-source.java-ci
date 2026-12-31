@@ -11,8 +11,11 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -36,6 +39,8 @@ import javax.tools.ToolProvider;
  */
 public final class EventSourcedActorSourceV1 {
     public static final String CLASS_NAME = "AttoEventSourcedActorV1";
+    /** Change this if the same generated code would ever compute a different state. */
+    private static final String REPLAY_VERSION = "atto-replay-v1";
     private static final int MAX_SOURCE = 16384;
     private static final int MAX_NAME = 48;
     private static final int MAX_EVENTS = 256;
@@ -92,19 +97,28 @@ public final class EventSourcedActorSourceV1 {
             if (method.name().equals("decide")) decide = checked;
             else apply = checked;
         }
+        String fold = "(long %s, long %s) {\n%s    }".formatted(
+            parameter(apply, 0), parameter(apply, 1), new Lowering(apply, false).body());
         return """
             import dev.oreslang.runtime.persistence.EventSourcedProgramV1;
             public final class %s implements EventSourcedProgramV1 {
                 public String stateSlot() { return "%s"; }
                 public long initialState() { return %dL; }
+                public byte[] replayRules() { return java.util.HexFormat.of().parseHex("%s"); }
                 public Decision decide(long %s, long %s) {
             %s    }
-                public long applyEvent(long %s, long %s) {
-            %s    }
+                public long applyEvent%s
             }
             """.formatted(CLASS_NAME, actor.name() + "." + actor.field(), actor.initial(),
-                parameter(decide, 0), parameter(decide, 1), new Lowering(decide, true).body(),
-                parameter(apply, 0), parameter(apply, 1), new Lowering(apply, false).body());
+                sha256(REPLAY_VERSION + "\n" + actor.initial() + "\n" + fold),
+                parameter(decide, 0), parameter(decide, 1), new Lowering(decide, true).body(), fold);
+    }
+
+    private static String sha256(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) { throw new IllegalStateException(error); }
     }
 
     private static String local(String name) { return "v_" + name; }

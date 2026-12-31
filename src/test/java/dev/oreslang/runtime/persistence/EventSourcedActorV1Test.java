@@ -218,6 +218,138 @@ final class EventSourcedActorV1Test {
         });
     }
 
+    /** Stores the command as one event, or 256 events of 1 for a command of 256. */
+    private static final class Counting implements EventSourcedProgramV1 {
+        final int factor;
+        long folded;
+        Counting(int factor) { this.factor = factor; }
+        @Override public String stateSlot() { return "Counting.total"; }
+        @Override public long initialState() { return 0; }
+        @Override public byte[] replayRules() { byte[] rules = new byte[32]; rules[0] = (byte) factor; return rules; }
+        @Override public Decision decide(long state, long command) {
+            if (command != 256) return Decision.ok(command);
+            long[] ones = new long[256];
+            java.util.Arrays.fill(ones, 1);
+            return Decision.ok(ones);
+        }
+        @Override public long applyEvent(long state, long event) { folded++; return state + event * factor; }
+    }
+
+    @Test
+    void aRestartReadsTheStoredStateUnlessTheRulesChanged() throws Exception {
+        withStore((runtime, store) -> {
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 1, new Counting(1))) {
+                for (int i = 1; i <= 20; i++) get(owner.submit("op" + i, i));
+            }
+            Counting same = new Counting(1);
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 2, same)) {
+                assertReply(Status.COMMITTED, 210, 20, false, get(owner.ready()));
+                assertEquals(0, same.folded, "nothing to replay");
+            }
+            Counting doubled = new Counting(2);
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 3, doubled)) {
+                assertReply(Status.COMMITTED, 420, 20, false, get(owner.ready()));
+                assertEquals(20, doubled.folded, "every event is folded by the new rules");
+                assertReply(Status.COMMITTED, 210, 20, true, get(owner.submit("op20", 20)));
+                assertReply(Status.COMMITTED, 422, 21, false, get(owner.submit("op21", 1)));
+            }
+            Counting again = new Counting(2);
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 4, again)) {
+                assertReply(Status.COMMITTED, 422, 21, false, get(owner.ready()));
+                assertEquals(0, again.folded, "the last command stored a state under the new rules");
+            }
+        });
+    }
+
+    @Test
+    void aStreamLongerThanTheReplayLimitStillStarts() throws Exception {
+        withStore((runtime, store) -> {
+            int commands = 65536 / 256 + 1; // One command more than one page holds.
+            long events = commands * 256L;
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 1, new Counting(1))) {
+                for (int i = 0; i < commands; i++) assertEquals(Status.COMMITTED, get(owner.submit("op" + i, 256)).status());
+            }
+            assertEquals("REPLAY_LIMIT_EXCEEDED", assertThrows(SqliteCommandPersistence.CommandError.class, () ->
+                store.loadFenced(new SqliteCommandPersistence.Identity("tenant-a", "one", "Counting.total"), 1)).code);
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 2, new Counting(1))) {
+                assertReply(Status.COMMITTED, events, events, false, get(owner.ready()));
+            }
+            Counting doubled = new Counting(2);
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 3, doubled)) {
+                assertReply(Status.COMMITTED, 2 * events, events, false, get(owner.ready()));
+                assertEquals(events, doubled.folded);
+            }
+        });
+    }
+
+    @Test
+    void replayPagesAlsoSplitByBytesAndInsideACommand() throws Exception {
+        Path database = folder.toAbsolutePath().resolve("events.sqlite");
+        withStore((runtime, store) -> {
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 1, new Counting(1))) {
+                get(owner.submit("a", 256));
+                get(owner.submit("b", 7));
+            }
+        });
+        // Room for 100 events of 8 bytes, so pages end in the middle of command a.
+        try (var store = new SqliteCommandPersistence(database, "tenant-a", 800); ActorRuntime runtime = new ActorRuntime();
+             var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 2, new Counting(3))) {
+            assertReply(Status.COMMITTED, 789, 257, false, get(owner.ready()));
+        }
+    }
+
+    @Test
+    void aResultWithoutRulesIsReplayedAndStillAnswersRetries() throws Exception {
+        withStore((runtime, store) -> {
+            byte[] seven = java.nio.ByteBuffer.allocate(8).putLong(7).array();
+            store.grantEpoch("one", 1);
+            store.append(new SqliteCommandPersistence.Command(
+                new SqliteCommandPersistence.Identity("tenant-a", "one", "Counting.total"), "a", 1, 0, 1,
+                seven, List.of(seven), seven)); // The format before rules were stored.
+            Counting program = new Counting(1);
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 2, program)) {
+                assertReply(Status.COMMITTED, 7, 1, false, get(owner.ready()));
+                assertEquals(1, program.folded);
+                assertReply(Status.COMMITTED, 7, 1, true, get(owner.submit("a", 7)));
+            }
+        });
+    }
+
+    @Test
+    void aDamagedStoredStateIsNotUsed() throws Exception {
+        Path database = folder.toAbsolutePath().resolve("events.sqlite");
+        withStore((runtime, store) -> {
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 1, new Counting(1))) {
+                get(owner.submit("a", 7));
+            }
+        });
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + database); var sql = db.createStatement()) {
+            sql.execute("DROP TRIGGER command_v2_immutable_update");
+            assertEquals(1, sql.executeUpdate("UPDATE command_v2_receipts SET result_bytes=zeroblob(40)"));
+        }
+        withStore((runtime, store) -> {
+            try (var owner = EventSourcedActorV1.open(runtime, store, "tenant-a", "one", 2, new Counting(1))) {
+                assertEquals(new Reply(Status.UNAVAILABLE, 0, 0, false, "CORRUPT_COMMAND_RESULT"), get(owner.ready()));
+            }
+        });
+    }
+
+    @Test
+    void theReplayRulesCoverTheInitialStateAndApplyEventOnly() {
+        String base = rules(actor(DECIDE, APPLY));
+        assertEquals(base, rules(actor("return Err(\"closed\");", APPLY)));
+        assertEquals(base, rules("// a comment\n" + actor(DECIDE, APPLY)));
+        assertNotEquals(base, rules(actor(DECIDE, "return state + event + 1;")));
+        assertNotEquals(base, rules(actor(DECIDE, APPLY).replace("total = 5", "total = 6")));
+    }
+
+    private static String rules(String source) {
+        var match = java.util.regex.Pattern.compile("parseHex\\(\"([0-9a-f]{64})\"\\)")
+            .matcher(EventSourcedActorSourceV1.emitJava(source));
+        assertTrue(match.find());
+        return match.group(1);
+    }
+
     @Test
     void anotherActorTypeDoesNotReadTheStream() throws Exception {
         EventSourcedProgramV1 total = compile(actor(DECIDE, APPLY));
