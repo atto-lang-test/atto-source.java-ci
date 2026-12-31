@@ -186,6 +186,8 @@ public final class TypeChecker {
     /** Expected return type of the innermost enclosing callable body (for postfix `?`). */
     private Type currentReturnScope;
     private boolean currentMaySuspend;
+    /** A lambda body whose result may be a Future: the caller receives the task it starts. */
+    private boolean currentTaskHandoff;
     private boolean canonicalStdoutCheckOnly;
     private boolean linkedSuspendingStdio;
     private boolean canonicalStdoutWildcardImport;
@@ -10123,6 +10125,7 @@ public final class TypeChecker {
             // A synchronous lambda does not inherit suspension authority
             // from its enclosing async/suspends function.
             boolean previousMaySuspend = currentMaySuspend;
+            boolean previousTaskHandoff = currentTaskHandoff;
             Map<Env.Binding, Set<String>> outerInitialization = env.initializationSnapshot();
             if (nonLexical) currentClassOwner = null;
             // A lambda checked within a constructor runs on invocation, not
@@ -10134,6 +10137,7 @@ public final class TypeChecker {
                     ? null : resolve(lambda.declaredReturnType(), generics, self);
             try {
                 currentMaySuspend = false;
+                currentTaskHandoff = mayHandBackTask(lambda, declaredLambdaResult);
                 if (lambda.expressionBody() != null) {
                     if (declaredLambdaResult != null) {
                         Type actual = typeOfAgainstExpected(lambda.expressionBody(),
@@ -10184,6 +10188,7 @@ public final class TypeChecker {
                 // for the enclosing flow merely because the closure exists.
                 env.restoreInitialization(outerInitialization);
                 currentMaySuspend = previousMaySuspend;
+                currentTaskHandoff = previousTaskHandoff;
                 currentClassOwner = previousClassOwner;
                 currentConstructorOwner = previousConstructorOwner;
             }
@@ -10855,7 +10860,11 @@ public final class TypeChecker {
                             + "but physical GPU dispatch is not enabled on this backend; "
                             + "no implicit CPU fallback");
         }
-        if (!currentMaySuspend && !task.typedDefaultSelectI64() && !task.typedCountedSelectI64()) {
+        // A task needs an owner that outlives it. A suspending callable retires
+        // its children before it returns, an actor owns the tasks its handlers
+        // start, and a lambda may hand its task back as the Future it returns.
+        if (!currentMaySuspend && !currentTaskHandoff && currentActorKind == Ast.ActorKind.NONE
+                && !task.typedDefaultSelectI64() && !task.typedCountedSelectI64()) {
             throw new IllegalArgumentException(
                     "E_EFFECT: task scope exit can suspend while retiring unfinished children; declare the enclosing callable susp");
         }
@@ -11527,6 +11536,8 @@ public final class TypeChecker {
         // A borrowed state view cannot authorize an indirect suspending call.
         boolean previousMaySuspend = currentMaySuspend;
         currentMaySuspend = false;
+        boolean previousTaskHandoff = currentTaskHandoff;
+        currentTaskHandoff = false;
         if (nonLexical) currentClassOwner = null;
         currentConstructorOwner = null;
         try {
@@ -11539,6 +11550,7 @@ public final class TypeChecker {
             }
         } finally {
             currentMaySuspend = previousMaySuspend;
+            currentTaskHandoff = previousTaskHandoff;
             currentClassOwner = previousClassOwner;
             currentConstructorOwner = previousConstructorOwner;
         }
@@ -11737,6 +11749,8 @@ public final class TypeChecker {
         // A borrowed state view cannot authorize an indirect suspending call.
         boolean previousMaySuspend = currentMaySuspend;
         currentMaySuspend = false;
+        boolean previousTaskHandoff = currentTaskHandoff;
+        currentTaskHandoff = mayHandBackTask(lambda, bodyReturn);
         if (nonLexical) currentClassOwner = null;
         currentConstructorOwner = null;
         try {
@@ -11753,6 +11767,7 @@ public final class TypeChecker {
             }
         } finally {
             currentMaySuspend = previousMaySuspend;
+            currentTaskHandoff = previousTaskHandoff;
             currentClassOwner = previousClassOwner;
             currentConstructorOwner = previousConstructorOwner;
         }
@@ -11838,6 +11853,16 @@ public final class TypeChecker {
     private static Type asyncResults(Type element) {
         return new Named("Future", List.of(new ListType(
                 element == Primitive.VOID ? Unknown.INSTANCE : element)));
+    }
+
+    /** An unknown result stays allowed: the scope that made the lambda still retires the task. */
+    private static boolean mayHandBackTask(Ast.LambdaExpr lambda, Type result) {
+        if (result == null) {
+            return !(lambda.blockBody() != null && lambda.blockBody().size() == 1
+                    && lambda.blockBody().getFirst() instanceof Ast.ReturnStmt bare && bare.value() == null);
+        }
+        return result == Unknown.INSTANCE
+                || result instanceof Named named && (named.name().equals("Future") || named.name().equals("TaskFuture"));
     }
 
     /** The one lambda a suspending slot is typing now; any other keeps its effect and is rejected. */

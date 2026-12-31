@@ -112,4 +112,29 @@ final class ImplicitCallableTaskScopeTest {
                 """));
         assertTrue(failure.getMessage().contains("E_EFFECT"), failure::getMessage);
     }
+
+    @Test void aLambdaMayHandItsTaskToTheCaller() throws Exception {
+        runGuest("""
+                pub susp fnc main(): int {
+                  val start = |int x| -> { let Future<int> t = task { return x + 1; }; return t; };
+                  let Future<int> first = start(20);
+                  let Future<int> second = start(20);
+                  val a = await first;
+                  val b = await second;
+                  stdio.stdout.write("done;");
+                  return a + b;
+                }
+                """, "done;");
+    }
+
+    @Test void aVoidLambdaCannotDropATask() {
+        var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck("""
+                pub fnc main(): int {
+                  val start = |int x| -> void { val work = task<int> { return x; }; };
+                  start(1);
+                  return 42;
+                }
+                """));
+        assertTrue(failure.getMessage().contains("E_EFFECT"), failure::getMessage);
+    }
 }

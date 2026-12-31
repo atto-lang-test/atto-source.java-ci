@@ -13999,6 +13999,11 @@ public final class OresEvalRootNode extends RootNode {
                     List<Ast.Param> formals = lambda.discardsRest() ? List.of() : lambda.parameters();
                     if (args.size() != formals.size()) throw new IllegalArgumentException("lambda arity mismatch");
                     Env local = new Env(captured, nonLexical);
+                    // Tasks join the scope of the callable that made this lambda
+                    // only while it runs here; otherwise the caller owns them.
+                    if (local.implicitTaskScope != null && !local.implicitTaskScope.ownsCurrentExecution()) {
+                        local.implicitTaskScope = null;
+                    }
                     bindCallableArguments(local, formals, args, "lambda");
                     int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
                     syncDepth[0]++;
@@ -18949,9 +18954,13 @@ public final class OresEvalRootNode extends RootNode {
         private TaskScope scope;
         private boolean retired;
 
-        private TaskScope admit() {
+        private boolean ownsCurrentExecution() {
             var execution = OresScheduler.currentExecutionContext();
-            if (retired || execution == null || !owner.equals(execution.id())) {
+            return !retired && execution != null && owner.equals(execution.id());
+        }
+
+        private TaskScope admit() {
+            if (!ownsCurrentExecution()) {
                 throw new SecurityException("source task scope requires its live owning execution");
             }
             if (scope == null) {
