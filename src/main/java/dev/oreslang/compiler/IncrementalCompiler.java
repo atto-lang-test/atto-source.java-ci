@@ -282,13 +282,16 @@ public final class IncrementalCompiler {
                     origins, methodOrigins);
             linkedById.put(id, linked);
             Map<String, Ast.ModuleDecl> modules;
+            Map<String, Ast.InterfaceDecl> interfaces;
             try {
                 modules = linkedImportedModules(id, entry.getValue(), parsed, normalizedImportResolutions);
+                interfaces = linkedInterfaces(id, entry.getValue(), parsed, normalizedImportResolutions);
             } catch (IllegalArgumentException invalid) {
                 modules = Map.of(); // the check below reports it with its source unit
+                interfaces = Map.of();
             }
             exportsById.put(id, new OwnershipChecker.MethodExports(
-                    entry.getValue(), linked.ownershipClasses(), modules));
+                    entry.getValue(), linked.ownershipClasses(), modules, interfaces));
         }
         // A method may write its object through a class from another unit, in any import order.
         boolean settled;
@@ -359,17 +362,8 @@ public final class IncrementalCompiler {
 
             Ast.Program checked;
             LinkedClasses linked = linkedById.get(id);
-            LinkedHashMap<String, Ast.InterfaceDecl> contracts = new LinkedHashMap<>(
-                    linkedImportedContracts(id, parsed.get(id), parsed, normalizedImportResolutions));
-            for (Map.Entry<String, Ast.InterfaceDecl> trait : linkedImportedTraits(
-                    id, parsed.get(id), parsed, normalizedImportResolutions).entrySet()) {
-                Ast.InterfaceDecl previous = contracts.putIfAbsent(
-                        trait.getKey(), trait.getValue());
-                if (previous != null && previous != trait.getValue()) {
-                    throw new IllegalArgumentException(
-                            "ambiguous imported contract/trait nominal name '" + trait.getKey() + "'");
-                }
-            }
+            Map<String, Ast.InterfaceDecl> contracts =
+                    linkedInterfaces(id, parsed.get(id), parsed, normalizedImportResolutions);
             try {
                 TypeChecker.TypeCheckResult analysis =
                         TypeChecker.checkTypesWithLinkedMetadataWithDiagnostics(
@@ -385,7 +379,7 @@ public final class IncrementalCompiler {
                         checked, linked.ownershipClasses(), analysis.shortInferredAliases(),
                         linkedImportedModules(id, parsed.get(id), parsed, normalizedImportResolutions),
                         linkedImportedFunctions(id, parsed.get(id), parsed, normalizedImportResolutions),
-                        readSlots, writers, OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots));
+                        contracts, readSlots, writers, OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots));
             } catch (IllegalArgumentException invalid) {
                 Ast.Program sourceProgram = parsed.get(id);
                 String moduleName = sourceProgram.modules().size() == 1
@@ -713,6 +707,24 @@ public final class IncrementalCompiler {
         legacyLayout = PackageLayout.NONE;
         strictLayout = PackageLayout.NONE;
         observation = published;
+    }
+
+    /** Contracts, interfaces and traits that a unit imports by name, keyed by local name. */
+    private static Map<String, Ast.InterfaceDecl> linkedInterfaces(
+            String unitId,
+            Ast.Program program,
+            Map<String, Ast.Program> programs,
+            Map<String, Map<String, String>> importResolutions) {
+        LinkedHashMap<String, Ast.InterfaceDecl> result = new LinkedHashMap<>(
+                linkedImportedContracts(unitId, program, programs, importResolutions));
+        linkedImportedTraits(unitId, program, programs, importResolutions).forEach((name, trait) -> {
+            Ast.InterfaceDecl previous = result.putIfAbsent(name, trait);
+            if (previous != null && previous != trait) {
+                throw new IllegalArgumentException(
+                        "ambiguous imported contract/trait nominal name '" + name + "'");
+            }
+        });
+        return result;
     }
 
     /**
@@ -1169,6 +1181,7 @@ public final class IncrementalCompiler {
     private static String interfaceFunctionAbi(Ast.InterfaceFunctionDecl fn) {
         StringBuilder out = new StringBuilder();
         if (fn.structural()) out.append("structural ");
+        if (fn.mutableReceiver()) out.append("mut-self ");
         out.append(" iface-fnc ").append(fn.name())
                 .append("#arity").append(fn.parameters().size());
         appendGenerics(out, fn.genericParameters());
