@@ -903,7 +903,14 @@ public final class Ast {
             List<String> genericParameters,
             List<Param> parameters,
             TypeRef returnType,
-            EffectSpec effects) implements InterfaceMember {
+            EffectSpec effects,
+            boolean mutableReceiver) implements InterfaceMember {
+        public InterfaceFunctionDecl(String name, boolean structural,
+                                     List<String> genericParameters,
+                                     List<Param> parameters, TypeRef returnType, EffectSpec effects) {
+            this(name, structural, genericParameters, parameters, returnType, effects, false);
+        }
+
         public InterfaceFunctionDecl {
             genericParameters = List.copyOf(genericParameters);
             parameters = List.copyOf(parameters);

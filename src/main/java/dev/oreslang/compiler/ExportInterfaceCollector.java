@@ -79,7 +79,7 @@ public final class ExportInterfaceCollector {
                     for (Ast.InterfaceMember member : iface.members()) {
                         StringBuilder part = new StringBuilder();
                         if (member instanceof Ast.InterfaceFunctionDecl fn) {
-                            field(part, "fnc");
+                            field(part, fn.mutableReceiver() ? "fnc mut self" : "fnc");
                             field(part, fn.name());
                             flags(part, fn.structural());
                             strings(part, fn.genericParameters());

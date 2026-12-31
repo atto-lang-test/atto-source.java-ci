@@ -4096,6 +4096,21 @@ public final class Parser {
                         : consumeCallableName("expected interface function name");
                 List<String> memberGenerics = parseGenericParameters();
                 consume(LPAREN, "expected '(' after interface function name");
+                // `name(mut self)(params)`: only a writable receiver may be
+                // used for the call. Class methods accept the same spellings.
+                boolean mutableReceiver = !moduleContract && check(MUT) && checkNext(SELF);
+                if (mutableReceiver) {
+                    advance();
+                    advance();
+                    if (match(COMMA)) {
+                        if (check(RPAREN)) throw error(peek(), "expected a parameter after 'mut self,'");
+                    } else if (check(RPAREN) && checkNext(LPAREN)) {
+                        advance();
+                        advance();
+                    } else if (!check(RPAREN)) {
+                        throw error(peek(), "interface receiver syntax is 'mut self'");
+                    }
+                }
                 List<Ast.Param> params = parseParametersUntil(RPAREN);
                 consume(RPAREN, "expected ')' after interface parameters");
                 Ast.TypeRef returns = prefixResult != null
@@ -4107,7 +4122,7 @@ public final class Parser {
                 } else {
                     consumeMemberTerminator(terminator, "interface function signature should end with ';'");
                 }
-                members.add(new Ast.InterfaceFunctionDecl(memberName, callableStructural.enabled(), memberGenerics, params, returns, effects));
+                members.add(new Ast.InterfaceFunctionDecl(memberName, callableStructural.enabled(), memberGenerics, params, returns, effects, mutableReceiver));
                 continue;
             }
 
@@ -4126,7 +4141,10 @@ public final class Parser {
                 Ast.MethodDecl method = parseMethod(memberAnnotations, methodModifiers, true, false);
                 members.add(new Ast.InterfaceFunctionDecl(method.name(), method.structural(),
                         method.genericParameters(), method.parameters(), method.returnType(),
-                        method.effects()));
+                        method.effects(),
+                        method.explicitReceiverType() != null
+                                && method.explicitReceiverType().isBorrow()
+                                && method.explicitReceiverType().mutableBorrow()));
                 if (!method.isAbstract()) {
                     traitDefaults.computeIfAbsent(name, ignored -> new ArrayList<>()).add(method);
                 }

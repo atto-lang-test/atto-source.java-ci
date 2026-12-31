@@ -277,7 +277,8 @@ public final class IncrementalCompiler {
             String id = entry.getKey();
             var linked = linkedPublicClasses(id, entry.getValue(), parsed, normalizedImportResolutions, origins);
             linkedById.put(id, linked);
-            var reads = OwnershipChecker.exportedMethodReads(entry.getValue(), linked.ownershipClasses());
+            var reads = OwnershipChecker.exportedMethodReads(entry.getValue(), linked.ownershipClasses(),
+                    linkedImportedModules(id, entry.getValue(), parsed, normalizedImportResolutions));
             readSlots.addAll(reads);
             abiHashes.put(id, abiDigest(entry.getValue(), reads));
         }
@@ -1137,6 +1138,7 @@ public final class IncrementalCompiler {
     private static String interfaceFunctionAbi(Ast.InterfaceFunctionDecl fn) {
         StringBuilder out = new StringBuilder();
         if (fn.structural()) out.append("structural ");
+        if (fn.mutableReceiver()) out.append("mut-self ");
         out.append(" iface-fnc ").append(fn.name())
                 .append("#arity").append(fn.parameters().size());
         appendGenerics(out, fn.genericParameters());
