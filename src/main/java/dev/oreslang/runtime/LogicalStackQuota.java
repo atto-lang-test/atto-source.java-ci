@@ -155,6 +155,21 @@ public final class LogicalStackQuota {
     }
 
     /**
+     * Whether {@code frames} more nested guest frames fit right now without an
+     * overflow. Charges nothing: a caller with a fixed, known call depth checks
+     * once instead of charging each frame.
+     */
+    public static boolean hasHeadroom(int frames) {
+        if (frames < 0) throw new IllegalArgumentException("guest frame count must be non-negative");
+        Carrier carrier = CARRIER.get();
+        Segment segment = carrier.current;
+        if (segment == null) return frames <= SEGMENT_FRAMES && frames <= carrier.ceiling - carrier.depth;
+        return !segment.poisoned
+                && frames <= segment.maxFrames - segment.depth
+                && frames <= carrier.ceiling - carrier.depth;
+    }
+
+    /**
      * Heap-held guest frames (spec ch. 25, ch. 27 rule 8). A call to a
      * potentially suspending callee, recursive call cycles included, runs as
      * a source continuation instead of a host frame. Its frame is still part

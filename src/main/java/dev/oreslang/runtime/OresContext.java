@@ -98,6 +98,7 @@ public final class OresContext implements AutoCloseable {
     private final UUID contextId = UUID.randomUUID();
     private final AtomicLong schedulerSafepoints = new AtomicLong();
     private final AtomicLong sourceLoopCooperates = new AtomicLong();
+    private final AtomicLong scalarLoopChunks = new AtomicLong();
     private final IsolatePolicy isolatePolicy;
     private final RuntimePermissions runtimePermissions;
     private final PermissionCheckMode permissionCheckMode;
@@ -427,6 +428,11 @@ public final class OresContext implements AutoCloseable {
     /** Count completed VM decisions to hand a source loop off cooperatively. */
     public void recordSourceLoopCooperate() { sourceLoopCooperates.incrementAndGet(); }
 
+    /** Count bounded runs of loops as Truffle nodes instead of in the evaluator. */
+    public void recordScalarLoopChunk() { scalarLoopChunks.incrementAndGet(); }
+
+    public long scalarLoopChunks() { return scalarLoopChunks.get(); }
+
     public long sourceLoopCooperates() { return sourceLoopCooperates.get(); }
 
     /** Each logical task receives fresh counters, with the context's immutable policy. */
@@ -715,6 +721,7 @@ public final class OresContext implements AutoCloseable {
                 "control_carriers_started", vm.controlCarrierCount(),
                 "scheduler_safepoints", schedulerSafepoints.get()));
         descriptor.put("source_loop_cooperates", sourceLoopCooperates.get());
+        descriptor.put("scalar_loop_chunks", scalarLoopChunks.get());
         return Map.copyOf(descriptor);
     }
 
