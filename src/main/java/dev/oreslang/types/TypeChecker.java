@@ -3371,7 +3371,13 @@ public final class TypeChecker {
             try {
                 currentGenericCaller = method;
                 try {
-                    checkBlock(method.body(), env, generics, returns, callableSelf);
+                    String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
+                    try {
+                        checkBlock(method.body(), env, generics, returns, callableSelf);
+                    } catch (IllegalArgumentException refused) {
+                        if (migrated == null) throw refused;
+                        throw new IllegalArgumentException(migrated + ": " + refused.getMessage(), refused);
+                    }
                 } finally {
                     currentGenericCaller = null;
                 }
@@ -5349,12 +5355,9 @@ public final class TypeChecker {
                     yield Primitive.INT;
                 }
                 case "eq", "neq", "==", "!=" -> {
-                    // Revalidate the typed AST: future macro/annotation expansion
-                    // must not synthesize a legacy operator past lexical admission.
-                    if (strictAttoEquality
-                            && (binary.operator().equals("==") || binary.operator().equals("!="))) {
-                        throw new IllegalArgumentException(
-                                "ATTO_STRICT_INVALID_EQUALITY_TOKEN: use eq / neq / !eq");
+                    if (binary.operator().equals("==") || binary.operator().equals("!=")) {
+                        requireKnownIdentity(left, binary.operator());
+                        requireKnownIdentity(right, binary.operator());
                     }
                     requireEqualityComparable(left, right);
                     if (strictAttoEquality && Types.isNumeric(deref(left))
@@ -6044,6 +6047,9 @@ public final class TypeChecker {
                             "to_string requires int, bool or String; call a declared class to_string() method explicitly");
                 }
                 return Primitive.STRING;
+            }
+            if (isStringFromCodepoints(call, env)) {
+                return typeStringFromCodepoints(call, env, generics, self);
             }
             String integerIntrinsic = integerIntrinsicName(call, env);
             if (integerIntrinsic != null) {
@@ -7449,6 +7455,7 @@ public final class TypeChecker {
                             if (field != null) {
                                 requireClassMemberVisible(
                                         field.field().visibility(), field.owner(), "field", field.field().name());
+                                refuseDirectActorState(klass, field);
                                 if (call.typeArgumentsPresent()) {
                                     throw new IllegalArgumentException(
                                             "function-valued field '" + member.member()
@@ -7853,12 +7860,7 @@ public final class TypeChecker {
                 };
             }
             Type sumReceiver = receiverDispatchType(deref(receiver));
-            if (sumReceiver instanceof Named nominal
-                    && dev.oreslang.ast.SealedActorState.seals(findClass(nominal.name()), member.member())) {
-                throw new IllegalArgumentException("ACTOR_STATE_GUARD: sealed state '" + member.member()
-                        + "' of actor '" + nominal.name()
-                        + "' is reachable only through self.handle_state(critical-read|critical-write |s| -> ...)");
-            }
+            if (sumReceiver instanceof Named nominal) requireUnsealed(findClass(nominal.name()), member.member());
             if (sumReceiver instanceof Named processType
                     && processType.arguments().isEmpty()) {
                 if (processType.name().equals("ChildProcess")) {
@@ -8272,6 +8274,7 @@ public final class TypeChecker {
                     if (field != null) {
                         requireClassMemberVisible(
                                 field.field().visibility(), field.owner(), "field", field.field().name());
+                        refuseDirectActorState(klass, field);
                         Type pattern = classFieldType(field.owner(), field.field());
                         return substituteGenerics(pattern, classGenericBindings(field.owner(), field.ownerType()));
                     }
@@ -9839,6 +9842,36 @@ public final class TypeChecker {
         };
     }
 
+    /**
+     * {@code String.from_codepoints(points)}, a sealed intrinsic. A local,
+     * import, module or class named String takes precedence.
+     */
+    private boolean isStringFromCodepoints(Ast.CallExpr call, Env env) {
+        return call.callee() instanceof Ast.MemberExpr member
+                && member.member().equals("from_codepoints")
+                && member.receiver() instanceof Ast.NameExpr owner
+                && owner.name().equals("String")
+                && env.lookup("String") == null
+                && !importedNames.contains("String")
+                && !modules.containsKey("String")
+                && findClass("String") == null;
+    }
+
+    /** Borrows an {@code Array<int>} and returns {@code Result<String, Error>}. */
+    private Type typeStringFromCodepoints(
+            Ast.CallExpr call, Env env, Set<String> generics, Type self) {
+        if (call.typeArgumentsPresent()) {
+            throw new IllegalArgumentException("String.from_codepoints does not accept type arguments");
+        }
+        if (call.arguments().size() != 1
+                || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
+            throw new IllegalArgumentException("String.from_codepoints expects exactly one Array<int> argument");
+        }
+        requireAssignable(deref(typeOf(call.arguments().getFirst(), env, generics, self)),
+                new ListType(Primitive.INT), "String.from_codepoints argument");
+        return new Named("Result", List.of(Primitive.STRING, new Named("Error", List.of())));
+    }
+
     /** Sealed Math unary namespace; lexical/imported/user Math always wins. */
     private String mathIntrinsicName(Ast.CallExpr call, Env env) {
         if (!(call.callee() instanceof Ast.MemberExpr member)
@@ -10515,6 +10548,26 @@ public final class TypeChecker {
         return -1;
     }
 
+    /**
+     * Every actor, serial ones included, reaches its state through
+     * handle_state: in receive, in its methods and in its lifecycle hooks.
+     */
+    private static void refuseDirectActorState(Ast.ClassDecl actor, ResolvedField field) {
+        if (actor.actorKind() == Ast.ActorKind.NONE
+                || dev.oreslang.ast.SealedActorState.isHidden(field.field().name())) return;
+        String name = field.field().name();
+        throw new IllegalArgumentException("E_SEALED: state '" + name + "' of actor '" + actor.name()
+                + "' cannot be read or written directly; use self.handle_state(critical-read |s| -> s." + name
+                + ") or self.handle_state(critical-write |s| -> { s." + name + " = ...; })");
+    }
+
+    /** Refuses a direct name for a field that only a guard may reach. */
+    private static void requireUnsealed(Ast.ClassDecl actor, String field) {
+        if (!dev.oreslang.ast.SealedActorState.seals(actor, field)) return;
+        throw new IllegalArgumentException("E_SEALED: sealed state '" + field + "' of actor '" + actor.name()
+                + "' is reachable only through self.handle_state(critical-read|critical-write |s| -> ...)");
+    }
+
     private Type objectDestructureMemberType(Type source, String memberName) {
         source = deref(source);
         if (source instanceof Record record) {
@@ -10533,6 +10586,7 @@ public final class TypeChecker {
             }
             requireClassMemberVisible(
                     field.field().visibility(), field.owner(), "field", field.field().name());
+            refuseDirectActorState(klass, field);
             Type pattern = classFieldType(field.owner(), field.field());
             return substituteGenerics(
                     pattern,
@@ -11623,10 +11677,12 @@ public final class TypeChecker {
         if (receiver instanceof Named named) {
             Ast.ClassDecl klass = findClass(named.name());
             if (klass != null) {
+                requireUnsealed(klass, member.member());
                 ResolvedField field = findFieldTarget(klass, named, member.member(), new LinkedHashSet<>());
                 if (field != null) {
                     requireClassMemberVisible(
                             field.field().visibility(), field.owner(), "field", field.field().name());
+                    refuseDirectActorState(klass, field);
                     if (writing && field.field().bindingKind() != Ast.BindingKind.LET) {
                         // Preserve the pre-existing constructor assignment path
                         // for fields declared without an initializer. A field
@@ -15246,6 +15302,19 @@ public final class TypeChecker {
                 "equality operands have disjoint value domains: " + left + " and " + right);
     }
 
+    /** `==` means identity for a class and value for a scalar, so a bare T decides neither. */
+    private void requireKnownIdentity(Type type, String operator) {
+        Type value = deref(type);
+        boolean generic = value instanceof Generic
+                || value instanceof Union union && union.options().stream()
+                        .anyMatch(option -> deref(option) instanceof Generic);
+        if (generic) {
+            throw new IllegalArgumentException("E_GENERIC_IDENTITY: '" + operator + "' on generic type "
+                    + value + " would compare identity for a class and value for a scalar; use '"
+                    + (operator.equals("==") ? "eq" : "neq") + "'");
+        }
+    }
+
     private void requireIdentityBearing(Type type, String where) {
         Type value = deref(type);
         if (value instanceof Union union) {
@@ -18155,6 +18224,13 @@ public final class TypeChecker {
         return owner == null || owner.equals("__root__") ? iface.name() : owner + "." + iface.name();
     }
 
+    private boolean hasOnlyMethods(Ast.InterfaceDecl iface, Set<Ast.InterfaceDecl> seen) {
+        if (iface == null || iface.moduleContract()) return false;
+        if (!seen.add(iface)) return true;
+        return iface.members().stream().allMatch(Ast.InterfaceFunctionDecl.class::isInstance)
+                && iface.parents().stream().allMatch(parent -> hasOnlyMethods(findInterface(parent.name()), seen));
+    }
+
     private boolean assignable(Type actual, Type expected) {
         // Any is the open top type for owned values (borrows never widen to Any).
         if (isAnyTop(expected) && !(actual instanceof Borrow)) return true;
@@ -18168,6 +18244,16 @@ public final class TypeChecker {
         }
         if (actual instanceof SelfType actualSelf) {
             return assignable(actualSelf.bound(), expected);
+        }
+        // A loan of an object is also a loan of any interface it implements.
+        // Interface fields stay invariant: a writable view could store a
+        // wider value into the object's narrower field.
+        if (actual instanceof Borrow loan && expected instanceof Borrow formal
+                && (loan.mutable() || !formal.mutable())
+                && loan.target() instanceof Named object && formal.target() instanceof Named view
+                && !object.name().equals(view.name())
+                && hasOnlyMethods(findInterface(view.name()), new HashSet<>())) {
+            return assignable(object, view);
         }
         if (expected instanceof Generic expectedGeneric) {
             return actual instanceof Generic actualGeneric

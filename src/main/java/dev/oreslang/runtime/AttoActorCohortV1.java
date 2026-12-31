@@ -52,7 +52,8 @@ import static dev.oreslang.runtime.deploy.AttoDeployRouteV1.STALE_EPOCH;
  * <p><b>Rollback keeps state, not history.</b> Routing back to the stable
  * image is a fresh upgrade that carries the state the candidate left behind.
  * Acknowledged writes survive, including wrong ones. A schema-changing
- * candidate has no reverse migration, so partial traffic and rollback return
+ * candidate can go back only with a {@code downgrade to} block for the stable
+ * version's state. Without one, partial traffic and rollback return
  * {@link AttoDeployRouteV1#ROLLBACK_UNAVAILABLE}.</p>
  *
  * <p><b>Restart.</b> A terminated member is never revived here on its own. The
@@ -442,7 +443,7 @@ public final class AttoActorCohortV1 {
         Image image = images.values().stream()
                 .filter(known -> known.executor == executor).findFirst().orElseGet(() -> register(executor));
         int status = from.migratesStateTo(to)
-                ? routing.stageMigrating(image.id, true, true)
+                ? routing.stageMigrating(image.id, true, true, to.downgradesByBlockTo(from))
                 : routing.stage(image.id, true);
         if (status == OK) {
             image.ledger.addReference();
@@ -777,7 +778,7 @@ public final class AttoActorCohortV1 {
     /** Holds the monitor. */
     private int rollBack() {
         canary.fenced = true; // before any routing change
-        if (routing.candidateMigrates()) {
+        if (routing.candidateMigrates() && !routing.candidateReturns()) {
             canary.phase = CanaryPhase.HALTED;
             return ROLLBACK_UNAVAILABLE;
         }

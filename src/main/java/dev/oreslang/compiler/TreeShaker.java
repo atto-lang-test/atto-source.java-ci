@@ -693,7 +693,8 @@ public final class TreeShaker {
                         // contract: shaking only prunes unreachable members.
                         klass.sealedStateFields(),
                         klass.annotations(),
-                        klass.actorMessageContract());
+                        klass.actorMessageContract(),
+                        klass.migrations());
             }
             return declaration;
         }

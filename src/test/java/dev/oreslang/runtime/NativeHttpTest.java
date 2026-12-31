@@ -284,18 +284,18 @@ class NativeHttpTest {
     void pooledActorsReuseMailboxWithoutRetainingExchangeAdmission() throws Exception {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
-                define %s Worker as
+                define serial %s Worker as
                   let int uses = 0;
                   let String previous = "";
                   receive(ActorMail<String> mail): void {
-                    if self.previous != ""; then
-                      try { http.claim(self.previous); stdio.println("STALE TOKEN ACCEPTED"); }
+                    if self.handle_state(critical-read |s| -> s.previous) != ""; then
+                      try { http.claim(self.handle_state(critical-read |s| -> s.previous)); stdio.println("STALE TOKEN ACCEPTED"); }
                       catch (err) { stdio.println("stale-rejected"); }
                     fi
-                    self.previous = mail.value;
-                    self.uses = self.uses + 1;
+                    self.handle_state(critical-write |s| -> { s.previous = mail.value; });
+                    self.handle_state(critical-write |s| -> { s.uses = s.uses + 1; });
                     val request = http.claim(mail.value);
-                    request.set_header("X-Reused", self.uses > 1 ? "yes" : "no");
+                    request.set_header("X-Reused", self.handle_state(critical-read |s| -> s.uses) > 1 ? "yes" : "no");
                     await request.respond(200, "text/plain", "ok");
                     try { request.respond(200, "text/plain", "wrong"); stdio.println("CLOSED ACCEPTED"); }
                     catch (err) { stdio.println("closed-rejected"); }
@@ -343,18 +343,18 @@ class NativeHttpTest {
     @org.junit.jupiter.api.Timeout(30)
     void scopedDispatchReceiptBindsHandlerPurposeAndActorIncarnationAcrossPoolReuse() throws Exception {
         String output = run("""
-            define isoactor Worker as
+            define serial isoactor Worker as
               let String previous = "";
               receive(ActorMail<String> mail): void {
-                if self.previous != ""; then
+                if self.handle_state(critical-read |s| -> s.previous) != ""; then
                   try {
-                    http.claim(self.previous);
+                    http.claim(self.handle_state(critical-read |s| -> s.previous));
                     stdio.println("RECEIPT REPLAY ACCEPTED");
                   } catch (err) {
                     stdio.println("receipt-replay-rejected");
                   }
                 fi
-                self.previous = mail.value;
+                self.handle_state(critical-write |s| -> { s.previous = mail.value; });
                 val request = http.claim(mail.value);
                 if !request.dispatch_receipt_valid(
                     "Worker", "proxy:greeting", "local-no-net", 7); then
@@ -492,18 +492,18 @@ class NativeHttpTest {
     @Test void pooledReceiveRemainsExclusiveAcrossAwaitUnderConcurrentRequests() throws Exception {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
-                define %s Worker as
+                define serial %s Worker as
                   let bool receiving = false;
                   val String identity = process.unique_id();
                   receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
-                    if self.receiving; then
+                    if self.handle_state(critical-read |s| -> s.receiving); then
                       await request.respond(409, "text/plain", "overlap"); return;
                     fi
-                    self.receiving = true;
-                    request.set_header("X-Worker", self.identity);
+                    self.handle_state(critical-write |s| -> { s.receiving = true; });
+                    request.set_header("X-Worker", self.handle_state(critical-read |s| -> s.identity));
                     await request.respond(200, "text/plain", "ok");
-                    self.receiving = false;
+                    self.handle_state(critical-write |s| -> { s.receiving = false; });
                     return;
                   }
                 end

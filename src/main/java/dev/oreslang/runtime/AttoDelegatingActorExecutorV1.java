@@ -58,4 +58,10 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
             ActorRuntime.ActorContext<Object> context) throws Exception {
         return delegate.migrateActorState(type, fromStateDescriptor, snapshot, context);
     }
+
+    @Override public byte[] downgradeActorState(
+            String type, String toStateDescriptor, byte[] snapshot,
+            ActorRuntime.ActorContext<Object> context) throws Exception {
+        return delegate.downgradeActorState(type, toStateDescriptor, snapshot, context);
+    }
 }

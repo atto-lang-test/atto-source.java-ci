@@ -1213,11 +1213,11 @@ pub actor fnc worker(int value): int {
   return value;
 }
 
-shared actor Account {
+define shared serial actor Account {
   let int balance = 100;
 
   pub fnc withdraw(int amount): void {
-    self.balance = self.balance - amount;
+    self.handle_state(critical-write |s| -> { s.balance = s.balance - amount; });
     return;
   }
 }
@@ -1228,9 +1228,9 @@ shared actor Account {
 - private and shared actors are scheduled on **different dispatcher pools** for bulkheading;
 - compiler-generated/context-aware actor factories are capture-free for **both** actor kinds; mutable host state must enter through messages or explicit runtime-owned capabilities rather than Java closure capture;
 - trusted host embedding has separately named supervisor-only construction escape hatches, and adversarial policies reject them;
-- both kinds still process their own mailbox serially;
-- actor-owned `let` fields may mutate during a mailbox turn because that turn is the exclusive mutation capability for `self`;
-- no lock is required around ordinary actor-owned fields, including fields of a shared actor;
+- an actor may have several receives in flight unless it is declared `serial`;
+- every actor, `serial` actors included, reads and writes its state through `self.handle_state(critical-read |s| -> ...)` or `self.handle_state(critical-write |s| -> ...)`. A direct `self.field` is rejected with `E_SEALED`, in `receive`, methods and lifecycle hooks alike. A `serial` actor handles one message at a time, so its guard may skip the lock, but the source looks the same;
+- inside a guard, the built-in `Map` and `List` methods may be called on a state field (`s.totals.set("a", 1)`). Every other call, `send`, `spawn` and `await` are refused there;
 - actor `self` and move-only state rooted at `self` cannot escape the mailbox turn by value or returned borrow; copy-like values such as integers, booleans, and strings may be returned normally;
 - synchronized shared memory requires the host-granted `SHARED_MEMORY` capability.
 

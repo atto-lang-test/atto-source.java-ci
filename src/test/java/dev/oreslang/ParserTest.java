@@ -903,11 +903,11 @@ final class ParserTest {
     @Test
     void parsesSharedActorAndAllowsMailboxOwnedStateMutation() {
         String source = """
-                shared actor Account {
+                define shared serial actor Account {
                   let balance = 100;
 
                   pub fnc withdraw(int amount): void {
-                    self.balance = self.balance - amount;
+                    self.handle_state(critical-write |s| -> { s.balance = s.balance - amount; });
                     return;
                   }
                 }
@@ -974,11 +974,11 @@ final class ParserTest {
                 """)));
 
         assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
-                shared actor Account {
+                define shared serial actor Account {
                   let int balance = 100;
 
                   pub fnc read(): int {
-                    return self.balance;
+                    return self.handle_state(critical-read |s| -> s.balance);
                   }
                 }
 
@@ -1057,11 +1057,11 @@ final class ParserTest {
 
         assertThrows(IllegalArgumentException.class, () -> {
             Ast.Program typed = TypeChecker.check(Parser.parse("""
-                    shared actor Account {
+                    define shared serial actor Account {
                       let Array<int> items = [1, 2, 3];
 
                       pub fnc leak(): Array<int> {
-                        return self.items;
+                        return self.handle_state(critical-read |s| -> s.items);
                       }
                     }
                     """));
@@ -1073,11 +1073,11 @@ final class ParserTest {
     void actorMayReturnCopyLikeStateButCannotPassSelfBorrowToOrdinaryFunction() {
         assertDoesNotThrow(() -> {
             Ast.Program typed = TypeChecker.check(Parser.parse("""
-                    shared actor Account {
+                    define shared serial actor Account {
                       let balance = 100;
 
                       pub fnc current(): int {
-                        return self.balance;
+                        return self.handle_state(critical-read |s| -> s.balance);
                       }
                     }
                     """));

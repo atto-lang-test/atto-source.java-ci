@@ -116,15 +116,15 @@ final class AttoActorStateFieldsTest {
 
     private static String counter(String fields, String output, int salt) {
         return """
-                define actor Counter as
+                define serial actor Counter as
                   %s
                   on_start(): void {
-                    self.count = 5;
+                    self.handle_state(critical-write |s| -> { s.count = 5; });
                     return;
                   }
                   receive(ActorMail<int> mail): void {
-                    self.count = self.count + mail.value + %d;
-                    self.send(%s);
+                    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + %d; });
+                    self.send(self.handle_state(critical-read |s| -> %s));
                     return;
                   }
                 end
@@ -146,8 +146,8 @@ final class AttoActorStateFieldsTest {
         try {
             String one = "let int count;", two = "let int count;\n  let bool on = true;\n  let int bonus = 1000;";
             List<ActorRuntime.ActorCodeExecutor> code = new ArrayList<>();
-            ActorRuntime actors = link(context, code, counter(one, "self.count", 0), counter(one, "self.count", 100),
-                    counter(two, "self.count + self.bonus", 0), counter(two, "self.count + self.bonus", 100));
+            ActorRuntime actors = link(context, code, counter(one, "s.count", 0), counter(one, "s.count", 100),
+                    counter(two, "s.count + s.bonus", 0), counter(two, "s.count + s.bonus", 100));
             long idle = actors.actorMemoryBytes();
             ref = actors.spawnCodeActor(
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), code.get(0), "Counter");
@@ -188,7 +188,7 @@ final class AttoActorStateFieldsTest {
             String wide = "let int count;\n  let int a = 1;\n  let int b = 2;\n  let int c = 3;\n  let int d = 4;\n  let int e = 5;";
             List<ActorRuntime.ActorCodeExecutor> code = new ArrayList<>();
             ActorRuntime actors = link(context, code,
-                    counter("let int count;", "self.count", 0), counter(wide, "self.count + self.e", 100));
+                    counter("let int count;", "s.count", 0), counter(wide, "s.count + s.e", 100));
             IsolatePolicy developer = IsolatePolicy.developer();
             IsolatePolicy smallHeap = new IsolatePolicy(developer.capabilities(), 16L * 1024 * 1024,
                     developer.maxMailboxMessages(), developer.maxWallTime());
@@ -237,8 +237,8 @@ final class AttoActorStateFieldsTest {
         ActorRuntime.ActorRef<Object> ref = null;
         try {
             List<ActorRuntime.ActorCodeExecutor> code = new ArrayList<>();
-            ActorRuntime actors = link(context, code, counter("let int count;", "self.count", 0)
-                    .replace("self.count = 5;", "self.count = 0; self.count = 1 / self.count;"));
+            ActorRuntime actors = link(context, code, counter("let int count;", "s.count", 0)
+                    .replace("s.count = 5;", "s.count = 0; s.count = 1 / s.count;"));
             long idle = actors.actorMemoryBytes();
             ref = actors.spawnCodeActor(
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), code.get(0), "Counter");

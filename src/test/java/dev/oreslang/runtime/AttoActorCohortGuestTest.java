@@ -40,11 +40,11 @@ final class AttoActorCohortGuestTest {
 
     static String counter(String fields, String receive) {
         return """
-                define actor Counter as
+                define serial actor Counter as
                   let int count;
                 %s
                   on_start(): void {
-                    self.count = 0;
+                    self.handle_state(critical-write |s| -> { s.count = 0; });
                     return;
                   }
 
@@ -61,20 +61,20 @@ final class AttoActorCohortGuestTest {
     }
 
     static final String V1 = counter("", """
-                self.count = self.count + mail.value;
-                self.send(self.count);""");
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count));""");
     /** Counts double. */
     static final String V2 = counter("", """
-                self.count = self.count + mail.value + mail.value;
-                self.send(self.count);""");
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count));""");
     /** Unhealthy: records the write, then reports it negated. */
     static final String V3_UNHEALTHY = counter("", """
-                self.count = self.count + mail.value;
-                self.send(0 - self.count);""");
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(0 - self.handle_state(critical-read |s| -> s.count));""");
     /** Crashes: every message divides by zero. */
     private static final String V_CRASHING = counter("", """
-                self.count = self.count + mail.value;
-                self.send(self.count / (mail.value - mail.value));""");
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count) / (mail.value - mail.value));""");
     /** Announces the turn with 0, is busy for mail.value iterations, then replies. */
     static final String V1_SLOW = counter("", """
                 self.send(0);
@@ -83,11 +83,11 @@ final class AttoActorCohortGuestTest {
                   if i <= 0 then break; fi
                   i = i - 1;
                 }
-                self.count = self.count + 1;
-                self.send(self.count);""");
+                self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
+                self.send(self.handle_state(critical-read |s| -> s.count));""");
     static final String V4_NEW_FIELD = counter("  let int bonus = 1000;", """
-                self.count = self.count + mail.value;
-                self.send(self.count + self.bonus);""");
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count) + self.handle_state(critical-read |s| -> s.bonus));""");
     private static final String V5_RENAMED = V1.replace("count", "total");
     private static final String V6_OTHER_ACTOR = V1.replace("Counter", "Gauge");
 

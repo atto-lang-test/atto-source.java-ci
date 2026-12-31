@@ -58,6 +58,24 @@ final class DottedModuleNameTest {
     }
 
     @Test
+    void aTemplateSeesBothADottedModuleAndTheRenamedReceiver() throws Exception {
+        assertEquals("<c>:c", run("""
+                define module foo.bar as
+                  pub fnc wrap(string s): string { return "<" + s + ">"; }
+                end
+                define class Counter as
+                  pub let string name = "c";
+                  pub show(mut me)(): void { stdio.stdout.write(`${foo.bar.wrap(me.name)}:${me.name}`); return; }
+                end
+                pub routine main(): void {
+                  val mut c = new Counter();
+                  c.show();
+                  return;
+                }
+                """));
+    }
+
+    @Test
     void qualifiedMembersRunInOneFile() throws Exception {
         assertEquals("42|3|7", run("""
                 define module foo.bar.baz as
@@ -182,6 +200,24 @@ final class DottedModuleNameTest {
                     () -> Parser.parse(module + "fnc f(string user): string { " + body + " }"), body);
             assertTrue(failure.getMessage().contains("E_MODULE_PATH_AMBIGUOUS"), failure::getMessage);
         }
+    }
+
+    @Test
+    void aRenamedReceiverFollowsTheSameRule() throws Exception {
+        String source = """
+                define module user.store { pub fnc size(): int { return 1; } }
+                define class Counter as
+                  let int count = 41;
+                  pub bump(mut RECEIVER)() -> int {
+                    set RECEIVER.count <- RECEIVER.count + user.store.size();
+                    return RECEIVER.count;
+                  }
+                end
+                pub routine main(): void { val c = new Counter(); stdio.stdout.write(c.bump()); return; }
+                """;
+        assertEquals("42", run(source.replace("RECEIVER", "me")));
+        Exception failure = assertThrows(Exception.class, () -> run(source.replace("RECEIVER", "user")));
+        assertTrue(failure.getMessage().contains("E_MODULE_PATH_AMBIGUOUS"), failure::getMessage);
     }
 
     @Test

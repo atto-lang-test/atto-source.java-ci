@@ -36,7 +36,7 @@ define actor Worker as
   let int initial_count = 0;
 
   constructor(int initial_count) {
-    self.initial_count = initial_count;
+    self.handle_state(critical-write |s| -> { s.initial_count = initial_count; });
   }
 
   on_start(): void {
