@@ -121,6 +121,27 @@ final class SourceActorHotUpgradeGuestTest {
                     end
                     pub routine main(): void { return; }
                     """, "compile-time constant initializer"},
+            {"new field assigned by on_start", V2_CONSTANT_FIELD.replace("self.count = 999;", "self.bonus = 7;"),
+                    "on_start assigns it"},
+            {"new field assigned by a method on_start calls", V2_CONSTANT_FIELD
+                    .replace("self.count = 999;", "self.prepare();")
+                    .replace("  receive(", "  prepare(): void {\n    self.bonus = 7;\n    return;\n  }\n\n  receive("),
+                    "on_start assigns it"},
+            {"new sealed field assigned by on_start", """
+                    define serial actor Counter as
+                      state { let int count: 0; let int bonus: 5; }
+                      on_start(): void {
+                        self.handle_state(critical-write |s| -> { s.bonus = 7; });
+                        return;
+                      }
+                      receive(ActorMail<int> mail): void {
+                        self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + s.bonus; });
+                        self.send(self.handle_state(critical-read |s| -> s.count));
+                        return;
+                      }
+                    end
+                    pub routine main(): void { return; }
+                    """, "on_start assigns it"},
             {"removed field", """
                     define serial actor Counter as
                       let int total;
