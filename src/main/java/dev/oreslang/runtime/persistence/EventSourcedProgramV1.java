@@ -12,6 +12,11 @@ public interface EventSourcedProgramV1 {
     /** Names the actor type and its state field, so another type cannot read the stream. */
     String stateSlot();
     long initialState();
+    /**
+     * SHA-256 of everything replay depends on: the initial state and
+     * apply_event. A stored state is trusted only if this has not changed.
+     */
+    byte[] replayRules();
     Decision decide(long state, long command);
     long applyEvent(long state, long event);
 

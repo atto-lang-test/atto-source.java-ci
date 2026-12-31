@@ -82,7 +82,7 @@ into events or refuses it, and `apply_event` folds one event into the state.
 `EventSourcedActorSourceV1` compiles it. `EventSourcedActorV1` runs it and fixes
 the order of steps:
 
-1. Fence older owners, then replay every stored event.
+1. Fence older owners, then recover the state (see below).
 2. Look the operation ID up. If it is stored, return the original result.
 3. Call `decide`.
 4. Call `apply_event` on the new events, in memory. If that overflows, refuse the
@@ -91,6 +91,18 @@ the order of steps:
 6. Publish the new state and reply.
 
 One command is in flight at a time. At most 256 more can wait.
+
+How the state is recovered:
+
+- Every command stores the state after it, in the same transaction as its events.
+  A new owner reads the last one, so there is no separate snapshot to write.
+- A stored state carries a SHA-256 of the initial state and the compiled
+  `apply_event`. If that differs from the running program, the owner ignores the
+  stored state and replays every event with the new rules. Renaming a parameter of
+  `apply_event` also counts as a change; that costs a replay but is safe.
+- Replay reads pages of at most 65,536 events, so a stream can be any length.
+- The last command and its events are checked at every start. Older events are
+  checked only when they are replayed.
 
 What the compiler accepts:
 
@@ -110,7 +122,8 @@ What callers need to know:
 - The host must authenticate the tenant and the entity, and give each owner a
   higher epoch than the one before. Two owners with the same epoch are not fenced
   from each other.
-- Replay reads the whole stream. There are no snapshots yet.
+- Starting is fast at any stream length, except after a change to `apply_event`.
+  Then the first start replays the whole stream.
 - Building an actor needs a full JDK, because the compiler uses `javac`.
 
 `EventSourcedActorV1Test` covers the compiler and the runtime.

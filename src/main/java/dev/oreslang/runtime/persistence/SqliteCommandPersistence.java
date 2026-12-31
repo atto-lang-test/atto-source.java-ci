@@ -101,6 +101,8 @@ public final class SqliteCommandPersistence implements AutoCloseable {
     public record Recovery(long version, List<Event> events) {
         public Recovery { events = List.copyOf(events); }
     }
+    /** The stream head and the command that wrote it. The command is null for an empty stream. */
+    public record Head(long version, Receipt last) {}
 
     public SqliteCommandPersistence(Path trustedAbsoluteDatabase, String tenant) throws SQLException {
         this(trustedAbsoluteDatabase, tenant, MAX_REPLAY_BYTES);
@@ -321,13 +323,47 @@ public final class SqliteCommandPersistence implements AutoCloseable {
             commit();return proof==null?null:proof.receipt();
         } catch (SQLException | RuntimeException error) { rollback();throw error; }
     }
-    /** Coherent, bounded replay; no snapshot/compaction support in this v2 Java slice yet. */
-    public synchronized Recovery loadFenced(Identity id,long epoch) throws SQLException {
+    /** Reads and verifies only the newest command, so the cost does not grow with the stream. */
+    public synchronized Head loadHead(Identity id,long epoch) throws SQLException {
         open();Objects.requireNonNull(id);checkTenant(id);if(epoch<1)fail("INVALID_EPOCH");
         begin();
         try {
             if (epoch(id)!=epoch) fail("STALE_EPOCH");
-            long version=head(id),cursor=0,replayedBytes=0;
+            long version=head(id);
+            Receipt last=null;
+            if (version>0) {
+                String op=null;
+                try (PreparedStatement q=db.prepareStatement("SELECT op_id FROM command_v2_events WHERE tenant=? AND actor=? AND slot=? AND version=?")) {
+                    bind(q,id);q.setLong(4,version);
+                    try (ResultSet rows=q.executeQuery()) { if (rows.next()) op=rows.getString(1); }
+                }
+                if (op==null) fail("JOURNAL_GAP");
+                VerifiedReceipt proof=lookup(id,op,null);
+                if (proof==null || proof.receipt().lastVersion()!=version) fail("UNINDEXED_JOURNAL");
+                last=proof.receipt();
+            }
+            commit();return new Head(version,last);
+        } catch (SQLException | RuntimeException error) { rollback();throw error; }
+    }
+    /** Coherent replay of a whole stream. Fails if the stream is over the replay limits. */
+    public Recovery loadFenced(Identity id,long epoch) throws SQLException {
+        return replay(id,epoch,0,false);
+    }
+    /**
+     * The verified events after a version, up to the replay limits. The version
+     * in the result is the stream head: ask again until the events reach it.
+     */
+    public Recovery loadPage(Identity id,long epoch,long after) throws SQLException {
+        return replay(id,epoch,after,true);
+    }
+    private synchronized Recovery replay(Identity id,long epoch,long after,boolean paged) throws SQLException {
+        open();Objects.requireNonNull(id);checkTenant(id);if(epoch<1)fail("INVALID_EPOCH");
+        begin();
+        try {
+            if (epoch(id)!=epoch) fail("STALE_EPOCH");
+            long version=head(id),cursor=after,replayedBytes=0;
+            if (after<0 || after>version) fail("INVALID_REPLAY_POSITION");
+            boolean full=false;
             ArrayList<Event> events=new ArrayList<>();
             java.util.Set<String> commandIds=new java.util.LinkedHashSet<>();
             try (PreparedStatement q=db.prepareStatement(
@@ -335,22 +371,28 @@ public final class SqliteCommandPersistence implements AutoCloseable {
                     + "FROM command_v2_events e LEFT JOIN command_v2_event_digests d "
                     + "ON d.tenant=e.tenant AND d.actor=e.actor AND d.slot=e.slot "
                     + "AND d.version=e.version "
-                    + "WHERE e.tenant=? AND e.actor=? AND e.slot=? "
+                    + "WHERE e.tenant=? AND e.actor=? AND e.slot=? AND e.version>? "
                     + "ORDER BY e.version ASC LIMIT ?")) {
-                bind(q,id);q.setInt(4,MAX_REPLAY_EVENTS+1);
+                bind(q,id);q.setLong(4,after);q.setInt(5,MAX_REPLAY_EVENTS+1);
                 try (ResultSet rows=q.executeQuery()) {
                     while(rows.next()) {
-                        if (events.size()>=MAX_REPLAY_EVENTS) fail("REPLAY_LIMIT_EXCEEDED");
+                        if (events.size()>=MAX_REPLAY_EVENTS) {
+                            if (!paged) fail("REPLAY_LIMIT_EXCEEDED");
+                            full=true;break;
+                        }
                         long next=rows.getLong(1);
                         if (next!=cursor+1 || rows.getInt(3)<=0) fail("JOURNAL_GAP");
+                        long length=rows.getLong(6);
+                        if (rows.wasNull() || length < 0 ||
+                                length > replayByteLimit-replayedBytes) {
+                            if (!paged || rows.wasNull() || length < 0 || events.isEmpty())
+                                fail("REPLAY_BYTES_LIMIT_EXCEEDED");
+                            full=true;break;
+                        }
                         // Every replayed event must have one durable command receipt.
                         String op=rows.getString(2);
                         if (!receiptCovers(id,op,next)) fail("UNINDEXED_JOURNAL");
                         commandIds.add(op);
-                        long length=rows.getLong(6);
-                        if (rows.wasNull() || length < 0 ||
-                                length > replayByteLimit-replayedBytes)
-                            fail("REPLAY_BYTES_LIMIT_EXCEEDED");
                         // Check SQLite's length() before materializing the
                         // untrusted BLOB into a new Java byte[].
                         byte[] payload=rows.getBytes(4);
@@ -364,7 +406,7 @@ public final class SqliteCommandPersistence implements AutoCloseable {
                     }
                 }
             }
-            if (cursor!=version) fail("JOURNAL_GAP");
+            if (!full && cursor!=version) fail("JOURNAL_GAP");
             for(String op:commandIds)if(lookup(id,op,null)==null)fail("UNINDEXED_JOURNAL");
             commit();return new Recovery(version,events);
         } catch (SQLException | RuntimeException error) { rollback();throw error; }
@@ -403,6 +445,12 @@ public final class SqliteCommandPersistence implements AutoCloseable {
     }
     public CompletionStage<Recovery> loadFencedAsync(Identity id,long epoch) {
         return asynchronously(()->loadFenced(id,epoch));
+    }
+    public CompletionStage<Head> loadHeadAsync(Identity id,long epoch) {
+        return asynchronously(()->loadHead(id,epoch));
+    }
+    public CompletionStage<Recovery> loadPageAsync(Identity id,long epoch,long after) {
+        return asynchronously(()->loadPage(id,epoch,after));
     }
     @Override public void close() throws SQLException {
         worker.shutdown();
