@@ -422,6 +422,46 @@ final class SourceActorHotUpgradeGuestTest {
         }
     }
 
+    /** atto-cbc21 HU19: reordered fields, a comment and a new method body leave every field where its name says. */
+    @Test
+    void reorderedStateFieldsAreCarriedByName() throws Exception {
+        String v1 = """
+                define serial actor Counter as
+                  state {
+                    let int count: 5
+                    let int bonus: 1000
+                  }
+                  receive(ActorMail<int> mail): void {
+                    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                    self.send(self.handle_state(critical-read |s| -> s.count * 10000 + s.bonus));
+                    return;
+                  }
+                end
+                pub routine main(): void { return; }
+                """;
+        String v2 = "// Fields in another order.\n" + v1.replace("    let int count: 5\n    let int bonus: 1000",
+                "    let int bonus: 1\n    let int count: 2").replace("s.count + mail.value", "s.count + mail.value * 2");
+        Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
+        ActorRuntime.ActorRef<Object> spawned = null;
+        try {
+            Linked linked = link(context, v1, v2);
+            assertEquals("atto.actor.state.v1|Counter|0:bonus:int:mut|1:count:int:mut|",
+                    linked.v2().upgradeIdentity("Counter").stateDescriptor());
+            ActorRuntime.ActorRef<Object> ref = linked.runtime().actors().spawnCodeActor(
+                    ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), linked.v1(), "Counter");
+            spawned = ref;
+            ref.ready().get(10, TimeUnit.SECONDS);
+            ref.send(1L);
+            assertEquals(61000L, nextOutput(ref), "v1: count 5 + 1, bonus 1000");
+            assertEquals(ActorUpgrade.Outcome.COMMITTED,
+                    ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+            ref.send(1L);
+            assertEquals(81000L, nextOutput(ref), "v2: count 6 + 2, bonus still 1000");
+        } finally {
+            shutDown(context, spawned);
+        }
+    }
+
     /** Golden case 2: a let -> val flip changes the descriptor but still carries. */
     private static final String V2_FLIPPED_MUTABILITY = """
             define serial actor Counter as
