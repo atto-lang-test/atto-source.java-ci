@@ -32,6 +32,11 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
         delegate.receiveActor(type, state, mail, context);
     }
 
+    @Override public void receiveFinished(String type, ActorRuntime.ActorOwnedGuestState state,
+                                          ActorRuntime.ActorContext<Object> context) throws Exception {
+        delegate.receiveFinished(type, state, context);
+    }
+
     @Override public void tearDownActor(String type, ActorRuntime.ActorOwnedGuestState state,
                                         ActorRuntime.ActorContext<Object> context) throws Exception {
         delegate.tearDownActor(type, state, context);

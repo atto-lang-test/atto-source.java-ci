@@ -3687,6 +3687,17 @@ public final class ActorRuntime implements AutoCloseable {
                 ActorContext<Object> context) throws Exception;
 
         /**
+         * A message is finished: its receive returned normally, also when it was
+         * suspended in between. Runs on the actor's own turn, before drain
+         * observers hear of it. A failure here is a failure of the actor.
+         */
+        default void receiveFinished(
+                String actorTypeName,
+                ActorOwnedGuestState state,
+                ActorContext<Object> context) throws Exception {
+        }
+
+        /**
          * Once-only, actor-affine cooperative teardown before owned state is
          * released. No suspension is admitted in this first source-level slice.
          * A default no-op preserves existing host ActorCodeExecutor bridges.
@@ -4963,7 +4974,7 @@ public final class ActorRuntime implements AutoCloseable {
             if (completedSequence < 0) {
                 throw new IllegalStateException("source receive lost pending mail sequence");
             }
-            cell.markMessageProcessed(completedSequence);
+            cell.finishReceive(completedSequence);
             synchronized (cell.lifecycleLock) {
                 // Only a successful terminal completion releases the permit.
                 // A failure holds it until fail-stop physical retirement.
@@ -11851,6 +11862,8 @@ public final class ActorRuntime implements AutoCloseable {
         private final SupervisorStrategy.SourceSlot directorSourceSlot;
         /** Mutable source actor state, created on this actor's dispatcher. */
         private ActorOwnedGuestState codeActorState;
+        /** The context of the turn now running; used only on that turn. */
+        private ActorContext<M> turnContext;
         private final ActorCell<?> parent;
         private final Set<ActorCell<?>> children = ConcurrentHashMap.newKeySet();
         /** Separate pre-reserved child terminal CONTROL plane. */
@@ -12722,6 +12735,21 @@ public final class ActorRuntime implements AutoCloseable {
                 pendingDrains.add(new DrainWaiter(target, result));
                 return result;
             }
+        }
+
+        private void finishReceive(long sequence) {
+            if (codeExecutor != null) {
+                @SuppressWarnings("unchecked")
+                ActorContext<Object> context = (ActorContext<Object>) (ActorContext<?>) turnContext;
+                try {
+                    codeExecutor.receiveFinished(codeActorType, codeActorState, context);
+                } catch (RuntimeException failure) {
+                    throw failure;
+                } catch (Exception failure) {
+                    throw new IllegalStateException("actor executor failed after a receive", failure);
+                }
+            }
+            markMessageProcessed(sequence);
         }
 
         private void markMessageProcessed(long sequence) {
@@ -13803,6 +13831,7 @@ public final class ActorRuntime implements AutoCloseable {
                 };
 
                 teardownContext = context;
+                turnContext = context;
                 // External stop may have sealed the user mailbox before this
                 // reserved lifecycle turn began. Never initialize or receive
                 // ordinary mail. The one exception is the authenticated
@@ -14171,7 +14200,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 ? !retainedReceives.containsKey(envelope.sequence()) : !sourceReceiveSuspended);
                     }
                     if (completedData) {
-                        markMessageProcessed(envelope.sequence());
+                        finishReceive(envelope.sequence());
                         synchronized (lifecycleLock) {
                             // Exactly as on suspended Future completion: release
                             // DATA admission only after successful accounting and
@@ -14297,7 +14326,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (terminal instanceof Error error) throw error;
                 throw new RuntimeException(terminal);
             }
-            markMessageProcessed(sequence);
+            finishReceive(sequence);
             synchronized (lifecycleLock) {
                 if (retainedReceives.remove(sequence) != retained) {
                     throw new IllegalStateException("source DATA settlement replay");
