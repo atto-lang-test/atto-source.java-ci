@@ -4523,7 +4523,8 @@ public final class Parser {
         //   method(self, Type value)       -> default read-only receiver
         //   method(self)                   -> default read-only receiver, zero args
         //   method(mut self, Type value)   -> mutable receiver
-        // Legacy two-parenthesis forms remain supported:
+        // The receiver may have its own parentheses:
+        //   method(self)(params)           -> default read-only receiver
         //   method(mut self)(params)       -> mutable receiver
         //   method(mut this)(params)       -> mutable receiver named 'this'
         //   method(self Foo)(params)       -> explicitly typed receiver
@@ -4553,8 +4554,12 @@ public final class Parser {
             if (match(COMMA)) {
                 inlineReceiver = true;
                 inlineReceiverComma = true;
-            } else if (check(RPAREN) && !checkNext(LPAREN)) {
+            } else if (check(RPAREN)) {
                 inlineReceiver = true;
+                if (checkNext(LPAREN)) { // method(self)(params) is method(self, params)
+                    advance();
+                    advance();
+                }
             } else {
                 Ast.TypeRef candidateReceiver = parseTypeRef();
                 if (check(RPAREN) && checkNext(LPAREN)) {
