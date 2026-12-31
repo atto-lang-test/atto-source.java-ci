@@ -442,6 +442,12 @@ public final class Parser {
      */
     private boolean declaresStateAuthority;
 
+    /** Plain fields of the actor being parsed. With them, {@code using} only limits the guards of its hook. */
+    private List<Ast.FieldDecl> plainActorFields = List.of();
+    /** Guard kinds the method being parsed declares over plain fields, or null without a declaration. */
+    private java.util.Set<String> declaredGuards;
+    private String guardedMethod;
+
     /** Whether `(critical-read|critical-write |s| ->` starts at {@code open}. */
     private boolean actorGuardAt(int open) {
         if (open + 7 >= tokens.size() || tokens.get(open).type() != LPAREN
@@ -467,6 +473,11 @@ public final class Parser {
     private Object parseActorGuard(boolean statementPosition) {
         Token open = peek();
         boolean writes = guardWrites(current);
+        String mode = writes ? "write" : "read";
+        if (declaredGuards != null && !declaredGuards.contains(mode)) {
+            throw error(open, "E_STATE_EFFECT: " + guardedMethod + " uses critical-" + mode
+                    + " and must declare 'using state." + mode + "'");
+        }
         String binder = tokens.get(current + 5).lexeme();
         current += 8;
         dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
@@ -3645,6 +3656,7 @@ public final class Parser {
         if (!braceStyle) match(AS);
         Token.Type terminator = braceStyle ? RBRACE : END;
         List<Ast.FieldDecl> fields = new ArrayList<>();
+        plainActorFields = fields;
         List<Ast.MethodDecl> methods = new ArrayList<>();
         // Sealed actor state is typed, private AST metadata: NEVER an
         // ordinary Actor/Class field, mutable Java object or user-visible
@@ -3948,6 +3960,8 @@ public final class Parser {
         consume(terminator, braceStyle
                 ? "expected '}' to close actor " + name
                 : "expected 'end' to close actor " + name);
+        plainActorFields = List.of();
+        declaredGuards = null;
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
@@ -4767,6 +4781,7 @@ public final class Parser {
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
         declaresStateAuthority = matchContextualIdentifier("using");
+        declaredGuards = null;
         if (declaresStateAuthority) {
             annotations = new ArrayList<>(annotations);
             java.util.Set<String> modes = new java.util.HashSet<>();
@@ -4780,6 +4795,13 @@ public final class Parser {
                         ? dev.oreslang.runtime.SealedScalarState.READ_AUTHORITY
                         : dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY, List.of()));
             } while (match(COMMA));
+            if (!plainActorFields.isEmpty()) {
+                annotations.removeIf(annotation -> annotation.name().equals(dev.oreslang.runtime.SealedScalarState.READ_AUTHORITY)
+                        || annotation.name().equals(dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY));
+                declaredGuards = modes;
+                guardedMethod = name;
+                declaresStateAuthority = false;
+            }
         }
         // An abstract class may declare required slots as `name(args): Type;`.
         // Such signatures are abstract, but remain private unless explicitly pub.

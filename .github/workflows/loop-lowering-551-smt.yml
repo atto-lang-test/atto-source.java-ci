@@ -25,7 +25,7 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
           git log -1 --format='SOURCE_HEAD_TREE %H %T'
           test "$(git hash-object formal/LoopLowering551.smt2)" = 61e3aa1b5747768908508297d3121c3acd85fde7
-          test "$(git hash-object src/main/java/dev/oreslang/parser/Parser.java)" = 901cf5d5b89ae1dc7ab044e89d1aa78aa4420c33
+          test "$(git hash-object src/main/java/dev/oreslang/parser/Parser.java)" = 4e4f26f0371f321c9f7081bd878861d69617f2bf
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends z3
           z3 --version
