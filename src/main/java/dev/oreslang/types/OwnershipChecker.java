@@ -1243,8 +1243,8 @@ public final class OwnershipChecker {
         // destructure, aggregate element) declares an owned formal.
         if (consumesName(body, param.name())) return;
         boolean mutable = !shared && mutatesThrough(body, param.name(), klass, new HashSet<>());
-        // A body that writes through a plain generic formal still owns it, so that
-        // calls by name keep compiling. The spec wants such a formal marked mut.
+        // Writing through a plain generic formal is refused later (E_MUTABILITY): the
+        // spec wants it marked mut. Do not turn it into an exclusive loan here.
         if (mutable && !type.arguments().isEmpty()) return;
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param,

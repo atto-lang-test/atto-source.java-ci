@@ -232,7 +232,7 @@ final class MutableInterfaceFormalTest {
               pub constructor(T item, int size) { self.item = item; self.size = size; }
               pub count(): int { return 2; }
               pub total(): int { return self.size + 22; }
-              pub shrink(mut self)(): int { self.size = 1; return self.size; }
+              pub shrink(): int { self.size = 1; return self.size; }
             end
             """;
 
@@ -254,7 +254,7 @@ final class MutableInterfaceFormalTest {
     }
 
     @Test
-    void plainGenericParameterThatIsKeptOrWrittenStillTakesTheOwner() throws Exception {
+    void plainGenericParameterThatIsKeptTakesTheOwnerAndCannotBeWritten() throws Exception {
         rejects("E_MOVED", GENERIC + """
                 fnc keep(Pair<int> pair): Pair<int> { return pair; }
                 pub fnc main(): void {
@@ -264,13 +264,13 @@ final class MutableInterfaceFormalTest {
                   return;
                 }
                 """);
-        assertEquals("1", run(GENERIC + """
+        rejects("E_MUTABILITY", GENERIC + """
                 fnc spend(Pair<int> pair): int { return pair.shrink(); }
                 pub fnc main(): void {
                   let mut Pair<int> pair = new Pair<int>(7, 20);
                   stdio.stdout.write(spend(pair));
                   return;
                 }
-                """));
+                """);
     }
 }
