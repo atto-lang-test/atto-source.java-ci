@@ -888,6 +888,47 @@ public final class Parser {
         return result;
     }
 
+    /**
+     * Trusted GPU declaration AST admission. The existing full-source
+     * parse(String) entry point intentionally rejects accelerator execution;
+     * callers must opt into this compile-only effect domain explicitly.
+     */
+    /**
+     * Typed source-level ActorStream admission shared with LLVM.
+     * This is a restricted compile-only host execution plan; arbitrary
+     * guest actor methods and hardware dispatch are NOT enabled here.
+     */
+    public static dev.oreslang.runtime.accel.PipelineSourceLowering.Plan
+    parseTrustedPipelineSource(String source,
+            dev.oreslang.runtime.DataOrientedLayout.Plan layout,
+            dev.oreslang.runtime.accel.DopKernelIR.GpuTarget target) {
+        return dev.oreslang.runtime.accel.PipelineSourceLowering
+                .compile(source, layout, target);
+    }
+
+    public static Ast.GpuF32Decl parseTrustedGpuDeclaration(
+            String source, dev.oreslang.runtime.DataOrientedLayout.Plan layout) {
+        var result = dev.oreslang.runtime.accel.AcceleratorSourceLowering.compileGpu(source, layout);
+        var kernel = result.kernel();
+        return new Ast.GpuF32Decl(result.name(), result.parameter(),
+                Ast.GpuF32Op.valueOf(kernel.operation().name()),
+                kernel.scale(), kernel.bias());
+    }
+
+    /** Strict compile-only source -> immutable quantum AST. Never submits work. */
+    public static Ast.QuantumCircuitDecl parseTrustedQuantumDeclaration(String source) {
+        var result = dev.oreslang.runtime.accel.AcceleratorSourceLowering.compileQuantum(source);
+        var circuit = result.circuit();
+        java.util.List<Ast.QuantumGate> gates = new java.util.ArrayList<>();
+        for (var gate : circuit.gates()) {
+            gates.add(new Ast.QuantumGate(
+                    Ast.QuantumGateKind.valueOf(gate.op().name()),
+                    gate.target(), gate.control(), gate.classicalBit()));
+        }
+        return new Ast.QuantumCircuitDecl(result.name(), circuit.qubits(),
+                circuit.classicalBits(), gates);
+    }
+
     public static ParseResult parseWithWarnings(String source) {
         Parser parser = new Parser(new Lexer(source).scan());
         Ast.Program program = parser.parseProgram();
@@ -6182,12 +6223,24 @@ public final class Parser {
                 && adjacent(peek(), tokens.get(current + 1));
     }
 
+    // Decimal magnitude 2^63 is valid only with a preceding minus.
+    // Preserve the separator checks before stripping padding and grouping.
+    private static boolean isMinI64Magnitude(String literal) {
+        if (literal.startsWith("_") || literal.endsWith("_") || literal.contains("__")) return false;
+        // Leading zeros are legal in decimal runs, so compare the numeric
+        // magnitude and not one canonical spelling.
+        String digits = literal.replace("_", "");
+        int first = 0;
+        while (first < digits.length() && digits.charAt(first) == '0') first++;
+        return digits.substring(first).equals("9223372036854775808");
+    }
+
     private Object conditionalReturnSelector() {
         if (match(TRUE)) return Boolean.TRUE;
         if (match(FALSE)) return Boolean.FALSE;
         boolean negative = match(MINUS);
         Token number = consume(INT, "conditional return selector requires a scalar literal");
-        if (negative && number.lexeme().equals("9223372036854775808")) return Long.MIN_VALUE;
+        if (negative && isMinI64Magnitude(number.lexeme())) return Long.MIN_VALUE;
         long value = parseSignedI64(number);
         if (!negative) return value;
         if (value == Long.MIN_VALUE) throw error(number, "conditional return selector overflows i64");
@@ -6211,10 +6264,15 @@ public final class Parser {
         }
         if (operand instanceof Ast.LiteralExpr literal && literal.value() instanceof Boolean)
             return "bool";
+        // Preserve the candidate restriction for ambiguous names and calls.
+        if (operand instanceof Ast.UnaryExpr unary && unary.operator().equals("-"))
+            return "int".equals(conditionalScalarCandidate(unary.operand(), depth + 1)) ? "int" : null;
         if (colonSwitchInteger(operand) != null) return "int";
         if (operand instanceof Ast.BinaryExpr binary) {
             return switch (binary.operator()) {
-                case "+", "-", "*", "^^" -> "int";
+                // Integer division is an int candidate in checked units. The
+                // typed binding still rejects float and legacy real division.
+                case "+", "-", "*", "/", "^^" -> "int";
                 case "eq", "neq", "<", "<=", ">", ">=", "&&", "||" -> "bool";
                 default -> null;
             };
@@ -10983,20 +11041,9 @@ public final class Parser {
         // token sequence as a single negative literal, without broadening
         // positive literal admission or accepting malformed separators.
         if (match(MINUS)) {
-            if (check(INT)) {
-                String literal = peek().lexeme();
-                // Leading zeros are legal in decimal runs. Compare the
-                // numeric magnitude, not one canonical textual spelling.
-                // Malformed separators must never be normalized into validity.
-                if (!literal.endsWith("_") && !literal.contains("__")) {
-                    String digits = literal.replace("_", "");
-                    int first = 0;
-                    while (first < digits.length() && digits.charAt(first) == '0') first++;
-                    if (digits.substring(first).equals("9223372036854775808")) {
-                        advance();
-                        return new Ast.LiteralExpr(Long.MIN_VALUE);
-                    }
-                }
+            if (check(INT) && isMinI64Magnitude(peek().lexeme())) {
+                advance();
+                return new Ast.LiteralExpr(Long.MIN_VALUE);
             }
             return new Ast.UnaryExpr("-", parseUnary());
         }
