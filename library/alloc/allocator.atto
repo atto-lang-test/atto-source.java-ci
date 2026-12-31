@@ -57,7 +57,7 @@ pub fnc array_bytes(int element_bytes, int count, int limit): int {
   if element_bytes == 0 || count == 0 do
     return 0;
   fi
-  if count > limit / element_bytes do
+  if count > idiv(limit, element_bytes) do
     return -1;
   fi
   return count * element_bytes;
@@ -74,7 +74,7 @@ pub fnc aligned_stride(int element_bytes, int alignment,
     return 0;
   fi
   let int remainder = element_bytes -
-                        (element_bytes / alignment) * alignment;
+                        (idiv(element_bytes, alignment)) * alignment;
   let mut int padding = 0;
   if remainder != 0 do
     set padding <- alignment - remainder;
@@ -111,7 +111,7 @@ define pub class Layout as
       return 0;
     fi
     let int remainder = self.bytes -
-                         (self.bytes / self.alignment) * self.alignment;
+                         (idiv(self.bytes, self.alignment)) * self.alignment;
     if remainder == 0 do
       if self.bytes > quota do return -1; fi
       return self.bytes;
@@ -337,3 +337,21 @@ pub fnc self_test(): bool {
          array_bytes(0, 100, 0) == 0 &&
          aligned_end(2147483646, 4, 8, 2147483647) == -1;
 }
+
+// Floor division for a >= 0 and b > 0 (int / int yields a floating-point value).
+fnc idiv(int a, int b): int {
+  let mut int q = 0;
+  let mut int r = a;
+  while r >= b do
+    let mut int d = b;
+    let mut int m = 1;
+    while d <= r - d do
+      set d <- d + d;
+      set m <- m + m;
+    done
+    set r <- r - d;
+    set q <- q + m;
+  done
+  return q;
+}
+
