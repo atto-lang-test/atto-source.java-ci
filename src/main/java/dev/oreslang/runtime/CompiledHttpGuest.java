@@ -145,7 +145,10 @@ public final class CompiledHttpGuest {
                 }
             }
             } catch (Exception | Error failure) {
-                if (receipt != null) receipt.write(false);
+                if (receipt != null) {
+                    try { receipt.write(false); }
+                    catch (java.io.IOException receiptFailure) { failure.addSuppressed(receiptFailure); }
+                }
                 throw failure;
             }
             if (receipt != null) receipt.write(true);

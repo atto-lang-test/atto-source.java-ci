@@ -93,6 +93,14 @@ final class NioReadinessGroup implements AutoCloseable, LocalityCarrierPool.Carr
         carriers.installPoller(this);
     }
 
+    private volatile boolean topologyPollFailed;
+    record TopologySnapshot(int watches, int timers, int commands, int reactors, boolean failed) {}
+    TopologySnapshot topologySnapshot() {
+        synchronized (lifecycle) {
+            return new TopologySnapshot(pending, liveTimers.size(), commands.size(), liveReactors.get(), topologyPollFailed);
+        }
+    }
+
     int reactorCount() {
         // Count the live selector domain; the polling lease may move among
         // existing carriers and never creates an additional VM thread.
@@ -390,11 +398,12 @@ final class NioReadinessGroup implements AutoCloseable, LocalityCarrierPool.Carr
 
     private void finishCarrierPolling(Throwable terminal) {
         if (stopped.getCount() == 0) return;
-        if (terminal != null) failAllFromReactor(terminal);
+        if (terminal != null) { topologyPollFailed = true; failAllFromReactor(terminal); }
         else retireAllFromReactor();
         try {
             selector.close();
         } catch (IOException failure) {
+            topologyPollFailed = true;
             if (terminal != null) terminal.addSuppressed(failure);
         } finally {
             liveReactors.decrementAndGet();

@@ -177,9 +177,10 @@ public final class OresVM implements AutoCloseable {
             throw new IllegalArgumentException(
                     "invalid bounded OresVM physical STOP executor configuration");
         }
-        ThreadFactory physicalFactory = Thread.ofVirtual()
-                .name("ores-physical-stop-", 0)
-                .factory();
+        ThreadFactory physicalFactoryBase = Thread.ofVirtual()
+                .name("ores-physical-stop-", 0).factory();
+        ThreadFactory physicalFactory = receipt == null ? physicalFactoryBase
+                : work -> physicalFactoryBase.newThread(receipt.auxiliary("physical_stop_virtual", work));
         this.physicalStopExecutor = new ThreadPoolExecutor(
                 physicalParallelism, physicalParallelism, 0L,
                 TimeUnit.MILLISECONDS,
@@ -663,12 +664,14 @@ public final class OresVM implements AutoCloseable {
             // physical revokers execute. CONTROL remains usable until actor
             // retirement succeeds; failed joins may be retried by the host.
             if (actorsToRetire != null) actorsToRetire.close();
+            if (topologyReceipt != null) topologyReceipt.actorsRetired(ownedActors == null ? 0 : ownedActors.actorCount());
             synchronized (this) {
                 ownedActorsRetired = true;
                 startupState = StartupState.CLOSED;
                 closed.set(true);
             }
             RuntimeException nioFailure = closeNioReadiness();
+            if (topologyReceipt != null) topologyReceipt.reactor(nioReadiness.topologySnapshot());
             try {
                 try {
                     closeSchedulers();

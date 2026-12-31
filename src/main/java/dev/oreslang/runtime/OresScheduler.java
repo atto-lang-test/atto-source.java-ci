@@ -317,6 +317,8 @@ public final class OresScheduler implements AutoCloseable {
     private final String name;
     private final long schedulerDomain;
     private final ActorFrameArena sourceActorFrameArena;
+    private boolean observeActorResumes;
+    void observeActorResumes() { observeActorResumes = true; }
     private final AtomicLong nextExecution = new AtomicLong();
     private final int parallelism;
     private final Executor executor;
@@ -1373,6 +1375,7 @@ public final class OresScheduler implements AutoCloseable {
                 // those resumes is still a cleanup-only Task turn.
                 state.cancellationCleanup = cleanupCancellationInjected.get() ? Boolean.TRUE : null;
                 try {
+                    if (observeActorResumes && !resume.initial()) JavaPoolReceipt.actorResume();
                     step = Objects.requireNonNull(
                             task.resume(resume),
                             "OresScheduler task returned null Step");

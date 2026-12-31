@@ -272,6 +272,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
                     // ActorRuntime catches ordinary turn failures itself. This
                     // is the executor's final containment boundary, equivalent
                     // to a ThreadPoolExecutor worker's uncaught-exception path.
+                    if (receipt != null) receipt.fault();
                     dispatchUncaught(failure);
                 } finally {
                     if (receipt != null) receipt.leave();
@@ -292,6 +293,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
     /** Invoked by liboresthread's reaper after joining all native carriers. */
     @SuppressWarnings("unused") // invoked through registered JNI reachability metadata
     private void nativeCarriersJoined() {
+        if (receipt != null) receipt.observeReaper();
         physicalRetirement.countDown();
     }
 
@@ -316,8 +318,10 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
         // Hold the lifecycle lock across first start, admission and shutdown's
         // drain so a partly started pool can never accept work.
         synchronized (nativeLifecycleLock) {
-            if (shutdown.get()) throw new RejectedExecutionException(
-                    "native carrier executor is shut down");
+            if (shutdown.get()) {
+                if (receipt != null) receipt.reject();
+                throw new RejectedExecutionException("native carrier executor is shut down");
+            }
             if (!startedSuccessfully) {
                 try {
                     ensureStarted();
@@ -325,19 +329,24 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
                     RejectedExecutionException rejected = new RejectedExecutionException(
                             "native carrier executor could not start its carriers");
                     rejected.initCause(startFailure);
+                    if (receipt != null) receipt.reject();
                     throw rejected;
                 }
             }
             if (shutdown.get() || !queue.offer(task)) {
+                if (receipt != null) receipt.reject();
                 throw new RejectedExecutionException(
                         shutdown.get() ? "native carrier executor is shut down"
                                 : "native carrier ready queue is full");
             }
+            if (receipt != null) receipt.admit();
         }
     }
 
     public boolean remove(Runnable task) {
-        return queue.remove(task);
+        boolean removed = queue.remove(task);
+        if (removed && receipt != null) receipt.withdraw();
+        return removed;
     }
 
     @Override
@@ -387,6 +396,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
             // Take the same lock as execute(): every submitted task is either
             // already claimed by a worker or returned in this exact drain.
             queue.drainTo(abandoned);
+            if (receipt != null) receipt.abandon(abandoned.size());
             // Native shutdown is non-blocking: it marks the pool closed and
             // hands joins/reclamation to a native reaper so an uncooperative
             // guest stack can never hold this caller hostage. A pool that
@@ -522,6 +532,17 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
     private static native void nativeSetDesired(long handle, int desiredThreads);
     private static native void nativeAwaitEnabled(long handle, int slot);
     private static native void nativeShutdown(long handle);
+    /** Optional receipt-only kernel thread identity, unlike pthread_self. */
+    static long optionalOsThreadId() {
+        try { ensureNativeLibraryLoaded(); return nativeCurrentOsThreadId(); }
+        catch (UnsatisfiedLinkError | SecurityException unavailable) { return 0; }
+    }
+    static int optionalOsThreadAlive(long id) {
+        try { return nativeOsThreadAlive(id); }
+        catch (UnsatisfiedLinkError | SecurityException unavailable) { return -1; }
+    }
+    private static native long nativeCurrentOsThreadId();
+    private static native int nativeOsThreadAlive(long id);
     private static native long nativeCurrentThreadId();
     private static native long nativeCurrentThreadCpuNanos();
     private static native long nativeCarrierCpuTimeNanos(long handle, int slot);

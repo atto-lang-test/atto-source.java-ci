@@ -1297,6 +1297,7 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     private final DispatcherConfig dispatcherConfig;
+    private final JavaPoolReceipt topologyReceipt;
     private final TurnExecutor turnExecutor;
     private final ControlDispatcher controlDispatcher;
     private final PhysicalStopDispatcher physicalStopDispatcher;
@@ -1413,6 +1414,7 @@ public final class ActorRuntime implements AutoCloseable {
         long poolsPerf = CorePerf.start();
         this.policyCeiling = Objects.requireNonNull(policyCeiling);
         this.dispatcherConfig = Objects.requireNonNull(dispatcherConfig);
+        this.topologyReceipt = receipt;
         this.virtualActorFences = new VirtualActorRuntimeGenerationFence(dispatcherConfig.maxActors());
         this.turnExecutor = Objects.requireNonNull(turnExecutor);
         this.controlDispatcher = Objects.requireNonNull(controlDispatcher);
@@ -12100,22 +12102,34 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        ThreadFactory baseFactory = namedFactory(threadPrefix);
+        if (receipt == null) return new ThreadPoolExecutor(parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(readyQueueCapacity), baseFactory, new ThreadPoolExecutor.AbortPolicy());
         ThreadPoolExecutor executor = new ThreadPoolExecutor(
                 parallelism,
                 parallelism,
                 0L,
                 TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(readyQueueCapacity),
-                receipt == null ? namedFactory(threadPrefix) : task -> namedFactory(threadPrefix).newThread(() -> {
+                task -> baseFactory.newThread(() -> {
                     receipt.register();
                     try { task.run(); } finally { receipt.retire(); }
                 }),
                 new ThreadPoolExecutor.AbortPolicy()) {
+            @Override public void execute(Runnable task) {
+                try { super.execute(task); if (receipt != null) receipt.admit(); }
+                catch (RejectedExecutionException rejected) { if (receipt != null) receipt.reject(); throw rejected; }
+            }
+            @Override public List<Runnable> shutdownNow() {
+                List<Runnable> abandoned = super.shutdownNow();
+                if (receipt != null) receipt.abandon(abandoned.size());
+                return abandoned;
+            }
             @Override protected void beforeExecute(Thread thread, Runnable task) {
                 if (receipt != null) receipt.enter();
             }
             @Override protected void afterExecute(Runnable task, Throwable failure) {
-                if (receipt != null) receipt.leave();
+                if (receipt != null) { if (failure != null) receipt.fault(); receipt.leave(); }
             }
         };
         // JVM workers are a portability fallback, not the preferred Oreslang
@@ -13183,6 +13197,7 @@ public final class ActorRuntime implements AutoCloseable {
                         mailboxExecutor,
                         Runnable::run,
                         frames);
+                if (topologyReceipt != null) sourceScheduler.observeActorResumes();
                 return sourceScheduler;
             }
         }
@@ -13376,9 +13391,9 @@ public final class ActorRuntime implements AutoCloseable {
                 if (!sourceSchedulerCloseFinished) {
                     sourceSchedulerClosing = true;
                     try {
-                        Thread.ofVirtual()
-                                .name("ores-actor-" + ref.id() + "-scheduler-close")
-                                .start(() -> closeSourceSchedulerOutsideLock(scheduler));
+                        Runnable cleanup = () -> closeSourceSchedulerOutsideLock(scheduler);
+                        Thread.ofVirtual().name("ores-actor-" + ref.id() + "-scheduler-close")
+                                .start(topologyReceipt == null ? cleanup : topologyReceipt.auxiliary("actor_scheduler_close_virtual", cleanup));
                     } catch (VirtualMachineError | ThreadDeath fatal) {
                         sourceSchedulerClosing = false;
                         throw fatal;
@@ -14347,10 +14362,9 @@ public final class ActorRuntime implements AutoCloseable {
                         }
 
                         if (activeEnvelope.isContinuation()) {
-                            JavaPoolReceipt.actorSegment(true);
+                            if (topologyReceipt != null) JavaPoolReceipt.actorSegment(true);
                             activeEnvelope.continuation().run();
                         } else {
-                            JavaPoolReceipt.actorSegment(false);
                             ActorInboxMail<M> mail = new ActorInboxMail<>(
                                     ref.id(),
                                     Optional.ofNullable(activeEnvelope.sender()),
@@ -14370,6 +14384,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 activeReceivePermit = permit;
                                 activeMail = mail;
                             }
+                            if (topologyReceipt != null) JavaPoolReceipt.actorSegment(false);
                             // Each admitted receive invocation gets its own logical stack
                             // (spec ch. 25): its quota does not depend on the carrier, and
                             // its exhaustion fails this actor, not the carrier or process.

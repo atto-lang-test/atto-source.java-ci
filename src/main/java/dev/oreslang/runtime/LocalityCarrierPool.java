@@ -274,14 +274,27 @@ final class LocalityCarrierPool extends AbstractExecutorService {
      */
     void executeNear(Runnable task, int preferred) {
         Objects.requireNonNull(task, "task");
-        if (runState.get() != RUNNING) throw new RejectedExecutionException("carrier pool is shut down");
+        if (runState.get() != RUNNING) {
+            if (receipt != null) receipt.reject();
+            throw new RejectedExecutionException("carrier pool is shut down");
+        }
         Worker placed = null;
         synchronized (admissionLock) {
             // A successful admission must be published before either shutdown
             // transition can make workers exit or the stop caller drain queues.
-            if (runState.get() != RUNNING) throw new RejectedExecutionException("carrier pool is shut down");
-            if (!admissionReady) throw new RejectedExecutionException("carrier pool not started");
-            if (!queueSlots.tryAcquire()) throw new RejectedExecutionException("carrier pool queue is full");
+            if (runState.get() != RUNNING) {
+                if (receipt != null) receipt.reject();
+                throw new RejectedExecutionException("carrier pool is shut down");
+            }
+            if (!admissionReady) {
+                if (receipt != null) receipt.reject();
+                throw new RejectedExecutionException("carrier pool not started");
+            }
+            if (!queueSlots.tryAcquire()) {
+                if (receipt != null) receipt.reject();
+                throw new RejectedExecutionException("carrier pool queue is full");
+            }
+            if (receipt != null) receipt.admit();
             Worker home = preferred >= 0 && preferred < workers.length ? workers[preferred] : null;
             if (home != null && graceNanos > 0 && home.thread != null && !home.exited) {
                 if (home.localSize.incrementAndGet() <= localSlack) {
@@ -393,6 +406,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                 }
             }
             wakeAll(true);
+            if (receipt != null) receipt.abandon(drained.size());
             // Never hold admissionLock while invoking a host retirement callback.
             for (Runnable task : drained) retireDiscarded(task);
             completed = true;
@@ -498,6 +512,7 @@ final class LocalityCarrierPool extends AbstractExecutorService {
                     try {
                         task.run();
                     } catch (Throwable failure) {
+                        if (receipt != null) receipt.fault();
                         report(failure);
                     } finally { if (receipt != null) receipt.leave(); }
                     if (tick == 0 && runState.get() == RUNNING) pollReady(false);
