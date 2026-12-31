@@ -4370,7 +4370,7 @@ public final class OwnershipChecker {
             }
             Ast.LambdaExpr contextual = new Ast.LambdaExpr(
                     contextualParams, lambda.expressionBody(),
-                    lambda.blockBody(), lambda.nonLexical(), lambda.declaredReturnType());
+                    lambda.blockBody(), lambda.nonLexical(), lambda.declaredReturnType(), lambda.suspends());
             return checkLambda(contextual, scope, null, false, false, null, true);
         }
         // A constructor owns an unpublished, incompletely initialized object.
@@ -5000,7 +5000,7 @@ public final class OwnershipChecker {
                                     false);
                             Ast.LambdaExpr protectedLambda = new Ast.LambdaExpr(
                                     List.of(protectedParam), lambda.expressionBody(), lambda.blockBody(),
-                                    lambda.nonLexical(), lambda.declaredReturnType());
+                                    lambda.nonLexical(), lambda.declaredReturnType(), lambda.suspends());
                             mutexCriticalSectionDepth++;
                             try {
                                 checkLambda(protectedLambda, scope, null);
@@ -5132,7 +5132,8 @@ public final class OwnershipChecker {
                         original.structural(),
                         false);
                 Ast.LambdaExpr protectedLambda = new Ast.LambdaExpr(
-                        List.of(protectedParam), lambda.expressionBody(), lambda.blockBody());
+                        List.of(protectedParam), lambda.expressionBody(), lambda.blockBody(),
+                        lambda.nonLexical(), lambda.declaredReturnType(), lambda.suspends());
                 mutexCriticalSectionDepth++;
                 try {
                     checkLambda(protectedLambda, scope, null);
