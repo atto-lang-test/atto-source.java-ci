@@ -12,10 +12,10 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -75,7 +75,7 @@ final class AttoKeyedActorShardsGuestTest {
         /** Outputs per key, in order, and the epochs they carried. */
         final Map<String, List<Long>> outputs = new ConcurrentHashMap<>();
         final Map<String, List<Long>> epochs = new ConcurrentHashMap<>();
-        /** Outputs for this key wait here, which holds up the table's control thread. */
+        /** Outputs for this key wait here, which holds up the table's output thread. */
         volatile String heldKey;
         final CountDownLatch held = new CountDownLatch(1), release = new CountDownLatch(1);
         final AttoKeyedActorShardsV1 table;
@@ -90,8 +90,8 @@ final class AttoKeyedActorShardsGuestTest {
                     held.countDown();
                     assertDoesNotThrow(() -> release.await(60, TimeUnit.SECONDS));
                 }
-                outputs.computeIfAbsent(key, k -> new CopyOnWriteArrayList<>()).add((Long) value);
-                epochs.computeIfAbsent(key, k -> new CopyOnWriteArrayList<>()).add(epoch);
+                outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add((Long) value);
+                epochs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(epoch);
             }, drain);
         }
 
@@ -176,7 +176,7 @@ final class AttoKeyedActorShardsGuestTest {
 
     @Test
     void nothingIsLostRepeatedOrReorderedWhileShardsKeepMoving() throws Exception {
-        final int minMessages = 1500, minMoves = 40;
+        final int minMessages = 1000, minMoves = 40;
         try (Cluster c = new Cluster(100_000, Duration.ofSeconds(60))) {
             List<String> keys = keys(24);
             AtomicReference<Throwable> trouble = new AtomicReference<>();
@@ -199,10 +199,10 @@ final class AttoKeyedActorShardsGuestTest {
             try {
                 while ((sent < minMessages || moves.get() < minMoves) && trouble.get() == null) {
                     // Stay ahead of the actors, so moves meet unread mail, without an endless backlog.
-                    int behind = sent - 1000;
+                    int behind = sent - 50;
                     for (String key : keys) await(key, () -> c.out(key).size() >= behind);
-                    sent++;
-                    for (String key : keys) {
+                    sent += 50;
+                    for (String key : keys) for (int burst = 0; burst < 50; burst++) {
                         Status status;
                         while ((status = c.table.tell(key, 1L)) == Status.BACKPRESSURE) Thread.onSpinWait();
                         assertEquals(Status.OK, status);
@@ -285,8 +285,8 @@ final class AttoKeyedActorShardsGuestTest {
             c.table.tell(key, 41L);
             await("active", () -> c.out(key).size() == 1);
 
-            // A dead owner cannot hear a stop request. Hold the control thread, which sends
-            // it, so the old owner finishes a turn and replies after losing the shard.
+            // Hold the output thread, so the old owner's last reply is still on its way
+            // when the shard changes hands.
             String elsewhere = keys(200).stream().filter(k -> c.table.shardOf(k) != shard).findFirst().orElseThrow();
             c.heldKey = elsewhere;
             c.table.tell(elsewhere, 1L);

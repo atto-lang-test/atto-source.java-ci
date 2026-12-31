@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Messages are {@code Long}, {@code Double}, {@code Boolean} or
  * {@code String}: other values may be tied to one runtime. Outputs reach the
- * sink in order per key, on a control thread and under the shard's monitor, so
+ * sink in order per key, on one output thread and under the shard's monitor, so
  * the epoch check and the delivery are one step. The sink must be short and
  * must not wait for another thread that uses this table.</p>
  *
@@ -56,6 +56,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class AttoKeyedActorShardsV1 implements AutoCloseable {
     public static final int MAX_SHARDS = 65_536;
+    /** Outputs of one actor forwarded before the output thread turns to others. */
+    private static final int OUTPUT_BATCH = 256;
     private static final Duration DEFAULT_DRAIN_DEADLINE = Duration.ofSeconds(30);
 
     public enum Status {
@@ -156,7 +158,9 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
     private final OutputSink sink;
     private final Map<String, Node> nodes = new HashMap<>();
     private final Shard[] shards;
-    private final ScheduledExecutorService control;
+    /** Steps of moves. Separate from outputs, so a busy shard cannot hold up a move. */
+    private final ScheduledExecutorService control = worker("atto-shard-moves");
+    private final ScheduledExecutorService outputs = worker("atto-shard-outputs");
     private final java.util.concurrent.atomic.AtomicLong staleOutputs = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong undeliverable = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean closed;
@@ -196,8 +200,11 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
         }
         this.shards = new Shard[shardCount];
         for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, nodes.get(i % nodes.size()));
-        this.control = Executors.newSingleThreadScheduledExecutor(task -> {
-            Thread thread = new Thread(task, "atto-keyed-actor-shards");
+    }
+
+    private static ScheduledExecutorService worker(String name) {
+        return Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, name);
             thread.setDaemon(true);
             return thread;
         });
@@ -285,33 +292,46 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
     private Activation start(Activation activation) {
         activation.ref = activation.node.actors().spawnCodeActor(
                 kind, policy, activation.node.executor(), actorType);
-        control(() -> pump(activation));
+        run(outputs, () -> pump(activation));
         return activation;
     }
 
-    /** Pass outputs on until the stream ends. Runs on the control thread. */
+    /**
+     * Pass outputs on until the stream ends. Waits
+     * asynchronously for one output, then takes what else is ready, since a
+     * move cannot finish before the old owner's outputs are through.
+     */
     private void pump(Activation activation) {
-        activation.ref.outputs().next().whenCompleteRuntime((step, failure) -> control(() -> {
-            Shard s = activation.shard;
+        ActorRuntime.ActorOutputStream<Object> stream = activation.ref.outputs();
+        stream.next().whenCompleteRuntime((step, failure) -> run(outputs, () -> {
             if (failure != null || step.done()) {
-                synchronized (s) {
-                    if (!activation.retiring) crashed(s, activation);
+                synchronized (activation.shard) {
+                    if (!activation.retiring) crashed(activation.shard, activation);
                 }
                 activation.drained.complete(null);
                 return;
             }
             try {
-                synchronized (s) {
-                    if (activation.epoch == s.epoch) {
-                        sink.accept(activation.key, activation.epoch, step.value().value());
-                    } else {
-                        staleOutputs.incrementAndGet();
-                    }
+                forward(activation, step.value());
+                for (int i = 1; i < OUTPUT_BATCH; i++) {
+                    var ready = stream.tryNext();
+                    if (ready.isEmpty()) break;
+                    forward(activation, ready.get());
                 }
             } finally {
-                pump(activation);
+                pump(activation); // also reports a stream that ended with a failure
             }
         }));
+    }
+
+    private void forward(Activation activation, ActorRuntime.ActorOutput<Object> output) {
+        synchronized (activation.shard) {
+            if (activation.epoch == activation.shard.epoch) {
+                sink.accept(activation.key, activation.epoch, output.value());
+            } else {
+                staleOutputs.incrementAndGet();
+            }
+        }
     }
 
     /** Holds the shard monitor. */
@@ -555,9 +575,11 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
         }
     }
 
-    private void control(Runnable step) {
+    private void control(Runnable step) { run(control, step); }
+
+    private static void run(ScheduledExecutorService worker, Runnable step) {
         try {
-            control.execute(step);
+            worker.execute(step);
         } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
             // Closed: placement is final and outputs are no longer forwarded.
         }
@@ -587,6 +609,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             }
         }
         control.shutdownNow();
+        outputs.shutdownNow();
         live.forEach(this::stop);
     }
 
