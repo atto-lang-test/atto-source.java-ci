@@ -268,7 +268,8 @@ final class ScalarLoopNodesTest {
         System.setProperty("ores.scalarLoops", mode == Mode.EVALUATOR ? "off" : "on");
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         String failure = "";
-        Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output);
+        Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output)
+                .option("engine.WarnInterpreterOnly", "false"); // it would be read as program output
         if (mode == Mode.COMPILED) {
             builder.allowExperimentalOptions(true)
                     .option("engine.CompileImmediately", "true")
