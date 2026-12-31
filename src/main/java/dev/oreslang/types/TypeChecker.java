@@ -16497,9 +16497,12 @@ public final class TypeChecker {
                 || findClass(name) != null || findInterface(name) != null || findTypeAlias(name) != null) {
             return true;
         }
-        int dot = name.indexOf('.');
+        int first = name.indexOf('.');
+        int last = name.lastIndexOf('.');
         // The import linker, not this unit, owns the members of an imported namespace.
-        return dot > 0 && importedNames.contains(name.substring(0, dot));
+        // A dotted module binds everything before the last dot.
+        return first > 0 && (importedNames.contains(name.substring(0, first))
+                || importedNames.contains(name.substring(0, last)));
     }
 
     /** Fail closed on forward references, self references and unsound top defaults. */

@@ -517,10 +517,7 @@ public final class CapabilityChecker {
         else if (expr instanceof Ast.CallExpr c) {
             String target = memberPath(c.callee());
             if (isZeroAuthorityAdversarial(policy) && target != null) {
-                String root = target.contains(".")
-                        ? target.substring(0, target.indexOf('.'))
-                        : target;
-                if (importedRoots.contains(root)) {
+                if (importsQualifier(target)) {
                     throw new SecurityException(
                             "untrusted actor cannot call imported code without explicit effect metadata: "
                                     + target);
@@ -764,6 +761,14 @@ public final class CapabilityChecker {
                     "SharedMutex", "print" -> true;
             default -> false;
         };
+    }
+
+    /** Whether the path is an import or starts with one. An import may be a dotted module name. */
+    private boolean importsQualifier(String path) {
+        for (int end = path.indexOf('.'); end >= 0; end = path.indexOf('.', end + 1)) {
+            if (importedRoots.contains(path.substring(0, end))) return true;
+        }
+        return importedRoots.contains(path);
     }
 
     private static String memberPath(Ast.Expr expr) {
