@@ -3094,13 +3094,13 @@ public final class OwnershipChecker {
                 }
                 case "copy", "copy!!", "$binding_transfer" -> {
                     ValueInfo source = checkExpr(argument, scope, false);
-                    // A named string descriptor can have borrowed backing.
-                    // Until its storage provenance is available, preserve the
-                    // binding-transfer rejection for such aliases. Literals and
-                    // concatenations arrive as fresh updates from the parser.
+                    // A String value is immutable and owns its text, so another
+                    // binding may reuse it. A name that holds a loan is not such
+                    // a value: its text can end with the lender.
                     if (runtime.operation().equals("$binding_transfer")
-                            && argument instanceof Ast.NameExpr && source.type != null
-                            && Set.of("string", "String").contains(source.type.name())) {
+                            && argument instanceof Ast.NameExpr name && source.type != null
+                            && Set.of("string", "String").contains(source.type.name())
+                            && holdsLoan(source, scope.lookup(name.name()))) {
                         throw error(E_COPY_GRAPH_UNPROVEN,
                                 "binding transfer of a named string requires proof of its backing storage");
                     }
@@ -5377,10 +5377,7 @@ public final class OwnershipChecker {
             // Bytes v1 (spec chapter 26): read-only members never consume the
             // receiver; equals/concat only read their argument. Results are
             // fresh owned values (move-only Bytes/List) or copyable scalars.
-            if (concreteReceiver != null && !concreteReceiver.isBorrow()
-                    && concreteReceiver.name().equals("Bytes")
-                    && concreteReceiver.arguments().isEmpty()
-                    && findClass("Bytes") == null) {
+            if (findClass("Bytes") == null && isBytesReceiver(member.receiver(), concreteReceiver, scope)) {
                 ValueInfo bytesResult = switch (member.member()) {
                     case "size", "byte_at", "index_of",
                             "read_u16_be", "read_i16_be", "read_u32_be", "read_i32_be", "read_i64_be",
@@ -6967,6 +6964,16 @@ public final class OwnershipChecker {
             }
             return new BorrowPlace(receiver.owner(), element);
         }
+        // `items.get(i)` reads the same element as `items[i]`.
+        if (!mutablePath && operand instanceof Ast.CallExpr call && call.arguments().size() == 1
+                && call.callee() instanceof Ast.MemberExpr element && element.member().equals("get")) {
+            Ast.TypeRef base = receiverType(element.receiver(), scope);
+            if (base != null && java.util.Set.of("Array", "List").contains(base.name())
+                    && findClass(base.name()) == null && !hasLocalTypeAliasNamed(base.name())) {
+                return borrowPlace(new Ast.IndexExpr(element.receiver(), call.arguments().getFirst()),
+                        scope, wholeOwnerForUnlinked, false);
+            }
+        }
         throw error(E_UNSUPPORTED, "borrow requires a named owner or stable field/index projection of one");
     }
 
@@ -7123,6 +7130,12 @@ public final class OwnershipChecker {
         if (isBorrowValue(value) || containsBorrowType(value.type)) {
             throw error(E_LOAN_SUSPEND, operation + "; retained suspension operand requires owned authority");
         }
+    }
+
+    private boolean holdsLoan(ValueInfo value, VarState binding) {
+        return isBorrowValue(value) || value.borrowSource != null || containsBorrowType(value.type)
+                || binding == null || binding.borrowLease || binding.borrowSource != null
+                || binding.kind == ValueKind.IMM_BORROW || binding.kind == ValueKind.MUT_BORROW;
     }
 
     private boolean isBorrowValue(ValueInfo value) {
@@ -8181,6 +8194,25 @@ public final class OwnershipChecker {
             return findClass(namespace.name() + "." + member.member());
         }
         return null;
+    }
+
+    /** Byte strings also come from an element read or from another byte method. */
+    private boolean isBytesReceiver(Ast.Expr receiver, Ast.TypeRef known, Scope scope) {
+        if (known != null && !known.name().equals("$infer$")) {
+            return !known.isBorrow() && known.name().equals("Bytes") && known.arguments().isEmpty();
+        }
+        if (!(receiver instanceof Ast.CallExpr call) || !(call.callee() instanceof Ast.MemberExpr source)) return false;
+        if (source.receiver() instanceof Ast.NameExpr name && name.name().equals("Bytes")
+                && scope.lookup("Bytes") == null) {
+            return java.util.Set.of("from_string", "from_list", "empty").contains(source.member());
+        }
+        Ast.TypeRef base = receiverType(source.receiver(), scope);
+        if (base != null && source.member().equals("get") && base.arguments().size() == 1
+                && java.util.Set.of("Array", "List").contains(base.name()) && findClass(base.name()) == null) {
+            return base.arguments().getFirst().equals(Ast.TypeRef.simple("Bytes"));
+        }
+        return java.util.Set.of("slice", "concat", "copy").contains(source.member())
+                && isBytesReceiver(source.receiver(), base, scope);
     }
 
     private Ast.TypeRef receiverType(Ast.Expr receiver, Scope scope) {

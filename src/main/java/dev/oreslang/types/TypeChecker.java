@@ -2942,6 +2942,14 @@ public final class TypeChecker {
                     && !importedValues.contains("Array")
                     && findClass("Array") == null)
                 return false; // only the unshadowed built-in zero-arg allocator
+            // Creating a channel with a valid literal capacity only allocates.
+            if (created.type().name().equals("Channel") && created.type().arguments().size() == 1
+                    && created.arguments().size() == 1
+                    && created.arguments().getFirst() instanceof Ast.LiteralExpr capacity
+                    && capacity.value() instanceof Long n && n >= 1 && n <= Integer.MAX_VALUE
+                    && !importedValues.contains("Channel")
+                    && findClass("Channel") == null)
+                return false;
             if (!created.arguments().isEmpty() || !created.type().arguments().isEmpty())
                 return true;
             Ast.ClassDecl nested = findClass(created.type().name());
@@ -5602,10 +5610,14 @@ public final class TypeChecker {
         if (expr instanceof Ast.TrapExpr trapped) {
             // 'trap await f' spans exactly one suspension: the await is the whole
             // operand, so the evaluator's trap continuation receives its outcome.
+            // `trap readch channel` is the same shape: one receive, one operand.
             // Any other suspension inside the operand would need
             // continuation-owned cleanup of partially evaluated operands.
             Ast.Expr settled = trapped.expression() instanceof Ast.AwaitExpr awaited
-                    ? awaited.expression() : trapped.expression();
+                    ? awaited.expression()
+                    : trapped.expression() instanceof Ast.ChannelOpExpr receive
+                            && receive.operation() == Ast.ChannelOperation.READ && !receive.callback()
+                    ? receive.channel() : trapped.expression();
             if (hasSuspendingSumCallbackSyntax(settled)) {
                 throw new IllegalArgumentException(
                         "trap expression cannot contain suspension until its continuation and cleanup are verified");
@@ -5980,7 +5992,10 @@ public final class TypeChecker {
             if (runtime.operation().equals("detach")) {
                 Type detached = runtime.arguments().size() == 1
                         ? typeOf(runtime.arguments().getFirst(), env, generics, self) : null;
-                if (!(detached instanceof Named future && future.name().equals("Future"))) {
+                // `do task<T>` gives up the result along with the task.
+                if (!(detached instanceof Named future && (future.name().equals("Future")
+                        || future.name().equals("TaskFuture")
+                                && runtime.arguments().getFirst() instanceof Ast.TaskExpr))) {
                     throw new IllegalArgumentException("do task detaches only a task Future");
                 }
                 return Primitive.VOID;
@@ -12001,10 +12016,11 @@ public final class TypeChecker {
                         List.of(Primitive.INT, Primitive.INT), new Named("Bytes", List.of()));
                 case "index_of" -> new Function(
                         List.of(Primitive.INT, Primitive.INT), Primitive.INT);
+                // Both copy or compare the operand's bytes, so a loan is enough.
                 case "concat" -> new Function(
-                        List.of(new Named("Bytes", List.of())), new Named("Bytes", List.of()));
+                        List.of(new Borrow(new Named("Bytes", List.of()), false)), new Named("Bytes", List.of()));
                 case "equals" -> new Function(
-                        List.of(new Named("Bytes", List.of())), Primitive.BOOL);
+                        List.of(new Borrow(new Named("Bytes", List.of()), false)), Primitive.BOOL);
                 case "copy" -> new Function(List.of(), new Named("Bytes", List.of()));
                 case "read_u16_be", "read_i16_be", "read_u32_be", "read_i32_be", "read_i64_be" ->
                         new Function(List.of(Primitive.INT), Primitive.INT);

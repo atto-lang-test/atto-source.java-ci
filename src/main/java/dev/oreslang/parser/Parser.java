@@ -6975,15 +6975,21 @@ public final class Parser {
                 throw error(peek(),
                         "do nb readch/writech would discard a pending Future; bind or await it");
             }
-            if (isContextualIdentifier("task") && checkNext(LBRACE)) {
-                // `do task { ... };` explicitly detaches a void task: the
+            if (isContextualIdentifier("task") && (checkNext(LBRACE) || checkNext(LT))) {
+                // `do task { ... };` explicitly detaches a task: the
                 // statement discards its Future by declaration, not by accident.
                 Ast.Expr detached = parseExpression();
                 consumeExpressionStatementTerminator(detached, "do task should end with ';'");
                 return new Ast.ExprStmt(new Ast.RuntimeCallExpr("detach", List.of(detached)));
             }
+            if (check(AWAIT)) {
+                // `do await call;` discards the awaited result by declaration.
+                Ast.Expr awaited = parseExpression();
+                consumeExpressionStatementTerminator(awaited, "do await should end with ';'");
+                return new Ast.ExprStmt(awaited);
+            }
             throw error(previous(),
-                    "'do' requires match, switch, readch, writech, or a braced select");
+                    "'do' requires match, switch, await, readch, writech, or a braced select");
         }
         // Legacy statement syntax remains accepted during migration.
         if (match(MATCH)) {
@@ -7684,13 +7690,21 @@ public final class Parser {
             // that can yield one of its operands must stay on the copy lane.
             case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.operator());
             case Ast.UnaryExpr unary -> java.util.Set.of("-", "!", "~").contains(unary.operator());
+            // A new object, a call result, a received message and an explicit
+            // `take!` already hand over the value, so the ordinary assignment
+            // checks own the update. `None` carries no value to hand over.
+            case Ast.NewExpr created -> true;
+            case Ast.CallExpr call -> true;
+            case Ast.ChannelOpExpr received -> true;
+            case Ast.NameExpr name -> name.name().equals("None");
+            case Ast.RuntimeCallExpr moved -> moved.operation().equals("take");
             default -> false;
         };
     }
 
     private static final java.util.Set<String> FRESH_UPDATE_OPERATORS = java.util.Set.of(
             "+", "-", "*", "/", "<<<", ">>>", "&", "|", "^^",
-            "<", "<=", ">", ">=", "eq", "neq", "&&", "||");
+            "<", "<=", ">", ">=", "==", "!=", "eq", "neq", "&&", "||");
 
     // The place of an explicit update: a local (`set x ...`), a field of an
     // explicit receiver (`set self.f ...`, `set obj.f.g ...`). Field writes
@@ -8794,6 +8808,12 @@ public final class Parser {
         // Preserve the pre-over grammar as a compatibility surface. Legacy
         // match remains proof-checked unless the historical contextual
         // `first` marker is present.
+        if (procedural && check(LT) && checkNext(VOID)) {
+            // `do match<void>` states that no arm yields a value.
+            advance();
+            advance();
+            consume(GT, "expected '>' after match result type");
+        }
         boolean legacyFirst = matchContextualIdentifier("first");
         boolean delimited = check(PIPE);
 
@@ -8876,6 +8896,7 @@ public final class Parser {
             }
             List<Ast.Stmt> body = parseBlock();
             arms.add(new Ast.MatchArm(pattern, guard, body));
+            if (procedural) match(COMMA);
         }
         if (braced) consume(RBRACE, "expected '}' to close braced match");
         else consume(END, "expected 'end' to close match");
@@ -8888,7 +8909,7 @@ public final class Parser {
         // Canonical match is source-ordered. Legacy bare match retains the
         // old exclusivity/proof semantics unless explicitly written
         // `match first ...`.
-        if (delimited) match(SEMICOLON);
+        if (delimited || procedural) match(SEMICOLON);
         return new Ast.MatchStmt(subject, canonicalOver || legacyFirst, arms, procedural);
     }
 
