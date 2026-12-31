@@ -121,6 +121,46 @@ final class MutableInterfaceFormalTest {
                 """));
     }
 
+    /** The library imports nothing, so it cannot see that these bodies loop. */
+    @Test
+    void importedFunctionGetsTheResultOfALoopingImplementation() throws Exception {
+        Files.writeString(temp.resolve("lib.atto"), """
+                define pub module lib as
+                  define pub interface Out as put(mut self)(int c): Result<int, int>; end
+                  define pub interface In as get(int c): Result<int, int>; end
+                  pub fnc send(mut Out out, int c): int {
+                    match out.put(c) over on Ok(n) -> { return n; } on Err(e) -> { return -e; } end
+                  }
+                  pub fnc fetch(In input, int c): int {
+                    match input.get(c) over on Ok(n) -> { return n; } on Err(e) -> { return -e; } end
+                  }
+                end
+                """);
+        assertEquals("4 3", run("""
+                import module lib from "./lib.atto";
+                define pub class Pipe implements lib.Out, lib.In as
+                  let mut int used = 0;
+                  pub put(mut self)(int c): Result<int, int> {
+                    let mut int n = 0;
+                    while n < c do self.used = self.used + 1; set n <- n + 1; done
+                    return Ok(n);
+                  }
+                  pub get(int c): Result<int, int> {
+                    let mut int n = 0;
+                    while n < c && n < self.used do set n <- n + 1; done
+                    return Ok(n);
+                  }
+                end
+                pub fnc main(): void {
+                  let mut Pipe p = new Pipe();
+                  stdio.stdout.write(lib.send(borrow! p, 4));
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(lib.fetch(p, 3));
+                  return;
+                }
+                """));
+    }
+
     @Test
     void writableMemberNeedsAWritableLoan() {
         rejects("through immutable borrow 's'", COUNTER + """
