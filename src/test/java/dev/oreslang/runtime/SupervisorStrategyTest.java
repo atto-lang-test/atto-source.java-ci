@@ -2,6 +2,7 @@ package dev.oreslang.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -316,6 +317,94 @@ final class SupervisorStrategyTest {
             assertEquals(1, children.starts("b"));
             assertEquals(1, children.starts("nested"));
             assertEquals(1, inner.starts("leaf"));
+        }
+    }
+
+    private static ChildSpec<String> nestedWithLimit(Children inner, Duration limit) {
+        return new ChildSpec<>("nested", ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(),
+                Restart.PERMANENT, SupervisorStrategy.supervisor(Mode.ONE_FOR_ALL, 5,
+                        Duration.ofMinutes(1), abc(Restart.PERMANENT), inner, limit));
+    }
+
+    /**
+     * The supervisor gives up at the limit without a second copy. Its own final
+     * notice still waits for the stuck child, so the parent acts only then.
+     */
+    @Test
+    void anOverdueChildFailsItsSupervisorAndTheParentRecoversOnceItLetsGo() throws Exception {
+        var outer = new Children();
+        var inner = new Children();
+        try (var runtime = new ActorRuntime()) {
+            var root = spawnSupervisor(runtime, Mode.ONE_FOR_ONE, 5, Duration.ofMinutes(1),
+                    List.of(nestedWithLimit(inner, Duration.ofMillis(200))), new LongSupplierClock(), outer);
+            root.ready().get(5, TimeUnit.SECONDS);
+            var nested = ref(outer, "nested");
+            nested.ready().get(5, TimeUnit.SECONDS);
+            var stuck = ref(inner, "a");
+            var pin = runtime.registerHostPhysicalResource(stuck, ActorPhysicalRetirementRegistry.Kind.FFI);
+            try {
+                ref(inner, "b").send("fail");
+                await(() -> nested.failure().isPresent(), "supervisor gave up");
+                var overdue = assertInstanceOf(SupervisorStrategy.RetirementTimeoutException.class,
+                        nested.failure().orElseThrow());
+                assertEquals(List.of("a"), overdue.children());
+                assertFalse(nested.isAlive());
+                Thread.sleep(100);
+                for (String name : List.of("a", "b", "c")) assertEquals(1, inner.starts(name), name);
+                assertEquals(1, outer.starts("nested"), "no second tree while the old child holds on");
+                assertEquals(0, runtime.supervisionStatsFor(root).acknowledged(), "parent not told yet");
+                assertTrue(root.isAlive());
+            } finally {
+                runtime.settleHostPhysicalResource(stuck, pin, null);
+            }
+            await(() -> outer.starts("nested") == 2, "parent restarted the tree");
+            await(() -> inner.starts("a") == 2, "fresh children");
+            assertTrue(root.isAlive());
+        }
+    }
+
+    @Test
+    void aChildThatRetiresInTimeCancelsItsDeadline() throws Exception {
+        var inner = new Children();
+        try (var runtime = new ActorRuntime()) {
+            var root = runtime.spawnShared(SupervisorStrategy.<String>supervisor(Mode.ONE_FOR_ALL, 5,
+                    Duration.ofMinutes(1), abc(Restart.PERMANENT), inner, Duration.ofMillis(400)));
+            root.ready().get(5, TimeUnit.SECONDS);
+            var slow = ref(inner, "a");
+            var pin = runtime.registerHostPhysicalResource(slow, ActorPhysicalRetirementRegistry.Kind.FFI);
+            ref(inner, "b").send("fail");
+            await(() -> inner.restartEvents() == 1, "failure admitted");
+            assertTrue(runtime.settleHostPhysicalResource(slow, pin, null));
+            await(() -> inner.starts("c") == 2, "restarted");
+            Thread.sleep(600);
+            assertTrue(root.isAlive(), "an old deadline must not fire after recovery");
+            assertEquals(2, inner.starts("a"));
+        }
+    }
+
+    /**
+     * Known gap: a crashed child reports to its supervisor only after it has
+     * released its own resources, so the limit cannot start for that child.
+     */
+    @Test
+    void aCrashedChildThatNeverLetsGoIsNotYetReported() throws Exception {
+        var inner = new Children();
+        try (var runtime = new ActorRuntime()) {
+            var root = runtime.spawnShared(SupervisorStrategy.<String>supervisor(Mode.ONE_FOR_ONE, 5,
+                    Duration.ofMinutes(1), abc(Restart.PERMANENT), inner, Duration.ofMillis(100)));
+            root.ready().get(5, TimeUnit.SECONDS);
+            var stuck = ref(inner, "a");
+            var pin = runtime.registerHostPhysicalResource(stuck, ActorPhysicalRetirementRegistry.Kind.FFI);
+            try {
+                stuck.send("fail");
+                await(() -> !stuck.isAlive(), "a crashed");
+                Thread.sleep(300);
+                assertEquals(0, inner.restartEvents(), "the supervisor has not been told");
+                assertTrue(root.isAlive());
+            } finally {
+                runtime.settleHostPhysicalResource(stuck, pin, null);
+            }
+            await(() -> inner.starts("a") == 2, "restarted once it let go");
         }
     }
 

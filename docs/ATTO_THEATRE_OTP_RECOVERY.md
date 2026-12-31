@@ -39,9 +39,12 @@ separates failure acknowledgment, done callbacks and physical retirement.
 It withholds two independent releases, tries a foreign receipt, covers a
 temporary child, extends a pending restart with an earlier failure on a
 single carrier, and races parent shutdown with a pinned descendant. A
-failed cleanup cannot authorize a restart. An indefinitely outstanding pin
-can still stall recovery. A cleanup deadline should escalate while keeping
-unretired resources quarantined.
+failed cleanup cannot authorize a restart. A sibling that holds a
+resource past the retirement limit (5 seconds by default) fails its supervisor.
+No replacement starts and the resource stays quarantined. The parent supervisor is
+told only once that child lets go, because the failed supervisor cannot finish
+retiring before then. A crashed child that never releases its own resources is
+still not reported at all, so the limit does not cover it.
 
 ## What would establish an advantage
 

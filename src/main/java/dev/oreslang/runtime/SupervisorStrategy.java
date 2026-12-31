@@ -134,6 +134,22 @@ public final class SupervisorStrategy {
         public int maxRestarts() { return maxRestarts; }
     }
 
+    /** Supervisor failure when an old child does not release its resources in time. Cause-free by design. */
+    public static final class RetirementTimeoutException extends RuntimeException {
+        private final List<String> children;
+
+        RetirementTimeoutException(List<String> children, Duration limit) {
+            super("children " + children + " did not retire within " + limit
+                    + "; replacements were not started", null, false, false);
+            this.children = List.copyOf(children);
+        }
+
+        public List<String> children() { return children; }
+    }
+
+    /** How long an old child may take to retire unless told otherwise. */
+    static final Duration DEFAULT_RETIREMENT_LIMIT = Duration.ofSeconds(5);
+
     /** Supervisor failure when a child dies HOST_FATAL. Cause-free by design. */
     public static final class FatalChildFailureException extends RuntimeException {
         FatalChildFailureException(String child) {
@@ -199,6 +215,23 @@ public final class SupervisorStrategy {
         return supervisor(mode, maxRestarts, window, specs, System::nanoTime, children);
     }
 
+    /**
+     * As above, with an explicit limit on how long an old child may hold its
+     * resources before the supervisor stops waiting and fails with
+     * {@link RetirementTimeoutException}. No replacement starts in that case,
+     * and the old child's resources stay quarantined until it lets go.
+     */
+    public static <M> SupervisorFactory<M> supervisor(
+            Mode mode,
+            int maxRestarts,
+            Duration window,
+            List<ChildSpec<?>> specs,
+            Children children,
+            Duration retirementLimit) {
+        return new SupervisorFactory<>(mode, maxRestarts, window, specs, System::nanoTime, children,
+                retirementLimit);
+    }
+
     /** Test seam: an explicit monotonic clock. */
     static <M> SupervisorFactory<M> supervisor(
             Mode mode,
@@ -207,7 +240,8 @@ public final class SupervisorStrategy {
             List<ChildSpec<?>> specs,
             LongSupplier clock,
             Children children) {
-        return new SupervisorFactory<>(mode, maxRestarts, window, specs, clock, children);
+        return new SupervisorFactory<>(mode, maxRestarts, window, specs, clock, children,
+                DEFAULT_RETIREMENT_LIMIT);
     }
 
     /**
@@ -222,9 +256,15 @@ public final class SupervisorStrategy {
         private final List<ChildSpec<?>> specs;
         private final LongSupplier clock;
         private final Children children;
+        private final Duration retirementLimit;
 
         private SupervisorFactory(Mode mode, int maxRestarts, Duration window,
-                                  List<ChildSpec<?>> specs, LongSupplier clock, Children children) {
+                                  List<ChildSpec<?>> specs, LongSupplier clock, Children children,
+                                  Duration retirementLimit) {
+            this.retirementLimit = Objects.requireNonNull(retirementLimit, "retirementLimit");
+            if (retirementLimit.isNegative() || retirementLimit.isZero()) {
+                throw new IllegalArgumentException("retirement limit must be positive");
+            }
             this.mode = Objects.requireNonNull(mode, "mode");
             this.window = Objects.requireNonNull(window, "window");
             this.clock = Objects.requireNonNull(clock, "clock");
@@ -256,7 +296,8 @@ public final class SupervisorStrategy {
         @Override
         public ActorRuntime.Behavior<M> create(ActorRuntime.ActorContext<M> context) {
             Supervisor<M> supervisor = new Supervisor<>(mode, specs,
-                    new SupervisorRestartWindow(maxRestarts, window.toNanos()), window, clock, children);
+                    new SupervisorRestartWindow(maxRestarts, window.toNanos()), window, clock, children,
+                    retirementLimit);
             supervisor.startAll(context);
             return supervisor;
         }
@@ -278,6 +319,11 @@ public final class SupervisorStrategy {
         // At most one old incarnation per declaration. Overlapping REST_FOR_ONE
         // failures extend the pending suffix instead of losing its old pins.
         private final ActorRuntime.ActorRef<?>[] retiring;
+        /** When each retiring child must have released its resources, by System.nanoTime. */
+        private final long[] retireBy;
+        private final Duration retirementLimit;
+        /** Handle on the runtime clock, or 0 when no deadline is armed. */
+        private long retirementTimer;
         private int pendingRestarts;
         private final SourceSlot[] sourceSlots;
         private long inventoryEpoch;
@@ -285,7 +331,9 @@ public final class SupervisorStrategy {
 
         Supervisor(Mode mode, List<ChildSpec<?>> specs,
                    SupervisorRestartWindow intensity, Duration window, LongSupplier clock,
-                   Children children) {
+                   Children children, Duration retirementLimit) {
+            this.retirementLimit = retirementLimit;
+            this.retireBy = new long[specs.size()];
             this.mode = mode;
             this.specs = specs;
             this.intensity = intensity;
@@ -351,6 +399,7 @@ public final class SupervisorStrategy {
             live[index] = null; // its notices are stale from here on
             children.current.remove(specs.get(index).name(), handle.ref());
             retiring[index] = handle.ref();
+            retireBy[index] = System.nanoTime() + retirementLimit.toNanos();
             pendingRestarts++;
             handle.cancel();
         }
@@ -411,12 +460,47 @@ public final class SupervisorStrategy {
             }
             children.restartEvents.incrementAndGet();
             retiring[failed] = previous;
+            retireBy[failed] = System.nanoTime() + retirementLimit.toNanos();
             pendingRestarts++;
             int first = mode == Mode.ONE_FOR_ALL ? 0 : failed;
             int last = mode == Mode.ONE_FOR_ONE ? failed : live.length - 1;
             for (int index = last; index >= first; index--) {
                 retireSibling(index);
             }
+            armRetirementTimer(context);
+        }
+
+        /** One timer for the earliest deadline still outstanding, or none. */
+        private void armRetirementTimer(ActorRuntime.ActorContext<M> context) {
+            MonotonicTimerDriver clock = MonotonicTimerDriver.shared();
+            if (retirementTimer != 0) clock.cancel(retirementTimer);
+            retirementTimer = 0;
+            long now = System.nanoTime();
+            long wait = Long.MAX_VALUE;
+            for (int i = 0; i < retiring.length; i++) {
+                if (retiring[i] != null) wait = Math.min(wait, Math.max(0, retireBy[i] - now));
+            }
+            if (wait == Long.MAX_VALUE) return;
+            ActorRuntime runtime = context.runtime();
+            ActorRuntime.ActorRef<M> self = context.self();
+            // The clock thread only queues a turn; the decision is made on that turn.
+            retirementTimer = clock.armAfter(wait,
+                    () -> runtime.enqueueOnTurn(self, () -> checkRetirementDeadlines(context)));
+        }
+
+        private void checkRetirementDeadlines(ActorRuntime.ActorContext<M> context) {
+            long now = System.nanoTime();
+            List<String> overdue = new ArrayList<>();
+            for (int i = 0; i < retiring.length; i++) {
+                if (retiring[i] != null && !retiring[i].releasedForRestart() && now - retireBy[i] >= 0) {
+                    overdue.add(specs.get(i).name());
+                }
+            }
+            if (!overdue.isEmpty()) throw new RetirementTimeoutException(overdue, retirementLimit);
+            // A child released in time is waiting for its restart turn, not for this timer.
+            boolean waiting = false;
+            for (var previous : retiring) waiting |= previous != null && !previous.releasedForRestart();
+            if (waiting) armRetirementTimer(context);
         }
 
         /** Only called on a runtime wakeup, never from DATA or a child's finalizer. */
@@ -447,6 +531,7 @@ public final class SupervisorStrategy {
                     start(index, context);
                 }
             }
+            armRetirementTimer(context);
             publishInventory();
         }
     }
