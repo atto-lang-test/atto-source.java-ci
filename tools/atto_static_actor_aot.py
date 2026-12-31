@@ -50,6 +50,11 @@ def source_tokens(source, *, actor_mail=False):
         pos = found.end()
         if value.isspace() or value.startswith("//"):
             continue
+        if value == "stop" and source.startswith("!", pos):
+            pos += 1
+            if pos >= len(source) or source[pos] not in " \t\r\n\v\f":
+                raise CompileError("E_BANG_KEYWORD_WHITESPACE: whitespace required after 'stop!'")
+            value = "stop!"
         tokens.append(value)
         if len(tokens) > 50000:
             raise CompileError("source token limit")
@@ -178,8 +183,11 @@ class Parser:
                 seen.add(variable)
                 live[variable] = actor_name
                 actions.append(("spawn", variable, actor_name))
-            elif token == "stop":
-                self.take("stop")
+            elif token == "stop" and self.tokens[self.pos + 1:self.pos + 2] != ["."]:
+                # `stop` is an ordinary name, so `stop.send(1);` is a message.
+                raise CompileError("E_STOP_REQUIRES_BANG: write 'stop! handle;' to stop an actor")
+            elif token == "stop!":
+                self.take("stop!")
                 variable = self.identifier()
                 self.take(";")
                 if variable not in live:
