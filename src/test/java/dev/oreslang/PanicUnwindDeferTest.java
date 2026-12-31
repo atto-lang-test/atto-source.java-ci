@@ -79,7 +79,8 @@ final class PanicUnwindDeferTest {
     @Test
     void panicInsideAnActorSkipsDeferAndFinally() throws Exception {
         for (String panic : new String[] {
-                "panic! new Error(\"actor-panic\");", "None.expect(\"actor-panic\");", "val big = 9223372036854775807; return big + 1 - zero;"}) {
+                "panic! new Error(\"actor-panic\");", "None.expect(\"actor-panic\");",
+                "return self.helper(zero) + 1;"}) {
             for (String suspend : SUSPEND) {
                 ByteArrayOutputStream output = new ByteArrayOutputStream();
                 String label = panic + suspend;
@@ -99,11 +100,56 @@ final class PanicUnwindDeferTest {
             run(ACTOR_SOURCE.formatted("return 2;", suspend), normal);
             assertEquals(all + "done|main-defer|", normal.toString(StandardCharsets.UTF_8));
             for (String exit : new String[] {
-                    "throw! new Error(\"thrown\");", "raise! new Error(\"raised\");"}) {
+                    "throw! new Error(\"thrown\");", "raise! new Error(\"raised\");",
+                    // Overflow and division by zero are ordinary errors, not panics.
+                    "val big = 9223372036854775807; return big + 1 - zero;", "return 1 / zero;"}) {
                 ByteArrayOutputStream output = new ByteArrayOutputStream();
                 assertThrows(PolyglotException.class,
                         () -> run(ACTOR_SOURCE.formatted(exit, suspend), output), exit);
                 assertEquals(all + "main-defer|", output.toString(StandardCharsets.UTF_8), exit + suspend);
+            }
+        }
+    }
+
+    @Test
+    void panicInALifecycleHookOrAnActorOwnedTaskSkipsCleanup() throws Exception {
+        String hook = """
+                on_start(): void {
+                  defer stdio.stdout.write("defer|");
+                  try { %s } finally { stdio.stdout.write("finally|"); }
+                  return;
+                }
+                receive(ActorMail<int> mail): void { self.end(); return; }
+                """;
+        String task = """
+                receive(ActorMail<int> mail): void {
+                  let Future<int> child = task {
+                    defer stdio.stdout.write("defer|");
+                    try { rt cooperate; %s } finally { stdio.stdout.write("finally|"); }
+                    return 1;
+                  };
+                  val n = await child;
+                  self.end();
+                  return;
+                }
+                """;
+        for (String members : new String[] {hook, task}) {
+            for (String exit : new String[] {"None.expect(\"p\");", "throw! new Error(\"t\");"}) {
+                ByteArrayOutputStream output = new ByteArrayOutputStream();
+                assertThrows(PolyglotException.class, () -> run("""
+                        define actor Worker as
+                        %s
+                        end
+                        pub async routine main(): void {
+                          val a = spawn Worker();
+                          await a.get_ready();
+                          a.send(1);
+                          await a.get_done();
+                          return;
+                        }
+                        """.formatted(members.formatted(exit)), output), exit + members);
+                assertEquals(exit.startsWith("throw") ? "finally|defer|" : "",
+                        output.toString(StandardCharsets.UTF_8), exit + members);
             }
         }
     }

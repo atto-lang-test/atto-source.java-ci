@@ -40,22 +40,16 @@ public final class TrapFailurePolicy {
     }
 
     /**
-     * Whether the primary failure is a panic: a guest panic, checked integer
-     * overflow, logical stack exhaustion, or an engine fault such as an index
-     * error. Guest division by zero is an ordinary throw, not a panic. Throw, raise, cancellation, authority denial and
-     * process exit are not panics.
+     * Whether the primary failure is panic-class: a guest panic or stack
+     * exhaustion. Nothing else counts, even if trap refuses it. Arithmetic
+     * and bounds failures are ordinary errors in atto-spec, so their cleanup
+     * runs even where this runtime still reports them as raw JVM exceptions.
      */
     public static boolean isPanic(Throwable failure, Class<? extends Throwable> panicType) {
         Throwable primary = OresFuture.unwrap(failure);
         return panicType.isInstance(primary)
-                || primary instanceof ArithmeticException
                 || primary instanceof LogicalStackOverflowException
-                || primary instanceof StackOverflowError
-                || primary instanceof NullPointerException
-                || primary instanceof ClassCastException
-                || primary instanceof IndexOutOfBoundsException
-                || primary instanceof ArrayStoreException
-                || primary instanceof NegativeArraySizeException;
+                || primary instanceof StackOverflowError;
     }
 
     private static boolean permits(
