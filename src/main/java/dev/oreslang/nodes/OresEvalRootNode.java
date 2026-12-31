@@ -6,6 +6,7 @@ import com.oracle.truffle.api.interop.InteropLibrary;
 import com.oracle.truffle.api.nodes.RootNode;
 import dev.oreslang.OresLanguage;
 import dev.oreslang.ast.Ast;
+import dev.oreslang.ast.ActorMigration;
 import dev.oreslang.ast.SealedActorState;
 import dev.oreslang.imports.ImportRules;
 import dev.oreslang.stdlib.CoreLibrarySources;
@@ -911,8 +912,8 @@ public final class OresEvalRootNode extends RootNode {
             if (ambiguousInterfaces.contains(name)) throw new IllegalArgumentException("ambiguous interface " + name + "; qualify it with its module");
             Ast.InterfaceDecl local = interfaces.get(name);
             if (local != null) return local;
-            int separator = name.indexOf('.');
-            if (separator <= 0 || separator != name.lastIndexOf('.') || separator == name.length() - 1)
+            int separator = name.lastIndexOf('.');
+            if (separator <= 0 || separator == name.length() - 1)
                 return null;
             String alias = name.substring(0, separator);
             ImportedBinding binding = namedImports.get(alias);
@@ -1011,7 +1012,9 @@ public final class OresEvalRootNode extends RootNode {
                     SourceActorCheckpointCodecV1.digest(protocol),
                     SourceActorCheckpointCodecV1.digest(control),
                     descriptor,
-                    constantInitializedFields(klass));
+                    constantInitializedFields(klass),
+                    migrationSchemas(klass, false),
+                    migrationSchemas(klass, true));
         }
 
         @Override
@@ -1067,27 +1070,54 @@ public final class OresEvalRootNode extends RootNode {
          * replace it. An upgraded incarnation never runs the candidate's on_start.
          */
         private java.util.Set<String> constantInitializedFields(Ast.ClassDecl klass) {
-            java.util.Set<String> constant = new java.util.LinkedHashSet<>();
-            for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
-                if (isConstantInitializer(field.initializer(), checkpointScalarType(field.type()))) {
-                    constant.add(SealedActorState.sourceName(field.name()));
-                }
-            }
-            constant.removeAll(SealedActorState.assignedFields(
-                    findMethod(klass, CallableSelector.instance("on_start", 0)), callableSlots.get(klass).values()));
-            return constant;
+            return ActorMigration.literals(effectiveFields(klass, classVisitSet()), List.of(),
+                    List.copyOf(callableSlots.get(klass).values()));
         }
 
-        private static boolean isConstantInitializer(Ast.Expr initializer, String scalarType) {
-            Ast.Expr literal = initializer instanceof Ast.UnaryExpr unary && "-".equals(unary.operator())
-                    && "int".equals(scalarType) ? unary.operand() : initializer;
-            if (!(literal instanceof Ast.LiteralExpr value)) return false;
-            return switch (scalarType) {
-                case "int" -> value.value() instanceof Long || value.value() instanceof Integer;
-                case "bool" -> value.value() instanceof Boolean;
-                case "string" -> value.value() instanceof String;
-                default -> false;
-            };
+        /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
+        private static ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
+            Map<String, String> schema = ActorMigration.schema(migrationFields(descriptor));
+            for (ActorMigration block : klass.migrations()) {
+                if (block.reverse() == reverse && block.names(schema)) return block;
+            }
+            return null;
+        }
+
+        private static List<ActorMigration.Field> migrationFields(String descriptor) {
+            return dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor.parse(descriptor).fields().stream()
+                    .map(field -> new ActorMigration.Field(field.name(), field.type())).toList();
+        }
+
+        private static List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
+            return fields.stream().map(field -> new SourceActorCheckpointCodecV1.Field(
+                    field.name(), "String".equals(field.type()) ? "string" : field.type())).toList();
+        }
+
+        private static java.util.Set<Map<String, String>> migrationSchemas(Ast.ClassDecl klass, boolean reverse) {
+            java.util.Set<Map<String, String>> schemas = new java.util.HashSet<>();
+            for (ActorMigration block : klass.migrations()) {
+                if (block.reverse() == reverse) schemas.add(ActorMigration.schema(block.header()));
+            }
+            return schemas;
+        }
+
+        /** The value a block gives one field of the state it builds. {@code old} holds the fields it reads. */
+        private Object migratedField(Ast.ClassDecl klass, ActorMigration block, String field, Map<String, Object> old) {
+            if (!block.computed().contains(field)) return old.get(field);
+            String name = block.function(field);
+            Ast.MethodDecl function = klass.methods().stream()
+                    .filter(method -> method.name().equals(name)).findFirst().orElseThrow();
+            List<ActorMigration.Field> read = block.reverse()
+                    ? ActorMigration.fields(klass.fields(), klass.sealedStateFields()) : block.header();
+            Env env = new Env(null, false, klass, null);
+            bindCallableArguments(env, function.parameters(),
+                    read.stream().map(from -> old.get(from.name())).toList(), "actor " + block.title());
+            try {
+                executeBlock(function.body(), env);
+            } catch (ReturnSignal signal) {
+                return signal.value;
+            }
+            throw new IllegalStateException("actor " + block.title() + " computed no value for " + field);
         }
 
         /**
@@ -1110,13 +1140,23 @@ public final class OresEvalRootNode extends RootNode {
             }
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             requireSupportedActorExecutionPolicy(klass);
-            var from = dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor.parse(fromStateDescriptor);
-            List<SourceActorCheckpointCodecV1.Field> oldFields = new ArrayList<>();
-            for (var field : from.fields()) {
-                oldFields.add(new SourceActorCheckpointCodecV1.Field(
-                        field.name(), "String".equals(field.type()) ? "string" : field.type()));
+            LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(
+                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot);
+            ActorMigration block = migrationBlock(klass, false, fromStateDescriptor);
+            if (block != null) {
+                Map<String, Object> fields = newActorStateFields(klass, actorContext);
+                OresObject object = new OresObject(this, klass, fields);
+                Map<String, String> old = ActorMigration.schema(block.header());
+                for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+                    String name = SealedActorState.sourceName(field.name());
+                    boolean starts = !block.computed().contains(name) && (block.dropped().contains(name)
+                            || !ActorMigration.fieldType(field.type()).equals(old.get(name)));
+                    fields.put(field.name(), starts
+                            ? eval(field.initializer(), new Env(null, false, klass, object))
+                            : migratedField(klass, block, name, oldValues));
+                }
+                return new SourceActorState(actorContext.self().id(), actorTypeName, object);
             }
-            LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(oldFields, snapshot);
             var result = dev.oreslang.runtime.AttoActorStateMigratorV1.migrate(
                     fromStateDescriptor, canonicalStateDescriptor(actorTypeName, klass), oldValues,
                     constantInitializedFields(klass), java.util.Set.of());
@@ -1137,6 +1177,29 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
             return new SourceActorState(actorContext.self().id(), actorTypeName, object);
+        }
+
+        @Override
+        public byte[] downgradeActorState(
+                String actorTypeName,
+                String toStateDescriptor,
+                byte[] snapshot,
+                ActorRuntime.ActorContext<Object> actorContext) {
+            if (actorContext.codeImage().orElse(null) != codeImage()) {
+                throw new SecurityException(
+                        "source actor downgrade must run under its own code image");
+            }
+            Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            ActorMigration block = migrationBlock(klass, true, toStateDescriptor);
+            if (block == null) throw new IllegalStateException("actor has no 'downgrade to' block for that state");
+            Map<String, Object> current = SourceActorCheckpointCodecV1.decode(
+                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot);
+            List<ActorMigration.Field> older = migrationFields(toStateDescriptor);
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (ActorMigration.Field field : older) {
+                values.put(field.name(), migratedField(klass, block, field.name(), current));
+            }
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values);
         }
 
         @Override
@@ -3840,6 +3903,21 @@ public final class OresEvalRootNode extends RootNode {
             return false;
         }
 
+        /**
+         * A file that imports this one can implement its public interfaces, and
+         * those bodies may loop. This applies even when this file imports nothing.
+         */
+        private boolean importerMayImplement(String name, int arity) {
+            for (Ast.InterfaceDecl iface : interfaces.values()) {
+                if (iface.visibility() != Ast.Visibility.PUBLIC || iface.moduleContract()) continue;
+                for (Ast.InterfaceMember slot : iface.members()) {
+                    if (slot instanceof Ast.InterfaceFunctionDecl fn
+                            && fn.name().equals(name) && fn.parameters().size() == arity) return true;
+                }
+            }
+            return false;
+        }
+
         /** Cached: may this statement run on the synchronous fast path? */
         private boolean statementRunsInline(Ast.Stmt stmt) {
             NodeId key = new NodeId(stmt);
@@ -4151,7 +4229,8 @@ public final class OresEvalRootNode extends RootNode {
                     // Imported receiver bodies are not in the local index.
                     // A local receiver may shadow a builtin namespace spelling,
                     // so names alone cannot prove a member call non-suspending.
-                    return !namedImports.isEmpty() || !namespaceImports.isEmpty();
+                    return !namedImports.isEmpty() || !namespaceImports.isEmpty()
+                            || importerMayImplement(member.member(), call.arguments().size());
                 }
                 if (call.callee() instanceof Ast.NameExpr name
                         && !functionNameBoundLocally(name.name())) {
@@ -7977,6 +8056,21 @@ public final class OresEvalRootNode extends RootNode {
                         });
                 return;
             }
+            if (isStringFromCodepoints(call, env)) {
+                evalSuspendableArguments(task, call.arguments(), env,
+                        (t, arguments, failure) -> {
+                            if (failure != null) {
+                                continuation.accept(t, null, failure);
+                                return;
+                            }
+                            try {
+                                continuation.accept(t, stringFromCodepoints(arguments), null);
+                            } catch (RuntimeException | Error invalid) {
+                                continuation.accept(t, null, invalid);
+                            }
+                        });
+                return;
+            }
             String integerIntrinsic = integerIntrinsicName(call, env);
             String mathIntrinsic = integerIntrinsic == null ? mathIntrinsicName(call, env) : null;
             String numericIntrinsic = integerIntrinsic != null ? integerIntrinsic : mathIntrinsic;
@@ -10619,6 +10713,11 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 return invokableInvocation(callable, inlinePipelineLambdaArguments(call, args));
             }
+            if (isStringFromCodepoints(call, env)) {
+                return invokableInvocation(
+                        arguments -> stringFromCodepoints(arguments),
+                        evaluateArguments(call.arguments(), env));
+            }
             String integerIntrinsic = integerIntrinsicName(call, env);
             String mathIntrinsic = integerIntrinsic == null ? mathIntrinsicName(call, env) : null;
             String numericIntrinsic = integerIntrinsic != null ? integerIntrinsic : mathIntrinsic;
@@ -10945,6 +11044,46 @@ public final class OresEvalRootNode extends RootNode {
                 case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
                 default -> null;
             };
+        }
+
+        /** The sealed {@code String.from_codepoints}; any guest or imported String shadows it. */
+        private boolean isStringFromCodepoints(Ast.CallExpr call, Env env) {
+            return call.callee() instanceof Ast.MemberExpr member
+                    && member.member().equals("from_codepoints")
+                    && member.receiver() instanceof Ast.NameExpr owner
+                    && owner.name().equals("String")
+                    && env.lookup("String") == Env.MISSING
+                    && !namedImports.containsKey("String")
+                    && !namespaceImports.containsKey("String")
+                    && !modules.containsKey("String")
+                    && findClass("String") == null
+                    && !hostClasses.containsKey("String")
+                    && !hostFunctions.containsKey("String");
+        }
+
+        /**
+         * Builds a String from Unicode scalar values. A negative number, a
+         * surrogate or a number above 0x10FFFF gives an ordinary Err; nothing is
+         * replaced or dropped. The borrowed array is only read.
+         */
+        private ResultValue stringFromCodepoints(List<Object> values) {
+            requireOne(values, "String.from_codepoints");
+            if (!(values.getFirst() instanceof List<?> points)) {
+                throw new IllegalArgumentException("String.from_codepoints expects an Array<int>");
+            }
+            StringBuilder text = new StringBuilder(points.size());
+            int index = 0;
+            for (Object point : points) {
+                long scalar = integralLong(point);
+                if (scalar < 0 || scalar > Character.MAX_CODE_POINT
+                        || (scalar >= Character.MIN_SURROGATE && scalar <= Character.MAX_SURROGATE)) {
+                    return new ResultValue(false, new TrapError("InvalidScalarError",
+                            "element " + index + " is not a Unicode scalar value: " + scalar));
+                }
+                text.appendCodePoint((int) scalar);
+                index++;
+            }
+            return new ResultValue(true, text.toString());
         }
 
         /** Sealed Math unary namespace; any lexical/imported/user Math shadows it. */
@@ -15132,17 +15271,16 @@ public final class OresEvalRootNode extends RootNode {
          * local class name and must never fall through to an unrelated class
          * in the current unit or another imported module.
          *
-         * Qualified resolution deliberately permits one imported module
-         * boundary only: this does not invent new nested namespace aliases,
+         * The text before the last dot must be one exact import binding, which
+         * may be a dotted module name: this does not invent new nested namespace aliases,
          * turn type-only imports into runtime values, or bypass visibility.
          */
         private ClassFacade importedConstructibleClass(String name) {
             Object direct = importedValue(name);
             if (direct instanceof ClassFacade klass) return klass;
 
-            int separator = name.indexOf('.');
-            if (separator <= 0 || separator != name.lastIndexOf('.')
-                    || separator == name.length() - 1) {
+            int separator = name.lastIndexOf('.');
+            if (separator <= 0 || separator == name.length() - 1) {
                 return null;
             }
             String binding = name.substring(0, separator);

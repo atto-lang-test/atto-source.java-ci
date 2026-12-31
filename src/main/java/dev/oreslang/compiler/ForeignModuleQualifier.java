@@ -308,7 +308,8 @@ final class ForeignModuleQualifier {
                 actorConcurrency,
                 sealedStateFields,
                 node.annotations(),
-                actorMessageContract);
+                actorMessageContract,
+                node.migrations());
     }
 
     private Ast.InterfaceDecl rewriteInterfaceDecl(Ast.InterfaceDecl node, Set<String> outer) {

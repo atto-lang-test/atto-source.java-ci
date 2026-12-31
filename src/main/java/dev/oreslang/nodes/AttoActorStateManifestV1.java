@@ -1,5 +1,6 @@
 package dev.oreslang.nodes;
 
+import dev.oreslang.ast.ActorMigration;
 import dev.oreslang.runtime.ActorRuntime;
 import dev.oreslang.runtime.AttoActorStateMigratorV1;
 
@@ -96,13 +97,19 @@ public final class AttoActorStateManifestV1 {
             var plan = AttoActorStateMigratorV1.plan(
                     AttoActorStateMigratorV1.Descriptor.parse(old.stateDescriptor()),
                     AttoActorStateMigratorV1.Descriptor.parse(now.stateDescriptor()));
+            // A block that names exactly the previous fields answers for all of them.
+            if (now.upgradesFrom().contains(ActorMigration.schema(AttoActorStateMigratorV1.Descriptor
+                    .parse(old.stateDescriptor()).fields().stream()
+                    .map(field -> new ActorMigration.Field(field.name(), field.type())).toList()))) return;
+            String migrator = now.upgradesFrom().isEmpty() ? ", which needs an explicit migrator"
+                    : ", and no 'upgrade from' block names exactly the previous fields";
             for (AttoActorStateMigratorV1.Step step : plan.steps()) {
                 switch (step) {
                     case AttoActorStateMigratorV1.Drop drop -> out.add("E_UPGRADE_MIGRATE_MISSING" + actor
-                            + "field '" + drop.name() + "' was removed or renamed, which needs an explicit migrator");
+                            + "field '" + drop.name() + "' was removed or renamed" + migrator);
                     case AttoActorStateMigratorV1.NeedsHandler retype -> out.add("E_UPGRADE_MIGRATE_MISSING" + actor
                             + "field '" + retype.name() + "' changed type from " + retype.oldType() + " to "
-                            + retype.newType() + ", which needs an explicit migrator");
+                            + retype.newType() + migrator);
                     case AttoActorStateMigratorV1.Initialize init -> {
                         if (!now.constantInitializedFields().contains(init.name())) {
                             out.add("E_UPGRADE_FIELD_UNSOURCED" + actor + "new field '" + init.name()

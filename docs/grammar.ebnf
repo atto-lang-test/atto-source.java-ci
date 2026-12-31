@@ -35,8 +35,9 @@ top_level_item  = annotated_module_decl
                 | forward_type_decl
                 | binding_decl ;
 
-annotated_module_decl = { annotation } "define" "module" IDENT [ "conforms" type_ref { "," type_ref } ]
-                        [ "as" ] { module_member } "end" ;
+annotated_module_decl = { annotation } "define" "module" qualified_name [ "conforms" type_ref { "," type_ref } ]
+                        ( [ "as" ] { module_member } "end" | "{" { module_member } "}" ) ;
+(* A dotted name such as foo.bar.baz is one flat name of at most eight parts. *)
 
 (* Module declarations are file-level only: exactly one named module-container
    layer is permitted. Classes, traits, interfaces and named types may occur as
