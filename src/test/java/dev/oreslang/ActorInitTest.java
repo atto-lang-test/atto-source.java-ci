@@ -56,6 +56,13 @@ final class ActorInitTest {
         assertEquals("42|49", run(source));
     }
 
+    /** The form in atto-spec: on_start declares that it writes state. */
+    @Test void aDeclaredStateEffectReadsTheStartupValues() throws Exception {
+        String declared = fixture().replace("on_start(): void {", "on_start(): void using state.write {");
+        assertNotEquals(fixture(), declared);
+        assertEquals("42|49", run(declared));
+    }
+
     @Test void privateActors() throws Exception {
         assertEquals("42|49", run(fixture().replace("define actor", "define isoactor")));
     }

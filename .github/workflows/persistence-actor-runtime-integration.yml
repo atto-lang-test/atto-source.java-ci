@@ -4,6 +4,7 @@ on:
     paths:
       - 'src/main/java/dev/oreslang/runtime/**'
       - 'src/test/java/dev/oreslang/runtime/persistence/**'
+      - 'src/test/resources/durable-actor/**'
       - '.github/workflows/persistence-actor-runtime-integration.yml'
   workflow_dispatch:
 permissions:
@@ -39,3 +40,5 @@ jobs:
           java -ea -cp "$CP" dev.oreslang.runtime.persistence.ActorRuntimePersistenceIntegrationTestMain
           java -ea -cp "$CP" dev.oreslang.runtime.persistence.ActorRuntimeCommandPersistenceIntegrationTestMain
           java -ea -cp "$CP" dev.oreslang.runtime.persistence.ActorRuntimeEventJournalIntegrationTestMain
+      - name: Kill the process that owns a durable actor and recover in a new one
+        run: mvn -B -ntp surefire:test -Dtest=DurableActorCrashTest

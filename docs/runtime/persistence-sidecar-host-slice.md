@@ -66,3 +66,33 @@ The test is intentionally run only under full Java/Truffle dependency compilatio
 **Remaining critical gaps:** no Java v2 indexed snapshot/compaction/migration yet; full journal load fails closed after 65,536 events, so production requires periodic bounded checkpointing. Command receipt index has no archival/retention protocol and must never be pruned opportunistically. Distributed lease issuance and malicious database-controller authentication are not provided. Full compiler lowering, borrow-checker enforcement, actual `.atto` guest execution and GraalVM Native Image are NOT_VERIFIED. The companion conformance #666 host SQLite suite passed 120/120 locally; that does **not** prove Java backend equivalence.
 
 Keep this PR draft; execute pinned JDBC and real ActorRuntime tests on an approved runner before merger.
+
+## Durable actor crash test (2026-12-31)
+
+`DurableActorCrashTest` runs a bank account actor in its own process, kills that
+process with SIGKILL and starts a new owner on the same SQLite file.
+
+| Case | Result required |
+|---|---|
+| Killed after commit, before the reply | The retry returns the original receipt; no second event |
+| Killed before commit | The retry applies the command once |
+| Old owner wakes up after a new one started | Its write is refused with `STALE_EPOCH` |
+| Operation ID reused for another request | `OP_ID_CONFLICT`; nothing changes |
+| Killed at random moments in a stream of commands | Every command is stored exactly once |
+
+**Order of steps.** The owner looks the operation ID up *before* it decides. The
+store refuses a retry that carries a recomputed result, so deciding first turns a
+valid retry into an error. `ActorRuntimeCommandPersistenceIntegrationTestMain`
+did that and had failed since #3349; it now sends the recorded result.
+
+**What is Atto.** `decide` and `apply_event` are Atto functions
+(`src/test/resources/durable-actor/bank_account.atto`), compiled to a class file
+before the first process starts. The actor, the store and the order of steps are
+Java host code.
+
+**Not covered.** An event-sourced actor declared in Atto source, power loss
+(SIGKILL keeps the kernel's file cache), several nodes, Native Image, and stored
+receipts for refused commands: a refusal is not recorded, so a retry decides again.
+
+To repeat a random run, pass `-Ddurable.crash.seed=N -Ddurable.crash.kills=N`.
+Timing also depends on the machine, so a seed does not reproduce a run exactly.
