@@ -911,8 +911,8 @@ public final class OresEvalRootNode extends RootNode {
             if (ambiguousInterfaces.contains(name)) throw new IllegalArgumentException("ambiguous interface " + name + "; qualify it with its module");
             Ast.InterfaceDecl local = interfaces.get(name);
             if (local != null) return local;
-            int separator = name.indexOf('.');
-            if (separator <= 0 || separator != name.lastIndexOf('.') || separator == name.length() - 1)
+            int separator = name.lastIndexOf('.');
+            if (separator <= 0 || separator == name.length() - 1)
                 return null;
             String alias = name.substring(0, separator);
             ImportedBinding binding = namedImports.get(alias);
@@ -3840,6 +3840,21 @@ public final class OresEvalRootNode extends RootNode {
             return false;
         }
 
+        /**
+         * A file that imports this one can implement its public interfaces, and
+         * those bodies may loop. This applies even when this file imports nothing.
+         */
+        private boolean importerMayImplement(String name, int arity) {
+            for (Ast.InterfaceDecl iface : interfaces.values()) {
+                if (iface.visibility() != Ast.Visibility.PUBLIC || iface.moduleContract()) continue;
+                for (Ast.InterfaceMember slot : iface.members()) {
+                    if (slot instanceof Ast.InterfaceFunctionDecl fn
+                            && fn.name().equals(name) && fn.parameters().size() == arity) return true;
+                }
+            }
+            return false;
+        }
+
         /** Cached: may this statement run on the synchronous fast path? */
         private boolean statementRunsInline(Ast.Stmt stmt) {
             NodeId key = new NodeId(stmt);
@@ -4151,7 +4166,8 @@ public final class OresEvalRootNode extends RootNode {
                     // Imported receiver bodies are not in the local index.
                     // A local receiver may shadow a builtin namespace spelling,
                     // so names alone cannot prove a member call non-suspending.
-                    return !namedImports.isEmpty() || !namespaceImports.isEmpty();
+                    return !namedImports.isEmpty() || !namespaceImports.isEmpty()
+                            || importerMayImplement(member.member(), call.arguments().size());
                 }
                 if (call.callee() instanceof Ast.NameExpr name
                         && !functionNameBoundLocally(name.name())) {
@@ -15192,17 +15208,16 @@ public final class OresEvalRootNode extends RootNode {
          * local class name and must never fall through to an unrelated class
          * in the current unit or another imported module.
          *
-         * Qualified resolution deliberately permits one imported module
-         * boundary only: this does not invent new nested namespace aliases,
+         * The text before the last dot must be one exact import binding, which
+         * may be a dotted module name: this does not invent new nested namespace aliases,
          * turn type-only imports into runtime values, or bypass visibility.
          */
         private ClassFacade importedConstructibleClass(String name) {
             Object direct = importedValue(name);
             if (direct instanceof ClassFacade klass) return klass;
 
-            int separator = name.indexOf('.');
-            if (separator <= 0 || separator != name.lastIndexOf('.')
-                    || separator == name.length() - 1) {
+            int separator = name.lastIndexOf('.');
+            if (separator <= 0 || separator == name.length() - 1) {
                 return null;
             }
             String binding = name.substring(0, separator);
