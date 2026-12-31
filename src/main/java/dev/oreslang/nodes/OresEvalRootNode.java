@@ -6,6 +6,7 @@ import com.oracle.truffle.api.interop.InteropLibrary;
 import com.oracle.truffle.api.nodes.RootNode;
 import dev.oreslang.OresLanguage;
 import dev.oreslang.ast.Ast;
+import dev.oreslang.ast.ActorMigration;
 import dev.oreslang.ast.SealedActorState;
 import dev.oreslang.imports.ImportRules;
 import dev.oreslang.stdlib.CoreLibrarySources;
@@ -1011,7 +1012,9 @@ public final class OresEvalRootNode extends RootNode {
                     SourceActorCheckpointCodecV1.digest(protocol),
                     SourceActorCheckpointCodecV1.digest(control),
                     descriptor,
-                    constantInitializedFields(klass));
+                    constantInitializedFields(klass),
+                    migrationSchemas(klass, false),
+                    migrationSchemas(klass, true));
         }
 
         @Override
@@ -1067,27 +1070,54 @@ public final class OresEvalRootNode extends RootNode {
          * replace it. An upgraded incarnation never runs the candidate's on_start.
          */
         private java.util.Set<String> constantInitializedFields(Ast.ClassDecl klass) {
-            java.util.Set<String> constant = new java.util.LinkedHashSet<>();
-            for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
-                if (isConstantInitializer(field.initializer(), checkpointScalarType(field.type()))) {
-                    constant.add(SealedActorState.sourceName(field.name()));
-                }
-            }
-            constant.removeAll(SealedActorState.assignedFields(
-                    findMethod(klass, CallableSelector.instance("on_start", 0)), callableSlots.get(klass).values()));
-            return constant;
+            return ActorMigration.literals(effectiveFields(klass, classVisitSet()), List.of(),
+                    List.copyOf(callableSlots.get(klass).values()));
         }
 
-        private static boolean isConstantInitializer(Ast.Expr initializer, String scalarType) {
-            Ast.Expr literal = initializer instanceof Ast.UnaryExpr unary && "-".equals(unary.operator())
-                    && "int".equals(scalarType) ? unary.operand() : initializer;
-            if (!(literal instanceof Ast.LiteralExpr value)) return false;
-            return switch (scalarType) {
-                case "int" -> value.value() instanceof Long || value.value() instanceof Integer;
-                case "bool" -> value.value() instanceof Boolean;
-                case "string" -> value.value() instanceof String;
-                default -> false;
-            };
+        /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
+        private static ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
+            Map<String, String> schema = ActorMigration.schema(migrationFields(descriptor));
+            for (ActorMigration block : klass.migrations()) {
+                if (block.reverse() == reverse && block.names(schema)) return block;
+            }
+            return null;
+        }
+
+        private static List<ActorMigration.Field> migrationFields(String descriptor) {
+            return dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor.parse(descriptor).fields().stream()
+                    .map(field -> new ActorMigration.Field(field.name(), field.type())).toList();
+        }
+
+        private static List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
+            return fields.stream().map(field -> new SourceActorCheckpointCodecV1.Field(
+                    field.name(), "String".equals(field.type()) ? "string" : field.type())).toList();
+        }
+
+        private static java.util.Set<Map<String, String>> migrationSchemas(Ast.ClassDecl klass, boolean reverse) {
+            java.util.Set<Map<String, String>> schemas = new java.util.HashSet<>();
+            for (ActorMigration block : klass.migrations()) {
+                if (block.reverse() == reverse) schemas.add(ActorMigration.schema(block.header()));
+            }
+            return schemas;
+        }
+
+        /** The value a block gives one field of the state it builds. {@code old} holds the fields it reads. */
+        private Object migratedField(Ast.ClassDecl klass, ActorMigration block, String field, Map<String, Object> old) {
+            if (!block.computed().contains(field)) return old.get(field);
+            String name = block.function(field);
+            Ast.MethodDecl function = klass.methods().stream()
+                    .filter(method -> method.name().equals(name)).findFirst().orElseThrow();
+            List<ActorMigration.Field> read = block.reverse()
+                    ? ActorMigration.fields(klass.fields(), klass.sealedStateFields()) : block.header();
+            Env env = new Env(null, false, klass, null);
+            bindCallableArguments(env, function.parameters(),
+                    read.stream().map(from -> old.get(from.name())).toList(), "actor " + block.title());
+            try {
+                executeBlock(function.body(), env);
+            } catch (ReturnSignal signal) {
+                return signal.value;
+            }
+            throw new IllegalStateException("actor " + block.title() + " computed no value for " + field);
         }
 
         /**
@@ -1110,13 +1140,23 @@ public final class OresEvalRootNode extends RootNode {
             }
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             requireSupportedActorExecutionPolicy(klass);
-            var from = dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor.parse(fromStateDescriptor);
-            List<SourceActorCheckpointCodecV1.Field> oldFields = new ArrayList<>();
-            for (var field : from.fields()) {
-                oldFields.add(new SourceActorCheckpointCodecV1.Field(
-                        field.name(), "String".equals(field.type()) ? "string" : field.type()));
+            LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(
+                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot);
+            ActorMigration block = migrationBlock(klass, false, fromStateDescriptor);
+            if (block != null) {
+                Map<String, Object> fields = newActorStateFields(klass, actorContext);
+                OresObject object = new OresObject(this, klass, fields);
+                Map<String, String> old = ActorMigration.schema(block.header());
+                for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+                    String name = SealedActorState.sourceName(field.name());
+                    boolean starts = !block.computed().contains(name) && (block.dropped().contains(name)
+                            || !ActorMigration.fieldType(field.type()).equals(old.get(name)));
+                    fields.put(field.name(), starts
+                            ? eval(field.initializer(), new Env(null, false, klass, object))
+                            : migratedField(klass, block, name, oldValues));
+                }
+                return new SourceActorState(actorContext.self().id(), actorTypeName, object);
             }
-            LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(oldFields, snapshot);
             var result = dev.oreslang.runtime.AttoActorStateMigratorV1.migrate(
                     fromStateDescriptor, canonicalStateDescriptor(actorTypeName, klass), oldValues,
                     constantInitializedFields(klass), java.util.Set.of());
@@ -1137,6 +1177,29 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
             return new SourceActorState(actorContext.self().id(), actorTypeName, object);
+        }
+
+        @Override
+        public byte[] downgradeActorState(
+                String actorTypeName,
+                String toStateDescriptor,
+                byte[] snapshot,
+                ActorRuntime.ActorContext<Object> actorContext) {
+            if (actorContext.codeImage().orElse(null) != codeImage()) {
+                throw new SecurityException(
+                        "source actor downgrade must run under its own code image");
+            }
+            Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
+            ActorMigration block = migrationBlock(klass, true, toStateDescriptor);
+            if (block == null) throw new IllegalStateException("actor has no 'downgrade to' block for that state");
+            Map<String, Object> current = SourceActorCheckpointCodecV1.decode(
+                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot);
+            List<ActorMigration.Field> older = migrationFields(toStateDescriptor);
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (ActorMigration.Field field : older) {
+                values.put(field.name(), migratedField(klass, block, field.name(), current));
+            }
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values);
         }
 
         @Override
