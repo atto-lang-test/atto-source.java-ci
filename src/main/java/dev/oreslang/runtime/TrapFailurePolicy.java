@@ -15,8 +15,10 @@ import java.util.concurrent.TimeoutException;
  *   <li>Explicit guest {@code catch} may recover denied operations and timeouts,
  *       without consuming panic, scheduler cancellation or host failures.</li>
  *   <li>Logical stack exhaustion ({@link LogicalStackOverflowException}) is
- *       panic-class: neither boundary consumes it, defers still run, and the
- *       owning actor or Task fails under supervision.</li>
+ *       panic-class: neither boundary consumes it, and the owning actor or
+ *       Task fails under supervision.</li>
+ *   <li>A panic runs {@code defer} and {@code finally} outside an actor and
+ *       skips them inside one; see {@link #isPanic}.</li>
  * </ul>
  *
  * <p>Wrapped and suppressed failures are inspected with bounded, identity-based
@@ -35,6 +37,25 @@ public final class TrapFailurePolicy {
     public static boolean isGuestCatchable(
             Throwable failure, Class<? extends Throwable> panicType) {
         return permits(failure, panicType, true);
+    }
+
+    /**
+     * Whether the primary failure is a panic: a guest panic, checked integer
+     * overflow, logical stack exhaustion, or an engine fault such as an index
+     * error. Guest division by zero is an ordinary throw, not a panic. Throw, raise, cancellation, authority denial and
+     * process exit are not panics.
+     */
+    public static boolean isPanic(Throwable failure, Class<? extends Throwable> panicType) {
+        Throwable primary = OresFuture.unwrap(failure);
+        return panicType.isInstance(primary)
+                || primary instanceof ArithmeticException
+                || primary instanceof LogicalStackOverflowException
+                || primary instanceof StackOverflowError
+                || primary instanceof NullPointerException
+                || primary instanceof ClassCastException
+                || primary instanceof IndexOutOfBoundsException
+                || primary instanceof ArrayStoreException
+                || primary instanceof NegativeArraySizeException;
     }
 
     private static boolean permits(
