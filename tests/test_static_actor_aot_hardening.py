@@ -46,10 +46,13 @@ class HardenedStaticCompilerTests(unittest.TestCase):
         self.assertFalse(produced, "rejected input published an artifact")
 
     def test_source_identical_to_m4_contract(self):
-        self.assertIn("define actor Counter", ORIGINAL)
+        self.assertIn("define serial actor Counter", ORIGINAL)
         kinds, actions, result, sends = atto.parse_atto(ORIGINAL)
         self.assertEqual((len(kinds), result, sends), (1, 43, 3))
         self.assertEqual(sum(op[0] == "spawn" for op in actions), 2)
+
+    def test_direct_field_needs_a_serial_actor(self):
+        self.rejects(ORIGINAL.replace("define serial actor", "define actor"), "E_SEALED")
 
     def test_state_digest_mutation_is_preflighted_before_commit(self):
         java = atto.generate(*atto.parse_atto(ORIGINAL)[:3])
