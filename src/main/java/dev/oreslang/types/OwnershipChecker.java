@@ -82,6 +82,9 @@ public final class OwnershipChecker {
     private record ResolvedMethod(Ast.ClassDecl owner, Ast.TypeRef ownerType, Ast.MethodDecl method) { }
     private record ResolvedField(Ast.ClassDecl owner, Ast.TypeRef ownerType, Ast.FieldDecl field) { }
     private record CallSignature(List<Ast.Param> parameters, Ast.TypeRef result) { }
+
+    private record ResolvedInterfaceMethod(
+            Ast.InterfaceDecl owner, Ast.TypeRef type, Ast.InterfaceFunctionDecl method) { }
     private final NominalEnumRegistry.Registry nominalEnums;
     // Must retain every (module, name, arity) slot. A name-only map loses
     // one overload and can silently skip/misapply its move/borrow effects.
@@ -690,6 +693,7 @@ public final class OwnershipChecker {
     private int repeatedConstructorExpressionDepth;
 
     private void checkClass(Ast.ClassDecl klass) {
+        for (Ast.TypeRef contract : klass.interfaces()) requireLoansKept(klass, contract, new HashSet<>());
         validateCopyPolicyAnnotations(klass.annotations(), "class " + klass.name());
         if (hasCopyPolicy(klass.annotations(), "Copyable")) {
             throw error(E_COPY_UNPROVEN, "@" + "Copyable on class '" + klass.name()
@@ -1180,7 +1184,8 @@ public final class OwnershipChecker {
                     if (formal.consuming()) return true;
                     Ast.TypeRef type = formal.type();
                     if (type != null && !type.isBorrow() && !formal.structural()
-                            && findClass(type.name()) != null && !isCopyType(type)
+                            && (findClass(type.name()) != null && !isCopyType(type)
+                                    || findInterface(type.name()) != null)
                             && !implicitBorrowParams.containsKey(formal)) return true;
                 }
             }
@@ -1225,7 +1230,9 @@ public final class OwnershipChecker {
         if (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
                 || type.isTupleType() || type.inferArguments()) return;
         Ast.ClassDecl klass = findClass(type.name());
-        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type)) return;
+        Ast.InterfaceDecl iface = klass == null ? findInterface(type.name()) : null;
+        if (iface != null ? iface.moduleContract()
+                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type)) return;
         // A loan cannot be held across a suspension point: a body that awaits,
         // selects or performs channel I/O keeps its formals owned.
         if (containsSuspension(body)) return;
@@ -5382,6 +5389,11 @@ public final class OwnershipChecker {
                 Ast.TypeRef callResult = callableResultType(result, method.async(), false);
                 return new ValueInfo(callResult, kindOfType(callResult), null);
             }
+            if (klass == null && concreteReceiver != null) {
+                ResolvedInterfaceMethod resolved = findInterfaceMethod(
+                        concreteReceiver, member.member(), call.arguments().size(), new HashSet<>());
+                if (resolved != null) return checkInterfaceCall(call, member, resolved, scope);
+            }
         }
 
         ValueInfo callee = checkExpr(call.callee(), scope, false);
@@ -8280,6 +8292,102 @@ public final class OwnershipChecker {
     private Ast.ClassDecl findClass(String name) {
         if (ambiguousClasses.contains(name)) return null;
         return classes.get(name);
+    }
+
+    private ResolvedInterfaceMethod findInterfaceMethod(
+            Ast.TypeRef type, String name, int arity, Set<Ast.InterfaceDecl> seen) {
+        Ast.InterfaceDecl iface = findInterface(type.name());
+        if (iface == null || iface.moduleContract() || !seen.add(iface)
+                || type.arguments().size() != iface.genericParameters().size()) return null;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (member instanceof Ast.InterfaceFunctionDecl method
+                    && method.name().equals(name) && method.parameters().size() == arity) {
+                return new ResolvedInterfaceMethod(iface, type, method);
+            }
+        }
+        Map<String, Ast.TypeRef> bindings = genericBindings(iface.genericParameters(), type.arguments());
+        for (Ast.TypeRef parent : iface.parents()) {
+            ResolvedInterfaceMethod found =
+                    findInterfaceMethod(substituteType(parent, bindings), name, arity, seen);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    /**
+     * A call through an interface follows the interface's signature, because
+     * the implementation is not known here. See requireLoansKept.
+     */
+    private ValueInfo checkInterfaceCall(
+            Ast.CallExpr call, Ast.MemberExpr member, ResolvedInterfaceMethod slot, Scope scope) {
+        Ast.InterfaceFunctionDecl method = slot.method();
+        String label = "interface method " + method.name();
+        boolean exclusive = method.mutableReceiver();
+        List<String> generics = new ArrayList<>(slot.owner().genericParameters());
+        generics.addAll(method.genericParameters());
+        CallSignature signature = specializeCall(
+                generics, method.genericParameters(), method.parameters(), method.returnType(), call, scope,
+                genericBindings(slot.owner().genericParameters(), slot.type().arguments()));
+        // A `self` formal is an object of the interface type, so it is lent too.
+        // requireLoansKept does not cover it: an implementation may return it.
+        List<Ast.Param> parameters = signature.parameters().stream()
+                .map(param -> param.type() != null && param.type().name().equals("self") && !param.consuming()
+                        && !param.mutable() && !param.type().isBorrow()
+                        ? new Ast.Param(Ast.TypeRef.borrowed(slot.type(), false), param.name(), false, false)
+                        : lentByInterface(param))
+                .toList();
+        recordUnresolvedRuntimeParkingCall(scope, "unresolved interface dispatch " + method.name());
+
+        VarState receiver = null;
+        if (member.receiver() instanceof Ast.NameExpr name) receiver = scope.lookup(name.name());
+        else if (member.receiver() instanceof Ast.MemberExpr || member.receiver() instanceof Ast.IndexExpr) {
+            receiver = borrowPlace(member.receiver(), scope).owner();
+        }
+        VarState root = receiver == null ? null : ownershipRoot(receiver);
+        if (root == null || !exclusive && receiverReadReservations.containsKey(root)) {
+            checkArguments(call.arguments(), parameters, scope, label, false);
+        } else {
+            beginPersistentBorrow(receiver, exclusive);
+            try {
+                checkArguments(call.arguments(), parameters, scope, label, false);
+            } finally {
+                if (exclusive) root.mutableBorrowed = false;
+                else root.immutableBorrows--;
+            }
+        }
+        Ast.TypeRef result = callableResultType(signature.result().name().equals("self")
+                ? slot.type() : signature.result(), false, false);
+        return new ValueInfo(result, kindOfType(result), null);
+    }
+
+    /** An ordinary object argument is lent; `take!` hands it over. */
+    private Ast.Param lentByInterface(Ast.Param param) {
+        Ast.TypeRef type = param.type();
+        if (param.consuming() || param.structural() || param.mutable() || type == null || type.isBorrow()
+                || findClass(type.name()) == null && findInterface(type.name()) == null
+                || isCopyType(type)) return param;
+        return new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false);
+    }
+
+    /** Callers lend what an interface borrows, so no implementation may keep it. */
+    private void requireLoansKept(Ast.ClassDecl klass, Ast.TypeRef contract, Set<Ast.InterfaceDecl> seen) {
+        Ast.InterfaceDecl iface = findInterface(contract.name());
+        if (iface == null || iface.moduleContract() || !seen.add(iface)) return;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (!(member instanceof Ast.InterfaceFunctionDecl slot)) continue;
+            ResolvedMethod found = findMethodTarget(klass, Ast.TypeRef.simple(klass.name()),
+                    slot.name(), slot.parameters().size(), new LinkedHashSet<>());
+            if (found == null) continue;
+            for (int i = 0; i < slot.parameters().size(); i++) {
+                Ast.Param formal = found.method().parameters().get(i);
+                if (lentByInterface(slot.parameters().get(i)).type().isBorrow()
+                        && !effectiveParam(formal).type().isBorrow()) {
+                    throw error(E_BORROW, klass.name() + "." + slot.name() + " keeps '" + formal.name()
+                            + "', but interface " + iface.name() + " only borrows it; declare it take! in both");
+                }
+            }
+        }
+        for (Ast.TypeRef parent : iface.parents()) requireLoansKept(klass, parent, seen);
     }
 
     private Ast.InterfaceDecl findInterface(String name) {
