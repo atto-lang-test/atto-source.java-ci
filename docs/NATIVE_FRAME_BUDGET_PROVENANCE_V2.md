@@ -9,3 +9,9 @@ The audit compared the full frame emitter, outgoing allocation and release block
 Retain original model blob 32330670d49323f985eaab1291fa6bb4534f7f38 and all 14 expected results. Add independent arithmetic obligations in native-frame-scope-v2.smt2, blob 15e24c0304ac0e6b8d8124b92158daa8b5109a7b: actual local libz3 replay yielded 4 UNSAT and 2 SAT. This concerns bounded integer arithmetic only. The amended workflow retains an exact full compiler-source pin, pins the current envelope, budget and adapter headers, and requires fresh compiler-linked envelope and guarded native guest regression execution, not merely a changed pin.
 
 Prior candidate cf23034ea0187f466db3749585e30f159d7c9b72 passed guarded stack floor jobs 148362954603 and 148362955088 (GCC/Clang) in run 48320940548. These are historical receipts only. The amended candidate needs fresh material CI and independent review. No claim of full instruction-level refinement, measured host stack bounds, concurrency, or general compiler parity. No production emitter changes in this renewal.
+
+## Renewal 2026-12-31: primitive spellings
+
+Previous compiler blob: 504c6fefe10c3ebdacaceeaccfc69f68cdb733d8. Current: a2d762aa80d8b37be2ffe9055c493bd89168f5f9.
+
+The whole diff is four lines, all in the parser: one include, the primitive spelling lookup where `next()` stores a token, a reserved-name check in `identifier()`, and an explicit `std::size_t` cast in the conditional-callee check that clang's `-Wsign-conversion -Werror` requires. The frame emitter, outgoing allocation and release, binding span, slot offsets, tail emitter, guarded builder and public API, and the constants listed above, are unchanged. No model or expected result changes.

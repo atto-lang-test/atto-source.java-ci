@@ -172,7 +172,7 @@ class Parser {
       if(target==names_.end() || writes_.contains(symbol))
         fail("E_IF_EFFECT: unresolved or mutating conditional callee");
       if(!checked.insert(target->second).second) continue;
-      for(const auto& node:module_.functions.at(target->second).nodes)
+      for(const auto& node:module_.functions.at(static_cast<std::size_t>(target->second)).nodes)
         if(node.callee>=0) value_calls_.insert(node.name);
     }
     verify(module_);
