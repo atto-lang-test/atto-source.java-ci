@@ -31,7 +31,7 @@ alloc/set	pass		97d852ee02d36d16	0a2f9032216b5a73
 alloc/slab	pass		a92a06713a849bad	479375ee2e202578
 alloc/small_ascii_builder	pass		4fab8a0dc79fe5ce	87d26ee04a4d0bf4
 alloc/stats	pass		ed6e43c08225411b	07d6c184a04be571
-alloc/string	fail	guest failed	78877e812c9ffca3	9d8dfa106fbce942
+alloc/string	fail	guest failed	c97976053f6393dc	9d8dfa106fbce942
 alloc/task	pass		4edfc9d313a5a953	6bb52d6f9dd309fd
 alloc/text_convert	pass		584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	pass		18fa78c0f6cb0a90	f32aa76af764d16f
@@ -114,7 +114,7 @@ std/incremental/single_key_transaction	pass		9e2738bf6b698a45	cb48d6f2976c6f41
 std/incremental/zset_int	pass		3b092190c0b77019	9a419863b58d3c7d
 std/io	pass		85cd97dfdf59342e	691325aec1b6b1df
 std/json	pass		23f7372e8f0ccb51	9dc69c0d945ea1ad
-std/json_text_object	pass		24ea52b14e49ad00	4de16112da33aad7
+std/json_text_object	pass		e1356007c2d42ad5	4de16112da33aad7
 std/log	pass		38cdcd6d69432c19	873564817a4d5b17
 std/metrics	pass		91bafbc51405372a	1856f5595643aba3
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
