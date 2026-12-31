@@ -852,9 +852,8 @@ final class ParserTest {
                 pub fnc bad() => void { return; }
                 """));
 
-        assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
-                type Bad = () -> void;
-                """));
+        assertEquals(Parser.parse("type Same = () => void;").modules().getFirst().declarations().toString(),
+                Parser.parse("type Same = () -> void;").modules().getFirst().declarations().toString());
     }
     @Test
     void namedExecutableCallablesAcceptColonOrSlimArrowReturns() {
