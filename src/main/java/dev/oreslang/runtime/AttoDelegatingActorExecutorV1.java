@@ -1,5 +1,7 @@
 package dev.oreslang.runtime;
 
+import java.util.Map;
+
 /**
  * An executor that behaves exactly like {@code delegate}. Subclasses override
  * only how one incarnation begins, ends or is observed.
@@ -21,9 +23,15 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
         return delegate.crossBackendImageIds(type);
     }
 
-    @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
+    /** Final so that a subclass cannot miss actors that start with values: override the form below. */
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActor(
             String type, ActorRuntime.ActorContext<Object> context) throws Exception {
-        return delegate.initializeActor(type, context);
+        return initializeActor(type, context, Map.of());
+    }
+
+    @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
+            String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+        return delegate.initializeActor(type, context, startup);
     }
 
     @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
