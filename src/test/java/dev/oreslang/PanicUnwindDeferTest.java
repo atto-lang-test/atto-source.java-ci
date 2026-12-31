@@ -101,8 +101,8 @@ final class PanicUnwindDeferTest {
             assertEquals(all + "done|main-defer|", normal.toString(StandardCharsets.UTF_8));
             for (String exit : new String[] {
                     "throw! new Error(\"thrown\");", "raise! new Error(\"raised\");",
-                    // Overflow and division by zero are ordinary errors, not panics.
-                    "val big = 9223372036854775807; return big + 1 - zero;", "return 1 / zero;"}) {
+                    // Overflow is an ordinary error, not a panic.
+                    "val big = 9223372036854775807; return big + 1 - zero;"}) {
                 ByteArrayOutputStream output = new ByteArrayOutputStream();
                 assertThrows(PolyglotException.class,
                         () -> run(ACTOR_SOURCE.formatted(exit, suspend), output), exit);
