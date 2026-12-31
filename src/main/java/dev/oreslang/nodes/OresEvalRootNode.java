@@ -1348,8 +1348,9 @@ public final class OresEvalRootNode extends RootNode {
                         "actor '" + state.object().klass.name()
                                 + "' has no receive(ActorMail<T>) handler");
             }
-            if (methodContainsPotentialSuspension(receive)
-                    || receive.body().stream().anyMatch(this::containsSourceLoop)) {
+            // methodBodyMaySuspend already includes source loops, and is cached
+            // per method, so mailbox turns do not rescan the body.
+            if (methodContainsPotentialSuspension(receive)) {
                 /*
                  * A synchronous receive method with a CPU-only loop also needs
                  * a heap-owned SourceTask: its loop backedges can then hand
@@ -8734,11 +8735,7 @@ public final class OresEvalRootNode extends RootNode {
             if (target instanceof Ast.MemberExpr member) {
                 Object receiver = eval(member.receiver(), env);
                 if (receiver instanceof OresObject object) {
-                    OwnedField targetField =
-                            object.owner.findField(
-                                    object.klass,
-                                    member.member(),
-                                    classVisitSet());
+                    OwnedField targetField = object.owner.findObjectField(object.klass, member.member());
                     if (targetField == null) {
                         throw new IllegalArgumentException(
                                 "unknown field " + member.member());
@@ -11652,8 +11649,7 @@ public final class OresEvalRootNode extends RootNode {
                         if (!object.fields.containsKey(target.member())) {
                             throw new IllegalArgumentException("unknown field " + target.member());
                         }
-                        OwnedField ownedField = object.owner.findField(
-                                object.klass, target.member(), classVisitSet());
+                        OwnedField ownedField = object.owner.findObjectField(object.klass, target.member());
                         if (ownedField == null) {
                             throw new IllegalArgumentException("unknown field " + target.member());
                         }
@@ -12368,6 +12364,20 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object member(Object receiver, String name, Env env) {
+            // Every source receive reads its envelope. ActorInboxMail is final and
+            // cannot match any other facade, so test it before the large dispatch.
+            if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
+                return switch (name) {
+                    case "value" -> mail.value();
+                    case "recipient" -> mail.recipient();
+                    case "sender" -> mail.sender().isPresent()
+                            ? new OptionValue(true, mail.sender().orElseThrow())
+                            : new OptionValue(false, null);
+                    case "sequence" -> mail.sequence();
+                    default -> throw new IllegalArgumentException(
+                            "unknown ActorMail member " + name);
+                };
+            }
             if (receiver instanceof FrozenSharedOwner shared) {
                 if (!shared.payload.inAllocationDomain(context)) throw new SecurityException("E_SHARE_DOMAIN: foreign frozen owner");
                 for (Ast.FieldDecl field : shared.payload.klass.fields()) {
@@ -12382,8 +12392,7 @@ public final class OresEvalRootNode extends RootNode {
             // OresObject is final and cannot match any of the facade types below.
             if (receiver instanceof OresObject object) {
                 if (object.fields.containsKey(name)) {
-                    OwnedField ownedField = object.owner.findField(
-                            object.klass, name, classVisitSet());
+                    OwnedField ownedField = object.owner.findObjectField(object.klass, name);
                     if (ownedField != null) {
                         object.owner.requireClassMemberVisible(
                                 ownedField.field().visibility(),
@@ -14001,18 +14010,6 @@ public final class OresEvalRootNode extends RootNode {
                     case "value" -> output.value();
                     default -> throw new IllegalArgumentException(
                             "unknown ActorOutput member " + name);
-                };
-            }
-            if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
-                return switch (name) {
-                    case "value" -> mail.value();
-                    case "recipient" -> mail.recipient();
-                    case "sender" -> mail.sender().isPresent()
-                            ? new OptionValue(true, mail.sender().orElseThrow())
-                            : new OptionValue(false, null);
-                    case "sequence" -> mail.sequence();
-                    default -> throw new IllegalArgumentException(
-                            "unknown ActorMail member " + name);
                 };
             }
             return futureAndCollectionMember(receiver, name, env);
@@ -15643,6 +15640,15 @@ public final class OresEvalRootNode extends RootNode {
                         "private " + kind + " '" + owner.name() + "." + name
                                 + "' is accessible only from code declared in class " + owner.name());
             }
+        }
+
+        private OwnedField findObjectField(Ast.ClassDecl klass, String name) {
+            // Direct declarations win before any parent traversal. Allocate
+            // the cycle guard only when we actually have to walk parents.
+            for (Ast.FieldDecl field : klass.fields()) {
+                if (field.name().equals(name)) return new OwnedField(klass, field);
+            }
+            return klass.parents().isEmpty() ? null : findField(klass, name, classVisitSet());
         }
 
         private OwnedField findField(
