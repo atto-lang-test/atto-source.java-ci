@@ -6810,9 +6810,8 @@ public final class Parser {
         if (colonSwitchInteger(operand) != null) return "int";
         if (operand instanceof Ast.BinaryExpr binary) {
             return switch (binary.valueOperator()) {
-                // Integer division is an int candidate in checked units. The
-                // typed binding still rejects float and legacy real division.
-                case "+", "-", "*", "/", "^^" -> "int";
+                // "/" is no candidate: int / int is a double.
+                case "+", "-", "*", "^^" -> "int";
                 case "eq", "neq", "<", "<=", ">", ">=", "&&", "||" -> "bool";
                 default -> null;
             };

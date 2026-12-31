@@ -217,7 +217,8 @@ public final class SealedScalarState implements AutoCloseable {
                 String right = type(binary.right(), locals, depth + 1);
                 require(left, right);
                 return switch (binary.valueOperator()) {
-                    case "+", "-", "*", "/", "%" -> { require(left, "int"); yield left; }
+                    case "/" -> throw denied("int / int gives a double, which critical state cannot hold");
+                    case "+", "-", "*", "%" -> { require(left, "int"); yield left; }
                     case "<", "<=", ">", ">=" -> { require(left, "int"); yield "bool"; }
                     case "eq", "neq" -> "bool";
                     case "&&", "||" -> { require(left, "bool"); yield "bool"; }
@@ -305,7 +306,6 @@ public final class SealedScalarState implements AutoCloseable {
                 case "+" -> Math.addExact((Long) left, (Long) right);
                 case "-" -> Math.subtractExact((Long) left, (Long) right);
                 case "*" -> Math.multiplyExact((Long) left, (Long) right);
-                case "/" -> StrictIntegerArithmetic.div((Long) left, (Long) right);
                 case "%" -> StrictIntegerArithmetic.rem((Long) left, (Long) right);
                 case "<" -> (Long) left < (Long) right;
                 case "<=" -> (Long) left <= (Long) right;

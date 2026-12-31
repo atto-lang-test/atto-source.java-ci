@@ -2062,7 +2062,7 @@ public final class TypeChecker {
                     param.name(),
                     parameterType,
                     param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
-            if (strictAttoEquality) env.defineStrictSourceType(param.name(), param.type());
+            if (checkedI64Arithmetic) env.defineStrictSourceType(param.name(), param.type());
         }
         defineImplicitArguments(env, argumentTypes);
 
@@ -3120,7 +3120,7 @@ public final class TypeChecker {
                         param.name(),
                         parameterType,
                         param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
-                if (strictAttoEquality) constructorEnv.defineStrictSourceType(param.name(), param.type());
+                if (checkedI64Arithmetic) constructorEnv.defineStrictSourceType(param.name(), param.type());
             }
             defineImplicitArguments(constructorEnv, constructorArgumentTypes);
 
@@ -3333,7 +3333,7 @@ public final class TypeChecker {
                     }
                 }
                 env.define(param.name(), parameterType, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
-                if (strictAttoEquality) env.defineStrictSourceType(param.name(), param.type());
+                if (checkedI64Arithmetic) env.defineStrictSourceType(param.name(), param.type());
             }
             defineImplicitArguments(env, methodArgumentTypes);
             Type returns = resolveCallableReturnType(
@@ -4137,7 +4137,7 @@ public final class TypeChecker {
             env.lookup(binding.name()).exactOkInt = exactOkInt;
             env.lookup(binding.name()).exactSumInt = exactSumInt;
             env.lookup(binding.name()).strictTupleWidths = Map.copyOf(tupleWidths);
-            if (strictAttoEquality) {
+            if (checkedI64Arithmetic) {
                 Ast.TypeRef sourceType = binding.declaredType();
                 if (sourceType == null) sourceType = inferredChannelSource;
                 if (sourceType == null) {
@@ -5394,9 +5394,14 @@ public final class TypeChecker {
                 case "-", "*", "%" -> numericJoin(left, right, binary.operator());
                 case "/" -> {
                     Type result = numericJoin(left, right, "/");
-                    // Preserve historical .ores real division; canonical checked
-                    // i64 uses signed truncation and the same integral carrier.
-                    yield result == Primitive.INT && !checkedI64Arithmetic ? Primitive.FLOAT : result;
+                    if (result != Primitive.INT) yield result;
+                    // int / int is a double (atto-spec decisions/2026-12-31-int-division.md).
+                    // Sized integers keep whole-number division until S-71 is decided.
+                    if (checkedI64Arithmetic && dividesSizedIntegers(binary, env)) {
+                        dev.oreslang.ast.SizedIntegerDivisionsV1.mark(binary);
+                        yield Primitive.INT;
+                    }
+                    yield Primitive.FLOAT;
                 }
                 default -> Unknown.INSTANCE;
             };
@@ -10839,7 +10844,7 @@ public final class TypeChecker {
             requireAssignable(expectedParam, declared, "lambda parameter " + param.name());
             requireAssignable(declared, expectedParam, "lambda parameter " + param.name());
             lambdaEnv.define(param.name(), declared, param.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
-            if (strictAttoEquality && !param.type().name().equals("$infer$")) {
+            if (checkedI64Arithmetic && !param.type().name().equals("$infer$")) {
                 lambdaEnv.defineStrictSourceType(param.name(), param.type());
             }
         }
@@ -14981,6 +14986,16 @@ public final class TypeChecker {
         return true;
     }
 
+    /** One proven sized operand is enough: both sides have the same type. */
+    private boolean dividesSizedIntegers(Ast.BinaryExpr division, Env env) {
+        for (Ast.Expr operand : List.of(division.left(), division.right())) {
+            String width = strictNumericSource(operand, env);
+            if (width != null && (width.equals("uint") || width.equals("bigint")
+                    || width.matches("[iu](8|16|32|64)"))) return true;
+        }
+        return false;
+    }
+
     private String strictNumericSource(Ast.Expr expr, Env env) {
         if (expr instanceof Ast.CallExpr call && call.origin() == Ast.CallOrigin.DIRECT
                 && !call.typeArgumentsPresent() && call.arguments().isEmpty()
@@ -15069,10 +15084,11 @@ public final class TypeChecker {
             return common;
         }
         if (expr instanceof Ast.BinaryExpr arithmetic
-                && (Set.of("+", "-", "*").contains(arithmetic.operator())
-                    || (checkedI64Arithmetic && arithmetic.operator().equals("/")))) {
+                && Set.of("+", "-", "*", "/").contains(arithmetic.operator())) {
             String left = strictNumericSource(arithmetic.left(), env);
             String right = strictNumericSource(arithmetic.right(), env);
+            if (arithmetic.operator().equals("/")
+                    && "int".equals(left) && "int".equals(right)) return "float";
             // The primitive matrix admits checked literal factors. Keep additive
             // source-width requirements, including desugared increment, intact.
             if (checkedI32LiteralOperands && arithmetic.operator().equals("*")
@@ -17019,7 +17035,7 @@ public final class TypeChecker {
             declared.add(type);
             body.define(parameter.name(), type,
                     parameter.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
-            if (strictAttoEquality && !parameter.type().name().equals("$infer$")) {
+            if (checkedI64Arithmetic && !parameter.type().name().equals("$infer$")) {
                 body.defineStrictSourceType(parameter.name(), parameter.type());
             }
         }
