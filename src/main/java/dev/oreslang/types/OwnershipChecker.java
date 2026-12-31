@@ -1185,7 +1185,8 @@ public final class OwnershipChecker {
                     Ast.TypeRef type = formal.type();
                     if (type != null && !type.isBorrow() && !formal.structural()
                             && (findClass(type.name()) != null && !isCopyType(type)
-                                    || findInterface(type.name()) != null)
+                                    || findInterface(type.name()) != null
+                                    || isFrozenSharedType(type))
                             && !implicitBorrowParams.containsKey(formal)) return true;
                 }
             }
@@ -1227,19 +1228,21 @@ public final class OwnershipChecker {
                     new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
             return;
         }
-        if (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
-                || type.isTupleType() || type.inferArguments()) return;
-        Ast.ClassDecl klass = findClass(type.name());
-        Ast.InterfaceDecl iface = klass == null ? findInterface(type.name()) : null;
-        if (iface != null ? iface.moduleContract()
-                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type)) return;
+        // Shared<T> is one owner of a frozen value. Reading it needs no new owner.
+        boolean shared = isFrozenSharedType(type);
+        if (!shared && (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
+                || type.isTupleType() || type.inferArguments())) return;
+        Ast.ClassDecl klass = shared ? null : findClass(type.name());
+        Ast.InterfaceDecl iface = shared || klass != null ? null : findInterface(type.name());
+        if (!shared && (iface != null ? iface.moduleContract()
+                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type))) return;
         // A loan cannot be held across a suspension point: a body that awaits,
         // selects or performs channel I/O keeps its formals owned.
         if (containsSuspension(body)) return;
         // A body that explicitly takes ownership (take!/rt take, return, store,
         // destructure, aggregate element) declares an owned formal.
         if (consumesName(body, param.name())) return;
-        boolean mutable = mutatesThrough(body, param.name(), klass, new HashSet<>());
+        boolean mutable = !shared && mutatesThrough(body, param.name(), klass, new HashSet<>());
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param,
                 new Ast.Param(Ast.TypeRef.borrowed(type, mutable), param.name(), false, false));

@@ -271,12 +271,14 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
     }
 
     /** The key's shard. Throws IllegalArgumentException for a key that is not a canonical identity. */
-    public int shardOf(String key) {
+    public int shardOf(String key) { return shardOf(domain, actorType, key, shards.length); }
+
+    static int shardOf(String domain, String actorType, String key, int shardCount) {
         String address = VirtualActorAddressV1.encode(
                 new VirtualActorActivationRegistry.Identity(domain, actorType, key));
         try {
             return TheatreShardIndexV1.from_digest(MessageDigest.getInstance("SHA-256")
-                    .digest(address.getBytes(StandardCharsets.UTF_8)), shards.length);
+                    .digest(address.getBytes(StandardCharsets.UTF_8)), shardCount);
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }
