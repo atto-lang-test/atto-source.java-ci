@@ -557,12 +557,47 @@ public final class Parser {
         return new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations);
     }
 
+    /**
+     * {@code declare actor Name;} announces an actor that the same module
+     * defines. The definition completes it, so only the definition is kept. A
+     * header with a contract list, or a second header, stays and is refused later.
+     */
+    private static Ast.ModuleDecl completeForwardActors(Ast.ModuleDecl module) {
+        java.util.Map<String, Ast.ClassDecl> defined = new java.util.HashMap<>();
+        for (Ast.Decl declaration : module.declarations()) {
+            if (declaration instanceof Ast.ClassDecl actor && actor.actorKind() != Ast.ActorKind.NONE) {
+                defined.put(actor.name(), actor);
+            }
+        }
+        List<Ast.Decl> declarations = new ArrayList<>();
+        for (Ast.Decl declaration : module.declarations()) {
+            if (declaration instanceof Ast.StandaloneActorDecl forward && forward.receiverName() == null
+                    && forward.implementedContracts().isEmpty()) {
+                Ast.ClassDecl definition = defined.remove(forward.name());
+                if (definition != null) {
+                    if (definition.visibility() != forward.visibility()) {
+                        throw new IllegalArgumentException(
+                                "forward actor '" + forward.name() + "' has a visibility mismatch with its definition");
+                    }
+                    continue;
+                }
+            }
+            declarations.add(declaration);
+        }
+        return declarations.size() == module.declarations().size() ? module
+                : new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations, module.visibility());
+    }
+
+    /** Entry points and intrinsics with admission rules of their own in an actor body. */
+    private static final java.util.Set<String> RESERVED_ACTOR_METHODS = java.util.Set.of(
+            "receive", "on_start", "tear_down", "handle_state", "handle_state_ro", "handle_state_w",
+            "state_ro", "state_w", "on_panic", "on_throw", "on_throws", "on_raise", "on_recover");
+
     private Ast.ModuleDecl applyTraitDefaults(Ast.ModuleDecl module) {
         List<Ast.Decl> declarations = new ArrayList<>(module.declarations().size());
         boolean changed = false;
         for (Ast.Decl declaration : module.declarations()) {
             List<Ast.MethodDecl> outOfLine = declaration instanceof Ast.ClassDecl owner
-                    && owner.actorKind() == Ast.ActorKind.NONE
                     ? outOfLineMethods.getOrDefault(owner.name(), List.of()) : List.of();
             if (!(declaration instanceof Ast.ClassDecl klass)
                     || (klass.interfaces().isEmpty() && outOfLine.isEmpty())) {
@@ -571,6 +606,10 @@ public final class Parser {
             }
             List<Ast.MethodDecl> methods = new ArrayList<>(klass.methods());
             for (Ast.MethodDecl attached : outOfLine) {
+                if (klass.actorKind() != Ast.ActorKind.NONE && RESERVED_ACTOR_METHODS.contains(attached.name())) {
+                    throw new IllegalArgumentException("actor method '" + attached.name()
+                            + "' is reserved and must be declared inside actor " + klass.name());
+                }
                 boolean duplicate = methods.stream().anyMatch(own ->
                         own.name().equals(attached.name())
                                 && own.parameters().size() == attached.parameters().size());
@@ -1523,6 +1562,7 @@ public final class Parser {
                         + unresolved.getKey() + "' does not name a class declared in this file");
             }
         }
+        modules = modules.stream().map(Parser::completeForwardActors).toList();
         return StaticProxySynthesis.expand(
                 new Ast.Program(namespace, imports, modules, exports),
                 staticProxyTargets, staticProxyInterceptors);
