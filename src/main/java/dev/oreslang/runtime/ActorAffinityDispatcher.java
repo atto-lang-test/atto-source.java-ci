@@ -288,6 +288,7 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         // This is a dispatch-placement choice, not an ownership transfer:
         // ActorCell's physical execution lease still guards serial entry.
         int target;
+        long failedStarts = laneStartFailures.get();
         try {
             target = selectLane(lane);
         } catch (RuntimeException | Error failure) {
@@ -295,16 +296,17 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             throw failure;
         }
         QueuedTurn task = new QueuedTurn(command, target, legacyCommand);
-        // Sample busyness before this turn is counted, so it reflects only
-        // work already ahead of it on the target lane.
-        boolean behindOtherWork = stealGraceNanos >= 0
-                && (queuedByLane.get(target * PAD) > 0 || runningByLane.get(target * PAD) > 0);
         queuedByLane.incrementAndGet(target * PAD);
         try {
             if (closed.get()) throw new RejectedExecutionException("actor lanes closed");
             lanes.get(target).execute(task);
             if (target != lane) spills.incrementAndGet();
-            if (behindOtherWork) offerToIdleLane(task, target);
+            // Checked only after the turn is in the lane's queue: a lane that
+            // goes idle first looks there (see offerWaitingTurnTo), so either
+            // this thread sees that lane idle or that lane sees this turn.
+            if (stealGraceNanos >= 0 && hasTurnBehindOtherWork(target) && task.pending()) {
+                offerToIdleLane(task, target, failedStarts);
+            }
             return target;
         } catch (RuntimeException | Error failure) {
             task.rejectAdmission();
@@ -331,10 +333,23 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
      * it has waited the grace. The probe and the original queue entry race on
      * the turn's claim, so it runs exactly once; the ActorCell lease still
      * serializes the actor itself. At most one probe waits on any lane.
+     *
+     * <p>When every sampled lane is busy the turn is not forgotten: each lane
+     * looks for such turns as it goes idle, in {@link #offerWaitingTurnTo}.</p>
      */
-    private void offerToIdleLane(QueuedTurn task, int home) {
+    private void offerToIdleLane(QueuedTurn task, int home, long failedStarts) {
         int span = demandGrowth ? startedLanes : lanes.size();
-        if (span < 2 || stealGraceNanos < 0) return;
+        if (offerToStartedLane(task, home, span) || span == lanes.size()) return;
+        // Two submitters can pick the same idle lane, leaving one turn behind
+        // the other while a further lane has never been started. If starting
+        // one failed during this dispatch, do not ask the OS again at once.
+        if (laneStartFailures.get() != failedStarts) return;
+        int grown = tryGrow();
+        if (grown >= 0) offerProbe(task, grown);
+    }
+
+    private boolean offerToStartedLane(QueuedTurn task, int home, int span) {
+        if (span < 2) return false;
         int limit = Math.min(span - 1, SoftLaneSelector.MAX_PROBES - 1);
         CarrierTopologyPlan plan = localityPlan;
         if (plan != null && plan.workerCount() == span) {
@@ -342,18 +357,62 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             int rotation = global ? globalProbeSeed.getAndIncrement()
                     : localityProbeSeed.getAndIncrement();
             for (int rank = 0; rank < limit; rank++) {
-                if (offerProbe(task, probeCandidate(plan, home, rank, rotation, global))) return;
+                if (offerProbe(task, probeCandidate(plan, home, rank, rotation, global))) return true;
             }
-            return;
+            return false;
         }
         int cursor = Math.floorMod(stealProbeSeed.getAndIncrement(), span);
         for (int checked = 0; checked < limit;) {
             if (cursor != home) {
-                if (offerProbe(task, cursor)) return;
+                if (offerProbe(task, cursor)) return true;
                 checked++;
             }
             if (++cursor == span) cursor = 0;
         }
+        return false;
+    }
+
+    /**
+     * True when a turn queued on {@code lane} has other work ahead of it. A
+     * single queued turn on a lane that runs nothing is next on its own
+     * carrier. Queued is read first: a turn is counted as running before it
+     * leaves the queued count, so it is never missed in between.
+     */
+    private boolean hasTurnBehindOtherWork(int lane) {
+        int queued = queuedByLane.get(lane * PAD);
+        return queued > 1 || queued == 1 && runningByLane.get(lane * PAD) > 0;
+    }
+
+    /**
+     * Called on {@code idle}'s own carrier after each entry it finishes. A
+     * turn is offered to an idle lane when it is submitted; if there was none,
+     * or the chosen lane then got work of its own, this is what keeps the turn
+     * from waiting for as long as the turn ahead of it runs.
+     */
+    private void offerWaitingTurnTo(int idle) {
+        if (stealGraceNanos < 0 || closed.get() || laneBusy(idle)) return;
+        int span = demandGrowth ? startedLanes : lanes.size();
+        for (int step = 1; step < span; step++) {
+            int home = (idle + step) % span;
+            if (!hasTurnBehindOtherWork(home)) continue;
+            QueuedTurn waiting = firstPendingTurn(lanes.get(home));
+            if (waiting != null) {
+                offerProbe(waiting, idle);
+                return;
+            }
+        }
+    }
+
+    /** Oldest turn in the lane's queue that no carrier has entered, or null. */
+    private static QueuedTurn firstPendingTurn(ExecutorService lane) {
+        Iterable<Runnable> queue;
+        if (lane instanceof NativeCarrierExecutor nativeLane) queue = nativeLane.queuedTasks();
+        else if (lane instanceof ThreadPoolExecutor pool) queue = pool.getQueue();
+        else return null;
+        for (Runnable entry : queue) {
+            if (entry instanceof QueuedTurn turn && turn.pending()) return turn;
+        }
+        return null;
     }
 
     private boolean offerProbe(QueuedTurn task, int lane) {
@@ -379,21 +438,21 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         }
 
         @Override public void run() {
-            boolean stillIdle;
             try {
-                long remaining = stealGraceNanos - (System.nanoTime() - task.queuedAtNanos);
-                while (remaining > 0 && task.pending() && queuedByLane.get(thief * PAD) == 0
-                        && !closed.get()) {
-                    java.util.concurrent.locks.LockSupport.parkNanos(this, remaining);
-                    remaining = stealGraceNanos - (System.nanoTime() - task.queuedAtNanos);
+                try {
+                    long remaining = stealGraceNanos - (System.nanoTime() - task.queuedAtNanos);
+                    while (remaining > 0 && task.pending() && queuedByLane.get(thief * PAD) == 0
+                            && !closed.get()) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(this, remaining);
+                        remaining = stealGraceNanos - (System.nanoTime() - task.queuedAtNanos);
+                    }
+                } finally {
+                    probesByLane.set(thief * PAD, 0);
                 }
-                // Only an idle lane steals: if work of its own arrived during
-                // the grace, leave the turn to its home lane.
-                stillIdle = queuedByLane.get(thief * PAD) == 0 && !closed.get();
+                if (task.runOn(thief, true)) steals.incrementAndGet();
             } finally {
-                probesByLane.set(thief * PAD, 0);
+                offerWaitingTurnTo(thief);
             }
-            if (stillIdle && task.runOn(thief)) steals.incrementAndGet();
         }
     }
 
@@ -424,31 +483,43 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             synchronized (this) {
                 if (claim != 0) return false;
                 claim = 2;
+                releaseSlot();
             }
-            releaseSlot();
             return true;
         }
         @Override public void run() {
-            runOn(assignedLane);
+            try {
+                runOn(assignedLane, false);
+            } finally {
+                offerWaitingTurnTo(assignedLane);
+            }
         }
 
-        /** Runs the turn on {@code lane} if nobody claimed it first. */
-        private boolean runOn(int lane) {
-            synchronized (this) {
-                if (claim != 0) return false;
-                claim = 1;
-            }
-            // Mark running before leaving the queued count so the lane never
-            // looks idle while this turn is still on its carrier.
+        /**
+         * Runs the turn on {@code lane} if nobody claimed it first. With
+         * {@code onlyIfIdle}, a lane that has been given work of its own
+         * leaves the turn queued and runs its own work first.
+         */
+        private boolean runOn(int lane, boolean onlyIfIdle) {
+            // Mark running before reading or leaving the queued count. The lane
+            // never looks idle while this turn is on its carrier, and a turn
+            // submitted here meanwhile either stops the steal or sees it.
             int slot = lane * PAD;
             runningByLane.incrementAndGet(slot);
             try {
-                releaseSlot();
+                if (onlyIfIdle && (queuedByLane.get(slot) != 0 || closed.get())) return false;
+                synchronized (this) {
+                    if (claim != 0) return false;
+                    claim = 1;
+                    // Released with the claim: a carrier that finds the turn
+                    // claimed must not still see it counted on its own lane.
+                    releaseSlot();
+                }
                 command.accept(lane);
+                return true;
             } finally {
                 runningByLane.decrementAndGet(slot);
             }
-            return true;
         }
     }
 

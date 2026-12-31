@@ -47,6 +47,10 @@ final class SupervisorStrategyTest {
      */
     private static final Map<ActorRuntime.ActorId, ActorNativeArena> HEAPS = new ConcurrentHashMap<>();
 
+    /** Used only by the "block" message; replaced by the test that sends it. */
+    private static volatile CountDownLatch blocked = new CountDownLatch(1);
+    private static volatile CountDownLatch unblock = new CountDownLatch(1);
+
     @BeforeEach
     void clearHeaps() {
         HEAPS.clear();
@@ -59,6 +63,10 @@ final class SupervisorStrategyTest {
             switch (message) {
                 case "fail" -> throw new IllegalStateException("injected worker failure");
                 case "quit" -> turn.self().cancel();
+                case "block" -> {
+                    blocked.countDown();
+                    unblock.await();
+                }
                 default -> { }
             }
         };
@@ -109,6 +117,36 @@ final class SupervisorStrategyTest {
 
     private static List<ChildSpec<?>> abc(Restart restart) {
         return List.of(worker("a", restart), worker("b", restart), worker("c", restart));
+    }
+
+    @Test
+    void aBlockedSiblingDelaysNeitherARestartNorTheSupervisorsFailure() throws Exception {
+        // Two shared carriers: the blocked child holds one, so the failing
+        // child and the supervisor must both make progress on the other. Which
+        // carrier each turn is queued on depends on timing, hence the rounds.
+        for (int round = 0; round < 8; round++) {
+            blocked = new CountDownLatch(1);
+            unblock = new CountDownLatch(1);
+            Children children = new Children();
+            try (ActorRuntime runtime = new ActorRuntime(IsolatePolicy.developer(),
+                    new ActorRuntime.DispatcherConfig(1, 2, 64))) {
+                ActorRuntime.ActorRef<String> supervisor = spawnSupervisor(runtime, Mode.ONE_FOR_ONE, 1,
+                        Duration.ofMinutes(1), List.of(worker("a", Restart.PERMANENT),
+                                worker("b", Restart.PERMANENT)), new LongSupplierClock(), children);
+                await(() -> children.starts("b") == 1, "children started");
+                try {
+                    ref(children, "b").send("block");
+                    assertTrue(blocked.await(5, TimeUnit.SECONDS));
+                    ref(children, "a").send("fail");
+                    await(() -> children.starts("a") == 2, "restart while b blocks, round " + round);
+                    ref(children, "a").send("fail");
+                    await(() -> supervisor.failure().isPresent(),
+                            "supervisor failure while b blocks, round " + round);
+                } finally {
+                    unblock.countDown();
+                }
+            }
+        }
     }
 
     private void checkStrategy(Mode mode, Map<String, Long> expectedStarts) throws Exception {

@@ -30,6 +30,11 @@ final class ActorLaneIdleStealTest {
 
     private static ActorAffinityDispatcher lanes(int parallelism, long graceNanos,
             List<Thread> laneThreads) {
+        return lanes(parallelism, graceNanos, laneThreads, false);
+    }
+
+    private static ActorAffinityDispatcher lanes(int parallelism, long graceNanos,
+            List<Thread> laneThreads, boolean demandGrowth) {
         return new ActorAffinityDispatcher(parallelism, CAPACITY, new int[0], lane -> {
             ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new LinkedBlockingQueue<>(CAPACITY), r -> {
@@ -41,9 +46,9 @@ final class ActorLaneIdleStealTest {
                         }
                         return thread;
                     });
-            pool.prestartAllCoreThreads();
+            if (!demandGrowth) pool.prestartAllCoreThreads();
             return pool;
-        }, false, graceNanos);
+        }, demandGrowth, graceNanos);
     }
 
     private static void close(ExecutorService lanes) throws InterruptedException {
@@ -148,7 +153,39 @@ final class ActorLaneIdleStealTest {
     }
 
     @Test
-    void aProbeWhoseLaneGetsItsOwnWorkLeavesTheTurnHome() throws Exception {
+    void aTurnQueuedWhileEveryLaneWasBusyRunsOnTheFirstLaneToGoIdle() throws Exception {
+        List<Thread> threads = new ArrayList<>();
+        ActorAffinityDispatcher lanes = lanes(2, TimeUnit.MICROSECONDS.toNanos(50), threads);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseOther = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(2);
+            lanes.executeOnLane(0, blocker(entered, release));
+            lanes.executeOnLane(1, blocker(entered, releaseOther));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            // No lane is idle now, so nothing can be offered these turns yet.
+            List<Thread> ranOn = java.util.Collections.synchronizedList(new ArrayList<>());
+            CountDownLatch ran = new CountDownLatch(3);
+            for (int i = 0; i < 3; i++) {
+                lanes.executeOnLane(0, () -> {
+                    ranOn.add(Thread.currentThread());
+                    ran.countDown();
+                });
+            }
+            assertEquals(3, ran.getCount());
+            releaseOther.countDown();
+            assertTrue(ran.await(5, TimeUnit.SECONDS), "turns stranded behind a blocked lane");
+            assertEquals(1, release.getCount(), "lane 0 is still blocked");
+            for (Thread thread : ranOn) assertSame(threads.get(1), thread);
+        } finally {
+            release.countDown();
+            releaseOther.countDown();
+            close(lanes);
+        }
+    }
+
+    @Test
+    void aProbeWhoseLaneGetsItsOwnWorkRunsThatFirstAndThenTakesTheTurn() throws Exception {
         List<Thread> threads = new ArrayList<>();
         // A long grace makes the race deterministic: lane 1's own turn arrives
         // while its probe is still waiting.
@@ -158,24 +195,64 @@ final class ActorLaneIdleStealTest {
             CountDownLatch entered = new CountDownLatch(1);
             lanes.executeOnLane(0, blocker(entered, release));
             assertTrue(entered.await(5, TimeUnit.SECONDS));
+            List<String> order = java.util.Collections.synchronizedList(new ArrayList<>());
             AtomicReference<Thread> ranOn = new AtomicReference<>();
             CountDownLatch ran = new CountDownLatch(1);
             lanes.executeOnLane(0, () -> {
+                order.add("waiting");
                 ranOn.set(Thread.currentThread());
                 ran.countDown();
             });
-            CountDownLatch ownRan = new CountDownLatch(1);
-            lanes.executeOnLane(1, ownRan::countDown);
-            assertTrue(ownRan.await(5, TimeUnit.SECONDS));
-            Thread.sleep(400); // past the grace
-            assertEquals(1, ran.getCount(), "a lane that was given work must not steal");
-            release.countDown();
-            assertTrue(ran.await(5, TimeUnit.SECONDS));
-            assertSame(threads.get(0), ranOn.get());
-            assertEquals(0, lanes.steals());
+            lanes.executeOnLane(1, () -> order.add("own"));
+            assertTrue(ran.await(5, TimeUnit.SECONDS), "turn stranded behind a blocked lane");
+            assertEquals(1, release.getCount(), "lane 0 is still blocked");
+            assertEquals(List.of("own", "waiting"), order, "a lane runs its own work before it steals");
+            assertSame(threads.get(1), ranOn.get());
         } finally {
             release.countDown();
             close(lanes);
+        }
+    }
+
+    @ParameterizedTest(name = "demandGrowth {0}")
+    @ValueSource(booleans = {false, true})
+    void noTurnWaitsForABlockedLaneWhateverTheSubmissionTiming(boolean demandGrowth) throws Exception {
+        final int submitters = 3;
+        for (int round = 0; round < 150; round++) {
+            ActorAffinityDispatcher lanes = lanes(3, TimeUnit.MICROSECONDS.toNanos(20),
+                    new ArrayList<>(), demandGrowth);
+            CountDownLatch release = new CountDownLatch(1);
+            List<Thread> threads = new ArrayList<>();
+            try {
+                CountDownLatch ran = new CountDownLatch(submitters * 20);
+                CountDownLatch entered = new CountDownLatch(1);
+                java.util.concurrent.CyclicBarrier start =
+                        new java.util.concurrent.CyclicBarrier(submitters + 1);
+                for (int i = 0; i < submitters; i++) {
+                    long seed = round * 31L + i;
+                    Thread thread = Thread.ofPlatform().daemon(true).start(() -> {
+                        Random random = new Random(seed);
+                        try {
+                            start.await();
+                        } catch (Exception e) {
+                            throw new IllegalStateException(e);
+                        }
+                        for (int turn = 0; turn < 20; turn++) {
+                            lanes.executeOnLane(random.nextInt(3), ran::countDown);
+                        }
+                    });
+                    threads.add(thread);
+                }
+                start.await();
+                lanes.executeOnLane(0, blocker(entered, release));
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertTrue(ran.await(5, TimeUnit.SECONDS), "round " + round + ": "
+                        + ran.getCount() + " turns stranded behind a blocked lane");
+            } finally {
+                release.countDown();
+                for (Thread thread : threads) thread.join();
+                close(lanes);
+            }
         }
     }
 
