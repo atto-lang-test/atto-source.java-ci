@@ -1,5 +1,5 @@
 [
-  {"name":"dev.oreslang.ast.Ast$ActorConcurrency","allRecordComponents":true,"methods":[{"name":"messageConcurrency","parameterTypes":[]},{"name":"requestConcurrency","parameterTypes":[]},{"name":"serialReceive","parameterTypes":[]},{"name":"transport","parameterTypes":[]}]},
+  {"name":"dev.oreslang.ast.Ast$ActorConcurrency","allRecordComponents":true,"methods":[{"name":"messageConcurrency","parameterTypes":[]},{"name":"requestConcurrency","parameterTypes":[]},{"name":"serialReceive","parameterTypes":[]},{"name":"transport","parameterTypes":[]},{"name":"unaryHttp","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$ActorMessageContract","allRecordComponents":true,"methods":[{"name":"receives","parameterTypes":[]},{"name":"sends","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$Annotation","allRecordComponents":true,"methods":[{"name":"arguments","parameterTypes":[]},{"name":"name","parameterTypes":[]}]},
   {"name":"dev.oreslang.ast.Ast$AssignExpr","allRecordComponents":true,"methods":[{"name":"target","parameterTypes":[]},{"name":"value","parameterTypes":[]}]},
