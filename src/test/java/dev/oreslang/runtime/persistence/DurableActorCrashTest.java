@@ -1,7 +1,6 @@
 package dev.oreslang.runtime.persistence;
 
-import dev.oreslang.compiler.OresCompiler;
-import dev.oreslang.compiler.RealtimePrimitiveCompiler;
+import dev.oreslang.compiler.EventSourcedActorSourceV1;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -41,9 +40,7 @@ final class DurableActorCrashTest {
     static void compileGuests() throws Exception {
         String source = new String(DurableActorCrashTest.class
             .getResourceAsStream("/durable-actor/bank_account.atto").readAllBytes(), StandardCharsets.UTF_8);
-        for (String entry : List.of("decide", "apply_event"))
-            OresCompiler.compileRealtimePrimitiveStrictAtto(source, entry, 2,
-                new RealtimePrimitiveCompiler.Budget(200, 3), Files.createDirectory(guests.resolve(entry)));
+        EventSourcedActorSourceV1.compile(source, guests);
     }
 
     @AfterEach
@@ -102,17 +99,17 @@ final class DurableActorCrashTest {
 
     private Path database() { return folder.toAbsolutePath().resolve("bank.sqlite"); }
 
-    private List<Integer> journal(long epoch) throws Exception {
+    private List<Long> journal(long epoch) throws Exception {
         try (SqliteCommandPersistence store = new SqliteCommandPersistence(database(), "tenant-a")) {
-            return store.loadFenced(new SqliteCommandPersistence.Identity("tenant-a", "account-42", "balance"), epoch)
-                .events().stream().map(event -> ByteBuffer.wrap(event.payload()).getInt()).toList();
+            return store.loadFenced(new SqliteCommandPersistence.Identity("tenant-a", "account-42", "BankAccount.balance"), epoch)
+                .events().stream().map(event -> ByteBuffer.wrap(event.payload()).getLong()).toList();
         }
     }
 
     private Owner fundedOwner() throws Exception {
         Owner owner = new Owner(1);
         owner.says("READY version=0 balance=0");
-        owner.send("apply deposit-1 100").says("REPLY deposit-1 version=1 change=100 balance=100 duplicate=false");
+        owner.send("apply deposit-1 100").says("REPLY deposit-1 version=1 balance=100 duplicate=false");
         return owner;
     }
 
@@ -125,10 +122,10 @@ final class DurableActorCrashTest {
         Owner second = new Owner(2);
         second.says("READY version=2 balance=30");
         // Deciding again would refuse this: 30 is less than 70.
-        second.send("apply withdraw-1 -70").says("REPLY withdraw-1 version=2 change=-70 balance=30 duplicate=true");
-        second.send("apply withdraw-2 -70").says("REFUSED withdraw-2 balance=30");
+        second.send("apply withdraw-1 -70").says("REPLY withdraw-1 version=2 balance=30 duplicate=true");
+        second.send("apply withdraw-2 -70").says("REFUSED withdraw-2 insufficient funds");
         second.kill();
-        assertEquals(List.of(100, -70), journal(2));
+        assertEquals(List.of(100L, -70L), journal(2));
     }
 
     @Test
@@ -139,9 +136,9 @@ final class DurableActorCrashTest {
 
         Owner second = new Owner(2);
         second.says("READY version=1 balance=100");
-        second.send("apply withdraw-1 -70").says("REPLY withdraw-1 version=2 change=-70 balance=30 duplicate=false");
+        second.send("apply withdraw-1 -70").says("REPLY withdraw-1 version=2 balance=30 duplicate=false");
         second.kill();
-        assertEquals(List.of(100, -70), journal(2));
+        assertEquals(List.of(100L, -70L), journal(2));
     }
 
     @Test
@@ -151,21 +148,21 @@ final class DurableActorCrashTest {
 
         Owner current = new Owner(2);
         current.says("READY version=1 balance=100");
-        old.send("resume").says("ERROR withdraw-old STALE_EPOCH");
-        current.send("apply withdraw-new -60").says("REPLY withdraw-new version=2 change=-60 balance=40 duplicate=false");
-        old.send("apply deposit-1 100").says("ERROR deposit-1 STALE_EPOCH");
+        old.send("resume").says("OUTCOME_UNKNOWN withdraw-old STALE_EPOCH");
+        current.send("apply withdraw-new -60").says("REPLY withdraw-new version=2 balance=40 duplicate=false");
+        old.send("apply deposit-1 100").says("UNAVAILABLE deposit-1 CLOSED");
         old.kill();
         current.kill();
-        assertEquals(List.of(100, -60), journal(2));
+        assertEquals(List.of(100L, -60L), journal(2));
     }
 
     @Test
     void anOperationIdCannotBeReusedForAnotherRequest() throws Exception {
         Owner owner = fundedOwner();
-        owner.send("apply deposit-1 500").says("ERROR deposit-1 OP_ID_CONFLICT");
-        owner.send("apply deposit-1 100").says("REPLY deposit-1 version=1 change=100 balance=100 duplicate=true");
+        owner.send("apply deposit-1 500").says("CONFLICT deposit-1 OP_ID_CONFLICT");
+        owner.send("apply deposit-1 100").says("REPLY deposit-1 version=1 balance=100 duplicate=true");
         owner.kill();
-        assertEquals(List.of(100), journal(1));
+        assertEquals(List.of(100L), journal(1));
     }
 
     @Test
@@ -209,7 +206,7 @@ final class DurableActorCrashTest {
             owner.send(retry).says(stored ? expectedReply : expectedReply.replace("duplicate=true", "duplicate=false"));
         }
         owner.kill();
-        assertEquals(committed, journal(kills + 1));
+        assertEquals(committed.stream().map(Integer::longValue).toList(), journal(kills + 1));
         assertTrue(committed.size() > kills, "the owner must commit commands between kills");
         System.out.println("durable crash seed=" + seed + " kills=" + kills + " commands=" + committed.size()
             + " committed-without-reply=" + committedWithoutReply);
@@ -222,7 +219,6 @@ final class DurableActorCrashTest {
     }
     private static String reply(List<Integer> committed, int change, boolean duplicate) {
         int version = committed.size() + 1;
-        return "REPLY op-" + version + " version=" + version + " change=" + change
-            + " balance=" + (sum(committed) + change) + " duplicate=" + duplicate;
+        return "REPLY op-" + version + " version=" + version + " balance=" + (sum(committed) + change) + " duplicate=" + duplicate;
     }
 }
