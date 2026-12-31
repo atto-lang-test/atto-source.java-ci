@@ -16,6 +16,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Java/Graal counterpart to LLVM native_atto_first_source_import_aot_parity.
@@ -67,10 +68,14 @@ final class AttoFirstLlvmImportParityTest {
     }
 
     @Test
-    void legacyOnlyImportRemainsAdmittedForMigration(@TempDir Path work) throws Exception {
+    void legacyOnlyImportCannotEnterCheckedAttoGraph(@TempDir Path work) throws Exception {
         Files.copy(FIXTURES.resolve("main.atto"), work.resolve("main.atto"));
         Files.copy(FIXTURES.resolve("math.atto"), work.resolve("math.ores"));
-        assertGuestReturns42(work.resolve("main.atto"));
+        // .ores arithmetic wraps, so a checked .atto caller must not reach it.
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> assertGuestReturns42(work.resolve("main.atto")));
+        assertTrue(refused.getMessage().contains("ATTO_CHECKED_I64_IMPORT_GRAPH_UNSUPPORTED"),
+                refused::getMessage);
     }
 
     @Test
