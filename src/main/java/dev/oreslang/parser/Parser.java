@@ -7693,14 +7693,20 @@ public final class Parser {
             // A new object, a call result, a received message and an explicit
             // `take!` already hand over the value, so the ordinary assignment
             // checks own the update. `None` carries no value to hand over.
+            // An element read can return the stored object itself, so it stays
+            // on the transfer lane, which proves that the value is independent.
             case Ast.NewExpr created -> true;
-            case Ast.CallExpr call -> true;
+            case Ast.CallExpr call -> !(call.callee() instanceof Ast.MemberExpr read
+                    && ELEMENT_READS.contains(read.member()));
             case Ast.ChannelOpExpr received -> true;
             case Ast.NameExpr name -> name.name().equals("None");
             case Ast.RuntimeCallExpr moved -> moved.operation().equals("take");
             default -> false;
         };
     }
+
+    private static final java.util.Set<String> ELEMENT_READS = java.util.Set.of(
+            "get", "get_or", "at", "first", "last", "peek", "value");
 
     private static final java.util.Set<String> FRESH_UPDATE_OPERATORS = java.util.Set.of(
             "+", "-", "*", "/", "<<<", ">>>", "&", "|", "^^",
