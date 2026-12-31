@@ -580,8 +580,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         Provisioner(ActorRuntime.ActorCodeExecutor delegate) { super(delegate); }
 
         @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) throws Exception {
-            var state = delegate.initializeActor(type, context);
+                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+            var state = delegate.initializeActor(type, context, startup);
             initial = delegate.snapshotActorState(type, state, context);
             return state;
         }
@@ -599,7 +599,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         }
 
         @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) throws Exception {
+                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
             return delegate.restoreActorState(type, active.state.encodedState(), context);
         }
         @Override public void receiveFinished(String type, ActorRuntime.ActorOwnedGuestState state,
