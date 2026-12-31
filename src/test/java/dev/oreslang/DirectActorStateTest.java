@@ -203,9 +203,9 @@ final class DirectActorStateTest {
                 () -> OresCompiler.parseAndTypeCheck("declare actor Counter;\ndeclare actor Counter;\n" + actor));
     }
 
-    /** atto-platform-conformance actors/pass/188-critical-read-write. */
+    /** atto-platform-conformance actors/pass/188-critical-read-write, with both receiver spellings (187). */
     @Test void outOfLineMethodsGuardPlainFields() throws Exception {
-        assertEquals("3|7", run("""
+        String program = """
                 declare actor Counter;
                 define actor Counter as
                   let int count = 0;
@@ -223,6 +223,32 @@ final class DirectActorStateTest {
                 mtd (self: Counter) current(): int {
                   return self.handle_state(critical-read |s| -> s.count);
                 }
-                """));
+                """;
+        assertEquals("3|7", run(program));
+        String typeFirst = program.replace("(mut self: Counter)", "(Counter self)").replace("(self: Counter)", "(Counter self)");
+        assertEquals(2, typeFirst.split("\\(Counter self\\)", -1).length - 1);
+        assertEquals("3|7", run(typeFirst));
+    }
+
+    @Test void eachTypeFirstReceiverBelongsToItsOwnActor() {
+        String two = counter("define actor", receive("val x = self.next();"))
+                + counter("define actor", receive("")).replace("Counter", "Other");
+        admitted(two + "mtd (Counter self) next(): int { return 1; }");
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(two + "mtd (Other self) next(): int { return 1; }"));
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(two + "mtd (Missing self) next(): int { return 1; }"));
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(two + "mtd (Counter other) next(): int { return 1; }"));
+    }
+
+    @Test void aClassTakesATypeFirstReceiverToo() {
+        admitted("""
+                define class Cell as
+                  pub let int count = 0;
+                end
+                pub mtd (Cell self) read(): int { return self.count; }
+                pub fnc main(): int { val c = new Cell(); return c.read(); }
+                """);
     }
 }
