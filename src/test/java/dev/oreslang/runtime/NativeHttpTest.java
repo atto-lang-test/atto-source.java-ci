@@ -64,6 +64,42 @@ class NativeHttpTest {
         }
     }
 
+    @Test void invalidResponseHeaderIsAUsableOrdinaryErrorAndNextRequestSucceeds() throws Exception {
+        run("""
+            fnc header_result(mut HttpExchange request, String name): String {
+              try { request.set_header(name, "checked"); }
+              catch (error) { return "rejected"; }
+              return "ok";
+            }
+            pub susp fnc main(): void {
+              val server = http.listen("127.0.0.1", 0, 4, 1024, 5000);
+              stdio.println(server.port);
+              val syntax = await server.accept();
+              val syntax_error = header_result(borrow! syntax, "Bad Header");
+              await syntax.respond(500, "text/plain", syntax_error);
+              val framing = await server.accept();
+              val framing_error = header_result(borrow! framing, "Content-Length");
+              await framing.respond(500, "text/plain", framing_error);
+              val healthy = await server.accept();
+              val result = header_result(borrow! healthy, "X-Checked");
+              await healthy.respond(200, "text/plain", result);
+              await server.shutdown(0);
+              return;
+            }
+            """, port -> {
+                var syntax = request(port, "GET", "/syntax", "");
+                assertEquals(500, syntax.statusCode());
+                assertEquals("rejected", syntax.body());
+                var framing = request(port, "GET", "/framing", "");
+                assertEquals(500, framing.statusCode());
+                assertEquals("rejected", framing.body());
+                var healthy = request(port, "GET", "/healthy", "");
+                assertEquals(200, healthy.statusCode());
+                assertEquals("ok", healthy.body());
+                assertEquals("checked", healthy.headers().firstValue("X-Checked").orElseThrow());
+            });
+    }
+
     @Test void typedUnaryReceiveReturnsOneResponseAndSurvivesMalformedPeer() throws Exception {
         run("""
             define unary http actor Echo receives HttpRequest sends HttpResponse as
