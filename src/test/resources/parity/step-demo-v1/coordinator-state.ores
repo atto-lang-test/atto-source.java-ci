@@ -11,16 +11,16 @@ define serial actor WorkflowCoordinator as
   // Real persisted actor state must use compiler-managed critical state loans.
   route_event(String event): String {
     if event == "tenant-a:run-1:complete"; do
-      if self.compatibility_phase == "running"; do
-        self.compatibility_phase = "completed";
+      if self.handle_state(critical-read |s| -> s.compatibility_phase) == "running"; do
+        self.handle_state(critical-write |s| -> { s.compatibility_phase = "completed"; });
         return "completed";
       fi
       return "out-of-order";
     fi
 
     if event == "tenant-a:run-1:start"; do
-      if self.compatibility_phase == "created"; do
-        self.compatibility_phase = "running";
+      if self.handle_state(critical-read |s| -> s.compatibility_phase) == "created"; do
+        self.handle_state(critical-write |s| -> { s.compatibility_phase = "running"; });
         return "started";
       fi
       return "duplicate-start";
