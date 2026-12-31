@@ -138,7 +138,8 @@ final class AttoActorMigrationBlockTest {
                 end
                 """ + MAIN;
         String old = "define serial actor Counter as\n  let int level = 0;\n  let String name = \"a\";\n\n"
-                + receive.formatted("self.level = self.level + mail.value;\n    self.send(self.level);");
+                + receive.formatted("self.handle_state(critical-write |s| -> { s.level = s.level + mail.value; });\n"
+                + "    self.send(self.handle_state(critical-read |s| -> s.level));");
         String blocks = """
                   upgrade from (String name, int level) as |old, s| -> {
                     s.level = old.level > 2;
@@ -151,17 +152,20 @@ final class AttoActorMigrationBlockTest {
                   }
 
                 """;
-        String plain = "define serial actor Counter as\n  let bool level = false;\n  let String label = \"b\";\n\n"
-                + blocks + receive.formatted("self.send(if self.level and self.label eq \"high\" then mail.value + 40 "
-                        + "elif self.label eq \"a\" then mail.value + 20 else 0 fi);");
-        String sealed = "define serial actor Counter as\n  state {\n    let bool level: false\n    let String label: \"b\"\n  }\n\n"
-                + blocks + receive.formatted("self.send(self.handle_state(critical-read |s| -> "
-                        + "if s.level and s.label eq \"high\" then mail.value + 40 "
-                        + "elif s.label eq \"a\" then mail.value + 20 else 0 fi));");
-        for (String next : List.of(plain, sealed)) {
+        String next = """
+                define serial actor Counter as
+                  %s
+
+                %s""".formatted("%s", blocks) + receive.formatted("""
+                self.send(self.handle_state(critical-read |s| ->
+                      if s.level && s.label eq "high" then mail.value + 40
+                      elif s.label eq "a" then mail.value + 20 else 0 fi));""");
+        String plain = "let bool level = false;\n  let String label = \"b\";";
+        String sealed = "state {\n    let bool level: false\n    let String label: \"b\"\n  }";
+        for (String state : List.of(plain, sealed)) {
             try (var host = new AttoActorCohortGuestTest.Host()) {
                 var v1 = host.link("v1.atto", old);
-                var v2 = host.link("v2.atto", next);
+                var v2 = host.link("v2.atto", next.formatted(state));
                 for (long level : new long[]{1, 3}) {
                     var ref = spawn(host, v1);
                     assertEquals(level, tell(ref, level));
@@ -214,8 +218,8 @@ final class AttoActorMigrationBlockTest {
     @Test
     void theCanaryControllerRollsAReversibleSchemaChangeBack() throws Exception {
         // v2 again, but every message fails.
-        String crashing = shared("v2").replace("self.sum = self.sum + mail.value;",
-                "self.sum = Integer.div_trunc(self.sum, mail.value - mail.value);");
+        String crashing = shared("v2").replace("self.send(",
+                "self.send(Integer.div_trunc(1, mail.value - mail.value) + ");
         assertNotEquals(shared("v2"), crashing);
         try (var host = new AttoActorCohortGuestTest.Host()) {
             var v1 = host.link("v1.atto", shared("v1"));
@@ -254,6 +258,10 @@ final class AttoActorMigrationBlockTest {
         try (var paths = Files.list(SHARED.resolve("refused"))) {
             for (Path path : paths.sorted().toList()) {
                 String source = Files.readString(path);
+                if (path.endsWith("other-type.atto")) {  // the native compilers have only int state; Java also bool
+                    OresCompiler.parseAndTypeCheck(source + MAIN);
+                    continue;
+                }
                 String expected = source.lines().findFirst().orElseThrow().replaceFirst("^// expect: ", "");
                 files++;
                 try {
@@ -266,7 +274,7 @@ final class AttoActorMigrationBlockTest {
                 }
             }
         }
-        assertEquals(18, files);
+        assertEquals(17, files);
         assertEquals(List.of(), problems);
     }
 

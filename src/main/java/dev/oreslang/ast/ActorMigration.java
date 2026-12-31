@@ -49,6 +49,12 @@ public record ActorMigration(int index, boolean reverse, List<Field> header,
     /** Name of the hidden function that computes {@code field}. */
     public String function(String field) { return FUNCTION + index + "_" + field; }
 
+    /** What a hidden function stands for in a diagnostic, or null for any other method. */
+    public static String describe(String method) {
+        return method.startsWith(FUNCTION)
+                ? "migration of actor field '" + method.substring(method.indexOf('_', FUNCTION.length()) + 1) + "'" : null;
+    }
+
     /** Whether the header names exactly these fields with these types. */
     public boolean names(Map<String, String> schema) { return schema(header).equals(schema); }
 
