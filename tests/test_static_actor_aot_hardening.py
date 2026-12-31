@@ -51,8 +51,49 @@ class HardenedStaticCompilerTests(unittest.TestCase):
         self.assertEqual((len(kinds), result, sends), (1, 43, 3))
         self.assertEqual(sum(op[0] == "spawn" for op in actions), 2)
 
-    def test_direct_field_needs_a_serial_actor(self):
-        self.rejects(ORIGINAL.replace("define serial actor", "define actor"), "E_SEALED")
+    WRITE = "self.handle_state(critical-write |s| -> { s.total = s.total + increment; });"
+    READ = "self.handle_state(critical-read |s| -> s.total)"
+
+    def mutate(self, old, new, source=None):
+        source = ORIGINAL if source is None else source
+        self.assertEqual(source.count(old), 1, old)
+        return source.replace(old, new)
+
+    def test_no_actor_uses_its_state_directly(self):
+        for head in ("define actor", "define serial actor"):
+            source = self.mutate("define serial actor", head)
+            self.assertEqual(self.compile(source)[0].returncode, 0, head)
+            for old, new in (
+                    (self.WRITE, "total = total + increment;"),
+                    (self.WRITE, "self.total = self.total + increment;"),
+                    (self.READ, "total"),
+                    (self.READ, "self.total"),
+                    ("s.total = s.total + increment", "s.total = total + increment"),
+                    ("s.total = s.total + increment", "total = s.total + increment"),
+                    ("-> s.total);", "-> self.total);")):
+                with self.subTest(head=head, new=new):
+                    self.rejects(self.mutate(old, new, source), "E_SEALED")
+
+    def test_guard_shape_is_exact(self):
+        for old, new, marker in (
+                ("critical-write", "critical-read", "expected 'critical-write'"),
+                ("(critical-read", "(critical-write", "expected 'critical-read'"),
+                ("critical-write", "critical-writer", "unsupported AttoLang token"),
+                ("critical-write", "critical", "expected 'critical-write'"),
+                ("s.total + increment; }", "s.total + increment; s.total = 1; }", "expected '}'"),
+                ("s.total = s.total", "s.other = s.total", "expected 'total'"),
+                ("s.total = s.total", "t.total = s.total", "expected 's'"),
+                ("(critical-read |s| -> s.total)", "(critical-read |increment| -> increment.total)", "hides 'increment'"),
+                ("(critical-read |s| -> s.total)", "(critical-read |self| -> self.total)", "hides 'self'")):
+            with self.subTest(new=new):
+                self.rejects(self.mutate(old, new), marker)
+
+    def test_a_guard_may_omit_self_and_name_its_parameter_freely(self):
+        expected = atto.generate(*atto.parse_atto(ORIGINAL)[:3])
+        for source in (ORIGINAL.replace("self.handle_state", "handle_state"),
+                       self.mutate("(critical-read |s| -> s.total)", "(critical-read |state| -> state.total)")):
+            self.assertNotEqual(source, ORIGINAL)
+            self.assertEqual(atto.generate(*atto.parse_atto(source)[:3]), expected)
 
     def test_state_digest_mutation_is_preflighted_before_commit(self):
         java = atto.generate(*atto.parse_atto(ORIGINAL)[:3])

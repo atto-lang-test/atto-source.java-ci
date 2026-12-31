@@ -76,7 +76,7 @@ class StaticActorPilotTests(unittest.TestCase):
 
     def test_unsupported_actor_return_expression_refused(self):
         self.rejects("expected", self.source.read_text().replace(
-            "return total;", "return increment;"))
+            "return self.handle_state(critical-read |s| -> s.total);", "return increment;"))
 
     def test_direct_actor_state_escape_refused(self):
         self.rejects("expected 'send'", self.source.read_text().replace(
@@ -341,7 +341,7 @@ class StaticActorPilotTests(unittest.TestCase):
         self.assertLess(java.index("handle_1.close();"), java.index("if (!false) return 7L;"))
 
     def test_caret_actor_receive_return_is_lexical(self):
-        self.source.write_text(self.source.read_text().replace("return total;", "^ total;"))
+        self.source.write_text(self.source.read_text().replace("return self.", "^ self."))
         result = self.compile()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.output / "manifest.json").read_text())["expected_guest_result"], 43)
