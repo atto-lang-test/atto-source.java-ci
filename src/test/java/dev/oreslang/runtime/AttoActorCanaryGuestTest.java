@@ -306,11 +306,19 @@ final class AttoActorCanaryGuestTest {
                 var first = cohort.member(early).ref();
                 var second = cohort.member(late).ref();
                 assertEquals(OK, cohort.stage(v2));
-                first.send(7L);
-                assertTrue(first.awaitTermination(30, TimeUnit.SECONDS));
-                // Otherwise the cohort may learn of the crash only after it has routed the actor.
-                if (published) await("crash published", () -> cohort.member(early).terminated());
-                assertEquals(OK, cohort.startCanary(policy(1, 100, 0, null, 5000, 10_000), 0, 1).status());
+                var start = policy(1, 100, 0, null, 5000, 10_000);
+                if (published) {
+                    first.send(7L);
+                    await("crash published", () -> cohort.member(early).terminated());
+                    assertEquals(OK, cohort.startCanary(start, 0, 1).status());
+                } else {
+                    synchronized (cohort) { // the cohort cannot hear of the crash before it routes the actor
+                        first.send(7L);
+                        await("crash", () -> !first.isAlive());
+                        assertFalse(cohort.member(early).terminated());
+                        assertEquals(OK, cohort.startCanary(start, 0, 1).status());
+                    }
+                }
                 await("crash published", () -> cohort.member(early).terminated());
                 assertEquals(0, cohort.tickCanary(1).failures(), "dead at the first step");
                 assertEquals(OK, restart(host, cohort, early, first));

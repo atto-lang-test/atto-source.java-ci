@@ -77,6 +77,8 @@ final class AttoKeyedActorShardsGuestTest {
         /** Outputs per key, in order, and the epochs they carried. */
         final Map<String, List<Long>> outputs = new ConcurrentHashMap<>();
         final Map<String, List<Long>> epochs = new ConcurrentHashMap<>();
+        /** Threads that ran the table's work. */
+        final java.util.Set<String> deliveredOn = ConcurrentHashMap.newKeySet();
         /** Outputs for this key wait here, which holds up the table's outputs. */
         volatile String heldKey;
         final CountDownLatch held = new CountDownLatch(1), release = new CountDownLatch(1);
@@ -88,6 +90,7 @@ final class AttoKeyedActorShardsGuestTest {
             for (String name : List.of("a", "b")) nodes.add(link(name, source));
             table = new AttoKeyedActorShardsV1(control, "test", "Counter", ActorRuntime.ActorKind.SHARED,
                     IsolatePolicy.developer(), SHARDS, parkedCapacity, nodes, (key, epoch, value) -> {
+                deliveredOn.add(Thread.currentThread().getName());
                 if (key.equals(heldKey)) {
                     held.countDown();
                     assertDoesNotThrow(() -> release.await(60, TimeUnit.SECONDS));
@@ -344,11 +347,11 @@ final class AttoKeyedActorShardsGuestTest {
     void worksOnASingleControlCarrierAndStartsNoThreads() throws Exception {
         String property = "ores.runtime.control.parallelism", before = System.getProperty(property);
         System.setProperty(property, "1");
+        var known = Thread.getAllStackTraces().keySet();
         try (Cluster c = new Cluster(1024, Duration.ofSeconds(60))) {
             List<String> keys = keys(32);
             for (String key : keys) assertEquals(Status.OK, c.table.tell(key, 1L));
             for (String key : keys) await(key, () -> c.out(key).size() == 1);
-            var known = Thread.getAllStackTraces().keySet();
             for (int round = 2; round <= 200; round++) {
                 for (String key : keys) {
                     Status status;
@@ -369,6 +372,7 @@ final class AttoKeyedActorShardsGuestTest {
                     .filter(thread -> !known.contains(thread)).map(Thread::getName)
                     .filter(name -> !name.matches("(ores-|ForkJoinPool-\\d+-worker-|VirtualThread-unblocker).*")).toList();
             assertEquals(List.of(), started, "threads the table started");
+            assertEquals(java.util.Set.of("ores-control-plane-0"), c.deliveredOn, "the one CONTROL carrier");
         } finally {
             if (before == null) System.clearProperty(property);
             else System.setProperty(property, before);
