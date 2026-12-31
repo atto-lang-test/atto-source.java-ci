@@ -10,7 +10,13 @@ import java.util.List;
 public final class DirectNamedCallV1 {
     private DirectNamedCallV1() {}
     public static boolean hasNamed(Ast.CallExpr call) {
-        return call.arguments().stream().anyMatch(Ast.NamedArgExpr.class::isInstance);
+        // The evaluator also checks positional calls. CallExpr snapshots its
+        // argument list, so this scan needs neither a stream nor an iterator.
+        var args = call.arguments();
+        for (int i = 0; i < args.size(); i++) {
+            if (args.get(i) instanceof Ast.NamedArgExpr) return true;
+        }
+        return false;
     }
     public static IllegalArgumentException unsupported() {
         return new IllegalArgumentException("NAMED_CALL_BINDING_UNSUPPORTED: named arguments require a checked local direct call with a scalar or tuple result");
