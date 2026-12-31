@@ -3844,7 +3844,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (step instanceof AttoActorStateMigratorV1.Initialize init
                         && !candidate.constantInitializedFields.contains(init.name())) {
                     return "state schema (new field " + init.name()
-                            + " has no compile-time constant initializer)";
+                            + " has no compile-time constant initializer, or on_start assigns it)";
                 }
             }
             return null;
