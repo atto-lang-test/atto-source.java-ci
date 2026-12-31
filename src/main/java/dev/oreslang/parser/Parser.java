@@ -7142,7 +7142,7 @@ public final class Parser {
             consumeExpressionStatementTerminator(update, "explicit update should end with ';'");
             return new Ast.ExprStmt(update);
         }
-        if (check(STOP) && (checkNext(IDENT) || checkNext(SELF) || checkNext(BANG))) {
+        if (check(STOP)) {
             Token operator = advance();
             consumeActorOperatorBang(operator, "E_STOP_BANG_BOUNDARY");
             if (check(SELF)) {
@@ -7153,6 +7153,12 @@ public final class Parser {
             // Preserve the distinction from the immediate .stop() host operation.
             return new Ast.ExprStmt(new Ast.RuntimeCallExpr("$actor_graceful_stop",
                     List.of(new Ast.NameExpr(target.lexeme()))));
+        }
+        if (isContextualIdentifier("stop") && (checkNext(IDENT) || checkNext(SELF))
+                && current + 2 < tokens.size()
+                && tokens.get(current + 2).type() == SEMICOLON) {
+            throw error(peek(), "E_STOP_REQUIRES_BANG: the actor stop operation is written "
+                    + "'stop! " + tokens.get(current + 1).lexeme() + ";'");
         }
         // Contextual fallible-value scope: this is not an exception catch.
         // Keep local identifiers named maybe legal outside the two admitted forms.
@@ -13042,7 +13048,7 @@ public final class Parser {
     }
 
     private static boolean isReservedCallableName(Token.Type type) {
-        return type == STOP || type == DO || type == DONE;
+        return type == DO || type == DONE;
     }
 
     private static boolean isContextualStatementCallableName(Token.Type type) {
@@ -13085,7 +13091,7 @@ public final class Parser {
             case IDENT,
                     DEFINE, CLASS, ENUM, MODULE, NAMESPACE, IMPORT, FROM, AS, EXTENDS, IMPLEMENTS,
                     TRY, CATCH, FINALLY, END, FI, IF, DO, ELSE, THEN,
-                    NEW, SPAWN, STOP, DONE, RECOVER, AWAIT, ASYNC, NLEX, TRAP, NB, SELECT, READCH, WRITECH, ACTOR, ISOACTOR, SHARED, DEF, FNC, ROUTINE, FOR, OF, LOOP, BLOCK, BREAK, CONTINUE, YIELD, SUPER, ELSEIF, SWITCH, MATCH, MATCHES, EQ, NEQ, IS, WHEN, CASE, DEFAULT, FIRST, CB, UNTRUSTED, TYPE, TYPES, TYPEOF,
+                    NEW, SPAWN, DONE, RECOVER, AWAIT, ASYNC, NLEX, TRAP, NB, SELECT, READCH, WRITECH, ACTOR, ISOACTOR, SHARED, DEF, FNC, ROUTINE, FOR, OF, LOOP, BLOCK, BREAK, CONTINUE, YIELD, SUPER, ELSEIF, SWITCH, MATCH, MATCHES, EQ, NEQ, IS, WHEN, CASE, DEFAULT, FIRST, CB, UNTRUSTED, TYPE, TYPES, TYPEOF,
                     INTERFACE, TRAIT, STRUCT, IMPL, ABSTRACT, VOID, STATIC, PUB, PRIVATE, STRUCTURAL, RETURN, DEFER,
                     VAL, CONST, LET, MUT, SELF, TRUE, FALSE, NULL, OBJ, ARR -> true;
             default -> false;

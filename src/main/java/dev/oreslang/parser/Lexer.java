@@ -458,6 +458,13 @@ public final class Lexer {
             return;
         }
         Token.Type type = KEYWORDS.getOrDefault(text, IDENT);
+        // Only `stop!` is reserved; bare `stop` is an ordinary name.
+        if (type == STOP && (peek() != '!' || peekNext() == '='
+                || (source.startsWith("!eq", current)
+                    && (current + 3 == source.length()
+                        || !isIdentPart(source.codePointAt(current + 3)))))) {
+            type = IDENT;
+        }
         // Bang-suffixed exceptional control and the mut alias use existing token kinds.
         // Preserve != and !eq, and do not consume an unrelated logical-not.
         if ((type == TRAP || type == THROW || type == RAISE || type == PANIC || type == MUT)
