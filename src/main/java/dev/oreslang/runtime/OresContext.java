@@ -99,6 +99,7 @@ public final class OresContext implements AutoCloseable {
     private final AtomicLong schedulerSafepoints = new AtomicLong();
     private final AtomicLong sourceLoopCooperates = new AtomicLong();
     private final AtomicLong scalarLoopChunks = new AtomicLong();
+    private final AtomicLong compiledFunctionCalls = new AtomicLong();
     private final IsolatePolicy isolatePolicy;
     private final RuntimePermissions runtimePermissions;
     private final PermissionCheckMode permissionCheckMode;
@@ -433,6 +434,11 @@ public final class OresContext implements AutoCloseable {
 
     public long scalarLoopChunks() { return scalarLoopChunks.get(); }
 
+    /** Count source tasks that ran as Truffle bytecode instead of in the evaluator. */
+    public void recordCompiledFunctionCall() { compiledFunctionCalls.incrementAndGet(); }
+
+    public long compiledFunctionCalls() { return compiledFunctionCalls.get(); }
+
     public long sourceLoopCooperates() { return sourceLoopCooperates.get(); }
 
     /** Each logical task receives fresh counters, with the context's immutable policy. */
@@ -722,6 +728,7 @@ public final class OresContext implements AutoCloseable {
                 "scheduler_safepoints", schedulerSafepoints.get()));
         descriptor.put("source_loop_cooperates", sourceLoopCooperates.get());
         descriptor.put("scalar_loop_chunks", scalarLoopChunks.get());
+        descriptor.put("compiled_function_calls", compiledFunctionCalls.get());
         return Map.copyOf(descriptor);
     }
 

@@ -265,7 +265,10 @@ final class ScalarLoopNodesTest {
 
     private static Outcome run(String program, Mode mode) throws Exception {
         String previous = System.getProperty("ores.scalarLoops");
+        String functions = System.getProperty("ores.compiledFunctions");
         System.setProperty("ores.scalarLoops", mode == Mode.EVALUATOR ? "off" : "on");
+        // Whole functions would otherwise take these loops first: see SourceCodeTest.
+        System.setProperty("ores.compiledFunctions", "off");
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         String failure = "";
         Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output);
@@ -281,6 +284,8 @@ final class ScalarLoopNodesTest {
         } finally {
             if (previous == null) System.clearProperty("ores.scalarLoops");
             else System.setProperty("ores.scalarLoops", previous);
+            if (functions == null) System.clearProperty("ores.compiledFunctions");
+            else System.setProperty("ores.compiledFunctions", functions);
         }
         return new Outcome(output.toString(StandardCharsets.UTF_8), failure);
     }

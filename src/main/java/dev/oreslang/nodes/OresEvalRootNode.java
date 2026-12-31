@@ -2547,7 +2547,10 @@ public final class OresEvalRootNode extends RootNode {
                     if (countedGuestPlan != null) {
                         runCountedGuest(this, countedGuestPlan, params);
                     } else {
-                        runCallableBlock(this, function, body, params, this::finishSourceFlow);
+                        SourceCode.Callable code = function == null || blockBody != null
+                                ? null : compiledFunction(function);
+                        if (code != null) runCompiledFunction(this, code, params);
+                        else runCallableBlock(this, function, body, params, this::finishSourceFlow);
                     }
                 } else if (!cancellationUnwinding
                         && resume.failure() instanceof java.util.concurrent.CancellationException
@@ -3952,8 +3955,153 @@ public final class OresEvalRootNode extends RootNode {
             return translated;
         }
 
+        /** Off switch for comparing compiled functions with the evaluator. */
+        private final boolean compiledFunctionsEnabled =
+                !"off".equals(System.getProperty("ores.compiledFunctions"));
+        private SourceCodeCompiler functionCompiler;
+        private final java.util.concurrent.ConcurrentHashMap<NodeId, java.util.Optional<SourceCode.Callable>>
+                compiledFunctions = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** The function's bytecode, or null when the evaluator must run this call. */
+        private SourceCode.Callable compiledFunction(Ast.FunctionDecl function) {
+            if (!compiledFunctionsEnabled || coverage != null || language == null) return null;
+            var known = compiledFunctions.get(new NodeId(function));
+            if (known == null) known = translateFunction(function);
+            SourceCode.Callable code = known.orElse(null);
+            // The same three exceptions as a compiled loop: see runScalarChunk.
+            return code == null
+                    || ActorRuntime.currentActorKind() == ActorRuntime.ActorKind.UNTRUSTED
+                    || context.autoTrace().enterCall() != 0L
+                    || !dev.oreslang.runtime.LogicalStackQuota.hasHeadroom(code.callDepth) ? null : code;
+        }
+
+        private synchronized java.util.Optional<SourceCode.Callable> translateFunction(Ast.FunctionDecl function) {
+            NodeId key = new NodeId(function);
+            var known = compiledFunctions.get(key);
+            if (known != null) return known;
+            if (functionCompiler == null) {
+                functionCompiler = new SourceCodeCompiler(
+                        language, new CodeRules(), new CodeNames(), checkedI64Arithmetic);
+            }
+            var translated = java.util.Optional.ofNullable(functionCompiler.compile(function));
+            compiledFunctions.put(key, translated);
+            return translated;
+        }
+
+        /** Links a compiled function's back-edges to its task's cooperation quantum. */
+        private final class CodeTurn extends SourceCode.Turn {
+            private final SourceTask task;
+            private int granted;
+
+            private CodeTurn(SourceTask task) {
+                this.task = task;
+                grant();
+            }
+
+            /** Allow the back-edges before the next check, counted from here. */
+            private void grant() {
+                granted = task.cooperationQuantum.backedgesBeforeCheck();
+                quiet = granted;
+            }
+
+            private void settle() {
+                task.cooperationQuantum.completedUncheckedBackedges(granted - quiet);
+                granted = quiet;
+            }
+
+            // The checks of SourceTask.drainLoopContinuations. A compiled
+            // function holds no mutex guard, so a due handoff always happens.
+            @Override @TruffleBoundary
+            boolean handOffAtCheck() {
+                settle();
+                boolean checkDue = task.cooperationQuantum.completedBackedgeNeedsCheck();
+                boolean deferredDue = task.cooperationQuantum.hasPendingHandoff();
+                if (checkDue || deferredDue) context.schedulerSafepoint();
+                boolean handOff = deferredDue || checkDue && task.cooperationQuantum.shouldCooperateAtCheck(
+                        context.watchdogPreemptionRequested());
+                if (!handOff) grant();
+                return handOff;
+            }
+        }
+
+        private void runCompiledFunction(SourceTask task, SourceCode.Callable code, Env params) {
+            List<Ast.Param> parameters = code.function.parameters();
+            Object[] arguments = new Object[parameters.size() + 1];
+            CodeTurn turn = new CodeTurn(task);
+            arguments[0] = turn;
+            for (int i = 0; i < parameters.size(); i++) {
+                arguments[i + 1] = params.lookupSlot(parameters.get(i).name()).value;
+            }
+            context.recordCompiledFunctionCall();
+            stepCompiledFunction(task, turn, () -> code.target.call(arguments));
+        }
+
+        /** Run until the function finishes or pauses; a paused one resumes on the task's next turn. */
+        private void stepCompiledFunction(
+                SourceTask task, CodeTurn turn, java.util.function.Supplier<Object> step) {
+            Object result;
+            try {
+                result = step.get();
+            } catch (RuntimeException | Error failure) {
+                turn.settle();
+                task.finishSourceFlow(task, SourceFlow.throwing(
+                        failure instanceof SourceCode.Failed failed ? failed.failure : failure));
+                return;
+            }
+            if (!(result instanceof com.oracle.truffle.api.bytecode.ContinuationResult paused)) {
+                turn.settle();
+                task.finishSourceFlow(task, SourceFlow.returning(result));
+                return;
+            }
+            context.recordSourceLoopCooperate();
+            task.cooperate((resumed, ignored, failure) -> {
+                if (failure != null) {
+                    resumed.finishSourceFlow(resumed, SourceFlow.throwing(failure));
+                    return;
+                }
+                turn.grant();
+                stepCompiledFunction(resumed, turn, () -> paused.continueWith(null));
+            });
+        }
+
+        private final class CodeRules extends ScalarSemantics implements SourceCode.Rules {
+            @Override @TruffleBoundary
+            public java.util.Iterator<?> iterator(Object value) { return iterableValues(value, null).iterator(); }
+            @Override @TruffleBoundary
+            public Object member(Object receiver, String name, Object[] arguments) {
+                Object selected = Evaluator.this.member(receiver, name, null);
+                return ((Invokable) selected).call(java.util.Arrays.asList(arguments));
+            }
+            @Override @TruffleBoundary
+            public Object evaluate(SourceCode.Hole hole, Object[] values) {
+                Env env = codeScope(hole.function());
+                for (int i = 0; i < values.length; i++) env.define(hole.names()[i], values[i], hole.kinds()[i]);
+                return eval(hole.expression(), env);
+            }
+        }
+
+        private Env codeScope(Ast.FunctionDecl function) {
+            return new Env(null, function.nonLexical(), null, null, declarationModules.get(function));
+        }
+
+        private final class CodeNames extends ScalarNames implements SourceCodeCompiler.Names {
+            @Override public Ast.FunctionDecl loopingCall(Ast.FunctionDecl caller, Ast.CallExpr call) {
+                return plainTarget(call, codeScope(caller), true);
+            }
+            @Override public boolean collection(Ast.TypeRef type) {
+                if (type == null || type.arguments().size() != 1
+                        || !(type.name().equals("Array") || type.name().equals("List"))
+                        || ambiguousTypeAliases.contains(type.name())
+                        || findTypeAlias(type.name()) != null || findClass(type.name()) != null
+                        || findInterface(type.name()) != null) return false;
+                Ast.TypeRef element = type.arguments().getFirst();
+                return scalar(element) != null || collection(element);
+            }
+            @Override public boolean mayWait(Ast.Expr expression) { return expressionMaySuspend(expression); }
+        }
+
         /** The evaluator's own operations, called for every uncommon case. */
-        private final class ScalarSemantics implements ScalarNodes.Semantics {
+        private class ScalarSemantics implements ScalarNodes.Semantics {
             @Override @TruffleBoundary
             public Object binary(String operator, Object left, Object right) {
                 return switch (operator) {
@@ -3977,7 +4125,7 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
-        private final class ScalarNames implements ScalarLoopCompiler.Names {
+        private class ScalarNames implements ScalarLoopCompiler.Names {
             private Env env;
 
             @Override public Ast.BindingKind binding(String name) {
@@ -4006,6 +4154,10 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             private Ast.FunctionDecl plainTarget(Ast.CallExpr call, Env scope) {
+                return plainTarget(call, scope, false);
+            }
+
+            final Ast.FunctionDecl plainTarget(Ast.CallExpr call, Env scope, boolean mayLoop) {
                 if (!(call.callee() instanceof Ast.NameExpr name)
                         || scope.lookup(name.name()) != Env.MISSING
                         // An instance method or an actor boundary may decide the call.
@@ -4027,7 +4179,7 @@ public final class OresEvalRootNode extends RootNode {
                         || target.async() || target.generator() || target.trapped()
                         || !target.genericParameters().isEmpty()
                         // Recursion counts as suspension, so call depth is finite.
-                        || functionContainsPotentialSuspension(target)) return null;
+                        || !mayLoop && functionContainsPotentialSuspension(target)) return null;
                 requireUnqualifiedRootCallNotShadowed(call, scope);
                 return target;
             }
