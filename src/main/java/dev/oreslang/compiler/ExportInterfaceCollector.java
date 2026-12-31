@@ -85,6 +85,7 @@ public final class ExportInterfaceCollector {
                             strings(part, fn.genericParameters());
                             params(part, fn.parameters());
                             requiredType(part, fn.returnType());
+                            if (fn.mutableReceiver()) field(part, "mut-self");
                         } else if (member instanceof Ast.InterfaceFieldDecl f) {
                             field(part, "field");
                             field(part, f.name());

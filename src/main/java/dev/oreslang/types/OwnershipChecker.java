@@ -213,7 +213,7 @@ public final class OwnershipChecker {
             failure = String.valueOf(e.getMessage());
         }
         return new BorrowReportV1.Checked(
-                List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType);
+                List.copyOf(checker.borrowReportOrder), failure, checker::isCopyType, checker::writesReceiver);
     }
 
     /** Called only after TypeChecker has proved which short forms create aliases. */
@@ -298,16 +298,17 @@ public final class OwnershipChecker {
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions) {
         return checkWithImportedClasses(program, linkedClasses, validatedShortAliases, linkedModules,
-                linkedFunctions, Set.of(), null);
+                linkedFunctions, Map.of(), Set.of(), Set.of(), Set.of(), null);
     }
 
-    /** The importer must use the same readonly slots that the defining unit actually checks. */
+    /** The importer must use the same readonly slots and writing methods that the defining unit checks. */
     public static Ast.Program checkWithImportedClasses(
             Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
             Map<Ast.BindingStmt, String> validatedShortAliases,
             Map<String, Ast.ModuleDecl> linkedModules,
-            Map<String, Ast.FunctionDecl> linkedFunctions,
-            Set<Ast.Param> linkedReads, List<Boolean> exportedModes) {
+            Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
+            Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, Set<String> ownWriters,
+            List<Boolean> exportedModes) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
         }
@@ -315,6 +316,10 @@ public final class OwnershipChecker {
             throw new IllegalArgumentException("linked public classes cannot be null");
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
+        checker.importedInterfaces.putAll(linkedInterfaces);
+        forEachMethod(program, (key, method) -> {
+            if (ownWriters.contains(key)) checker.importedWriters.add(method);
+        });
         for (Map.Entry<String, Ast.ClassDecl> entry : linkedClasses.entrySet()) {
             String name = entry.getKey();
             Ast.ClassDecl declaration = entry.getValue();
@@ -364,6 +369,7 @@ public final class OwnershipChecker {
             checker.classes.put(name, declaration);
             checker.linkedClassLayouts.add(declaration);
             for (Ast.MethodDecl method : declaration.methods()) {
+                if (linkedWriters.contains(method)) checker.importedWriters.add(method);
                 for (Ast.Param param : method.parameters()) {
                     if (linkedReads.contains(param)) checker.importedReadLoans.add(param);
                 }
@@ -373,6 +379,11 @@ public final class OwnershipChecker {
             if (checker.hasLinkedOwnershipSignature(fn)) checker.linkedImportedFunctions.put(local, fn);
         });
         checker.linkModules(linkedModules);
+        for (Ast.FunctionDecl fn : linkedFunctions(linkedModules, linkedFunctions)) {
+            for (Ast.Param param : fn.parameters()) {
+                if (linkedReads.contains(param)) checker.importedReadLoans.add(param);
+            }
+        }
         checker.validate(program);
         if (exportedModes != null && !exportedModes.equals(
                 exportedMethodModes(program, checker.exportedMethodReads()))) {
@@ -380,6 +391,39 @@ public final class OwnershipChecker {
         }
         checker.publishTaskAdmissions();
         return program;
+    }
+
+    private static List<Ast.FunctionDecl> linkedFunctions(
+            Map<String, Ast.ModuleDecl> modules, Map<String, Ast.FunctionDecl> named) {
+        List<Ast.FunctionDecl> found = new ArrayList<>(named.values());
+        for (Ast.ModuleDecl module : modules.values()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (declaration instanceof Ast.FunctionDecl fn) found.add(fn);
+            }
+        }
+        return found;
+    }
+
+    private static void forEachMethod(
+            Ast.Program program, java.util.function.BiConsumer<String, Ast.MethodDecl> action) {
+        for (Ast.ModuleDecl module : program.modules()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (!(declaration instanceof Ast.ClassDecl klass)) continue;
+                for (Ast.MethodDecl method : klass.methods()) {
+                    action.accept(module.name() + "/" + klass.name() + "." + method.name() + "#" + method.arity()
+                            + (method.isStatic() ? " static" : ""), method);
+                }
+            }
+        }
+    }
+
+    /** Names the methods of {@code program} in {@code writers}: type checking copies the declarations. */
+    public static Set<String> writerKeys(Ast.Program program, Set<Ast.MethodDecl> writers) {
+        Set<String> keys = new HashSet<>();
+        forEachMethod(program, (key, method) -> {
+            if (writers.contains(method)) keys.add(key);
+        });
+        return keys;
     }
 
     /** Public signatures of imported modules, by local alias. Their bodies are not checked here. */
@@ -697,6 +741,8 @@ public final class OwnershipChecker {
             }
         }
 
+        checkInterfaceReceivers(klass);
+
         if (klass.constructor() != null) {
             Ast.ConstructorDecl constructor = klass.constructor();
             Scope scope = new Scope(null);
@@ -724,6 +770,14 @@ public final class OwnershipChecker {
         }
 
         for (Ast.MethodDecl method : klass.methods()) {
+            if (declaresWritableReceiver(method) || writesReceiver(method)) {
+                Ast.ClassDecl base = readonlySlotOwner(klass, method);
+                if (base != null) {
+                    throw error(E_MUTABILITY, "method '" + klass.name() + "." + method.name()
+                            + "' writes its object, but it overrides '" + base.name() + "." + method.name()
+                            + "', which is declared read-only with (self)");
+                }
+            }
             Scope scope = new Scope(null);
             if (!method.isStatic()) {
                 if (klass.actorKind() != Ast.ActorKind.NONE) {
@@ -754,11 +808,10 @@ public final class OwnershipChecker {
                     } else {
                         // The receiver's mutability is inferred from the method
                         // body (implicit-argument-borrow-v1): a method that
-                        // assigns self.field holds an exclusive self loan.
+                        // writes its object holds an exclusive self loan.
                         ValueKind receiverKind = AnnotationExpander.isGeneratedFromJsonSetter(method)
                                         || (explicitReceiver == null
-                                                && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))
-                                                && assignsSelfField(method.body()))
+                                                && writesReceiver(method))
                                 ? ValueKind.MUT_BORROW
                                 : ValueKind.IMM_BORROW;
                         scope.define(
@@ -830,14 +883,18 @@ public final class OwnershipChecker {
      * types, generics, structural and already-borrowed parameters keep their
      * declared ownership.
      */
-    /** A dispatcher may use a checked inferred read-only self or explicit read-only self. */
+    /**
+     * A dispatcher may use a checked inferred read-only self or explicit read-only self.
+     * Looking for direct writes is enough: computeReceiverWriters gives a dispatcher no
+     * writable self, so its own check rejects the indirect ones.
+     */
     static boolean readonlyDispatcherReceiver(Ast.MethodDecl method) {
         return !AnnotationExpander.isGeneratedFromJsonSetter(method)
                 && !assignsSelfField(method.body());
     }
 
     /** True when any statement/expression in {@code node} assigns `self.<field>`. */
-    static boolean assignsSelfField(Object node) {
+    public static boolean assignsSelfField(Object node) {
         if (node instanceof Ast.AssignExpr assign
                 && assign.target() instanceof Ast.MemberExpr member
                 && member.receiver() instanceof Ast.NameExpr receiver
@@ -866,23 +923,83 @@ public final class OwnershipChecker {
     private final Set<Ast.Param> importedReadLoans =
             java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
-    /** Provisional signature only. Check the defining unit against it before publishing a build. */
-    public static Set<Ast.Param> exportedMethodReads(
-            Ast.Program source, Map<String, Ast.ClassDecl> linkedClasses,
-            Map<String, Ast.ModuleDecl> linkedModules) {
-        // Analysis must not invalidate checked Task admissions on a cached program.
-        var isolated = new Ast.Program(source.namespace(), source.imports(), source.modules(), source.exports());
-        var checker = new OwnershipChecker(isolated);
-        linkedClasses.forEach(checker.classes::putIfAbsent);
-        // A method that forwards an array to an imported read-only formal reads it too.
-        checker.linkModules(linkedModules);
-        return checker.exportedMethodReads();
+    /**
+     * What one unit's methods do with their object and arguments, for its importers.
+     * Provisional: check the defining unit against it before publishing a build.
+     */
+    public static final class MethodExports {
+        private final OwnershipChecker checker;
+        /** Of this unit and of the classes it imports. */
+        private final List<Ast.MethodDecl> methods = new ArrayList<>();
+        private final List<Ast.Param> linkedParams = new ArrayList<>();
+        private boolean readsKnown;
+
+        public MethodExports(Ast.Program source, Map<String, Ast.ClassDecl> linkedClasses,
+                             Map<String, Ast.ModuleDecl> linkedModules,
+                             Map<String, Ast.InterfaceDecl> linkedInterfaces) {
+            // Analysis must not invalidate checked Task admissions on a cached program.
+            checker = new OwnershipChecker(new Ast.Program(
+                    source.namespace(), source.imports(), source.modules(), source.exports()));
+            checker.importedInterfaces.putAll(linkedInterfaces);
+            linkedClasses.forEach(checker.classes::putIfAbsent);
+            linkedClasses.values().forEach(klass -> methods.addAll(klass.methods()));
+            // A method that forwards an array to an imported read-only formal reads it too.
+            checker.linkModules(linkedModules);
+            methods.forEach(method -> linkedParams.addAll(method.parameters()));
+            forEachMethod(checker.checkedProgram, (key, method) -> methods.add(method));
+            linkedFunctions(linkedModules, Map.of()).forEach(fn -> linkedParams.addAll(fn.parameters()));
+        }
+
+        /**
+         * Adds to {@code writers} each method that this unit shows to write its object, given
+         * those already there. An override here also makes its imported base method a writer,
+         * so answers travel both ways along an import. Returns whether it added any. Repeat
+         * over all units until none does.
+         */
+        public boolean addWriters(Set<Ast.MethodDecl> writers) {
+            boolean news = checker.receiverWriters == null;
+            for (Ast.MethodDecl method : methods) {
+                if (writers.contains(method) && (checker.receiverWriters == null
+                        || !checker.receiverWriters.contains(method))) news |= checker.importedWriters.add(method);
+            }
+            if (!news) return false;
+            checker.computeReceiverWriters();
+            boolean added = false;
+            for (Ast.MethodDecl method : methods) {
+                if (checker.receiverWriters.contains(method)) added |= writers.add(method);
+            }
+            return added;
+        }
+
+        /**
+         * Adds to {@code reads} each public parameter of this unit that is only read, given
+         * the imported ones already there. Returns whether it added any; repeat as for
+         * addWriters. Call after that has settled: an argument that is written is not a read.
+         */
+        public boolean addReads(Set<Ast.Param> reads) {
+            boolean news = !readsKnown;
+            for (Ast.Param param : linkedParams) {
+                if (reads.contains(param)) news |= checker.importedReadLoans.add(param);
+            }
+            if (!news) return false;
+            readsKnown = true;
+            checker.implicitBorrowParams = null;
+            return reads.addAll(checker.exportedMethodReads());
+        }
     }
 
     private Set<Ast.Param> exportedMethodReads() {
         Set<Ast.Param> reads = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         for (var module : checkedProgram.modules()) {
             for (var decl : module.declarations()) {
+                if (decl instanceof Ast.FunctionDecl fn && fn.visibility() == Ast.Visibility.PUBLIC
+                        && hasLinkedOwnershipSignature(fn)) {
+                    if (implicitBorrowParams == null) computeImplicitBorrowParams();
+                    for (var param : fn.parameters()) {
+                        Ast.Param loan = implicitBorrowParams.get(param);
+                        if (loan != null && !loan.type().mutableBorrow()) reads.add(param);
+                    }
+                }
                 if (!(decl instanceof Ast.ClassDecl klass) || klass.visibility() != Ast.Visibility.PUBLIC
                         || klass.actorKind() != Ast.ActorKind.NONE || !klass.genericParameters().isEmpty()) continue;
                 for (var method : klass.methods()) {
@@ -904,6 +1021,9 @@ public final class OwnershipChecker {
         List<Boolean> modes = new ArrayList<>();
         for (var module : program.modules()) {
             for (var decl : module.declarations()) {
+                if (decl instanceof Ast.FunctionDecl fn && fn.visibility() == Ast.Visibility.PUBLIC) {
+                    for (var param : fn.parameters()) modes.add(reads.contains(param));
+                }
                 if (!(decl instanceof Ast.ClassDecl klass) || klass.visibility() != Ast.Visibility.PUBLIC) continue;
                 for (var method : klass.methods()) {
                     if (method.visibility() == Ast.Visibility.PUBLIC) {
@@ -932,10 +1052,10 @@ public final class OwnershipChecker {
     private Set<Ast.Param> implicitBorrowOwnedByOverride;
 
     private Ast.Param effectiveParam(Ast.Param param) {
-        if (foreignParams.contains(param)) return param;
         if (implicitBorrowParams == null) computeImplicitBorrowParams();
         Ast.Param byIdentity = implicitBorrowParams.get(param);
         if (byIdentity != null) return byIdentity;
+        if (foreignParams.contains(param)) return param;
         if (implicitBorrowDeclared.containsKey(param)) return param;
         if (implicitBorrowAmbiguous.contains(param)) return param;
         return implicitBorrowByValue.getOrDefault(param, param);
@@ -971,6 +1091,12 @@ public final class OwnershipChecker {
             implicitBorrowDeclared.put(candidate.getKey(), candidate.getKey());
             implicitBorrow(candidate.getKey(), candidate.getValue());
         }
+        // Install only exact formal identities mapped by the linker. Do not
+        // let unrelated equal-looking local signatures opt into this proof.
+        for (Ast.Param param : importedReadLoans) {
+            implicitBorrowParams.put(param, new Ast.Param(
+                    Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false));
+        }
         // Fixed point: a parameter passed on to an owned formal is itself
         // consumed, so it is owned too. Demotion is monotone, so this ends.
         boolean changed = true;
@@ -984,17 +1110,6 @@ public final class OwnershipChecker {
                                         arrayForwards.getOrDefault(param, Set.of())))) {
                     implicitBorrowParams.remove(param);
                     changed = true;
-                }
-            }
-        }
-        // Install only exact formal identities mapped by the linker. Do not
-        // let unrelated equal-looking local signatures opt into this proof.
-        for (var klass : linkedClassLayouts) {
-            for (var method : klass.methods()) {
-                for (var param : method.parameters()) {
-                    if (!importedReadLoans.contains(param)) continue;
-                    implicitBorrowParams.put(param, new Ast.Param(
-                            Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false));
                 }
             }
         }
@@ -1117,7 +1232,7 @@ public final class OwnershipChecker {
         // A body that explicitly takes ownership (take!/rt take, return, store,
         // destructure, aggregate element) declares an owned formal.
         if (consumesName(body, param.name())) return;
-        boolean mutable = mutatesThrough(body, param.name(), klass);
+        boolean mutable = mutatesThrough(body, param.name(), klass, new HashSet<>());
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param,
                 new Ast.Param(Ast.TypeRef.borrowed(type, mutable), param.name(), false, false));
@@ -1316,20 +1431,262 @@ public final class OwnershipChecker {
         return expression instanceof Ast.NameExpr reference && reference.name().equals(name);
     }
 
-    /** True when {@code node} writes through local {@code name} of class {@code klass}. */
-    private static boolean mutatesThrough(Object node, String name, Ast.ClassDecl klass) {
+    /**
+     * Methods whose receiver has no written mode and whose body writes the object:
+     * directly, through an object it holds, or by calling a method that does.
+     * The body check then runs with a writable self, so a write missed here is
+     * rejected there and never accepted as a read.
+     */
+    private Set<Ast.MethodDecl> receiverWriters;
+
+    /** The defining unit's answer for methods of imported classes. */
+    private final Set<Ast.MethodDecl> importedWriters =
+            java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    private boolean writesReceiver(Ast.MethodDecl method) {
+        if (receiverWriters == null) computeReceiverWriters();
+        return receiverWriters.contains(method);
+    }
+
+    public static boolean declaresWritableReceiver(Ast.MethodDecl method) {
+        return AnnotationExpander.isGeneratedFromJsonSetter(method) || method.explicitReceiverType() != null
+                && method.explicitReceiverType().isBorrow() && method.explicitReceiverType().mutableBorrow();
+    }
+
+    private static boolean overrides(Ast.MethodDecl method, Ast.MethodDecl base) {
+        return !method.isStatic() && !base.isStatic() && method.name().equals(base.name())
+                && method.parameters().size() == base.parameters().size();
+    }
+
+    /**
+     * Several HTTP dispatches share one object, and an inherited `(self)` promises
+     * callers not to write. Neither gains a writable self from an indirect write.
+     */
+    private boolean staysReadonly(Ast.ClassDecl klass, Ast.MethodDecl method) {
+        return TypeChecker.isHttpDispatchMethod(method) || readonlySlotOwner(klass, method) != null;
+    }
+
+    /** The base class that declares the slot of {@code method} read-only, or null (atto-spec chapter 27). */
+    private Ast.ClassDecl readonlySlotOwner(Ast.ClassDecl klass, Ast.MethodDecl method) {
+        for (Ast.ClassDecl base : ancestorsOf(klass)) {
+            for (Ast.MethodDecl inherited : base.methods()) {
+                if (overrides(method, inherited) && inherited.visibility() != Ast.Visibility.PRIVATE
+                        && declaresReadonlyReceiver(inherited)) return base;
+            }
+        }
+        return null;
+    }
+
+    /** Interfaces imported by name. Only their receiver modes are used here. */
+    private final Map<String, Ast.InterfaceDecl> importedInterfaces = new HashMap<>();
+
+    private Ast.InterfaceDecl receiverInterface(String name) {
+        Ast.InterfaceDecl local = findInterface(name);
+        return local != null ? local : importedInterfaces.get(name);
+    }
+
+    /** An implementation must agree with its interface on whether the method writes (atto-spec chapter 27). */
+    private void checkInterfaceReceivers(Ast.ClassDecl klass) {
+        if (klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract()) return;
+        List<Ast.TypeRef> pending = new ArrayList<>(klass.interfaces());
+        for (Ast.ClassDecl base : ancestorsOf(klass)) pending.addAll(base.interfaces());
+        Set<Ast.InterfaceDecl> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        while (!pending.isEmpty()) {
+            Ast.InterfaceDecl iface = receiverInterface(pending.removeLast().name());
+            if (iface == null || iface.moduleContract() || !seen.add(iface)) continue;
+            pending.addAll(iface.parents());
+            for (Ast.InterfaceMember member : iface.members()) {
+                if (!(member instanceof Ast.InterfaceFunctionDecl slot)) continue;
+                Ast.MethodDecl method = findInstanceMethod(
+                        klass, slot.name(), slot.parameters().size(), new LinkedHashSet<>());
+                if (method == null || method.isAbstract()) continue; // TypeChecker reports a missing one
+                boolean writes = declaresWritableReceiver(method) || writesReceiver(method);
+                if (writes == slot.mutableReceiver()) continue;
+                String name = "method '" + klass.name() + "." + method.name() + "'";
+                String required = "interface method '" + iface.name() + "." + slot.name() + "'";
+                throw error(E_MUTABILITY, writes
+                        ? name + " writes its object, but " + required + " is read-only; declare that with (mut self)"
+                        : name + " only reads its object, but " + required
+                                + " is declared with (mut self); declare the method with (mut self) too");
+            }
+        }
+    }
+
+    /** The interface method that a call through {@code type} selects, or null. */
+    private Ast.InterfaceFunctionDecl interfaceMethod(
+            Ast.TypeRef type, String name, int arity, Set<Ast.InterfaceDecl> seen) {
+        Ast.InterfaceDecl iface = type == null ? null : receiverInterface(type.name());
+        if (iface == null || iface.moduleContract() || !seen.add(iface)) return null;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (member instanceof Ast.InterfaceFunctionDecl slot && slot.name().equals(name)
+                    && slot.parameters().size() == arity) return slot;
+        }
+        for (Ast.TypeRef parent : iface.parents()) {
+            Ast.InterfaceFunctionDecl slot = interfaceMethod(parent, name, arity, seen);
+            if (slot != null) return slot;
+        }
+        return null;
+    }
+
+    private static boolean declaresReadonlyReceiver(Ast.MethodDecl method) {
+        Ast.TypeRef receiver = method.explicitReceiverType();
+        return receiver != null ? !receiver.isBorrow() || !receiver.mutableBorrow()
+                : method.annotations().stream().anyMatch(a -> a.name().equals("$ReadonlySelf"));
+    }
+
+    public static boolean infersReceiver(Ast.MethodDecl method) {
+        return !method.isStatic() && !method.isAbstract() && method.explicitReceiverType() == null
+                && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"));
+    }
+
+    private void computeReceiverWriters() {
+        receiverWriters = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        receiverWriters.addAll(importedWriters);
+        Set<Ast.ClassDecl> known = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        known.addAll(classes.values());
+        known.removeIf(klass -> klass.actorKind() != Ast.ActorKind.NONE);
+        for (Ast.ClassDecl klass : known) {
+            for (Ast.MethodDecl method : klass.methods()) {
+                if (infersReceiver(method) && assignsSelfField(method.body())) receiverWriters.add(method);
+            }
+        }
+        // Each body is read once; the answer then spreads to the callers.
+        Map<Ast.MethodDecl, List<Ast.MethodDecl>> callers = new IdentityHashMap<>();
+        java.util.ArrayDeque<Ast.MethodDecl> found = new java.util.ArrayDeque<>(receiverWriters);
+        for (Ast.ClassDecl klass : known) {
+            for (Ast.MethodDecl method : klass.methods()) {
+                if (!infersReceiver(method) || receiverWriters.contains(method)
+                        || staysReadonly(klass, method)) continue;
+                Set<Ast.MethodDecl> called = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+                if (mutatesThrough(method.body(), "self", klass, called)) {
+                    receiverWriters.add(method);
+                    found.add(method);
+                } else {
+                    for (Ast.MethodDecl target : called) {
+                        callers.computeIfAbsent(target, ignored -> new ArrayList<>()).add(method);
+                    }
+                }
+            }
+        }
+        // A call through a base class may run an override that writes the object.
+        for (Ast.ClassDecl derived : known) {
+            for (Ast.ClassDecl base : ancestorsOf(derived)) {
+                for (Ast.MethodDecl inherited : base.methods()) {
+                    if (inherited.isStatic() || inherited.explicitReceiverType() != null
+                            || inherited.annotations().stream().anyMatch(a -> a.name().equals("$ReadonlySelf"))
+                            || staysReadonly(base, inherited)) continue;
+                    for (Ast.MethodDecl method : derived.methods()) {
+                        if (!overrides(method, inherited)) continue;
+                        if (!declaresWritableReceiver(method)) {
+                            callers.computeIfAbsent(method, ignored -> new ArrayList<>()).add(inherited);
+                        } else if (receiverWriters.add(inherited)) {
+                            found.add(inherited);
+                        }
+                    }
+                }
+            }
+        }
+        while (!found.isEmpty()) {
+            for (Ast.MethodDecl caller : callers.getOrDefault(found.remove(), List.of())) {
+                if (receiverWriters.add(caller)) found.add(caller);
+            }
+        }
+    }
+
+    /** The static type of {@code name}, {@code name.f}, {@code name.f[i]}...; null when it is not known. */
+    private Ast.TypeRef heldType(Ast.Expr place, String name, Ast.ClassDecl klass) {
+        if (place instanceof Ast.IndexExpr index) {
+            Ast.TypeRef list = heldType(index.receiver(), name, klass);
+            return list != null && list.arguments().size() == 1 ? list.arguments().getFirst() : null;
+        }
+        if (!(place instanceof Ast.MemberExpr member)) return null;
+        Ast.ClassDecl owner = heldClass(member.receiver(), name, klass);
+        Ast.FieldDecl field = owner == null ? null : findField(owner, member.member(), new LinkedHashSet<>());
+        if (field == null) return null;
+        Ast.TypeRef type = field.type();
+        if ((type == null || type.inferArguments() || type.name().equals("$infer$"))
+                && field.initializer() instanceof Ast.NewExpr created) type = created.type();
+        return type != null && type.isBorrow() ? type.borrowedTarget() : type;
+    }
+
+    private Ast.ClassDecl heldClass(Ast.Expr place, String name, Ast.ClassDecl klass) {
+        if (isName(place, name)) return klass;
+        Ast.TypeRef type = heldType(place, name, klass);
+        return type == null ? null : findClass(type.name());
+    }
+
+    private Ast.MethodDecl findInstanceMethod(
+            Ast.ClassDecl klass, String name, int arity, Set<Ast.ClassDecl> seen) {
+        if (klass == null || !seen.add(klass)) return null;
+        for (Ast.MethodDecl method : klass.methods()) {
+            if (!method.isStatic() && method.name().equals(name)
+                    && method.parameters().size() == arity) return method;
+        }
+        for (Ast.TypeRef parent : klass.parents()) {
+            Ast.MethodDecl found = findInstanceMethod(findClass(parent.name()), name, arity, seen);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static final Set<String> COLLECTION_WRITES =
+            Set.of("add", "set", "push", "pop", "reserve", "sort", "sort_desc");
+
+    /** True when {@code call} writes what {@code name} holds; otherwise adds the method it calls on it. */
+    private boolean callMutates(
+            Ast.CallExpr call, String name, Ast.ClassDecl klass, Set<Ast.MethodDecl> called) {
+        int arity = call.arguments().size();
+        Ast.MethodDecl target = null;
+        // A class parameter becomes writable only by a call on the parameter itself.
+        // A write through one of its fields needs a declared `mut` parameter.
+        if (call.callee() instanceof Ast.MemberExpr member && (name.equals("self")
+                ? rootedAt(member.receiver(), name) : isName(member.receiver(), name))) {
+            Ast.ClassDecl owner = heldClass(member.receiver(), name, klass);
+            if (owner == null) {
+                Ast.TypeRef type = heldType(member.receiver(), name, klass);
+                Ast.InterfaceFunctionDecl slot =
+                        interfaceMethod(type, member.member(), arity, new LinkedHashSet<>());
+                if (slot != null) return slot.mutableReceiver();
+                return type != null && COLLECTION_WRITES.contains(member.member())
+                        && Set.of("Array", "List", "Vector").contains(type.name());
+            }
+            target = findInstanceMethod(owner, member.member(), arity, new LinkedHashSet<>());
+        } else if (name.equals("self") && call.callee() instanceof Ast.NameExpr implicit) {
+            target = findInstanceMethod(klass, implicit.name(), arity, new LinkedHashSet<>());
+        }
+        if (target != null) {
+            if (declaresWritableReceiver(target) || writesReceiver(target)) return true;
+            called.add(target);
+        }
+        if (!name.equals("self")) return false;
+        // `f(borrow! self.x)` is an exclusive loan when f declares a `mut` formal.
+        Ast.FunctionDecl fn = directCallee(call);
+        for (int i = 0; i < arity; i++) {
+            if (!(call.arguments().get(i) instanceof Ast.RuntimeCallExpr loan) || !loan.operation().equals("borrow")
+                    || loan.arguments().size() != 1 || !rootedAt(loan.arguments().getFirst(), name)) continue;
+            Ast.Param formal = fn != null ? fn.parameters().get(i)
+                    : target != null ? target.parameters().get(i) : null;
+            if (formal != null && formal.type() != null && formal.type().isBorrow()
+                    && formal.type().mutableBorrow()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * True when {@code node} writes through local {@code name} of class {@code klass}.
+     * {@code called} receives the methods called on it that are not known to write.
+     */
+    private boolean mutatesThrough(
+            Object node, String name, Ast.ClassDecl klass, Set<Ast.MethodDecl> called) {
         if (node instanceof Ast.AssignExpr assign && rootedAt(assign.target(), name)
                 && !(assign.target() instanceof Ast.NameExpr)) return true;
         if (node instanceof Ast.UnaryExpr unary && unary.operator().equals("&mut")
                 && rootedAt(unary.operand(), name)) return true;
-        if (node instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
-                && member.receiver() instanceof Ast.NameExpr receiver && receiver.name().equals(name)) {
-            for (Ast.MethodDecl method : klass.methods()) {
-                if (method.name().equals(member.member()) && assignsSelfField(method.body())) return true;
-            }
-        }
+        if (node instanceof Ast.CallExpr call && callMutates(call, name, klass, called)) return true;
+        // Closures over self are checked on their own (see assignsSelfField).
+        if (node instanceof Ast.LambdaExpr && name.equals("self")) return false;
         if (node instanceof java.util.Collection<?> items) {
-            for (Object item : items) if (mutatesThrough(item, name, klass)) return true;
+            for (Object item : items) if (mutatesThrough(item, name, klass, called)) return true;
             return false;
         }
         if (node instanceof Record record) {
@@ -1337,7 +1694,7 @@ public final class OwnershipChecker {
                 Class<?> type = component.getType();
                 if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
                 try {
-                    if (mutatesThrough(component.getAccessor().invoke(record), name, klass)) return true;
+                    if (mutatesThrough(component.getAccessor().invoke(record), name, klass, called)) return true;
                 } catch (ReflectiveOperationException ignored) {
                     return true; // unknown shape: fail closed toward the exclusive loan
                 }
@@ -4887,6 +5244,11 @@ public final class OwnershipChecker {
             Ast.ClassDecl klass = concreteReceiver == null ? null : findClass(concreteReceiver.name());
             ResolvedMethod target = klass == null ? null
                     : findMethodTarget(klass, concreteReceiver, member.member(), call.arguments().size(), new LinkedHashSet<>());
+            Ast.InterfaceFunctionDecl slot = klass != null ? null
+                    : interfaceMethod(concreteReceiver, member.member(), call.arguments().size(), new LinkedHashSet<>());
+            if (slot != null && slot.mutableReceiver()) {
+                ensureMutableReceiver(member.receiver(), scope, "mutable interface receiver '" + slot.name() + "'");
+            }
             if (target != null) {
                 Ast.MethodDecl method = target.method();
                 if (AnnotationExpander.isGeneratedFromJsonSetter(method)) {
@@ -4905,9 +5267,8 @@ public final class OwnershipChecker {
                 }
                 if (method.explicitReceiverType() == null
                         && target.owner().actorKind() == Ast.ActorKind.NONE
-                        && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))
-                        && assignsSelfField(method.body())) {
-                    // A method that writes self.field holds an inferred exclusive
+                        && writesReceiver(method)) {
+                    // A method that writes its object holds an inferred exclusive
                     // self loan, so its receiver must be writable at the call site.
                     ensureMutableReceiver(
                             member.receiver(),
