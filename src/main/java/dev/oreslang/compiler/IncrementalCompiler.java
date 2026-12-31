@@ -695,7 +695,8 @@ public final class IncrementalCompiler {
                                 throw new IllegalArgumentException(
                                         "ambiguous linked public class '" + name + "'");
                             }
-                            resolved = dev.oreslang.ast.SealedActorState.lower(klass);
+                            resolved = dev.oreslang.ast.SealedActorState.lower(klass,
+                                    dev.oreslang.ast.SealedActorState.classNames(source));
                             LinkedHashMap<String, Ast.TypeAliasDecl> moduleAliases = new LinkedHashMap<>();
                             for (Ast.Decl companion : module.declarations()) {
                                 if (companion instanceof Ast.TypeAliasDecl alias

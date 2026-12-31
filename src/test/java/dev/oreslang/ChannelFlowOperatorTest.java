@@ -122,16 +122,18 @@ final class ChannelFlowOperatorTest {
                   let int last;
 
                   on_start(): void {
-                    self.feed = Channel.new<int>(4);
-                    self.last = 0;
+                    val fresh = Channel.new<int>(4);
+                    self.handle_state(critical-write |s| -> { s.feed = fresh; });
+                    self.handle_state(critical-write |s| -> { s.last = 0; });
                     return;
                   }
 
                   receive(ActorMail<int> mail): void {
-                    self.feed << mail.value * 10;
-                    self.feed >> val got;
-                    self.last = got;
-                    stdio.stdout.write(self.last);
+                    val feed = self.handle_state(critical-read |s| -> s.feed);
+                    feed << mail.value * 10;
+                    feed >> val got;
+                    self.handle_state(critical-write |s| -> { s.last = got; });
+                    stdio.stdout.write(self.handle_state(critical-read |s| -> s.last));
                     stdio.stdout.write("|");
                     if mail.value == 3 then
                       self.end();
