@@ -1,0 +1,293 @@
+// std/stream: lazy, demand-driven streams.
+//
+// Written in Atto over Channel, Future.all_settled and Future.map/flat_map. A
+// backend that has those needs no other runtime code for this unit.
+//
+// Nothing is read and no callback runs until next(). A Stream has one consumer:
+// await each next() before calling it again. Several readers of one channel
+// share its items; this is not a broadcast.
+//
+// Known limits:
+// - Cancelling a task that waits on next() does not withdraw the channel read,
+//   so that read can still take one later item. Atto has no operation to
+//   withdraw a read. A backend would have to add one.
+// - merge holds up to one item per source. Dropping the stream drops them.
+// - A callback that throws fails that next(). The next call continues with the
+//   following item. fold and collect stop at the first failure.
+define module stream as
+  // One pull. `ended` is separate from the item, so an item may itself be None.
+  define pub class Step<T> as
+    pub let bool ended;
+    pub let Option<T> item;
+    pub constructor(bool ended, Option<T> item) {
+      self.ended = ended;
+      self.item = item;
+    }
+  end
+
+  define pub class Stream<T> as
+    let (fnc() => Future<Step<T>>) pull;
+    pub constructor((fnc() => Future<Step<T>>) pull) {
+      self.pull = pull;
+    }
+    // Once a source has ended, every later next() reports ended.
+    pub fnc next(): Future<Step<T>> {
+      return self.pull();
+    }
+
+    pub fnc map<U>((fnc(T) => U) f): Stream<U> {
+      return map_stream<T, U>(self, f);
+    }
+    // Items for which `keep` returns true.
+    pub fnc filter((fnc(T) => bool) keep): Stream<T> {
+      return filter_stream<T>(self, keep);
+    }
+    // At most `count` items. Never pulls the source again once they are out.
+    pub fnc take(int count): Stream<T> {
+      return take_stream<T>(self, count);
+    }
+    // Drop the first `count` items.
+    pub fnc skip(int count): Stream<T> {
+      return skip_stream<T>(self, count);
+    }
+    // Pair items up, this source first. Ends with the shorter source: when this
+    // one ends, nothing is taken from `other`.
+    pub fnc zip<U>(Stream<U> other): Stream<(T, U)> {
+      return zip_stream<T, U>(self, other);
+    }
+    // Every item of the stream `f` returns, one inner stream at a time, in order.
+    pub fnc flat_map<U>((fnc(T) => Stream<U>) f): Stream<U> {
+      return flat_map_stream<T, U>(self, f);
+    }
+    // All items, or Err if there are more than `max_items`. One extra item is
+    // read to find out, and is dropped. Never returns a shortened list as Ok.
+    pub fnc collect(int max_items): Future<Result<Array<T>, Error>> {
+      return collect_next<T>(self, new Array<T>(), max_items);
+    }
+    // Sequential left reduction. Consumes the stream.
+    pub fnc fold<A>(A initial, (fnc(A, T) => A) f): Future<A> {
+      return fold_stream<T, A>(self, initial, f);
+    }
+  end
+
+  pub fnc yielded<T>(T value): Step<T> {
+    return new Step<T>(false, Some(value));
+  }
+
+  pub fnc ended<T>(): Step<T> {
+    return new Step<T>(true, None);
+  }
+
+  // A Future that already holds `value`.
+  pub fnc ready<T>(T value): Future<T> {
+    return Future.all([]).map(|xs| -> value);
+  }
+
+  // Read a borrowed channel until it is closed and drained. Never closes it.
+  pub fnc from_ch<T>(Channel<T> ch): Stream<T> {
+    return new Stream<T>(|| -> Future.all_settled([nb readch ch])
+        .map(|List<Result<T, Error>> read| -> channel_step<T>(read.get(0))));
+  }
+
+  fnc channel_step<T>(Result<T, Error> read): Step<T> {
+    return new Step<T>(read.is_err(), read.ok());
+  }
+
+  fnc map_stream<T, U>(Stream<T> source, (fnc(T) => U) f): Stream<U> {
+    return new Stream<U>(|| -> source.next()
+        .map(|Step<T> step| -> new Step<U>(step.ended, step.item.map(|T v| -> f(v)))));
+  }
+
+  fnc fold_stream<T, A>(Stream<T> source, A initial, (fnc(A, T) => A) f): Future<A> {
+    return source.next().flat_map(|Step<T> step| -> fold_step<T, A>(source, initial, f, step));
+  }
+
+  fnc fold_step<T, A>(Stream<T> source, A acc, (fnc(A, T) => A) f, Step<T> step): Future<A> {
+    match step.item over
+      on Some(v) -> { return fold_stream<T, A>(source, f(acc, v), f); }
+      on None -> { return ready<A>(acc); }
+    end
+  }
+
+  fnc filter_stream<T>(Stream<T> source, (fnc(T) => bool) keep): Stream<T> {
+    return new Stream<T>(|| -> filter_next<T>(source, keep));
+  }
+
+  fnc filter_next<T>(Stream<T> source, (fnc(T) => bool) keep): Future<Step<T>> {
+    return source.next().flat_map(|Step<T> step| -> filter_step<T>(source, keep, step));
+  }
+
+  fnc filter_step<T>(Stream<T> source, (fnc(T) => bool) keep, Step<T> step): Future<Step<T>> {
+    match step.item over
+      on Some(v) -> {
+        if keep(v); do return ready<Step<T>>(yielded<T>(v)); fi
+        return filter_next<T>(source, keep);
+      }
+      on None -> { return ready<Step<T>>(ended<T>()); }
+    end
+  }
+
+  fnc take_stream<T>(Stream<T> source, int count): Stream<T> {
+    let mut int left = count;
+    return new Stream<T>(|| : Future<Step<T>> -> {
+      if left <= 0; do return ready<Step<T>>(ended<T>()); fi
+      set left <- left - 1;
+      return source.next();
+    });
+  }
+
+  fnc skip_stream<T>(Stream<T> source, int count): Stream<T> {
+    let mut int left = count;
+    return new Stream<T>(|| : Future<Step<T>> -> {
+      val int drop_now = left;
+      set left <- 0;
+      return skip_next<T>(source, drop_now);
+    });
+  }
+
+  fnc skip_next<T>(Stream<T> source, int left): Future<Step<T>> {
+    if left <= 0; do return source.next(); fi
+    return source.next().flat_map(|Step<T> step| -> skip_step<T>(source, left, step));
+  }
+
+  fnc skip_step<T>(Stream<T> source, int left, Step<T> step): Future<Step<T>> {
+    if step.ended; do return ready<Step<T>>(ended<T>()); fi
+    return skip_next<T>(source, left - 1);
+  }
+
+  fnc zip_stream<A, B>(Stream<A> left, Stream<B> right): Stream<(A, B)> {
+    return new Stream<(A, B)>(|| -> left.next()
+        .flat_map(|Step<A> step| -> zip_right<A, B>(right, step)));
+  }
+
+  fnc zip_right<A, B>(Stream<B> right, Step<A> step): Future<Step<(A, B)>> {
+    match step.item over
+      on Some(a) -> { return right.next().map(|Step<B> other| -> zip_pair<A, B>(a, other)); }
+      on None -> { return ready<Step<(A, B)>>(ended<(A, B)>()); }
+    end
+  }
+
+  fnc zip_pair<A, B>(A a, Step<B> step): Step<(A, B)> {
+    match step.item over
+      on Some(b) -> { return yielded<(A, B)>((a, b)); }
+      on None -> { return ended<(A, B)>(); }
+    end
+  }
+
+  // `advance` owns the open inner stream: it installs `fresh` if given, then pulls.
+  fnc flat_map_stream<T, U>(Stream<T> source, (fnc(T) => Stream<U>) f): Stream<U> {
+    let mut Stream<U> inner = new Stream<U>(|| -> ready<Step<U>>(ended<U>()));
+    val advance = |Option<Stream<U>> fresh| : Future<Step<U>> -> {
+      match fresh over
+        on Some(s) -> { set inner = take! s; }
+        on None -> { }
+      end
+      return inner.next();
+    };
+    return new Stream<U>(|| -> advance(None)
+        .flat_map(|Step<U> step| -> flat_step<T, U>(source, f, advance, step)));
+  }
+
+  fnc flat_step<T, U>(Stream<T> source, (fnc(T) => Stream<U>) f,
+      (fnc(Option<Stream<U>>) => Future<Step<U>>) advance, Step<U> step): Future<Step<U>> {
+    if !step.ended; do return ready<Step<U>>(step); fi
+    return source.next().flat_map(|Step<T> outer| -> flat_open<T, U>(source, f, advance, outer));
+  }
+
+  fnc flat_open<T, U>(Stream<T> source, (fnc(T) => Stream<U>) f,
+      (fnc(Option<Stream<U>>) => Future<Step<U>>) advance, Step<T> outer): Future<Step<U>> {
+    match outer.item over
+      on Some(v) -> {
+        return advance(Some(f(v)))
+            .flat_map(|Step<U> step| -> flat_step<T, U>(source, f, advance, step));
+      }
+      on None -> { return ready<Step<U>>(ended<U>()); }
+    end
+  }
+
+  fnc collect_next<T>(Stream<T> source, Array<T> items, int left): Future<Result<Array<T>, Error>> {
+    return source.next().flat_map(|Step<T> step| -> collect_step<T>(source, items, left, step));
+  }
+
+  fnc collect_step<T>(Stream<T> source, Array<T> items, int left, Step<T> step): Future<Result<Array<T>, Error>> {
+    match step.item over
+      on Some(v) -> {
+        if left <= 0; do
+          return ready<Result<Array<T>, Error>>(Err(new Error("E_COLLECT_LIMIT: the stream has more items")));
+        fi
+        let mut Array<T> grown = take! items;
+        grown.add(v);
+        return collect_next<T>(source, take! grown, left - 1);
+      }
+      on None -> { return ready<Result<Array<T>, Error>>(Ok(items)); }
+    end
+  }
+
+  define class Arrival<T> as
+    pub let int origin;
+    pub let bool ended;
+    pub let Option<T> item;
+    constructor(int origin, bool ended, Option<T> item) {
+      self.origin = origin;
+      self.ended = ended;
+      self.item = item;
+    }
+  end
+
+  // Items from either source as they arrive. Order within a source is kept, and
+  // the stream ends when both have ended. Merge more by merging the result.
+  // `round` owns one open pull per source. It opens a pull only when the last
+  // item from that source has been delivered, so it holds at most one item each.
+  // The source that did not win last time is looked at first.
+  pub fnc merge<T>(Stream<T> left, Stream<T> right): Stream<T> {
+    let mut Future<Step<T>> from_left = ready<Step<T>>(ended<T>());
+    let mut Future<Step<T>> from_right = ready<Step<T>>(ended<T>());
+    let mut bool left_open = true;
+    let mut bool right_open = true;
+    let mut int won = 2;
+    let mut bool started = false;
+    val round = |bool spent| : Future<Arrival<T>> -> {
+      if spent && won == 0; do set left_open <- false; fi
+      if spent && won == 1; do set right_open <- false; fi
+      if left_open && (won == 0 || !started); do set from_left = left.next(); fi
+      if right_open && (won == 1 || !started); do set from_right = right.next(); fi
+      set started <- true;
+      if !left_open && !right_open; do
+        return ready<Arrival<T>>(new Arrival<T>(2, true, None));
+      fi
+      if !right_open; do return from_left.map(|Step<T> s| : Arrival<T> -> new Arrival<T>(0, s.ended, s.item.map(|T v| -> v))).map(|Arrival<T> a| : Arrival<T> -> {
+        set won <- a.origin;
+        return a;
+      }); fi
+      if !left_open; do return from_right.map(|Step<T> s| : Arrival<T> -> new Arrival<T>(1, s.ended, s.item.map(|T v| -> v))).map(|Arrival<T> a| : Arrival<T> -> {
+        set won <- a.origin;
+        return a;
+      }); fi
+      if won == 0; do
+        return Future.race([from_right.map(|Step<T> s| : Arrival<T> -> new Arrival<T>(1, s.ended, s.item.map(|T v| -> v))),
+            from_left.map(|Step<T> s| : Arrival<T> -> new Arrival<T>(0, s.ended, s.item.map(|T v| -> v)))]).map(|Arrival<T> a| : Arrival<T> -> {
+        set won <- a.origin;
+        return a;
+      });
+      fi
+      return Future.race([from_left.map(|Step<T> s| : Arrival<T> -> new Arrival<T>(0, s.ended, s.item.map(|T v| -> v))),
+          from_right.map(|Step<T> s| : Arrival<T> -> new Arrival<T>(1, s.ended, s.item.map(|T v| -> v)))]).map(|Arrival<T> a| : Arrival<T> -> {
+        set won <- a.origin;
+        return a;
+      });
+    };
+    return new Stream<T>(|| -> merge_next<T>(round, false));
+  }
+  fnc merge_next<T>((fnc(bool) => Future<Arrival<T>>) round, bool spent): Future<Step<T>> {
+    return round(spent).flat_map(|Arrival<T> a| -> merge_step<T>(round, a));
+  }
+  fnc merge_step<T>((fnc(bool) => Future<Arrival<T>>) round, Arrival<T> a): Future<Step<T>> {
+    match a.item over
+      on Some(v) -> { return ready<Step<T>>(yielded<T>(v)); }
+      on None -> {
+        if a.origin == 2; do return ready<Step<T>>(ended<T>()); fi
+        return merge_next<T>(round, true);
+      }
+    end
+  }
+end

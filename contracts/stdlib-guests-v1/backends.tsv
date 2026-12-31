@@ -4,3 +4,4 @@ backend	compile	run	witness
 java	{compiler} --check {src}	{compiler} {src}	exit
 rs	{compiler} {src} -o {out}	{runner} {out}	stdout
 llvm	{compiler} {src} {out}	{out}	exit
+cranelift	{compiler} {src} {out}	{out}	stdout

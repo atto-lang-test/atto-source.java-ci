@@ -21,6 +21,9 @@ on:
       - 'contracts/library-layers-v1.json'
       - 'tests/stdlib_profiles.rs'
       - 'tests/stdlib_ownership_spelling.rs'
+      - 'tests/virtual_members.rs'
+      - 'contracts/virtual-members-v1/**'
+      - 'library/ores.core/collections.atto'
       - 'tools/atto-stdlib/**'
       - 'tools/atto-guests/**'
       - 'contracts/stdlib-guests-v1/**'
@@ -31,6 +34,11 @@ on:
     branches: [main]
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: canonical-stdlib-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   byte-contract:
     runs-on: ubuntu-24.04
@@ -80,6 +88,10 @@ jobs:
         run: |
           rustc --edition=2021 --test -D warnings tests/stdlib_ownership_spelling.rs -o /tmp/atto-ownership-spelling
           /tmp/atto-ownership-spelling
+      - name: Members supplied by the language (Rust, host-only, NOT Atto guest)
+        run: |
+          rustc --edition=2021 --test -D warnings tests/virtual_members.rs -o /tmp/atto-virtual-members
+          /tmp/atto-virtual-members
       - name: Profile-aware vendoring and immutable source lock regressions
         run: |
           set -euo pipefail
@@ -97,7 +109,7 @@ jobs:
           cargo clippy --locked --manifest-path "$T" --all-targets -- -D warnings
           cargo test --locked --manifest-path "$T"
           # Raise the minimum when guests are added; it must not go down.
-          cargo run --locked --manifest-path "$T" -- coverage --min 126
+          cargo run --locked --manifest-path "$T" -- coverage --min 139
       - name: Shared C++20 allocator host test (NOT Atto guest)
         run: |
           cmake -S native -B /tmp/atto-common-native -DATTO_COMMON_SANITIZERS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo

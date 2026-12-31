@@ -48,6 +48,24 @@ fnc window(): int {
   return 0;
 }
 
+// These know only the shared interfaces.
+fnc room(collection.Bounded items): int { return items.capacity() - items.len(); }
+fnc wipe(mut collection.Clearable items): void { items.clear(); }
+fnc last(mut collection.Back<int> items): int { return items.pop_back().unwrap(); }
+
+fnc through_interfaces(): bool {
+  let mut deque.Deque ring = deque.new_deque(4);
+  // The ring wraps, so position 0 is not slot 0.
+  for (let int i = 0; i < 6; set i <- i + 1) do
+    if ring.is_full() do ring.pop_front(); fi
+    ring.push_back(i * 10);
+  done
+  if room(ring) != 0 || last(borrow! ring) != 50 || room(ring) != 1 do return false; fi
+  if collection.discard_front(borrow! ring, 1) != 1 || ring.front().unwrap() != 30 do return false; fi
+  wipe(borrow! ring);
+  return ring.is_empty() && room(ring) == 4;
+}
+
 pub fnc main(): int {
   let int model = window();
   if model != 0 do return 100 + model; fi
@@ -69,5 +87,6 @@ pub fnc main(): int {
   ring.clear();
   if !ring.is_empty() || ring.size() != 0 || ring.capacity() != 5 || ring.at(0).is_some() do return 13; fi
   if !ring.push_front(6) || ring.back().unwrap() != 6 do return 14; fi
+  if !through_interfaces() do return 15; fi
   return 42;
 }

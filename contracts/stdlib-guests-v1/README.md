@@ -30,6 +30,8 @@ cargo run --manifest-path tools/atto-guests/Cargo.toml -- run --backend rs \
 `backends.tsv` says how each compiler builds and runs a program. For Java the compiler is
 `java -cp <classes and jars> dev.oreslang.launcher.OresMain`. For LLVM it is
 `env ORESLANG_LLVMC=<oreslang-llvmc> ORES_NO_GC_IR_AUDIT=<audit tool> bash <atto-source.llvm>/scripts/compile-aot.sh`.
+For Cranelift it is `env ATTO_NATIVE_RUNTIME=<runtime> sh <atto-source.cranelift>/scripts/compile-nominal-aot.sh <orescranelift>`,
+where the runtime is `src/main/cpp/oreslang/runtime` in atto-source.llvm.
 Imported units are copied next to the
 program, and `"atto.<unit>"` imports point to those copies, so a run always tests the sources in
 this checkout, not the ones a compiler ships. A unit that declares no module is imported there with

@@ -1,6 +1,18 @@
 // Guest for stdlib/alloc/linked_list.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
+// These know only the shared interfaces.
+fnc wipe(mut collection.Clearable items): void { items.clear(); }
+fnc last(mut collection.Back<int> items): int { return items.pop_back().unwrap(); }
+
+fnc through_interfaces(): bool {
+  let mut linked_list.IntLinkedList list = linked_list.new_linked_list();
+  for (let int i = 0; i < 5; set i <- i + 1) do list.push_back(i); done
+  if last(borrow! list) != 4 || collection.discard_front(borrow! list, 3) != 3 || list.front().unwrap() != 3 do return false; fi
+  wipe(borrow! list);
+  return list.is_empty() && collection.discard_front(borrow! list, 1) == 0;
+}
+
 pub fnc main(): int {
   let mut linked_list.IntLinkedList list = linked_list.new_linked_list();
   if !list.is_empty() || list.len() != 0 || list.allocated_slots() != 0 do return 1; fi
@@ -41,5 +53,6 @@ pub fnc main(): int {
   if !list.is_empty() || list.contains(7) || list.to_array().size != 0 do return 19; fi
   list.push_front(4);
   if list.back().unwrap() != 4 || list.len() != 1 || list.allocated_slots() != 5 do return 20; fi
+  if !through_interfaces() do return 21; fi
   return 42;
 }

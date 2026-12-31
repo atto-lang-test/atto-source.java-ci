@@ -1,0 +1,198 @@
+// std/timer: real waiting on top of std/time.
+//
+// std/time decides when something is due: Duration, Instant, Deadline, Interval.
+// This unit adds the two things it leaves to the host, the clock and the wakeup,
+// and builds the timed stream operators from them. No second timer policy lives
+// here.
+//
+// A backend must supply process.monotonic_ns() and sleep(ms).
+//
+// Known limits:
+// - Wakeups have millisecond resolution and are never early.
+// - Atto cannot withdraw a sleep. A stream that is dropped leaves at most one
+//   sleep behind, which ends by itself.
+import module time from "atto.std/time";
+import module stream from "atto.std/stream";
+
+define module timer as
+  // The clock_id of every Instant made here.
+  pub fnc now(): time.Instant {
+    return time.instant(1, process.monotonic_ns());
+  }
+
+  // Settles once `wait` has passed.
+  pub fnc after(time.Duration wait): Future<void> {
+    val int due_ns = due_in(wait.nanos);
+    return task { await wake_at(due_ns); };
+  }
+
+  // 0, 1, 2, ... one per `period`. The first comes after one period. Ticks that
+  // nobody pulled in time are skipped, not queued.
+  pub fnc every(time.Duration period): stream.Stream<int> {
+    val int period_ns = positive(period.nanos);
+    let mut int due_ns = due_in(period_ns);
+    let mut int count = 0;
+    return new stream.Stream<int>(|| -> tick(due_ns).map(|int fired| : stream.Step<int> -> {
+      val int n = count;
+      set count <- count + 1;
+      set due_ns = next_tick(due_ns, period_ns);
+      return new stream.Step<int>(false, Some(n));
+    }));
+  }
+
+  // Pass an item through, then drop the ones that arrive within `period` of it.
+  pub fnc throttle<T>(stream.Stream<T> source, time.Duration period): stream.Stream<T> {
+    val int period_ns = positive(period.nanos);
+    let mut int next_ns = process.monotonic_ns();
+    return source.filter(|T item| : bool -> {
+      val int due_ns = next_tick(next_ns, period_ns);
+      if due_ns == next_ns; do return false; fi
+      set next_ns <- due_ns;
+      return true;
+    });
+  }
+
+  define class Turn<T> as
+    // 0 nothing to deliver yet, 1 deliver `item`, 2 ended
+    pub let int kind;
+    pub let Option<T> item;
+    constructor(int kind, Option<T> item) {
+      self.kind = kind;
+      self.item = item;
+    }
+  end
+
+  define class Arrival<T> as
+    // The wakeup fired, or the source settled: it failed, gave an item, or ended.
+    pub let bool woke;
+    pub let Option<Error> failure;
+    pub let Option<T> item;
+    constructor(bool woke, Option<Error> failure, Option<T> item) {
+      self.woke = woke;
+      self.failure = failure;
+      self.item = item;
+    }
+  end
+
+  // Deliver an item only once `quiet` has passed with no newer one, which would
+  // replace it. The time counts from when the item is read. When the source
+  // ends, the last item is delivered at once. A source failure fails that
+  // next() and keeps the waiting item for the following one.
+  // `turn` owns one open pull and one wakeup, however many items arrive. A
+  // wakeup that finds a later due time sleeps again for the rest.
+  pub fnc debounce<T>(stream.Stream<T> source, time.Duration quiet): stream.Stream<T> {
+    val int quiet_ns = positive(quiet.nanos);
+    let mut Future<List<Result<stream.Step<T>, Error>>> incoming = Future.all_settled([stream.ready<stream.Step<T>>(stream.ended<T>())]);
+    let mut Future<int> wakeup = stream.ready<int>(0);
+    let mut Option<T> held = None;
+    let mut bool holding = false;
+    let mut bool pulling = false;
+    let mut bool sleeping = false;
+    let mut bool finished = false;
+    let mut int due_ns = 0;
+    val turn = || : Future<Turn<T>> -> {
+      if finished; do
+        if !holding; do return stream.ready<Turn<T>>(new Turn<T>(2, None)); fi
+        set holding <- false;
+        return stream.ready<Turn<T>>(new Turn<T>(1, held.map(|T v| -> v)));
+      fi
+      if !pulling; do
+        set incoming = Future.all_settled([source.next()]);
+        set pulling <- true;
+      fi
+      if holding && !sleeping; do
+        set wakeup = tick(due_ns);
+        set sleeping <- true;
+      fi
+      val Future<Arrival<T>> next = if holding then Future.race([incoming.map(|List<Result<stream.Step<T>, Error>> r| : Arrival<T> -> arrival<T>(r.get(0))), wakeup.map(|int fired| : Arrival<T> -> new Arrival<T>(true, None, None))]) else incoming.map(|List<Result<stream.Step<T>, Error>> r| : Arrival<T> -> arrival<T>(r.get(0))) fi;
+      return next.map(|Arrival<T> a| : Turn<T> -> {
+        if a.woke; do
+          set sleeping <- false;
+          if left_ms(due_ns) > 0; do return new Turn<T>(0, None); fi
+          set holding <- false;
+          return new Turn<T>(1, held.map(|T v| -> v));
+        fi
+        set pulling <- false;
+        match a.failure over
+          on Some(e) -> { throw! e; }
+          on None -> { }
+        end
+        match a.item over
+          on Some(v) -> {
+            set held = Some(v);
+            set holding <- true;
+            set due_ns = due_in(quiet_ns);
+          }
+          on None -> { set finished <- true; }
+        end
+        return new Turn<T>(0, None);
+      });
+    };
+    return new stream.Stream<T>(|| -> debounce_next<T>(turn));
+  }
+
+  fnc arrival<T>(Result<stream.Step<T>, Error> settled): Arrival<T> {
+    match settled over
+      on Ok(step) -> {
+        match step.item over
+          on Some(v) -> { return new Arrival<T>(false, None, Some(v)); }
+          on None -> { return new Arrival<T>(false, None, None); }
+        end
+      }
+      on Err(e) -> { return new Arrival<T>(false, Some(e), None); }
+    end
+  }
+
+  fnc debounce_next<T>((fnc() => Future<Turn<T>>) turn): Future<stream.Step<T>> {
+    return turn().flat_map(|Turn<T> t| -> debounce_step<T>(turn, t));
+  }
+
+  fnc debounce_step<T>((fnc() => Future<Turn<T>>) turn, Turn<T> t): Future<stream.Step<T>> {
+    match t.item over
+      on Some(v) -> { return stream.ready<stream.Step<T>>(stream.yielded<T>(v)); }
+      on None -> {
+        if t.kind == 2; do return stream.ready<stream.Step<T>>(stream.ended<T>()); fi
+        return debounce_next<T>(turn);
+      }
+    end
+  }
+
+  fnc positive(int period_ns): int {
+    if period_ns <= 0; do throw! new Error("E_TIMER_PERIOD: the period must be more than zero"); fi
+    return period_ns;
+  }
+
+  fnc due_in(int wait_ns): int {
+    return time.deadline_after(now(), time.nanoseconds(wait_ns).unwrap()).unwrap().due.ticks_ns;
+  }
+
+  // The next due time of a time.Interval polled now, or `due_ns` if not due yet.
+  fnc next_tick(int due_ns, int period_ns): int {
+    let mut time.Interval every = time.interval(time.instant(1, due_ns), time.nanoseconds(period_ns).unwrap());
+    val fired = every.poll(now()).unwrap();
+    return every.next_due().unwrap().ticks_ns;
+  }
+
+  fnc left_ms(int due_ns): int {
+    val time.Deadline deadline = time.deadline_after(time.instant(1, due_ns), time.nanoseconds(0).unwrap()).unwrap();
+    return deadline.remaining(now()).unwrap().as_ms_ceil();
+  }
+
+  // One sleep is at most a day, so a longer wait takes several.
+  susp fnc wake_at(int due_ns): void {
+    let mut int left = left_ms(due_ns);
+    while left > 0 {
+      await sleep(if left > 86400000 then 86400000 else left fi);
+      set left = left_ms(due_ns);
+    }
+    return;
+  }
+
+  // wake_at as a value, because a Future<void> cannot be mapped.
+  fnc tick(int due_ns): Future<int> {
+    return task {
+      await wake_at(due_ns);
+      return due_ns;
+    };
+  }
+end

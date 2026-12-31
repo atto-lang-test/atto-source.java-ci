@@ -758,7 +758,11 @@ fn declared_functions(source: &str) -> BTreeSet<String> {
 
 /// The name after `define module`, which is not always the file name.
 fn declared_module(source: &str) -> Option<&str> {
-    source.lines().find_map(|line| line.trim().strip_prefix("define module ")?.split_whitespace().next())
+    source.lines().find_map(|line| {
+        let line = line.trim();
+        let named = ["define module ", "define pub module ", "pub define module "];
+        named.iter().find_map(|prefix| line.strip_prefix(prefix))?.split_whitespace().next()
+    })
 }
 
 /// A guest calls every public function of its unit, so a new export cannot
@@ -808,7 +812,9 @@ fn guest_fixtures_call_every_public_function() {
                 uncalled.push(format!("{unit}.{name}"));
             }
         }
-        assert!(guest.contains("pub fnc main(): int"), "{unit}: guest has no main");
+        // A guest that awaits has a suspending main.
+        let main = ["pub fnc main(): int", "pub susp fnc main(): int"];
+        assert!(main.iter().any(|m| guest.contains(m)), "{unit}: guest has no main");
         seen.insert(unit);
     }
     assert!(uncalled.is_empty(), "no guest calls {uncalled:?}");
@@ -820,6 +826,7 @@ fn guest_fixtures_call_every_public_function() {
 #[test]
 fn declared_module_reads_the_name_in_the_source() {
     assert_eq!(declared_module("// x\ndefine module ProcessPolicy as\n"), Some("ProcessPolicy"));
+    assert_eq!(declared_module("define pub module json_text as\n"), Some("json_text"));
     assert_eq!(declared_module("pub fnc a(): int {"), None);
 }
 

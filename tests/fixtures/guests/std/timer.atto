@@ -1,0 +1,95 @@
+// Guest for stdlib/std/timer.atto. Append this file to the unit, compile, and call
+// main(): 42 is success, any other value names the failing check. The gaps are
+// wide so that a slow machine changes nothing.
+
+// Order-sensitive digest: 1, 2, 3 gives 123.
+fnc digits(int acc, int x): int { return acc * 10 + x; }
+
+fnc refuse_two(int x): int {
+  if x == 2; do throw! new Error("two"); fi
+  return x;
+}
+
+fnc span(int ms): time.Duration { return time.milliseconds(ms).unwrap(); }
+
+fnc zero_period_refused(): bool {
+  try {
+    val never = timer.every(span(0));
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+
+pub susp fnc main(): int {
+  // A wait is never early, and no wait settles at once.
+  val int began = timer.now().ticks_ns;
+  await timer.after(span(50));
+  if timer.now().ticks_ns - began < 50000000; do return 2; fi
+  await timer.after(span(0));
+
+  // One tick per period, numbered from 0, the first after a full period.
+  val int from_here = timer.now().ticks_ns;
+  if await timer.every(span(40)).take(3).fold<int>(7, digits) != 7012; do return 3; fi
+  if timer.now().ticks_ns - from_here < 120000000; do return 4; fi
+  if !zero_period_refused(); do return 5; fi
+
+  // throttle keeps the first of a burst, and opens again after the period.
+  val Channel<int> fast = Channel.new<int>(9);
+  let Future<int> fast_writer = task {
+    writech fast, 1;
+    writech fast, 2;
+    writech fast, 3;
+    await sleep(1500);
+    writech fast, 4;
+    writech fast, 5;
+    fast.close();
+    return 0;
+  };
+  if await timer.throttle<int>(stream.from_ch<int>(fast), span(500)).fold<int>(0, digits) != 14; do return 6; fi
+
+  // debounce keeps the last of a burst. The end delivers the last item at once.
+  val Channel<int> burst = Channel.new<int>(9);
+  let Future<int> burst_writer = task {
+    writech burst, 1;
+    writech burst, 2;
+    writech burst, 3;
+    await sleep(1500);
+    writech burst, 4;
+    writech burst, 5;
+    burst.close();
+    return 0;
+  };
+  if await timer.debounce<int>(stream.from_ch<int>(burst), span(400)).fold<int>(0, digits) != 35; do return 7; fi
+  val Channel<int> last = Channel.new<int>(2);
+  writech last, 8;
+  last.close();
+  val int ending = timer.now().ticks_ns;
+  if await timer.debounce<int>(stream.from_ch<int>(last), time.seconds(60).unwrap()).fold<int>(0, digits) != 8; do return 8; fi
+  if timer.now().ticks_ns - ending > 30000000000; do return 9; fi
+
+  // A steady flow keeps moving the due time, so only its last item arrives.
+  val Channel<int> steady = Channel.new<int>(1);
+  let Future<int> steady_writer = task {
+    let mut int i = 1;
+    while i <= 6 {
+      writech steady, i;
+      await sleep(100);
+      set i <- i + 1;
+    }
+    steady.close();
+    return 0;
+  };
+  if await timer.debounce<int>(stream.from_ch<int>(steady), span(1500)).fold<int>(0, digits) != 6; do return 10; fi
+
+  // A source failure fails that pull. The next one goes on with the source.
+  val Channel<int> flaky = Channel.new<int>(4);
+  writech flaky, 1;
+  writech flaky, 2;
+  writech flaky, 3;
+  flaky.close();
+  val risky = timer.debounce<int>(stream.from_ch<int>(flaky).map<int>(refuse_two), span(300));
+  val failed = await Future.all_settled([risky.next()]);
+  if failed.get(0).is_ok() || await risky.fold<int>(0, digits) != 3; do return 11; fi
+  return 42;
+}

@@ -32,15 +32,15 @@ define module zset_weights as
     let int lo = 0 - 9223372036854775807 - 1;
     if a > 0 do
       if b > 0 do
-        if a > hi / b do return None; fi
+        if a > Integer.div_trunc(hi, b) do return None; fi
       else
-        if b < lo / a do return None; fi
+        if b < Integer.div_trunc(lo, a) do return None; fi
       fi
     else
       if b > 0 do
-        if a < lo / b do return None; fi
+        if a < Integer.div_trunc(lo, b) do return None; fi
       else
-        if a < hi / b do return None; fi
+        if a < Integer.div_trunc(hi, b) do return None; fi
       fi
     fi
     return Some(a * b);

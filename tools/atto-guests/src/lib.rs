@@ -166,7 +166,9 @@ fn declares_module(source: &str) -> bool {
         let line = line.trim_start();
         line.strip_prefix("pub ")
             .unwrap_or(line)
-            .starts_with("define module ")
+            .strip_prefix("define ")
+            .map(|rest| rest.strip_prefix("pub ").unwrap_or(rest))
+            .is_some_and(|rest| rest.starts_with("module "))
     })
 }
 

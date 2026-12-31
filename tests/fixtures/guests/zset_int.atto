@@ -7,14 +7,14 @@ fnc list(int a, int b, int c, int d): Array<int> {
   made.add(b);
   made.add(c);
   made.add(d);
-  return made;
+  return take! made;
 }
 
 fnc pair(int key, int weight): Array<int> {
   let mut Array<int> made = new Array<int>();
   made.add(key);
   made.add(weight);
-  return made;
+  return take! made;
 }
 
 fnc empty(): Array<int> { return new Array<int>(); }

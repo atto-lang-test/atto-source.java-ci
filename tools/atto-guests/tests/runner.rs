@@ -175,12 +175,13 @@ fn imports_are_staged_and_counted_in_the_digest() {
     let tree = Tree::new(&[
         (
             "stdlib/std/top.atto",
-            "import module mid from \"atto.alloc/mid\";\nbody\n",
+            "import module mid from \"atto.alloc/mid\";\nimport module shown from \"atto.core/shown\";\nbody\n",
         ),
         (
             "stdlib/alloc/mid.atto",
             "import module low from \"atto.core/a/low\";\ndefine module mid as\nend\n",
         ),
+        ("stdlib/core/shown.atto", "define pub module shown as\nend\n"),
         // No declared module, so this one can only be imported as a namespace.
         ("stdlib/core/a/low.atto", "low\n"),
         (&guest("top"), "guest \"atto.core/a/low\"\n"),
@@ -189,7 +190,7 @@ fn imports_are_staged_and_counted_in_the_digest() {
     let before = compose();
     assert_eq!(
         before.main,
-        "import module mid from \"./alloc__mid.atto\";\nbody\nguest \"atto.core/a/low\"\n"
+        "import module mid from \"./alloc__mid.atto\";\nimport module shown from \"./core__shown.atto\";\nbody\nguest \"atto.core/a/low\"\n"
     );
     assert_eq!(
         before.imports["alloc__mid.atto"],

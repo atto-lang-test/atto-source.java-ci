@@ -1,0 +1,103 @@
+// Guest for stdlib/std/stream.atto. Append this file to the unit, compile, and call
+// main(): 42 is success, any other value names the failing check.
+
+fnc numbers(int count): Channel<int> {
+  val Channel<int> ch = Channel.new<int>(16);
+  for (let int i = 1; i <= count; set i <- i + 1) do
+    val written = try writech ch, i;
+  done
+  ch.close();
+  return ch;
+}
+
+// Order-sensitive digest: 1, 2, 3 gives 123.
+fnc digits(int acc, int x): int { return acc * 10 + x; }
+
+fnc twice(int x): stream.Stream<int> {
+  val Channel<int> ch = Channel.new<int>(2);
+  val first = try writech ch, x;
+  val second = try writech ch, x + 5;
+  ch.close();
+  return stream.from_ch<int>(ch);
+}
+
+fnc refuse_two(int x): int {
+  if x == 2; do throw! new Error("two"); fi
+  return x;
+}
+
+pub susp fnc main(): int {
+  // A drained, closed channel ends the stream, and it stays ended.
+  val plain = stream.from_ch<int>(numbers(1));
+  val a = await plain.next();
+  val b = await plain.next();
+  val c = await plain.next();
+  if a.ended || !b.ended || !c.ended || a.item.unwrap_or(0) != 1; do return 2; fi
+
+  // map, filter, skip and take compose in order.
+  if await stream.from_ch<int>(numbers(6)).filter(|int x| -> x != 2).map(|int x| -> x + 1).skip(1).take(3).fold<int>(0, digits) != 456; do return 3; fi
+
+  // take never pulls past its count; take(0) reads nothing.
+  val Channel<int> open = Channel.new<int>(4);
+  writech open, 7;
+  writech open, 8;
+  if await stream.from_ch(open).take(1).fold<int>(0, digits) != 7; do return 4; fi
+  if await stream.from_ch(open).take(0).fold<int>(5, digits) != 5; do return 5; fi
+  if (readch open) != 8; do return 6; fi
+
+  // flat_map keeps inner streams whole and in order.
+  if await stream.from_ch<int>(numbers(2)).flat_map<int>(twice).fold<int>(0, digits) != 1627; do return 7; fi
+
+  // collect: exact size is Ok, one more is Err, never a shortened list.
+  val exact = await stream.from_ch<int>(numbers(3)).collect(3);
+  val too_many = await stream.from_ch<int>(numbers(4)).collect(3);
+  if exact.is_err() || too_many.is_ok(); do return 8; fi
+
+  // zip ends with the shorter side and takes nothing from the right after the left ends.
+  val Channel<int> right = Channel.new<int>(4);
+  writech right, 4;
+  writech right, 5;
+  val pairs = stream.from_ch<int>(numbers(1)).zip<int>(stream.from_ch(right));
+  val p1 = await pairs.next();
+  val p2 = await pairs.next();
+  if p1.ended || !p2.ended || (readch right) != 5; do return 9; fi
+
+  // merge takes turns when both sides are ready, and outlives the shorter one.
+  if await stream.merge<int>(stream.from_ch<int>(numbers(3)), stream.from_ch<int>(numbers(1))).fold<int>(0, digits) != 1123; do return 10; fi
+
+  // merge does not wait for a silent side.
+  val Channel<int> silent = Channel.new<int>(1);
+  val early = await stream.merge<int>(stream.from_ch(silent), stream.from_ch<int>(numbers(1))).next();
+  if early.item.unwrap_or(0) != 1; do return 11; fi
+
+  // None is an item, not the end.
+  val Channel<Option<int>> maybe = Channel.new<Option<int>>(2);
+  writech maybe, None;
+  writech maybe, Some(3);
+  maybe.close();
+  if await stream.from_ch<Option<int>>(maybe).fold(0, |int n, Option<int> x| -> n + 1) != 2; do return 12; fi
+
+  // A throwing callback fails the reduction.
+  val failed = await Future.all_settled([stream.from_ch<int>(numbers(3)).map<int>(refuse_two).fold<int>(0, digits)]);
+  if failed.get(0).is_ok(); do return 13; fi
+
+  // Long streams do not run out of stack.
+  val Channel<int> long = Channel.new<int>(8);
+  let Future<void> producer = task {
+    let mut int i = 0;
+    while i < 3000 {
+      writech long, 1;
+      set i <- i + 1;
+    }
+    long.close();
+    return;
+  };
+  if await stream.from_ch(long).filter(|int x| -> x == 1).fold(0, |int n, int x| -> n + x) != 3000; do return 14; fi
+  await producer;
+  // The pieces a custom source is made of.
+  val one = await stream.ready<stream.Step<int>>(stream.yielded<int>(5));
+  if one.ended || one.item.unwrap_or(0) != 5; do return 15; fi
+  val stop_here = stream.ended<int>();
+  if !stop_here.ended || stop_here.item.is_some(); do return 16; fi
+  return 42;
+}

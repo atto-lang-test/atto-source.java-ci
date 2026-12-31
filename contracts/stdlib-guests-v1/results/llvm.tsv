@@ -1,11 +1,11 @@
 # compiler revision: a5594f9351397ea71c5794b306d4877e06a289cc
 unit	status	detail	source	guest
-actor/actor_heap	rejected	oreslang-llvmc: expected val or final for native nested class field at byte 744 [file: main.atto]	b9ad1fb5e9820787	4d1e7b1455eccfd4
+actor/actor_heap	rejected	oreslang-llvmc: expected val or final for native nested class field at byte 744 [file: main.atto]	1794a8b0bab965e3	4d1e7b1455eccfd4
 actor/code_lease	rejected	oreslang-llvmc: native scalar constructor must be the last class member at byte 963 [file: main.atto]	4c67ff64352fca9f	f8e0b4407e80f659
 actor/deployment	rejected	oreslang-llvmc: NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: native import namespace requires a verified manifest package index and per-provider linker at byte 1462 [	6b92487b133dd7b7	46170696d6c3bc32
 actor/perf_ids	pass		1a13765868717adb	3da112ebf461b275
 actor/policy	pass		df47d0510ee38fbb	4167889977167d47
-alloc/allocator	rejected	oreslang-llvmc: native projection requires a named owner [file: main.atto]	4e6019d79b11fc06	89844d10e59462e9
+alloc/allocator	rejected	oreslang-llvmc: native projection requires a named owner [file: main.atto]	cc7a940f95141c18	89844d10e59462e9
 alloc/arc	pass		48ca43ecc0b1f63b	3a3fc314be2c5a6e
 alloc/arena	rejected	oreslang-llvmc: native match needs an Option or Result subject [file: main.atto]	c7111295f7080bd8	1ee31b6ac2858321
 alloc/bounds	pass		ce7c526c96187170	85b75c556c38a1d1
@@ -18,14 +18,15 @@ alloc/linked_list	rejected	oreslang-llvmc: expected '{' at byte 4972 [file: main
 alloc/perf_trace_buffer	rejected	oreslang-llvmc: expected ')' at byte 2832 [file: main.atto]	d6509af9dcc740cb	24cee99db5bf1a4f
 alloc/policy/arena_lifecycle	pass		e0b2941ef3158cd3	2ab2beffcbbdf695
 alloc/policy/vec	rejected	oreslang-llvmc: expected 'as' at byte 664 [file: main.atto]	7c182624a62dc494	01bbd0acbb96d528
-alloc/pool	rejected	oreslang-llvmc: native realtime source loop requires verified LLVM continuation lowering at byte 1138 [file: main.atto]	a4d78e9bfa0faf14	07a27b09ee702410
+alloc/pool	rejected	oreslang-llvmc: native realtime source loop requires verified LLVM continuation lowering at byte 1138 [file: main.atto]	090373bd30aaa3a1	07a27b09ee702410
 alloc/reactive	rejected	oreslang-llvmc: NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: native import namespace requires a verified manifest package index and per-provider linker at byte 86 [fi	a8eb923e60467156	6aebdaf176dd1ccf
 alloc/region	pass		57d16911373c3f97	fde1ba4053b04d60
 alloc/secure	rejected	oreslang-llvmc: native terminal try supports only return guards and final return at byte 3138 [file: main.atto]	e6e767c225fbe313	4500aac09f437909
 alloc/set	pass		97d852ee02d36d16	0a2f9032216b5a73
-alloc/slab	rejected	oreslang-llvmc: expected val or final for native nested class field at byte 585 [file: main.atto]	c29c5cf916f3fe5c	479375ee2e202578
+alloc/slab	rejected	oreslang-llvmc: expected val or final for native nested class field at byte 585 [file: main.atto]	a92a06713a849bad	479375ee2e202578
 alloc/small_ascii_builder	rejected	oreslang-llvmc: expected 'new' at byte 1572 [file: main.atto]	4fab8a0dc79fe5ce	87d26ee04a4d0bf4
 alloc/stats	rejected	oreslang-llvmc: native terminal try supports only return guards and final return at byte 3552 [file: main.atto]	ed6e43c08225411b	07d6c184a04be571
+alloc/string	rejected	oreslang-llvmc: expected non-keyword identifier at byte 514 [file: main.atto]	78877e812c9ffca3	66e2dac5e726aee6
 alloc/task	rejected	oreslang-llvmc: native terminal try supports only return guards and final return at byte 4619 [file: main.atto]	4edfc9d313a5a953	6bb52d6f9dd309fd
 alloc/text_convert	rejected	oreslang-llvmc: native inferred scalar cannot reinterpret a nominal/aggregate/borrow handle [file: main.atto]	584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	rejected	oreslang-llvmc: expected 'new' at byte 694 [file: main.atto]	18fa78c0f6cb0a90	f32aa76af764d16f
@@ -35,7 +36,7 @@ core/arena_plan	pass		b45b6b17b04ba081	00f5b62bb67ba3a0
 core/ascii	pass		fe83b6df871f7b1b	234456582ac6434e
 core/atomic	pass		61b2d95f840d4917	88f52974c0979573
 core/bits	rejected	oreslang-llvmc: native tilde map/record literal unsupported until typed aggregate and ownership lowering at byte 575 [file: main.atto]	ed5beca1b1bd14cb	5cfde1b26ccf722e
-core/borrow_admission	pass		0d47015b96360c8b	209c37a2125b367f
+core/borrow_admission	pass		0d47015b96360c8b	a47e23102eddf7be
 core/borrow_ranges	pass		915d4c770a38ff69	8600c49138f451d5
 core/budget_growth_v2	pass		3158c6b1ebedb26f	2b6ec42242e0a317
 core/byte_bounds	pass		dbddba0c210c282b	ea9623aefca41eed
