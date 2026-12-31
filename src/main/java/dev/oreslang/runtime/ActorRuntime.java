@@ -1045,7 +1045,31 @@ public final class ActorRuntime implements AutoCloseable {
 
     private final UUID allocationRuntimeId = UUID.randomUUID();
     private final UUID runtimeInstanceId = UUID.randomUUID();
+    private final java.security.SecureRandom actorIdRandom = newActorIdGenerator();
     private final AtomicLong nextActorGeneration = new AtomicLong(1);
+
+    // UUID.randomUUID() can refill NativePRNG from a file while the supervisor
+    // owns CONTROL and the runtime lifecycle lock. Instantiate the JDK DRBG
+    // per runtime and force its first seed during bootstrap. Keep this state
+    // out of static initializers and native-image build-time initialization.
+    private static java.security.SecureRandom newActorIdGenerator() {
+        try {
+            var random = java.security.SecureRandom.getInstance("DRBG");
+            random.nextBytes(new byte[16]);
+            return random;
+        } catch (java.security.NoSuchAlgorithmException unsupported) {
+            throw new IllegalStateException("actor IDs require a DRBG provider", unsupported);
+        }
+    }
+
+    private ActorId nextActorId() {
+        byte[] bytes = new byte[16];
+        actorIdRandom.nextBytes(bytes);
+        bytes[6] = (byte) ((bytes[6] & 0x0f) | 0x40); // UUID version 4
+        bytes[8] = (byte) ((bytes[8] & 0x3f) | 0x80); // IETF variant
+        var data = ByteBuffer.wrap(bytes);
+        return new ActorId(new UUID(data.getLong(), data.getLong()));
+    }
     /** Stable *runtime-local* WAL actor slot, never a persistent database identity. */
     private final AtomicLong nextStorageActorOrdinal = new AtomicLong(1);
     /** ExecutionId runtime domain shared by every actor dispatch of this runtime. */
@@ -4628,6 +4652,15 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     /**
+     * Run a task on this actor's own serialized turn. False if the actor is no
+     * longer running. A task that throws fails the actor, like any other turn.
+     */
+    boolean enqueueOnTurn(ActorRef<?> ref, Runnable task) {
+        ActorCell<?> cell = actors.get(ref.id());
+        return cell != null && cell.ref == ref && enqueueContinuation(cell, task);
+    }
+
+    /**
      * Host-owned external event admitted onto an actual actor turn. The event
      * still passes through the CURRENT mainline continuation ledger, including
      * its hard budget, STOP draining and generation fencing. No guest code or
@@ -4906,6 +4939,9 @@ public final class ActorRuntime implements AutoCloseable {
         // deregistration, mailbox/accounting cleanup, and done notification.
         // It belongs to the ref so lookup removal cannot race host waiters.
         private final CountDownLatch retirementBarrier = new CountDownLatch(1);
+        // An abnormal exit can still release its resources successfully. This is
+        // independent of the one-shot clean-retirement claim used by hosts.
+        private volatile boolean releasedForRestart;
         // Conservative host-only one-shot acknowledgement. Never inferred from done().
         private final AtomicBoolean cleanRetirementAvailable = new AtomicBoolean();
         private volatile ActorOutputStream<Object> outputStream;
@@ -4930,6 +4966,10 @@ public final class ActorRuntime implements AutoCloseable {
             return new ActorAddress(runtimeInstanceId, id, generation, kind, "local-process");
         }
         private boolean ownedBy(ActorRuntime runtime) { return ActorRuntime.this == runtime; }
+        boolean releasedForRestart() {
+            return releasedForRestart;
+        }
+
         public boolean isAlive() { return ActorRuntime.this.isAlive(this); }
 
         /**
@@ -8373,7 +8413,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // All potentially throwing incarnation construction belongs
                 // inside the same rollback boundary as actor registration.
                 // Otherwise generation/control reservation leaks are possible.
-                id = ActorId.create();
+                id = nextActorId();
                 generation = nextActorGeneration.getAndIncrement();
                 if (generation <= 0) {
                     throw new IllegalStateException("actor generation sequence exhausted");
@@ -11696,6 +11736,13 @@ public final class ActorRuntime implements AutoCloseable {
         /** Separate pre-reserved child terminal CONTROL plane. */
         private final ActorSupervisorControlLane childControl =
                 new ActorSupervisorControlLane(dispatcherConfig.maxActors());
+        // Coalesced wakeup only. Restart authority stays with the parent's
+        // serialized turn and its exact set of retiring child refs.
+        private boolean directorRetirementPending;
+        // A nested supervisor may itself be stopping while its children drain
+        // done callbacks. Removing a child edge cannot release that subtree.
+        private int pendingDirectorRetirements;
+        private volatile boolean finalizationFailed;
         private final AtomicLong supervisorFairnessYields = new AtomicLong();
         private int consecutiveSupervisorControls;
         private final Set<OresFuture<?>> pendingOperations = ConcurrentHashMap.newKeySet();
@@ -12588,7 +12635,8 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean hasQueuedWorkLocked() {
             return !sourceTaskMailbox.isEmpty()
                     || (!stopped.get() && (!continuationMailbox.isEmpty()
-                            || (!sourceReceiveSuspended && childControl.hasPending())
+                            || (!sourceReceiveSuspended
+                                && (childControl.hasPending() || directorRetirementPending))
                             || userMailRunnableLocked()
                             || (pendingUpgrade != null && generationDrainedLocked())));
         }
@@ -12824,6 +12872,7 @@ public final class ActorRuntime implements AutoCloseable {
                     || pendingStopFutureNotifications != 0
                     || pendingStopDrainNotifications != 0
                     || pendingChildStopDispatches != 0
+                    || pendingDirectorRetirements != 0
                     || pendingCleanupFutures != 0
                     || activeTurns != 0
                     || scheduled.get()
@@ -13143,6 +13192,32 @@ public final class ActorRuntime implements AutoCloseable {
                 ref.retirementBarrier.countDown();
             }
             synchronized (lifecycleLock) { lifecycleLock.notifyAll(); }
+            if (parent != null && parent.behaviorFactory instanceof SupervisorStrategy.SupervisorFactory<?>) {
+                // childFinalized publishes CONTROL before done callbacks and
+                // the host barrier. A notice alone cannot authorize replacement.
+                ref.releasedForRestart = virtualPhysicalCleanupComplete && actorAndGroupDeregistered
+                        && parentReleased && !finalizationFailed;
+                parent.signalDirectorRetirement(ref.releasedForRestart);
+            }
+        }
+
+        private void signalDirectorRetirement(boolean released) {
+            boolean reschedule = false;
+            synchronized (lifecycleLock) {
+                pendingDirectorRetirements--;
+                if (!released) {
+                    recordFinalizationFailure(new IllegalStateException("supervised child cleanup incomplete"));
+                }
+                if (stopped.get()) {
+                    finalizeStopLocked();
+                } else if (!directorRetirementPending) {
+                    directorRetirementPending = true;
+                    reschedule = true;
+                }
+            }
+            // A stopped director may have been waiting only for this child.
+            completeFinalizationOutsideLock();
+            if (reschedule) schedule();
         }
 
         private void sourceTaskCleanupQuiesced() {
@@ -13160,6 +13235,9 @@ public final class ActorRuntime implements AutoCloseable {
                 if (!children.remove(child)) {
                     throw new IllegalStateException(
                             "duplicate or foreign child finalization for " + child.ref.id());
+                }
+                if (behaviorFactory instanceof SupervisorStrategy.SupervisorFactory<?>) {
+                    pendingDirectorRetirements++;
                 }
                 ActorFailureNotice notice =
                         child.ref.terminalFailureNotice.get();
@@ -13668,6 +13746,7 @@ public final class ActorRuntime implements AutoCloseable {
                     boolean sourceTaskCommand;
                     ActorSupervisorControlLane.Delivery controlDelivery = null;
                     ActorFailureNotice controlNotice = null;
+                    boolean checkRetirements = false;
                     PendingUpgrade<M> upgradeToRun = null;
                     synchronized (lifecycleLock) {
                         // Stop closes user mail and freezes CONTROL admission
@@ -13699,8 +13778,12 @@ public final class ActorRuntime implements AutoCloseable {
                             if (!sourceReceiveSuspended && !fairnessYield) {
                                 controlDelivery = childControl.poll().orElse(null);
                                 if (controlDelivery != null) controlNotice = controlDelivery.notice();
+                                if (controlDelivery == null && directorRetirementPending) {
+                                    directorRetirementPending = false;
+                                    checkRetirements = true;
+                                }
                             }
-                            if (controlNotice == null) {
+                            if (controlNotice == null && !checkRetirements) {
                                 envelope = continuationMailbox.tryRead().orElse(null);
                                 // A pending hot upgrade freezes admission of new user mail
                                 // (spec ch. 27 rule 10); generation N keeps draining.
@@ -13719,6 +13802,19 @@ public final class ActorRuntime implements AutoCloseable {
                                 }
                             }
                         }
+                    }
+
+                    if (checkRetirements) {
+                        // Run outside lifecycleLock. Failures already in CONTROL
+                        // have been settled, freeing their reserved child slots.
+                        if (finalizationFailed) {
+                            throw new IllegalStateException("supervised child cleanup incomplete");
+                        }
+                        if (behavior instanceof SupervisorStrategy.Supervisor<M> director) {
+                            director.resumeRestarts(context, childControl::hasPending);
+                        }
+                        processed++;
+                        continue;
                     }
 
                     if (upgradeToRun != null) {
@@ -14135,6 +14231,7 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         private void recordFinalizationFailure(Throwable failure) {
+            finalizationFailed = true;
             Throwable original = ref.terminationCause.get();
             if (original == null && ref.terminationCause.compareAndSet(null, failure)) return;
             original = ref.terminationCause.get();
