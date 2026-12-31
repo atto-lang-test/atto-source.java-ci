@@ -432,6 +432,13 @@ public final class Parser {
         }
     }
 
+    /**
+     * The method being parsed declares {@code using state.read/write}. Its
+     * guards run on the leased state region (SealedScalarState); without the
+     * clause a guard is lowered in place by SealedActorState.
+     */
+    private boolean declaresStateAuthority;
+
     /** Whether `(critical-read|critical-write |s| ->` starts at {@code open}. */
     private boolean actorGuardAt(int open) {
         if (open + 7 >= tokens.size() || tokens.get(open).type() != LPAREN
@@ -4426,7 +4433,8 @@ public final class Parser {
                 ? parseReturnType(annotations)
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
-        if (matchContextualIdentifier("using")) {
+        declaresStateAuthority = matchContextualIdentifier("using");
+        if (declaresStateAuthority) {
             annotations = new ArrayList<>(annotations);
             java.util.Set<String> modes = new java.util.HashSet<>();
             do {
@@ -6511,7 +6519,7 @@ public final class Parser {
             match(SEMICOLON);
             return lowered instanceof Ast.Stmt statement ? statement : new Ast.ExprStmt((Ast.Expr) lowered);
         }
-        if (check(SELF) && actorGuardAt(current + 3) && (guardWrites(current + 3)
+        if (!declaresStateAuthority && check(SELF) && actorGuardAt(current + 3) && (guardWrites(current + 3)
                 || tokens.get(current + 11).type() == LBRACE)) {
             current += 3; // self.handle_state
             Ast.Stmt guard = (Ast.Stmt) parseActorGuard(true);
@@ -12059,7 +12067,7 @@ public final class Parser {
         rejectUnsupportedActorFactory(callee);
         if (callee instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr owner
                 && owner.name().equals("self") && member.member().equals("handle_state")
-                && matchContextualIdentifier("critical")) {
+                && declaresStateAuthority && matchContextualIdentifier("critical")) {
             consume(MINUS, "state guard requires critical-read or critical-write");
             String mode = consumeMemberName();
             if (!mode.equals("read") && !mode.equals("write")) throw error(previous(), "invalid critical state mode");
@@ -12177,7 +12185,7 @@ public final class Parser {
                 expr = parseCanonicalOf(canonicalOfFactory(expr));
             } else if (expr instanceof Ast.MemberExpr guard && guard.member().equals("handle_state")
                     && guard.receiver() instanceof Ast.NameExpr owner && owner.name().equals("self")
-                    && actorGuardAt(current)) {
+                    && !declaresStateAuthority && actorGuardAt(current)) {
                 expr = (Ast.Expr) parseActorGuard(false);
             } else if (match(LPAREN)) {
                 expr = parseOrdinaryCall(expr, RPAREN, previous());

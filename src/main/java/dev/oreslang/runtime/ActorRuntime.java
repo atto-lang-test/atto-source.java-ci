@@ -12585,7 +12585,10 @@ public final class ActorRuntime implements AutoCloseable {
             return !sourceTaskMailbox.isEmpty()
                     || (!stopped.get() && (!continuationMailbox.isEmpty()
                             || (!sourceReceiveSuspended && childControl.hasPending())
-                            || (sourceDataAdmissibleLocked() && !mailbox.isEmpty())));
+                            || (sourceDataAdmissibleLocked() && !mailbox.isEmpty())
+                            // Requested while this turn was ending: schedule() saw the
+                            // actor still claimed, so only this check can wake it again.
+                            || (pendingUpgrade != null && generationDrainedLocked())));
         }
 
         private void mintTerminalNoticeIfAbsent() {

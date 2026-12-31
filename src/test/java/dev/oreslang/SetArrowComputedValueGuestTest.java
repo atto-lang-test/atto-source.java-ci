@@ -25,6 +25,7 @@ final class SetArrowComputedValueGuestTest {
                 // alloc/text_fmt.atto: string concatenation
                 "let string s = \"a\"; set s <- s + \"bc\"; return s eq \"abc\" ? 42 : 1;",
                 "let string s = \"a\"; set s <- \"b\"; return s eq \"b\" ? 42 : 1;",
+                "let string s = \"a\"; let string t = \"b\"; set s <- t; return s eq \"b\" ? 42 : 1;",
                 "let int x = 42; set x <- -x; set x <- -x; return x;",
                 "let bool b = true; val int n = 3; set b <- n > 4; return b ? 1 : 42;",
                 "let bool b = false; set b <- !b; return b ? 42 : 1;",
@@ -41,7 +42,6 @@ final class SetArrowComputedValueGuestTest {
     @Test
     void uncheckedTransfersAndInvalidTargetsStillFail() {
         for (String body : new String[]{
-                "let string s = \"a\"; let string t = \"b\"; set s <- t; return 0;",
                 "let Cell a = new Cell(); let Cell b = new Cell(); set a <- b; return b.value;",
                 "let int x = 1; set x <- x > 0; return 0;",
                 "let int x = 1; set x <- \"b\"; return 0;",
