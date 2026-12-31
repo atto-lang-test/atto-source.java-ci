@@ -157,9 +157,9 @@ public final class OresContext implements AutoCloseable {
         this.env = env;
         this.input = new BufferedReader(new InputStreamReader(env.in(), StandardCharsets.UTF_8));
         this.output = new PrintWriter(new OutputStreamWriter(env.out(), StandardCharsets.UTF_8), true);
-        this.asyncStdio = new AsyncStdioLogs(this.output);
+        this.asyncStdio = new AsyncStdioLogs(this.output, env::createSystemThread);
         this.asyncStderr = new AsyncStdioLogs(new PrintWriter(
-                new OutputStreamWriter(env.err(), StandardCharsets.UTF_8), true));
+                new OutputStreamWriter(env.err(), StandardCharsets.UTF_8), true), env::createSystemThread);
         this.bufferedOutputs = new BufferedStdioOutputs(asyncStdio, asyncStderr, null);
         this.isolatePolicy = IsolatePolicy.fromApplicationArguments(env.getApplicationArguments());
         if (isolatePolicy.adversarial()
