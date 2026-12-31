@@ -64,7 +64,7 @@
       "path": "stdlib/alloc/byte_region.atto",
       "layer": "alloc",
       "imports": [
-        "stdlib/core/byte_bounds.atto"
+        "stdlib/core/io.atto"
       ],
       "capabilities": [
         "allocator"
@@ -707,9 +707,10 @@
       "path": "stdlib/std/buffer.atto",
       "layer": "std",
       "imports": [
+        "stdlib/alloc/byte_region.atto",
         "stdlib/core/byte_bounds.atto",
-        "stdlib/core/u32_endian.atto",
-        "stdlib/alloc/byte_region.atto"
+        "stdlib/core/io.atto",
+        "stdlib/core/u32_endian.atto"
       ],
       "capabilities": [
         "allocator"
@@ -720,7 +721,7 @@
       "path": "stdlib/std/byte_ops.atto",
       "layer": "std",
       "imports": [
-        "stdlib/alloc/byte_region.atto"
+        "stdlib/core/io.atto"
       ],
       "capabilities": [
         "pure"
@@ -1113,7 +1114,7 @@
       "layer": "alloc",
       "imports": [
         "stdlib/alloc/byte_region.atto",
-        "stdlib/core/byte_bounds.atto",
+        "stdlib/core/io.atto",
         "stdlib/core/string_growth.atto",
         "stdlib/core/unicode.atto"
       ],
@@ -1251,9 +1252,8 @@
       "path": "stdlib/std/string_builder.atto",
       "layer": "std",
       "imports": [
-        "stdlib/alloc/byte_region.atto",
         "stdlib/alloc/string_builder.atto",
-        "stdlib/core/byte_bounds.atto",
+        "stdlib/core/io.atto",
         "stdlib/std/buffer.atto"
       ],
       "capabilities": [

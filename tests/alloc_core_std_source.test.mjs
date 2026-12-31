@@ -13,6 +13,7 @@ const sourcePaths = [
   'stdlib/core/borrow_ranges.atto',
   'stdlib/core/byte_bounds.atto',
   'stdlib/core/identity.atto',
+  'stdlib/core/io.atto',
   'stdlib/core/measure.atto',
   'stdlib/core/size_math.atto',
   'stdlib/core/u32_endian.atto',
@@ -62,19 +63,17 @@ test('freestanding size helpers reject signed inputs and guard all doubling', ()
   assert.doesNotMatch(core, /return a <= limit \/ b;/);
   assert.doesNotMatch(core, /\b(?:new|alloc|await|spawn)\b/);
 });
-test('alloc ByteRegion is sealed-backed, checks bounds and requires mutable receiver', () => {
-  assert.match(alloc, /private let mut OwnedBytes storage = OwnedBytes\.empty\(\);/);
-  assert.match(alloc, /OwnedBytes\.allocate_zeroed\(count\)/);
-  assert.match(alloc, /pub static fnc empty\(\): ByteRegion/);
-  assert.match(alloc, /pub mtd \(mut self: ByteRegion\) write_byte/);
-  assert.match(alloc, /bounds\.byte_range_valid/);
-  assert.match(alloc, /bounds\.byte_u8_valid/);
-  assert.doesNotMatch(alloc, /\b(?:Pointer|malloc|free|Unsafe)\b/);
+test('alloc ByteRegion keeps its bytes in ordinary Atto storage and refuses bad writes', () => {
+  assert.match(alloc, /let mut Array<int> words = new Array<int>\(\);/);
+  assert.match(alloc, /pub fnc empty\(\): ByteRegion/);
+  assert.match(alloc, /pub write_byte\(mut self\)\(int offset, int value\): void/);
+  assert.match(alloc, /io\.range_valid\(self\.size, offset, 1\)/);
+  assert.doesNotMatch(alloc, /\b(?:OwnedBytes|Pointer|malloc|free|Unsafe)\b/);
 });
-test('std byte equality builds on alloc without host I/O', () => {
-  assert.match(std, /import module byte_region from "atto\.alloc\/byte_region";/);
-  assert.match(std, /pub fnc bytes_equal/);
-  assert.match(std, /left\.read_byte\(index\) != right\.read_byte\(index\)/);
+test('std byte equality compares any two byte sources without host I/O', () => {
+  assert.match(std, /import module io from "atto\.core\/io";/);
+  assert.match(std, /pub fnc bytes_equal\(io\.ByteSource left, io\.ByteSource right\)/);
+  assert.match(std, /left\.byte_at\(i\) != right\.byte_at\(i\)/);
 });
 
 test('measurement source declarations elaborate in the existing host reference oracle', () => {
