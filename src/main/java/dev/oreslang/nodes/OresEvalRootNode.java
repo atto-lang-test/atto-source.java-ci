@@ -496,6 +496,21 @@ public final class OresEvalRootNode extends RootNode {
         private final IdentityHashMap<Ast.ClassDecl, Map<CallableSelector, Ast.MethodDecl>>
                 callableSlots = new IdentityHashMap<>();
 
+        /** Local classes with an ancestor that another code unit declares; linked after that unit is. */
+        private final Set<Ast.ClassDecl> importedLineages = classVisitSet();
+        private volatile ImportedAncestry importedAncestry;
+
+        /** What importedLineages inherit, for them and for every ancestor. Immutable once published. */
+        private record ImportedAncestry(
+                IdentityHashMap<Ast.ClassDecl, Map<CallableSelector, Ast.MethodDecl>> slots,
+                IdentityHashMap<Ast.ClassDecl, Map<String, Ast.ClassDecl>> parents,
+                IdentityHashMap<Ast.ClassDecl, Evaluator> units,
+                IdentityHashMap<Ast.MethodDecl, Ast.ClassDecl> methodOwners) {
+            private ImportedAncestry() {
+                this(new IdentityHashMap<>(), new IdentityHashMap<>(), new IdentityHashMap<>(), new IdentityHashMap<>());
+            }
+        }
+
         private final Map<String, ImportedBinding> namedImports = new HashMap<>();
         private final Map<String, Ast.ImportDecl> hostFunctionImports = new HashMap<>();
         private final Map<String, Ast.ImportDecl> namespaceImports = new HashMap<>();
@@ -784,14 +799,104 @@ public final class OresEvalRootNode extends RootNode {
                     java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             unique.addAll(classes.values());
             for (Ast.ClassDecl klass : unique) {
-                compileCallableSlots(klass,
-                        java.util.Collections.newSetFromMap(new IdentityHashMap<>()));
+                if (hasImportedAncestor(klass, classVisitSet())) importedLineages.add(klass);
+            }
+            for (Ast.ClassDecl klass : unique) {
+                if (!importedLineages.contains(klass)) compileCallableSlots(klass, classVisitSet(), null);
             }
         }
 
+        private boolean hasImportedAncestor(Ast.ClassDecl klass, Set<Ast.ClassDecl> seen) {
+            if (klass.actorKind() != Ast.ActorKind.NONE || !seen.add(klass)) return false;
+            for (Ast.TypeRef parentRef : klass.parents()) {
+                Ast.ClassDecl parent = dispatchParent(klass, parentRef);
+                if (parent == null ? importsClass(parentRef.name()) : hasImportedAncestor(parent, seen)) return true;
+            }
+            return false;
+        }
+
+        /** Whether importedConstructibleClass can resolve {@code name} once its unit is linked. */
+        private boolean importsClass(String name) {
+            ImportedBinding direct = namedImports.get(name);
+            if (direct != null) return direct.declaration().kind() == Ast.ImportKind.CLASS;
+            int separator = name.indexOf('.');
+            if (separator <= 0) return false;
+            String binding = name.substring(0, separator);
+            ImportedBinding module = namedImports.get(binding);
+            Ast.ImportDecl star = namespaceImports.get(binding);
+            return module != null && module.declaration().kind() == Ast.ImportKind.MODULE
+                    || star != null && star.kind() == Ast.ImportKind.ALL;
+        }
+
+        /** Reads only the other units' declarations, so it never waits for their startup. */
+        private ImportedAncestry importedAncestry() {
+            ImportedAncestry ready = importedAncestry;
+            if (ready != null) return ready;
+            synchronized (importedLineages) {
+                if (importedAncestry == null) {
+                    ImportedAncestry built = new ImportedAncestry();
+                    for (Ast.ClassDecl klass : importedLineages) compileCallableSlots(klass, classVisitSet(), built);
+                    importedAncestry = built;
+                }
+                return importedAncestry;
+            }
+        }
+
+        private Ast.ClassDecl linkImportedParent(
+                Ast.ClassDecl child, Ast.TypeRef parentRef, ImportedAncestry imported) {
+            Evaluator unit = imported.units().getOrDefault(child, this);
+            ClassFacade parent = unit.declaredParent(child, parentRef);
+            if (parent == null) return null;
+            imported.parents().computeIfAbsent(child, ignored -> new HashMap<>())
+                    .put(parentRef.name(), parent.klass());
+            if (parent.owner() != this && imported.units().putIfAbsent(parent.klass(), parent.owner()) == null) {
+                for (Ast.MethodDecl method : parent.klass().methods()) {
+                    imported.methodOwners().put(method, parent.klass());
+                }
+            }
+            return parent.klass();
+        }
+
+        private ClassFacade declaredParent(Ast.ClassDecl child, Ast.TypeRef parentRef) {
+            Ast.ClassDecl local = dispatchParent(child, parentRef);
+            if (local != null) return new ClassFacade(this, local);
+            return context != null && importsClass(parentRef.name())
+                    ? importedConstructibleClass(parentRef.name()) : null;
+        }
+
+        /** The parent of a local class, or of an ancestor that another unit declares. */
+        private Ast.ClassDecl parentClass(Ast.ClassDecl child, Ast.TypeRef parentRef) {
+            if (importedLineages.isEmpty()
+                    || classModules.containsKey(child) && !importedLineages.contains(child)) {
+                return dispatchParent(child, parentRef);
+            }
+            return importedAncestry().parents().getOrDefault(child, Map.of()).get(parentRef.name());
+        }
+
+        private Map<CallableSelector, Ast.MethodDecl> slotsOf(Ast.ClassDecl klass) {
+            Map<CallableSelector, Ast.MethodDecl> slots = callableSlots.get(klass);
+            if (slots == null && !importedLineages.isEmpty()) slots = importedAncestry().slots().get(klass);
+            if (slots == null) {
+                throw new IllegalStateException("class method dispatch table not linked: " + klass.name());
+            }
+            return slots;
+        }
+
+        /** The evaluator of the unit that declares {@code klass}: its code sees that unit's names. */
+        private Evaluator unitOf(Ast.ClassDecl klass) {
+            return importedLineages.isEmpty() ? this : importedAncestry().units().getOrDefault(klass, this);
+        }
+
+        private Evaluator unitOf(Ast.MethodDecl method) {
+            return importedLineages.isEmpty() || methodOwners.containsKey(method)
+                    ? this : unitOf(declaringClass(method));
+        }
+
         private Map<CallableSelector, Ast.MethodDecl> compileCallableSlots(
-                Ast.ClassDecl klass, Set<Ast.ClassDecl> active) {
-            Map<CallableSelector, Ast.MethodDecl> ready = callableSlots.get(klass);
+                Ast.ClassDecl klass, Set<Ast.ClassDecl> active, ImportedAncestry imported) {
+            IdentityHashMap<Ast.ClassDecl, Map<CallableSelector, Ast.MethodDecl>> table =
+                    imported == null ? callableSlots : imported.slots();
+            Map<CallableSelector, Ast.MethodDecl> ready = table.get(klass);
             if (ready != null) return ready;
             if (!active.add(klass)) {
                 throw new IllegalArgumentException(
@@ -811,7 +916,8 @@ public final class OresEvalRootNode extends RootNode {
                 for (Ast.TypeRef parentRef : klass.parents()) {
                     if (parentRef.name().equals("Object") || parentRef.name().equals("List"))
                         continue;
-                    Ast.ClassDecl parent = dispatchParent(klass, parentRef);
+                    Ast.ClassDecl parent = imported == null ? dispatchParent(klass, parentRef)
+                            : linkImportedParent(klass, parentRef, imported);
                     // Never publish a partial vtable for a parent whose methods
                     // were not linked. A missing inherited method is not a safe
                     // substitute for an unavailable class declaration.
@@ -822,7 +928,7 @@ public final class OresEvalRootNode extends RootNode {
                                         + parentRef.name() + "'");
                     }
                     for (Map.Entry<CallableSelector, Ast.MethodDecl> inherited :
-                            compileCallableSlots(parent, active).entrySet()) {
+                            compileCallableSlots(parent, active, imported).entrySet()) {
                         if (local.containsKey(inherited.getKey())) continue;
                         Ast.MethodDecl old = effective.putIfAbsent(
                                 inherited.getKey(), inherited.getValue());
@@ -841,7 +947,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 effective.putAll(local);
                 Map<CallableSelector, Ast.MethodDecl> frozen = Map.copyOf(effective);
-                callableSlots.put(klass, frozen);
+                table.put(klass, frozen);
                 return frozen;
             } finally {
                 active.remove(klass);
@@ -1536,6 +1642,7 @@ public final class OresEvalRootNode extends RootNode {
             startupPhase = StartupPhase.INITIALIZING;
             Object last = null;
             try {
+                if (!importedLineages.isEmpty()) importedAncestry(); // report a broken parent at startup
                 for (Ast.ModuleDecl module : program.modules()) {
                     for (Ast.Decl decl : module.declarations()) {
                         if (decl instanceof Ast.FunctionDecl fn && fn.name().equals("init")) {
@@ -1694,10 +1801,12 @@ public final class OresEvalRootNode extends RootNode {
 
         private Invocation methodInvocation(OresObject receiver, Ast.MethodDecl method, List<?> args) {
             requireSnapshotDispatchReceiver(receiver, method);
-            return new Invocation(this, InvocationKind.METHOD, receiver, method, objectArguments(args));
+            return new Invocation(unitOf(method), InvocationKind.METHOD, receiver, method, objectArguments(args));
         }
 
         private Invocation staticFunctionInvocation(Ast.MethodDecl fn, List<?> args) {
+            Evaluator unit = unitOf(fn);
+            if (unit != this) return unit.staticFunctionInvocation(fn, args);
             // The linked evaluator's code-unit identity, not a caller's
             // spelling of Json, grants access to the canonical runtime.
             if (codeUnitId.equals("@atto.alloc/json.atto")
@@ -12295,7 +12404,7 @@ public final class OresEvalRootNode extends RootNode {
                         "HTTP dispatcher requires a public non-async method with readonly self and take! HttpExchange returning void");
             OresObject snapshot = (OresObject) new HttpDispatchSnapshot(server).freeze(target, 0);
             return server.serve(laneCount, exchange ->
-                    snapshot.owner.startSourceMethodTask(method, snapshot, List.of(exchange)));
+                    snapshot.owner.unitOf(method).startSourceMethodTask(method, snapshot, List.of(exchange)));
         }
 
         /** One immutable configuration for all supervisor lanes. The checked
@@ -15152,6 +15261,22 @@ public final class OresEvalRootNode extends RootNode {
             return exported instanceof ClassFacade klass ? klass : null;
         }
 
+        /** The class that {@code name} selects through an import, or null when it selects something else. */
+        private Ast.ClassDecl importedClass(String name) {
+            if (!importsClass(name)) return null;
+            int separator = name.indexOf('.');
+            if (separator > 0) {
+                Object namespace = importedValue(name.substring(0, separator));
+                String member = name.substring(separator + 1);
+                Ast.ClassDecl exported = namespace instanceof ModuleFacade module
+                        ? module.owner().classes.get(module.module().name() + "." + member)
+                        : namespace instanceof ImportedNamespace star ? star.owner().classes.get(member) : null;
+                if (exported == null || exported.visibility() != Ast.Visibility.PUBLIC) return null;
+            }
+            ClassFacade imported = importedConstructibleClass(name);
+            return imported == null ? null : imported.klass();
+        }
+
         private Object importedValue(String name) {
             ImportedBinding direct = namedImports.get(name);
             if (direct != null) {
@@ -15415,7 +15540,7 @@ public final class OresEvalRootNode extends RootNode {
                         // self in field initializer scope; the runtime must
                         // enforce that same boundary for linked/unchecked code.
                         Env initializerEnv = new Env(null, false, fieldOwner);
-                        value = eval(field.initializer(), initializerEnv);
+                        value = unitOf(fieldOwner).eval(field.initializer(), initializerEnv);
                     } else {
                         throw new IllegalArgumentException(
                                 "missing constructor field " + klass.name() + "." + field.name());
@@ -15489,7 +15614,7 @@ public final class OresEvalRootNode extends RootNode {
                 Env initializerEnv = new Env(
                         fieldOwner == klass ? scalarInitializerArgs : null,
                         false, fieldOwner, null);
-                fields.put(field.name(), eval(field.initializer(), initializerEnv));
+                fields.put(field.name(), unitOf(fieldOwner).eval(field.initializer(), initializerEnv));
             }
 
             try {
@@ -15593,7 +15718,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             for (Ast.TypeRef parentRef : klass.parents()) {
                 if (parentRef.name().equals("Object") || parentRef.name().equals("List")) continue;
-                Ast.ClassDecl parent = findClass(parentRef.name());
+                Ast.ClassDecl parent = parentClass(klass, parentRef);
                 if (parent != null && hasInstanceMethodNamed(parent, name, seen)) {
                     seen.remove(klass);
                     return true;
@@ -15608,7 +15733,7 @@ public final class OresEvalRootNode extends RootNode {
             LinkedHashMap<String, Ast.FieldDecl> result = new LinkedHashMap<>();
             for (Ast.TypeRef parentRef : klass.parents()) {
                 if (parentRef.name().equals("Object") || parentRef.name().equals("List")) continue;
-                Ast.ClassDecl parent = findClass(parentRef.name());
+                Ast.ClassDecl parent = parentClass(klass, parentRef);
                 if (parent == null) throw new IllegalArgumentException("unknown parent class " + parentRef.name());
                 for (Ast.FieldDecl field : effectiveFields(parent, seen)) result.putIfAbsent(field.name(), field);
             }
@@ -15621,6 +15746,7 @@ public final class OresEvalRootNode extends RootNode {
 
         private Ast.ClassDecl declaringClass(Ast.MethodDecl method) {
             Ast.ClassDecl owner = methodOwners.get(method);
+            if (owner == null && !importedLineages.isEmpty()) owner = importedAncestry().methodOwners().get(method);
             if (owner == null) {
                 throw new IllegalStateException(
                         "cannot find declaring class for method '" + method.name() + "'");
@@ -15665,7 +15791,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             for (Ast.TypeRef parentRef : klass.parents()) {
                 if (parentRef.name().equals("Object") || parentRef.name().equals("List")) continue;
-                Ast.ClassDecl parent = findClass(parentRef.name());
+                Ast.ClassDecl parent = parentClass(klass, parentRef);
                 if (parent == null) continue;
                 OwnedField candidate = findField(parent, name, seen);
                 if (candidate != null) {
@@ -15683,11 +15809,7 @@ public final class OresEvalRootNode extends RootNode {
             if (selector.kind() != CallableSelector.Kind.INSTANCE) {
                 throw new IllegalArgumentException("instance dispatch requires an INSTANCE selector");
             }
-            Map<CallableSelector, Ast.MethodDecl> slots = callableSlots.get(klass);
-            if (slots == null) {
-                throw new IllegalStateException("class method dispatch table not linked: " + klass.name());
-            }
-            return slots.get(selector);
+            return slotsOf(klass).get(selector);
         }
 
         private Ast.MethodDecl findStaticFunction(
@@ -15696,11 +15818,7 @@ public final class OresEvalRootNode extends RootNode {
             if (selector.kind() != CallableSelector.Kind.STATIC) {
                 throw new IllegalArgumentException("static dispatch requires a STATIC selector");
             }
-            Map<CallableSelector, Ast.MethodDecl> slots = callableSlots.get(klass);
-            if (slots == null) {
-                throw new IllegalStateException("class method dispatch table not linked: " + klass.name());
-            }
-            return slots.get(selector);
+            return slotsOf(klass).get(selector);
         }
 
         private List<Ast.MethodDecl> findStaticFunctionsByName(Ast.ClassDecl klass, String name, Set<Ast.ClassDecl> seen) {
@@ -15711,7 +15829,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             for (Ast.TypeRef parentRef : klass.parents()) {
                 if (parentRef.name().equals("Object") || parentRef.name().equals("List")) continue;
-                Ast.ClassDecl parent = findClass(parentRef.name());
+                Ast.ClassDecl parent = parentClass(klass, parentRef);
                 if (parent == null) continue;
                 for (Ast.MethodDecl fn : findStaticFunctionsByName(parent, name, seen)) result.putIfAbsent(fn.arity(), fn);
             }
@@ -16210,6 +16328,7 @@ public final class OresEvalRootNode extends RootNode {
 
             if (value instanceof OresObject object) {
                 Ast.ClassDecl targetClass = findClass(name);
+                if (targetClass == null) targetClass = importedClass(name);
                 if (targetClass != null) return object.owner.classIsA(object.klass, targetClass, classVisitSet());
                 Ast.InterfaceDecl targetInterface = findInterface(name);
                 if (targetInterface != null) {
@@ -16255,7 +16374,7 @@ public final class OresEvalRootNode extends RootNode {
             if (actual == target) return true;
             if (!seen.add(actual)) return false;
             for (Ast.TypeRef parentRef : actual.parents()) {
-                Ast.ClassDecl parent = findClass(parentRef.name());
+                Ast.ClassDecl parent = parentClass(actual, parentRef);
                 if (parent != null && classIsA(parent, target, seen)) return true;
             }
             return false;
@@ -16268,12 +16387,13 @@ public final class OresEvalRootNode extends RootNode {
                 Set<Ast.InterfaceDecl> seenInterfaces) {
             if (!seenClasses.add(actual)) return false;
             for (Ast.TypeRef interfaceRef : actual.interfaces()) {
-                Ast.InterfaceDecl iface = findInterface(interfaceRef.name());
+                Evaluator unit = unitOf(actual); // the names in its declaration are that unit's
+                Ast.InterfaceDecl iface = unit.findInterface(interfaceRef.name());
                 if (iface != null && (iface == target
-                        || interfaceExtends(iface, target, seenInterfaces))) return true;
+                        || unit.interfaceExtends(iface, target, seenInterfaces))) return true;
             }
             for (Ast.TypeRef parentRef : actual.parents()) {
-                Ast.ClassDecl parent = findClass(parentRef.name());
+                Ast.ClassDecl parent = parentClass(actual, parentRef);
                 if (parent != null && classImplements(parent, target, seenClasses, seenInterfaces)) return true;
             }
             return false;
