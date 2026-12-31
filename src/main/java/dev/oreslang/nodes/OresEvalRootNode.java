@@ -12841,8 +12841,8 @@ public final class OresEvalRootNode extends RootNode {
                         if (text.length() > maxCodepoints * 2) {
                             throw new IllegalArgumentException("string.codepoints exceeds 65536 scalar limit");
                         }
-                        java.util.ArrayList<Long> values =
-                                new java.util.ArrayList<>(Math.min(text.length(), maxCodepoints));
+                        NativeAttoSequence values = new NativeAttoSequence("Array");
+                        values.ensureCapacity(Math.min(text.length(), maxCodepoints));
                         for (int offset = 0; offset < text.length();) {
                             if (values.size() == maxCodepoints) {
                                 throw new IllegalArgumentException("string.codepoints exceeds 65536 scalar limit");
