@@ -16680,17 +16680,22 @@ public final class TypeChecker {
         // typechecking time (the 128-stage value-pipeline boundary exposed it).
         // Preserve a second context-sensitive pass for lambdas and for
         // arguments whose expected type changes after generic inference.
-        List<Type> inferredArgumentTypes = new ArrayList<>(expanded.size());
-        for (int i = 0; i < expanded.size(); i++) {
+        List<Type> inferredArgumentTypes =
+                new ArrayList<>(java.util.Collections.nCopies(expanded.size(), null));
+        for (int i : genericInferenceOrder(expanded, unique)) {
+            Ast.Expr source = expanded.get(i).expression();
+            if (source instanceof Ast.LambdaExpr lambda
+                    && inferFromLambda(lambda, patterns.get(i), unique, bindings, fixedBindings,
+                            env, callerGenerics, callerSelf, label)) continue;
             // A lambda is checked against the callback shape known so far: an
-            // explicit <int> or an earlier argument has already fixed T, and a
+            // explicit <int> or another argument has already fixed T, and a
             // raw T would refuse the lambda's own 'int' parameter.
-            Type contextual = expanded.get(i).expression() instanceof Ast.LambdaExpr
+            Type contextual = source instanceof Ast.LambdaExpr
                     ? substituteGenerics(patterns.get(i), bindings)
                     : patterns.get(i);
             Type actual = expandedCallArgumentType(
                     expanded.get(i), contextual, env, callerGenerics, callerSelf);
-            inferredArgumentTypes.add(actual);
+            inferredArgumentTypes.set(i, actual);
             inferGenericBindings(patterns.get(i), actual, bindings, fixedBindings, label);
         }
         GenericCallArguments.applyDefaults(
@@ -16761,6 +16766,100 @@ public final class TypeChecker {
         }
         acceptedCallBindings = bindings;
         return result;
+    }
+
+    /**
+     * Values and named callables fix generic parameters before any lambda is
+     * read, so `apply(|x| -> x + 1, 41)` means the same as passing the lambda
+     * last. Evaluation order is unaffected: this only orders inference.
+     */
+    private static List<Integer> genericInferenceOrder(
+            List<ExpandedCallArgument> arguments, Set<String> generics) {
+        List<Integer> order = new ArrayList<>(arguments.size());
+        List<Integer> lambdas = new ArrayList<>();
+        for (int i = 0; i < arguments.size(); i++) {
+            boolean lambda = arguments.get(i).expression() instanceof Ast.LambdaExpr;
+            (lambda && !generics.isEmpty() ? lambdas : order).add(i);
+        }
+        order.addAll(lambdas);
+        return order;
+    }
+
+    /**
+     * Binds the generic parameters that only a lambda can determine: from its
+     * annotated parameters, then from its declared result or expression body.
+     * Returns false when the callback shape is already complete. The caller
+     * checks every lambda in full against the completed shape afterwards.
+     */
+    private boolean inferFromLambda(
+            Ast.LambdaExpr lambda, Type pattern, Set<String> names,
+            Map<String, Type> bindings, Set<String> fixedBindings,
+            Env env, Set<String> generics, Type self, String label) {
+        if (!(pattern instanceof Function shape)
+                || shape.parameters().size() != lambda.parameters().size()) return false;
+        if (!containsGenericNamed(substituteGenerics(pattern, bindings), names)) return false;
+        List<Type> inputs = new ArrayList<>(lambda.parameters().size());
+        for (int i = 0; i < lambda.parameters().size(); i++) {
+            Type expected = substituteGenerics(shape.parameters().get(i), bindings);
+            if (containsGenericNamed(expected, names)) {
+                Ast.Param parameter = lambda.parameters().get(i);
+                if (containsInferredSyntax(parameter.type())) return true;
+                inferGenericBindings(shape.parameters().get(i), resolveParam(parameter, generics, self),
+                        bindings, fixedBindings, label);
+                expected = substituteGenerics(shape.parameters().get(i), bindings);
+                if (containsGenericNamed(expected, names)) return true;
+            }
+            inputs.add(expected);
+        }
+        if (!containsGenericNamed(substituteGenerics(shape.result(), bindings), names)) return false;
+        Type result;
+        if (lambda.declaredReturnType() != null) {
+            result = resolve(lambda.declaredReturnType(), generics, self);
+        } else if (lambda.expressionBody() != null) {
+            result = lambdaExpressionType(lambda, inputs, env, generics, self);
+        } else {
+            return true;
+        }
+        inferGenericBindings(shape.result(), widenLiteralForInference(result),
+                bindings, fixedBindings, label);
+        return true;
+    }
+
+    private static boolean containsInferredSyntax(Ast.TypeRef type) {
+        return type.name().equals("$infer$")
+                || type.arguments().stream().anyMatch(TypeChecker::containsInferredSyntax);
+    }
+
+    /** The type of an expression body, read in the same lexical scope the full check uses. */
+    private Type lambdaExpressionType(
+            Ast.LambdaExpr lambda, List<Type> inputs, Env parent, Set<String> generics, Type self) {
+        boolean nonLexical = lambda.nonLexical() || parent.descendantsNonLexical();
+        Env body = new Env(nonLexical ? null : parent, nonLexical, !nonLexical);
+        List<Type> declared = new ArrayList<>(inputs.size());
+        for (int i = 0; i < inputs.size(); i++) {
+            Ast.Param parameter = lambda.parameters().get(i);
+            Type type = resolveExpectedLambdaParameter(parameter, inputs.get(i), generics, self);
+            declared.add(type);
+            body.define(parameter.name(), type,
+                    parameter.mutable() ? Ast.BindingKind.LET : Ast.BindingKind.VAL);
+            if (strictAttoEquality && !parameter.type().name().equals("$infer$")) {
+                body.defineStrictSourceType(parameter.name(), parameter.type());
+            }
+        }
+        defineImplicitArguments(body, declared);
+        Ast.ClassDecl previousClassOwner = currentClassOwner;
+        Ast.ClassDecl previousConstructorOwner = currentConstructorOwner;
+        boolean previousMaySuspend = currentMaySuspend;
+        currentMaySuspend = false;
+        if (nonLexical) currentClassOwner = null;
+        currentConstructorOwner = null;
+        try {
+            return typeOf(lambda.expressionBody(), body, generics, self);
+        } finally {
+            currentMaySuspend = previousMaySuspend;
+            currentClassOwner = previousClassOwner;
+            currentConstructorOwner = previousConstructorOwner;
+        }
     }
 
     private void inferGenericBindings(Type pattern, Type actual, Map<String, Type> bindings, Set<String> fixedBindings, String label) {
