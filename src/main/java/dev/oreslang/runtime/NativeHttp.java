@@ -352,9 +352,12 @@ public final class NativeHttp implements AutoCloseable {
         }
     }
 
+    /** Result of {@link Handler#upgrade}. {@code failure} is null when every live worker switched. */
+    public record PoolUpgrade(int upgraded, ActorUpgrade.Result failure) { }
+
     /** Supervisor-owned code registration and optional bounded reusable worker pool. */
     public final class Handler {
-        private final ActorRuntime.ActorCodeExecutor code;
+        private volatile ActorRuntime.ActorCodeExecutor code;
         private final String type;
         private final ActorRuntime.ActorKind kind;
         private final boolean unary;
@@ -374,6 +377,8 @@ public final class NativeHttp implements AutoCloseable {
             this.scopeGeneration = scopeGeneration;
         }
         private Worker[] workers;
+        private boolean upgrading;
+        private Worker draining;
         private volatile boolean poolDiscarded;
         private boolean poolDrainRequested;
         NativeHttp ownerHttp() { return NativeHttp.this; }
@@ -459,6 +464,84 @@ public final class NativeHttp implements AutoCloseable {
             return receipt;
         }
 
+        /**
+         * Move a running pool to {@code next}, one worker at a time. Workers
+         * keep their state, requests in progress finish on the old code, and
+         * new requests go to the other workers meanwhile. A worker that
+         * restarts after the first switch starts on the new code.
+         *
+         * <p>Stops at the first worker that rolls back. Workers already
+         * switched stay switched; calling this again continues with the rest.
+         * Incompatible code is refused before any worker changes.</p>
+         *
+         * @param drainDeadline how long one worker may take to finish its requests
+         */
+        public OresFuture<PoolUpgrade> upgrade(ActorRuntime.ActorCodeExecutor next, java.time.Duration drainDeadline) {
+            supervisor();
+            ActorUpgrade<Object> plan = ActorUpgrade.sourceCheckpoint(next).drainDeadline(drainDeadline);
+            synchronized (this) {
+                if (workers == null) throw new IllegalStateException("only a pooled HTTP handler can be upgraded");
+                if (poolDiscarded || NativeHttp.this.closed)
+                    throw new RejectedExecutionException("HTTP worker pool discarded or transport closed");
+                if (upgrading) throw new IllegalStateException("HTTP worker pool already has an upgrade in progress");
+                String mismatch = code.upgradeIdentity(type).incompatibilityWith(next.upgradeIdentity(type));
+                if (mismatch != null)
+                    throw new IllegalArgumentException("HTTP pool upgrade of " + type + " changes its " + mismatch);
+                upgrading = true;
+            }
+            OresFuture<PoolUpgrade> receipt = new OresFuture<>();
+            upgradeNext(next, plan, Collections.newSetFromMap(new java.util.IdentityHashMap<>()), 0, receipt);
+            return receipt;
+        }
+
+        /** One step. {@code seen} holds the workers already handled, so a dying one is not retried forever. */
+        private void upgradeNext(ActorRuntime.ActorCodeExecutor next, ActorUpgrade<Object> plan,
+                Set<Worker> seen, int upgraded, OresFuture<PoolUpgrade> receipt) {
+            Worker worker = null;
+            synchronized (this) {
+                for (Worker candidate : workers) {
+                    if (candidate != null && candidate.code != next && !candidate.actor.done().isDone()
+                            && seen.add(candidate)) { worker = candidate; break; }
+                }
+                draining = worker;
+                if (worker == null) { code = next; upgrading = false; }
+            }
+            if (worker == null) {
+                receipt.completeFromRuntime(new PoolUpgrade(upgraded, null));
+                return;
+            }
+            Worker current = worker;
+            OresFuture<ActorUpgrade.Result> switched;
+            try {
+                switched = actors().upgrade(current.actor, plan);
+            } catch (RuntimeException | Error failure) {
+                settleWorker(next, plan, seen, upgraded, receipt, current, null, failure);
+                return;
+            }
+            switched.whenCompleteRuntime((result, failure) ->
+                    settleWorker(next, plan, seen, upgraded, receipt, current, result, failure));
+        }
+
+        private void settleWorker(ActorRuntime.ActorCodeExecutor next, ActorUpgrade<Object> plan, Set<Worker> seen,
+                int upgraded, OresFuture<PoolUpgrade> receipt, Worker worker, ActorUpgrade.Result result, Throwable failure) {
+            boolean committed = result != null && result.outcome() == ActorUpgrade.Outcome.COMMITTED;
+            // A worker that ended is not a failed upgrade: its slot starts a new one.
+            boolean ended = result != null ? result.outcome() == ActorUpgrade.Outcome.ABORTED_ACTOR_TERMINATED
+                    : !actors().isAlive(worker.actor);
+            synchronized (this) {
+                draining = null;
+                if (committed) { worker.code = next; code = next; }
+                else if (!ended) upgrading = false;
+            }
+            if (committed || ended) {
+                // This may be the worker's own turn, where a supervisor action is
+                // refused. The hop also keeps a large pool from recursing.
+                ActorUpgrade.TIMERS.execute(() ->
+                        upgradeNext(next, plan, seen, committed ? upgraded + 1 : upgraded, receipt));
+            } else if (failure != null) receipt.failFromRuntime(OresFuture.unwrap(failure));
+            else receipt.completeFromRuntime(new PoolUpgrade(upgraded, result));
+        }
+
         /** Stop an unpublished failed/stale pool; never use for active retirement. */
         void stopUnpublishedPool() {
             supervisor();
@@ -503,6 +586,9 @@ public final class NativeHttp implements AutoCloseable {
         private synchronized Worker worker(Server listener) {
             if (poolDiscarded || NativeHttp.this.closed)
                 throw new RejectedExecutionException("HTTP worker pool discarded or transport closed");
+            // Mail sent to a worker that is switching waits, so use another one.
+            if (listener != null && draining != null && workers.length > 1 && workers[cursor] == draining)
+                cursor = (cursor + 1) % workers.length;
             int slot = cursor;
             cursor = (cursor + 1) % workers.length;
             Worker worker = workers[slot];
@@ -512,7 +598,7 @@ public final class NativeHttp implements AutoCloseable {
                 if (listener != null) listener.pooledReused.incrementAndGet();
                 return worker;
             }
-            worker = new Worker(actors().spawnHttpCodeActor(kind, code, type));
+            worker = new Worker(actors().spawnHttpCodeActor(kind, code, type), code);
             workers[slot] = worker;
             created++;
             if (listener != null) listener.pooledCreated.incrementAndGet();
@@ -530,7 +616,11 @@ public final class NativeHttp implements AutoCloseable {
         private final class Worker {
             final ActorRuntime.ActorRef<Object> actor;
             final Set<State> requests = ConcurrentHashMap.newKeySet();
-            Worker(ActorRuntime.ActorRef<Object> actor) { this.actor = actor; }
+            ActorRuntime.ActorCodeExecutor code;
+            Worker(ActorRuntime.ActorRef<Object> actor, ActorRuntime.ActorCodeExecutor code) {
+                this.actor = actor;
+                this.code = code;
+            }
         }
         public void dispatch(Exchange exchange) {
             if (poolDiscarded)
@@ -607,8 +697,8 @@ public final class NativeHttp implements AutoCloseable {
         return claimDispatch(token, null);
     }
 
-    /** Host-only observation: true until an actor has claimed this transfer. */
-    boolean transferPending(String token) { return transfers.containsKey(token); }
+    /** Host-only observation: requests handed to an actor that has not claimed them yet. */
+    int unclaimedTransfers() { return transfers.size(); }
 
     /** Compiler-only bridge: typed unary mail contains no transferable write ticket. */
     public UnaryExchange claimUnary(String token, String handlerType) {

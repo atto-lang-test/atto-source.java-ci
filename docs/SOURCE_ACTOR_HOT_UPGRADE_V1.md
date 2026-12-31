@@ -69,9 +69,13 @@ between two compiled classes needs no source, AST or interpreter.
   are unchanged. A Java-only `java.direct` suffix refuses a switch between a
   compiled and an interpreted actor.
 
-This covers one actor at a time. A `NativeHttp` worker pool still starts
-replacement workers from the code it was opened with, so upgrading a pool is
-separate work. The path has not been run in a Native Image.
+- **Worker pools:** `NativeHttp.Handler.upgrade` switches a running pool one
+  worker at a time. Each worker keeps its state, and new requests skip the one
+  that is switching unless it is the only worker. After the first switch,
+  restarted workers start on the new code. The upgrade stops at the first
+  worker that rolls back, leaving a mixed pool; calling it again continues.
+
+The path has not been run in a Native Image.
 
 ## Director inventory
 
@@ -117,4 +121,5 @@ incarnations using the committed image and the normal actor initializer.
   guest failure using the committed executor.
 - `CompiledActorUpgradeV1Test`: directly compiled actors over real HTTP: state
   kept across code and schema changes, refusals, a request in progress
-  finishing on the old version, and a stateless `unary http` actor.
+  finishing on the old version, a stateless `unary http` actor, and worker
+  pools.

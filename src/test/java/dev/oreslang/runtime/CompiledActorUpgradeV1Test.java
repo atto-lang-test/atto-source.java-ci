@@ -49,6 +49,28 @@ final class CompiledActorUpgradeV1Test {
     private static final String V2 = counter(V1_STATE + " let int step = 10;", "s.step", "v2");
     private static final String V3 = counter(V1_STATE + " let int step = 7;", "s.step", "v3");
 
+    private static final java.time.Duration DRAIN = java.time.Duration.ofSeconds(5);
+    private static final String STATUS_LINE = "val int status = 200 + count;";
+    private static final String SLOW_V1 =
+            V1.replace(STATUS_LINE, STATUS_LINE + "\n    val body = await request.body_text();");
+
+    /**
+     * Headers only, so a SLOW_V1 actor suspends inside the request until the body arrives.
+     * A raw socket, because HttpClient buffers a streamed body before sending.
+     */
+    private static void sendHeaders(java.net.Socket slow) throws Exception {
+        slow.setSoTimeout(5000);
+        slow.getOutputStream().write("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        slow.getOutputStream().flush();
+    }
+
+    private static String finish(java.net.Socket slow) throws Exception {
+        slow.getOutputStream().write("body".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        slow.getOutputStream().flush();
+        return new String(slow.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private final class Host implements AutoCloseable {
         final SharedCodeImageStore store = new SharedCodeImageStore();
         final ActorRuntime runtime = new ActorRuntime();
@@ -57,7 +79,6 @@ final class CompiledActorUpgradeV1Test {
         final NativeHttp.Server server = http.listen("127.0.0.1", 0, 16, 1024, 10000);
         final List<URLClassLoader> loaders = new ArrayList<>();
         int builds;
-        String lastTransfer;
 
         ActorRuntime.ActorCodeExecutor compile(String source, String actor) throws Exception {
             Path entry = root.resolve("unit" + builds + ".atto"), out = root.resolve("classes" + builds++);
@@ -82,8 +103,7 @@ final class CompiledActorUpgradeV1Test {
         /** Accept the next request and hand it to {@code actor}. */
         void deliver(ActorRuntime.ActorRef<Object> actor, String type, boolean unary) throws Exception {
             var exchange = (NativeHttp.Exchange) server.accept().get(5, TimeUnit.SECONDS);
-            lastTransfer = exchange.moveTo(actor, type, type, "local-default", 0, 1, false, false, unary);
-            actor.send(lastTransfer);
+            actor.send(exchange.moveTo(actor, type, type, "local-default", 0, 1, false, false, unary));
         }
 
         HttpResponse<String> call(ActorRuntime.ActorRef<Object> actor, String type, boolean unary) throws Exception {
@@ -99,6 +119,15 @@ final class CompiledActorUpgradeV1Test {
         ActorUpgrade.Result upgrade(ActorRuntime.ActorRef<Object> actor, ActorRuntime.ActorCodeExecutor next)
                 throws Exception {
             return runtime.upgrade(actor, ActorUpgrade.sourceCheckpoint(next)).get(5, TimeUnit.SECONDS);
+        }
+
+        /** One request through the pool, as "status version". */
+        String answer(NativeHttp.Handler pool) throws Exception {
+            var pending = client.sendAsync(HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:" + server.port() + "/")).build(), HttpResponse.BodyHandlers.ofString());
+            pool.dispatch((NativeHttp.Exchange) server.accept().get(5, TimeUnit.SECONDS));
+            var response = pending.get(5, TimeUnit.SECONDS);
+            return response.statusCode() + " " + response.headers().firstValue("X-Version").orElse("none");
         }
 
         @Override public void close() throws Exception {
@@ -157,27 +186,19 @@ final class CompiledActorUpgradeV1Test {
 
     @Test @Timeout(30)
     void requestInProgressFinishesOnTheOldVersionBeforeTheSwitch() throws Exception {
-        String status = "val int status = 200 + count;";
         try (var host = new Host(); var slow = new java.net.Socket("127.0.0.1", host.server.port())) {
-            var v1 = host.compile(V1.replace(status, status + "\n    val body = await request.body_text();"), "Counter");
+            var v1 = host.compile(SLOW_V1, "Counter");
             var v2 = host.compile(V2, "Counter");
             var actor = host.runtime.spawnCodeActor(ActorRuntime.ActorKind.SHARED, v1, "Counter");
-            // Headers only: v1 suspends inside this request until the body arrives.
-            // A raw socket, because HttpClient buffers a streamed body before sending.
-            slow.setSoTimeout(5000);
-            slow.getOutputStream().write("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
-                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-            slow.getOutputStream().flush();
+            sendHeaders(slow);
             host.deliver(actor, "Counter", false);
             // Mail still queued would move to v2, so wait until v1 has really started.
-            while (host.http.transferPending(host.lastTransfer)) Thread.onSpinWait();
+            while (host.http.unclaimedTransfers() > 0) Thread.onSpinWait();
             var upgrade = host.runtime.upgrade(actor, ActorUpgrade.sourceCheckpoint(v2));
             var next = host.start(actor, "Counter", false);
             assertThrows(java.util.concurrent.TimeoutException.class, () -> next.get(300, TimeUnit.MILLISECONDS));
             assertFalse(upgrade.isDone(), "the switch must wait for the request in progress");
-            slow.getOutputStream().write("body".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-            slow.getOutputStream().flush();
-            String reply = new String(slow.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            String reply = finish(slow);
             assertTrue(reply.startsWith("HTTP/1.1 201") && reply.toLowerCase().contains("x-version: v1"), reply);
             assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade.get(5, TimeUnit.SECONDS).outcome());
             assertEquals(211, next.get(5, TimeUnit.SECONDS).statusCode());
@@ -216,6 +237,57 @@ final class CompiledActorUpgradeV1Test {
                             + "|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation"),
                     code.crossBackendImageIds("Counter"));
             assertThrows(SecurityException.class, () -> code.upgradeIdentity("Other"));
+        }
+    }
+
+    @Test @Timeout(60)
+    void poolKeepsEachWorkersStateAndStartsNewWorkersOnTheNewCode() throws Exception {
+        try (var host = new Host()) {
+            var v1 = host.compile(V1, "Counter");
+            var v2 = host.compile(V2, "Counter");
+            var serial = host.compile(V2.replace("define actor", "define serial actor"), "Counter");
+            var pool = host.http.handler(v1, "Counter", ActorRuntime.ActorKind.SHARED).pooled(3);
+            assertEquals("201 v1", host.answer(pool));
+            assertEquals("201 v1", host.answer(pool));
+            var refused = assertThrows(IllegalArgumentException.class, () -> pool.upgrade(serial, DRAIN));
+            assertTrue(refused.getMessage().contains("CONTROL contract"), refused::getMessage);
+
+            assertEquals(new NativeHttp.PoolUpgrade(2, null), pool.upgrade(v2, DRAIN).get(10, TimeUnit.SECONDS));
+            // The third slot was empty, so its first worker starts on v2 with fresh state.
+            assertEquals("210 v2", host.answer(pool));
+            assertEquals("211 v2", host.answer(pool));
+            assertEquals("211 v2", host.answer(pool));
+            assertEquals(3, pool.created(), "no worker was replaced");
+        }
+    }
+
+    @Test @Timeout(60)
+    void busyPoolWorkerHoldsUpOnlyItselfAndCanBeRetried() throws Exception {
+        try (var host = new Host(); var slow = new java.net.Socket("127.0.0.1", host.server.port())) {
+            var v1 = host.compile(SLOW_V1, "Counter");
+            var v2 = host.compile(V2, "Counter");
+            var pool = host.http.handler(v1, "Counter", ActorRuntime.ActorKind.SHARED).pooled(2);
+            assertEquals("201 v1", host.answer(pool));
+            sendHeaders(slow);
+            pool.dispatch((NativeHttp.Exchange) host.server.accept().get(5, TimeUnit.SECONDS));
+            while (host.http.unclaimedTransfers() > 0) Thread.onSpinWait();
+
+            // Worker 1 switches. Worker 2 is still reading its request body, so it rolls back.
+            var partial = pool.upgrade(v2, java.time.Duration.ofMillis(300)).get(5, TimeUnit.SECONDS);
+            assertEquals(1, partial.upgraded());
+            assertEquals(ActorUpgrade.Outcome.ROLLED_BACK_DRAIN_TIMEOUT, partial.failure().outcome());
+
+            var retry = pool.upgrade(v2, java.time.Duration.ofSeconds(10));
+            assertThrows(IllegalStateException.class, () -> pool.upgrade(v2, DRAIN), "one upgrade at a time");
+            assertEquals("211 v2", host.answer(pool));
+            assertEquals("221 v2", host.answer(pool));
+            assertEquals("231 v2", host.answer(pool));
+            assertFalse(retry.isDone(), "worker 2 is still finishing its request");
+            String reply = finish(slow);
+            assertTrue(reply.startsWith("HTTP/1.1 201") && reply.toLowerCase().contains("x-version: v1"), reply);
+            assertEquals(new NativeHttp.PoolUpgrade(1, null), retry.get(10, TimeUnit.SECONDS));
+            assertEquals(java.util.Set.of("211 v2", "241 v2"),
+                    java.util.Set.of(host.answer(pool), host.answer(pool)));
         }
     }
 }
