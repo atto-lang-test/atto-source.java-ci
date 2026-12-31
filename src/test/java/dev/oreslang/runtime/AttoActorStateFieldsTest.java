@@ -166,6 +166,8 @@ final class AttoActorStateFieldsTest {
             assertEquals(idle + 32, actors.actorMemoryBytes());
             ref.send(1L);
             assertEquals(1007L, next(ref), "count carried through 51 upgrades: 6 + 1, plus bonus");
+            // The reply arrives before the message's own charge is released.
+            ref.drain().get(10, TimeUnit.SECONDS);
 
             assertNotEquals(ActorUpgrade.Outcome.COMMITTED, outcome(ref, code.get(0)), "dropping fields is refused");
             assertEquals(idle + 32, actors.actorMemoryBytes(), "a refused upgrade leaves no words behind");
