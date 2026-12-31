@@ -903,11 +903,19 @@ public final class Ast {
             List<String> genericParameters,
             List<Param> parameters,
             TypeRef returnType,
-            EffectSpec effects) implements InterfaceMember {
+            EffectSpec effects,
+            boolean mutableReceiver) implements InterfaceMember {
         public InterfaceFunctionDecl {
             genericParameters = List.copyOf(genericParameters);
             parameters = List.copyOf(parameters);
             java.util.Objects.requireNonNull(effects, "interface checked effects");
+        }
+
+        /** A signature whose method only reads its object. */
+        public InterfaceFunctionDecl(String name, boolean structural,
+                                     List<String> genericParameters,
+                                     List<Param> parameters, TypeRef returnType, EffectSpec effects) {
+            this(name, structural, genericParameters, parameters, returnType, effects, false);
         }
 
         public InterfaceFunctionDecl(String name, boolean structural,
