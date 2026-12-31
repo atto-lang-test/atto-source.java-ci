@@ -420,6 +420,14 @@ public final class AttoIndexFactsV1 {
             case Ast.LiteralExpr l -> { if ("?".equals(typeOf(fn, l))) fn.gaps.add("non-scalar literal"); return null; }
             case Ast.BinaryExpr b -> { expr(fn, b.left()); expr(fn, b.right()); return null; }
             case Ast.UnaryExpr u -> { expr(fn, u.operand()); return null; }
+            // An operator with a name, not an edge to a function.
+            case Ast.CallExpr c when c.origin() == Ast.CallOrigin.DIRECT && !c.typeArgumentsPresent()
+                    && c.arguments().size() == 2 && c.callee() instanceof Ast.MemberExpr m
+                    && m.member().equals("div_trunc") && m.receiver() instanceof Ast.NameExpr r
+                    && r.name().equals("Integer") && fn.lookup(r.name()) == null -> {
+                for (Ast.Expr operand : c.arguments()) expr(fn, operand);
+                return null;
+            }
             case Ast.CallExpr c -> { return call(fn, c); }
             default -> { skipped(fn, "expression " + e.getClass().getSimpleName() + " is not indexed"); return null; }
         }

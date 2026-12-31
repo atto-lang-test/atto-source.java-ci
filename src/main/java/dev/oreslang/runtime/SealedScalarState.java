@@ -170,6 +170,16 @@ public final class SealedScalarState implements AutoCloseable {
         return expression instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr name && name.name().equals(binder);
     }
 
+    /** Whole-number division, the one library call a critical body may make. */
+    private static boolean isDivTrunc(Ast.Expr expression, String binder, java.util.Set<String> locals) {
+        return expression instanceof Ast.CallExpr call && call.origin() == Ast.CallOrigin.DIRECT
+                && !call.typeArgumentsPresent() && call.arguments().size() == 2
+                && call.arguments().stream().noneMatch(a -> a instanceof Ast.SpreadExpr || a instanceof Ast.NamedArgExpr)
+                && call.callee() instanceof Ast.MemberExpr member && member.member().equals("div_trunc")
+                && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals("Integer")
+                && !binder.equals("Integer") && !locals.contains("Integer");
+    }
+
     private static final class Verifier {
         private final String binder;
         private final Map<String, Ast.ProtectedStateField> fields;
@@ -211,6 +221,11 @@ public final class SealedScalarState implements AutoCloseable {
             if (expression instanceof Ast.RuntimeCallExpr copy && copy.operation().equals("copy!!")
                     && copy.arguments().size() == 1) {
                 return type(copy.arguments().getFirst(), locals, depth + 1);
+            }
+            if (isDivTrunc(expression, binder, locals.keySet())) {
+                for (Ast.Expr argument : ((Ast.CallExpr) expression).arguments())
+                    require(type(argument, locals, depth + 1), "int");
+                return "int";
             }
             if (expression instanceof Ast.BinaryExpr binary) {
                 String left = type(binary.left(), locals, depth + 1);
@@ -296,6 +311,11 @@ public final class SealedScalarState implements AutoCloseable {
             if (expression instanceof Ast.UnaryExpr unary) {
                 Object value = eval(unary.operand(), locals);
                 return unary.operator().equals("!") ? !(Boolean) value : StrictIntegerArithmetic.neg((Long) value);
+            }
+            if (isDivTrunc(expression, binder, locals.keySet())) {
+                var arguments = ((Ast.CallExpr) expression).arguments();
+                Long dividend = (Long) eval(arguments.get(0), locals);
+                return StrictIntegerArithmetic.div(dividend, (Long) eval(arguments.get(1), locals));
             }
             Ast.BinaryExpr binary = (Ast.BinaryExpr) expression;
             Object left = eval(binary.left(), locals);
