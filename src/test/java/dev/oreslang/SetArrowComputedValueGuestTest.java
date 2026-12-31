@@ -64,6 +64,7 @@ final class SetArrowComputedValueGuestTest {
               let mut Array<int> next = new Array<int>();
               let mut Array<bool> live = new Array<bool>();
               let mut Array<string> names = new Array<string>();
+              let mut Array<Look> looks = new Array<Look>();
               let Look look = new Look();
               pub constructor() {
                 self.next.add(1); self.next.add(2); self.next.add(42);
@@ -104,7 +105,9 @@ final class SetArrowComputedValueGuestTest {
 
     @Test
     void nonPrimitiveElementReadsStillNeedAProof() {
-        String method = "pub bad(): int { let string s = \"\"; set s <- self.names.get(0); return 0; }";
+        assertNotNull(OresCompiler.parseAndTypeCheck(CHAIN.formatted(
+                "pub name(): string { let string s = \"\"; set s <- self.names.get(0); return s; }")));
+        String method = "pub bad(): int { let Look look = new Look(); set look <- self.looks.get(0); return 0; }";
         RuntimeException failure = assertThrows(RuntimeException.class,
                 () -> OresCompiler.parseAndTypeCheck(CHAIN.formatted(method)));
         assertTrue(String.valueOf(failure.getMessage()).contains("E_COPY_GRAPH_UNPROVEN"), failure.getMessage());
