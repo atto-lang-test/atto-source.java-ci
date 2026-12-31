@@ -26,6 +26,9 @@ final class SetArrowComputedValueGuestTest {
                 "let string s = \"a\"; set s <- s + \"bc\"; return s eq \"abc\" ? 42 : 1;",
                 "let string s = \"a\"; set s <- \"b\"; return s eq \"b\" ? 42 : 1;",
                 "let int x = 42; set x <- -x; set x <- -x; return x;",
+                // alloc/set.atto guest: sealed Integer functions return plain integers
+                "let int x = 85; set x <- Integer.rem(x, 43); return x;",
+                "let int x = -42; set x <- Integer.abs(x); return Integer.rem(x, 100);",
                 "let bool b = true; val int n = 3; set b <- n > 4; return b ? 1 : 42;",
                 "let bool b = false; set b <- !b; return b ? 42 : 1;",
                 "let int s = 36; for (let int i = 0; i < 4; set i <- i + 1) { set s <- s + i; } return s;"}) {
@@ -46,6 +49,7 @@ final class SetArrowComputedValueGuestTest {
                 "let int x = 1; set x <- x > 0; return 0;",
                 "let int x = 1; set x <- \"b\"; return 0;",
                 "val int x = 1; set x <- x + 1; return x;",
+                "let string s = \"a\"; set s <- Integer.rem(5, 3); return 0;",
                 "set missing <- 1 + 1; return 0;"}) {
             assertThrows(IllegalArgumentException.class,
                     () -> OresCompiler.parseAndTypeCheck(program(body)), body);
@@ -87,6 +91,15 @@ final class SetArrowComputedValueGuestTest {
             assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, source,
                     "set-arrow-element.atto").build()).asLong());
         }
+    }
+
+    @Test
+    void aUserClassNamedIntegerIsNotTheBuiltIn() {
+        String source = "define class Cell as pub let int value = 1; end "
+                + "define class Integer as let Cell held = new Cell(); pub rem(int a, int b): Cell { return self.held; } end "
+                + "pub fnc main(): int { let Integer Integer = new Integer(); let Cell c = new Cell(); "
+                + "set c <- Integer.rem(1, 2); return c.value; }";
+        assertThrows(RuntimeException.class, () -> OresCompiler.parseAndTypeCheck(source));
     }
 
     @Test
