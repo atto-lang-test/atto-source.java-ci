@@ -2,7 +2,6 @@ package dev.oreslang;
 
 import dev.oreslang.compiler.CheckedI32PrimitiveCompiler;
 import dev.oreslang.compiler.RealtimePrimitiveCompiler;
-import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
@@ -14,22 +13,20 @@ final class CheckedI32ScalarRewriteEmissionTest {
     private static final RealtimePrimitiveCompiler.Budget BUDGET =
         new RealtimePrimitiveCompiler.Budget(1000,8);
 
+    // A bare literal is an int and never becomes an i32 implicitly, so arithmetic
+    // on literals alone is refused before the emitter could fold it.
     @Test
-    void checkedLiteralOperationsFoldAndExecute() throws Exception {
+    void literalArithmeticNeedsTypedOperands() {
         String[] expressions={"19 + 23","47 - 5","6 * 7","0 - 2147483647"};
-        int[] results={42,42,42,-2147483647};
         for(int i=0;i<expressions.length;i++) {
-            String source="pub fnc main(i32 x): i32 { return "+expressions[i]+"; }";
+            String expression=expressions[i];
             Path output=root.resolve("fold-"+i);
-            CheckedI32PrimitiveCompiler.compile(source,"main",1,BUDGET,output);
-            String java=Files.readString(output.resolve("RtPrimitiveModule.java"));
-            assertTrue(java.contains("return ("+results[i]+");"),java);
-            try(var loader=new URLClassLoader(new java.net.URL[]{output.toUri().toURL()})) {
-                var method=Class.forName("RtPrimitiveModule",true,loader).getDeclaredMethod("main",int.class);
-                method.setAccessible(true);
-                for(int x:new int[]{Integer.MIN_VALUE,0,Integer.MAX_VALUE})
-                    assertEquals(results[i],method.invoke(null,x));
-            }
+            assertThrows(IllegalArgumentException.class,()->CheckedI32PrimitiveCompiler.compile(
+                "pub fnc main(i32 x): i32 { return "+expression+"; }","main",1,BUDGET,output),expression);
+            assertThrows(IllegalArgumentException.class,()->CheckedI32PrimitiveCompiler.compile(
+                "pub fnc main(i32 x): i32 { do if x == "+expression+" then return x; else return x; fi }",
+                "main",1,BUDGET,output),expression);
+            assertFalse(Files.exists(output));
         }
     }
 
