@@ -355,7 +355,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
             throw new IllegalStateException(
                     "native carrier executor cannot synchronously interrupt itself; use requestShutdownFromCarrier()");
         }
-        return beginShutdown(true);
+        return beginShutdown(true, null);
     }
 
     /**
@@ -371,14 +371,22 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
         }
         // Return never-started turns so a parent lane dispatcher can release
         // their admission permits and account for every abandoned command.
-        return beginShutdown(false);
+        return beginShutdown(false, null);
     }
 
     boolean isCurrentCarrierThread() {
         return CURRENT_EXECUTOR.get() == this;
     }
 
-    private List<Runnable> beginShutdown(boolean interruptActiveCarriers) {
+    /** Affinity owns the claim that distinguishes a redundant physical wrapper
+     * from a never-entered logical turn. The queue still closes and removes its
+     * entries exactly once in this executor. */
+    List<Runnable> shutdownAffinityLane(java.util.function.Predicate<Runnable> provenWithdrawal) {
+        return beginShutdown(!isCurrentCarrierThread(), Objects.requireNonNull(provenWithdrawal));
+    }
+
+    private List<Runnable> beginShutdown(boolean interruptActiveCarriers,
+            java.util.function.Predicate<Runnable> provenWithdrawal) {
         if (!shutdown.compareAndSet(false, true)) return List.of();
         ArrayList<Runnable> abandoned = new ArrayList<>();
 
@@ -396,7 +404,6 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
             // Take the same lock as execute(): every submitted task is either
             // already claimed by a worker or returned in this exact drain.
             queue.drainTo(abandoned);
-            if (receipt != null) receipt.abandon(abandoned.size());
             // Native shutdown is non-blocking: it marks the pool closed and
             // hands joins/reclamation to a native reaper so an uncooperative
             // guest stack can never hold this caller hostage. A pool that
@@ -404,7 +411,7 @@ public final class NativeCarrierExecutor extends AbstractExecutorService impleme
             long handle = nativeHandle;
             if (handle != 0L) nativeShutdown(handle);
         }
-        return List.copyOf(abandoned);
+        return JavaPoolReceipt.settleDiscarded(abandoned, receipt, provenWithdrawal);
     }
 
     /**

@@ -101,6 +101,33 @@ final class JavaPoolReceipt implements AutoCloseable {
             CURRENT.remove();
         }
     }
+    /** Classify only physical entries actually removed from a sealed queue.
+     * Without an owning dispatcher's proof every entry is abandoned. */
+    static List<Runnable> settleDiscarded(List<Runnable> removed, Pool receipt,
+            java.util.function.Predicate<Runnable> provenWithdrawal) {
+        if (provenWithdrawal == null) {
+            if (receipt != null) receipt.abandon(removed.size());
+            return List.copyOf(removed);
+        }
+        var abandoned = new ArrayList<Runnable>();
+        int settled = 0;
+        try {
+            for (Runnable entry : removed) {
+                if (provenWithdrawal.test(entry)) {
+                    if (receipt != null) receipt.withdraw();
+                } else {
+                    if (receipt != null) receipt.abandon(1);
+                    abandoned.add(entry);
+                }
+                settled++;
+            }
+        } finally {
+            // A broken classifier must never erase a physically removed entry.
+            if (receipt != null && settled != removed.size()) receipt.abandon(removed.size() - settled);
+        }
+        return List.copyOf(abandoned);
+    }
+
     private static final class Worker {
         final Pool pool;
         final long id, osThreadId;
@@ -193,7 +220,7 @@ final class JavaPoolReceipt implements AutoCloseable {
                     "data_segments", w.dataSegments, "continuation_segments", w.continuationSegments, "resume_segments", w.resumeSegments, "retired", w.retired));
             long work = workers.stream().mapToLong(w -> w.work).sum();
             long pending = pool.accepted.get() - work - pool.abandoned.get() - pool.withdrawn.get();
-            drained &= pending == 0;
+            drained &= pending == 0 && pool.abandoned.get() == 0;
             Map<String, Object> stats = new LinkedHashMap<>();
             stats.put("carrier_ids", workers.stream().map(w -> w.id).toList()); stats.put("carriers", carriers);
             stats.put("work_items", work); stats.put("accepted", pool.accepted.get()); stats.put("rejected", pool.rejected.get());

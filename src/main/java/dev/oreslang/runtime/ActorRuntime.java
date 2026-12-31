@@ -12105,36 +12105,39 @@ public final class ActorRuntime implements AutoCloseable {
         ThreadFactory baseFactory = namedFactory(threadPrefix);
         if (receipt == null) return new ThreadPoolExecutor(parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(readyQueueCapacity), baseFactory, new ThreadPoolExecutor.AbortPolicy());
-        ThreadPoolExecutor executor = new ThreadPoolExecutor(
-                parallelism,
-                parallelism,
-                0L,
-                TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(readyQueueCapacity),
-                task -> baseFactory.newThread(() -> {
-                    receipt.register();
-                    try { task.run(); } finally { receipt.retire(); }
-                }),
-                new ThreadPoolExecutor.AbortPolicy()) {
-            @Override public void execute(Runnable task) {
-                try { super.execute(task); if (receipt != null) receipt.admit(); }
-                catch (RejectedExecutionException rejected) { if (receipt != null) receipt.reject(); throw rejected; }
-            }
-            @Override public List<Runnable> shutdownNow() {
-                List<Runnable> abandoned = super.shutdownNow();
-                if (receipt != null) receipt.abandon(abandoned.size());
-                return abandoned;
-            }
-            @Override protected void beforeExecute(Thread thread, Runnable task) {
-                if (receipt != null) receipt.enter();
-            }
-            @Override protected void afterExecute(Runnable task, Throwable failure) {
-                if (receipt != null) { if (failure != null) receipt.fault(); receipt.leave(); }
-            }
-        };
-        // JVM workers are a portability fallback, not the preferred Oreslang
-        // runtime backend. They are created lazily on first scheduled turn.
-        return executor;
+        return new ReceiptActorExecutor(parallelism, readyQueueCapacity, baseFactory, receipt);
+    }
+
+    /** Receipt-enabled JVM fallback. Affinity may classify a physically removed
+     * wrapper using its exact claim; ordinary shutdown retains abandonment. */
+    static final class ReceiptActorExecutor extends ThreadPoolExecutor {
+        private final JavaPoolReceipt.Pool receipt;
+
+        ReceiptActorExecutor(int parallelism, int capacity, ThreadFactory factory,
+                JavaPoolReceipt.Pool receipt) {
+            super(parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(capacity), task -> factory.newThread(() -> {
+                        receipt.register();
+                        try { task.run(); } finally { receipt.retire(); }
+                    }), new ThreadPoolExecutor.AbortPolicy());
+            this.receipt = Objects.requireNonNull(receipt);
+        }
+        @Override public void execute(Runnable task) {
+            try { super.execute(task); receipt.admit(); }
+            catch (RejectedExecutionException rejected) { receipt.reject(); throw rejected; }
+        }
+        @Override public List<Runnable> shutdownNow() {
+            return JavaPoolReceipt.settleDiscarded(super.shutdownNow(), receipt, null);
+        }
+        List<Runnable> shutdownAffinityLane(java.util.function.Predicate<Runnable> provenWithdrawal) {
+            return JavaPoolReceipt.settleDiscarded(super.shutdownNow(), receipt,
+                    Objects.requireNonNull(provenWithdrawal));
+        }
+        @Override protected void beforeExecute(Thread thread, Runnable task) { receipt.enter(); }
+        @Override protected void afterExecute(Runnable task, Throwable failure) {
+            if (failure != null) receipt.fault();
+            receipt.leave();
+        }
     }
 
     private static boolean isNativeCarrierPlatform() {
