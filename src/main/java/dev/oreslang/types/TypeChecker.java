@@ -9692,7 +9692,7 @@ public final class TypeChecker {
                 || modules.containsKey("Integer")
                 || findClass("Integer") != null) return null;
         return switch (member.member()) {
-            case "rem", "mod", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
+            case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
             default -> null;
         };
     }
@@ -14729,7 +14729,7 @@ public final class TypeChecker {
         if (expr instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
                 && call.arguments().size() == 2) {
             String intrinsic = integerIntrinsicName(call, env);
-            if (("rem".equals(intrinsic) || "mod".equals(intrinsic))
+            if (("rem".equals(intrinsic) || "mod".equals(intrinsic) || "div_trunc".equals(intrinsic))
                     && "int".equals(strictNumericSource(call.arguments().get(0), env))
                     && "int".equals(strictNumericSource(call.arguments().get(1), env))) {
                 return "int";
