@@ -84,10 +84,10 @@ final class SourceActorTaskBlockExecutionTest {
         PolyglotException error = assertThrows(PolyglotException.class, () -> run("""
                 define serial actor Worker as
                   let int count;
-                  on_start(): void { self.count = 7; return; }
+                  on_start(): void { self.handle_state(critical-write |s| -> { s.count = 7; }); return; }
                   receive(ActorMail<String> mail): void {
                     let Future<int> child = task {
-                      return self.count;
+                      return self.handle_state(critical-read |s| -> s.count);
                     };
                     self.end();
                     return;
