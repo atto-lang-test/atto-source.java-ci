@@ -1,15 +1,14 @@
 # JAVA backend — controlled dynamism, full AOT, zero guest-GC
 
-Every supported Atto deployment requires **full guest AOT**, including development, tests and debugging. OresVM hosts compiled code and owns scheduling, isolation and lifecycle. It must never interpret Atto source, AST, IR or bytecode. Every reachable path must work with JIT disabled. Reject unsupported programs before executable output.
+**Scope:** this checklist applies to builds that claim full guest AOT or the sealed profile. Ordinary builds in this repository run on Truffle, on the JVM or in a Native Image, and may be interpreted and then optimized by Graal. See the [execution-mode decision](https://github.com/atto-lang/atto-spec/blob/main/decisions/2026-12-31-backend-execution-modes.md).
 
-Only optional optimization of existing AOT code and authorized instrumentation of side effects (such as logging and tracing) may use JIT. Never use it for initial compilation, missing targets or recovery. Sealed builds disable JIT entirely. Preserve application effects and cleanup when probes are disabled, refused or removed. Qualify zero guest tracing GC and process zero GC independently.
-
+A build that claims full guest AOT must never interpret Atto source, AST, IR or bytecode, and every reachable path must work with JIT disabled. Sealed builds disable JIT entirely. In every mode, reject unsupported programs before running them, preserve application effects and cleanup, and qualify zero guest tracing GC and process zero GC independently.
 
 **Proposed directive, not implementation evidence.** Read [organization policy PR #38](https://github.com/ores-truffle-oreslang/.github/pull/38), [canonical specification amendment PR #18](https://github.com/ores-truffle-oreslang/attolang-language-spec.md/pull/18) and root [AGENTS.md](../AGENTS.md). Preserve existing Rust-for-tooling/no-Python, `.atto` guest-source-first, security/permission and review contracts.
 
 ## Admission requirements
 
-- Require a full guest AOT baseline. Select sealed execution or governed loading of precompiled modules with versioned ABI, authenticated manifest, capability checks and generation fences. Host-only AOT cannot qualify. Reject runtime source compilation, eval, unknown proxy targets, unbounded reflection and class injection before executable IR.
+- For these builds, require a full guest AOT baseline. Select sealed execution or governed loading of precompiled modules with versioned ABI, authenticated manifest, capability checks and generation fences. Host-only AOT cannot qualify. Reject runtime source compilation, eval, unknown proxy targets, unbounded reflection and class injection before executable IR.
 - Declare **memory profile:** managed host GC, no guest tracing GC, or proven process zero-GC. Native/off-heap actor heaps do not automatically imply process zero-GC.
 - In sealed full guest AOT, **reject before executable IR**: runtime `eval`/source compilation, dynamic class or prototype/method mutation, unrestricted reflection/unknown proxy targets, runtime emitted guest code, and hidden interpreter/JIT fallback.
 - Preserve virtual dispatch, inheritance, typeclasses, generics, hygienic macros, typed closures, task state machines and **compile-time** proxy wrappers through finite reachability, generated descriptors and explicit effects/ownership. Instance proxy forwarding must not escalate private access; static methods need a separate class-level facade.

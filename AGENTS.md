@@ -32,3 +32,9 @@ AI-Attribution: self-reported
 - In every PR you open or update, maintain an **AI provenance** section listing each contributor's provider, model, agent, role and evidence level. Distinguish who opened the PR from who wrote, tested, reviewed or integrated the change. Include a JSON object between `<!-- ai-provenance:start -->` and `<!-- ai-provenance:end -->` with `schema_version: 1`, `participation` and an `agents` array of provider, model, agent, role and attribution records. Include subagents. Identify your model in AI reviews separately.
 - Apply the corresponding lowercase PR labels `ai:<participation>`, `ai-provider:<provider>`, `model:<model>`, `agent:<agent>`, `ai-role:<role>` and `provenance:self-reported`. Use `authorship:multi-model` for multiple contributing models. Never use review or approval labels for authorship. Preserve other contributors' labels and all governance holds. If labels are unavailable or unauthorized, record the missing labels in the PR and report the gap.
 - Preserve attribution through amendments, rebases, cherry-picks, conflict resolution and squash merges. Retain each contributor's role and add your own. Never claim verified identity without independent evidence. Keep human Git identities intact and omit secrets, private prompts and sensitive identifiers. Attribution never substitutes for tests or approvals.
+
+## Repository scope
+
+- This repository runs Atto on Truffle and Graal. Direct compilation to JVM classes belongs in [atto-source.java](https://github.com/atto-lang/atto-source.java).
+- Change shared parser, checker, actor, HTTP and standard library code in atto-source.java first. It is merged here afterwards. Make Truffle-only changes here.
+- Report whether a run used the optimizing or the interpreter-only runtime, and whether it ran on the JVM or in a Native Image. A Truffle run is not full guest AOT.

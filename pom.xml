@@ -7,7 +7,7 @@
   <artifactId>oreslang-source</artifactId>
   <version>0.1.0-hotload-SNAPSHOT</version>
   <name>Oreslang</name>
-  <description>Oreslang reference implementation on GraalVM Truffle</description>
+  <description>The Atto compiler and runtime built on Truffle and Graal</description>
 
   <properties>
     <!-- Stable Foreign Function & Memory API is available from Java 22. -->
