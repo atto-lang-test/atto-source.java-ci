@@ -54,7 +54,6 @@ The build-time check in `AttoActorStateManifestV1` accepts a version whose
 
 - Truffle and the interpreter run these blocks. Direct ahead-of-time Java
   actor upgrades do not yet.
-- Actors with inherited state fields cannot declare a block.
 
 `AttoActorMigrationBlockTest` runs the same `.atto` files as the LLVM and
 Cranelift compilers.
