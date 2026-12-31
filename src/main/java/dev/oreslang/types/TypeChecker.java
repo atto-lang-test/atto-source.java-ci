@@ -6434,28 +6434,16 @@ public final class TypeChecker {
                     throw new IllegalArgumentException(op + " does not accept call-site type arguments");
                 }
                 List<Type> args = new ArrayList<>(call.arguments().size());
+                boolean mapLimit = asyncCall.member().equals("map_limit");
+                boolean stepList = asyncCall.member().equals("parallel_limit")
+                        && !call.arguments().isEmpty()
+                        && call.arguments().getFirst() instanceof Ast.ListExpr;
                 for (int index = 0; index < call.arguments().size(); index++) {
-                    Ast.Expr argument = call.arguments().get(index);
-                    // The map_limit worker is a declared SUSPENDING slot
-                    // (EFFECT-010): a named susp fnc is admitted here without
-                    // reifying it into an effect-erasing Function value.
-                    if (index == 2 && asyncCall.member().equals("map_limit")
-                            && argument instanceof Ast.NameExpr workerName
-                            && env.lookup(workerName.name()) == null) {
-                        Ast.FunctionDecl worker = findSingleFunction(workerName.name());
-                        if (worker != null && worker.suspends()
-                                && worker.actorKind() == Ast.ActorKind.NONE
-                                && worker.kind() != Ast.CallableKind.ROUTINE
-                                && worker.genericParameters().isEmpty()) {
-                            if (worker.parameters().size() != 1) {
-                                throw new IllegalArgumentException(op + " worker '" + worker.name()
-                                        + "' must take exactly one parameter");
-                            }
-                            args.add(Unknown.INSTANCE);
-                            continue;
-                        }
-                    }
-                    args.add(deref(typeOf(argument, env, generics, self)));
+                    // Workers and literal steps fill declared SUSPENDING slots
+                    // (EFFECT-010); checkAsyncWorker types them below.
+                    args.add(mapLimit && index == 2 || stepList && index == 0
+                            ? Unknown.INSTANCE
+                            : deref(typeOf(call.arguments().get(index), env, generics, self)));
                 }
                 switch (asyncCall.member()) {
                     case "all_settled", "any" -> {
@@ -6494,9 +6482,18 @@ public final class TypeChecker {
                                 }
                             }
                             requireAsyncLimit(op, args.get(1));
-                            if (!(args.get(2) instanceof Types.Function) && args.get(2) != Unknown.INSTANCE) {
-                                throw new IllegalArgumentException(op + " worker must be callable; got " + args.get(2));
+                            if (call.arguments().get(0) instanceof Ast.NameExpr input
+                                    && call.arguments().get(3) instanceof Ast.NameExpr output
+                                    && input.name().equals(output.name())) {
+                                throw new IllegalArgumentException(op + ": input and output must be distinct channels");
                             }
+                            Type produced = checkAsyncWorker(op + " worker", call.arguments().get(2),
+                                    List.of(channelElement(args.get(0))), env, generics, self);
+                            if (produced == Primitive.VOID) {
+                                throw new IllegalArgumentException(op
+                                        + " worker must return a value; a channel stage forwards one per item");
+                            }
+                            requireAssignable(produced, channelElement(args.get(3)), op + " worker result");
                             return new Named("Future", List.of(Primitive.INT));
                         }
                         if (args.size() != 3) {
@@ -6507,16 +6504,22 @@ public final class TypeChecker {
                             throw new IllegalArgumentException(op + " items must be a List; got " + args.get(0));
                         }
                         requireAsyncLimit(op, args.get(1));
-                        if (!(args.get(2) instanceof Types.Function) && args.get(2) != Unknown.INSTANCE) {
-                            throw new IllegalArgumentException(op + " worker must be callable; got " + args.get(2));
-                        }
-                        return new Named("Future", List.of(new ListType(Unknown.INSTANCE)));
+                        Type item = args.get(0) instanceof ListType items ? items.element() : Unknown.INSTANCE;
+                        return asyncResults(checkAsyncWorker(op + " worker", call.arguments().get(2),
+                                List.of(item), env, generics, self));
                     }
                     default -> {
                         if (args.size() != 2) {
                             throw new IllegalArgumentException(op + " expects (steps, limit)");
                         }
-                        if (!(args.get(0) instanceof ListType list)) {
+                        Type stepResult = null;
+                        if (stepList) {
+                            for (Ast.Expr step : ((Ast.ListExpr) call.arguments().getFirst()).elements()) {
+                                Type produced = checkAsyncWorker(op + " step", step, List.of(), env, generics, self);
+                                if (stepResult == null) stepResult = produced;
+                                else if (!stepResult.equals(produced)) stepResult = Unknown.INSTANCE;
+                            }
+                        } else if (!(args.get(0) instanceof ListType list)) {
                             if (args.get(0) != Unknown.INSTANCE) {
                                 throw new IllegalArgumentException(op + " steps must be a List; got " + args.get(0));
                             }
@@ -6524,9 +6527,11 @@ public final class TypeChecker {
                                 && !(list.element() instanceof Types.Function)) {
                             throw new IllegalArgumentException(op + " steps must be zero-argument callables; got List<"
                                     + list.element() + ">. A started Future is already running (use Future.all)");
+                        } else if (list.element() instanceof Function step) {
+                            stepResult = asyncWorkerResult(op + " step", step, List.of());
                         }
                         requireAsyncLimit(op, args.get(1));
-                        return new Named("Future", List.of(new ListType(Unknown.INSTANCE)));
+                        return asyncResults(stepResult == null ? Unknown.INSTANCE : stepResult);
                     }
                 }
             }
@@ -9232,10 +9237,11 @@ public final class TypeChecker {
         }
         if (expr instanceof Ast.LambdaExpr discard && discard.discardsRest()) {
             Type body = typeOf(new Ast.LambdaExpr(List.of(), discard.expressionBody(), discard.blockBody(),
-                    discard.nonLexical(), discard.declaredReturnType()), env, generics, self);
+                    discard.nonLexical(), discard.declaredReturnType(), discard.suspends()), env, generics, self);
             return new DiscardFunction(body instanceof Function fn ? fn.result() : Unknown.INSTANCE);
         }
         if (expr instanceof Ast.LambdaExpr lambda) {
+            requireNonSuspendingLambda(lambda);
             boolean nonLexical = lambda.nonLexical() || env.descendantsNonLexical();
             Env lambdaEnv = new Env(nonLexical ? null : env, nonLexical, !nonLexical);
             List<Type> parameters = new ArrayList<>();
@@ -10753,6 +10759,7 @@ public final class TypeChecker {
     }
 
     private void validateLambdaAgainstExpected(Ast.LambdaExpr lambda, Function expected, Env parent, Set<String> generics, Type self) {
+        requireNonSuspendingLambda(lambda);
         if (lambda.parameters().size() != expected.parameters().size()) {
             throw new IllegalArgumentException("lambda arity " + lambda.parameters().size() + " does not match expected function arity " + expected.parameters().size());
         }
@@ -10815,6 +10822,94 @@ public final class TypeChecker {
                 && bodyReturn != Primitive.VOID
                 && !definitelyReturns(lambda.blockBody())) {
             throw new IllegalArgumentException("non-void block lambda must explicitly return on every path");
+        }
+    }
+
+    /**
+     * Types one std.async worker or step and returns the value it yields per
+     * call. The slot admits suspension, so a suspending function or lambda
+     * composes here directly. Everything else about it is checked as usual.
+     */
+    private Type checkAsyncWorker(
+            String slot, Ast.Expr worker, List<Type> inputs,
+            Env env, Set<String> generics, Type self) {
+        Ast.FunctionDecl named = suspendingDesignator(worker, env);
+        if (named != null) {
+            return asyncWorkerResult(slot, trapFunctionType(named, Set.of(), null), inputs);
+        }
+        Type type;
+        if (worker instanceof Ast.LambdaExpr lambda && lambda.suspends()) {
+            Ast.LambdaExpr previous = admittedSuspendingLambda;
+            admittedSuspendingLambda = lambda;
+            try {
+                type = typeOf(lambda, env, generics, self);
+            } finally {
+                admittedSuspendingLambda = previous;
+            }
+        } else {
+            type = deref(typeOf(worker, env, generics, self));
+        }
+        if (type == Unknown.INSTANCE) return Unknown.INSTANCE;
+        if (!(type instanceof Function callable)) {
+            throw new IllegalArgumentException(inputs.isEmpty()
+                    ? slot + "s must be zero-argument callables; got List<" + type
+                            + ">. A started Future is already running (use Future.all)"
+                    : slot + " must be callable; got " + type);
+        }
+        return asyncWorkerResult(slot, callable, inputs);
+    }
+
+    /** A bare or module-qualified `susp fnc`; it has no effect-preserving Function value yet. */
+    private Ast.FunctionDecl suspendingDesignator(Ast.Expr worker, Env env) {
+        Ast.FunctionDecl fn = null;
+        if (worker instanceof Ast.NameExpr name && env.lookup(name.name()) == null) {
+            fn = findSingleFunction(name.name());
+        } else if (worker instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr module
+                && env.lookup(module.name()) == null && modules.containsKey(module.name())) {
+            rejectUnimportedModuleNamespace(module.name());
+            fn = findSingleQualifiedFunction(module.name() + "." + member.member());
+        }
+        return fn != null && fn.suspends() && fn.actorKind() == Ast.ActorKind.NONE
+                && fn.kind() != Ast.CallableKind.ROUTINE && fn.genericParameters().isEmpty() ? fn : null;
+    }
+
+    private Type asyncWorkerResult(String slot, Function callable, List<Type> inputs) {
+        if (callable.parameters().size() != inputs.size()) {
+            throw new IllegalArgumentException(slot + " must take "
+                    + (inputs.isEmpty() ? "no parameters" : "exactly one parameter")
+                    + "; got " + callable.parameters().size());
+        }
+        for (int index = 0; index < inputs.size(); index++) {
+            // "argument" keeps the ordinary implicit borrow of a call argument.
+            requireAssignable(inputs.get(index), callable.parameters().get(index),
+                    "argument " + (index + 1) + " of " + slot);
+        }
+        // The child awaits one returned Future layer.
+        Type result = deref(callable.result());
+        return streamValueType(result instanceof Named future && future.name().equals("Future")
+                && future.arguments().size() == 1 ? deref(future.arguments().getFirst()) : result);
+    }
+
+    private static Type channelElement(Type channel) {
+        return channel instanceof Named named && named.arguments().size() == 1
+                ? named.arguments().getFirst() : Unknown.INSTANCE;
+    }
+
+    /** A void worker leaves null slots, which have no element type. */
+    private static Type asyncResults(Type element) {
+        return new Named("Future", List.of(new ListType(
+                element == Primitive.VOID ? Unknown.INSTANCE : element)));
+    }
+
+    /** The one lambda a suspending slot is typing now; any other keeps its effect and is rejected. */
+    private Ast.LambdaExpr admittedSuspendingLambda;
+
+    private void requireNonSuspendingLambda(Ast.LambdaExpr lambda) {
+        if (lambda.suspends() && lambda != admittedSuspendingLambda) {
+            throw new IllegalArgumentException("E_EFFECT: a suspending lambda cannot fill a "
+                    + "callable slot that excludes suspension; pass it to a suspending worker slot "
+                    + "such as Future.map_limit, or remove the susp marker");
         }
     }
 
@@ -13387,6 +13482,7 @@ public final class TypeChecker {
     private Function inferSumLambda(
             Ast.LambdaExpr lambda, Type input, boolean zeroArg,
             Env parent, Set<String> generics, Type self, String operation) {
+        requireNonSuspendingLambda(lambda);
         int expected = zeroArg ? 0 : 1;
         if (lambda.parameters().size() != expected) {
             throw new IllegalArgumentException(
