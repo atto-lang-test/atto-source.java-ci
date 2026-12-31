@@ -298,7 +298,7 @@ public final class OwnershipChecker {
             Map<String, Ast.ModuleDecl> linkedModules,
             Map<String, Ast.FunctionDecl> linkedFunctions) {
         return checkWithImportedClasses(program, linkedClasses, validatedShortAliases, linkedModules,
-                linkedFunctions, Set.of(), Set.of(), null);
+                linkedFunctions, Map.of(), Set.of(), Set.of(), null);
     }
 
     /** The importer must use the same readonly slots and writing methods that the defining unit checks. */
@@ -306,7 +306,7 @@ public final class OwnershipChecker {
             Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
             Map<Ast.BindingStmt, String> validatedShortAliases,
             Map<String, Ast.ModuleDecl> linkedModules,
-            Map<String, Ast.FunctionDecl> linkedFunctions,
+            Map<String, Ast.FunctionDecl> linkedFunctions, Map<String, Ast.InterfaceDecl> linkedInterfaces,
             Set<Ast.Param> linkedReads, Set<Ast.MethodDecl> linkedWriters, List<Boolean> exportedModes) {
         if (linkedModules == null) {
             throw new IllegalArgumentException("linked modules cannot be null");
@@ -315,6 +315,7 @@ public final class OwnershipChecker {
             throw new IllegalArgumentException("linked public classes cannot be null");
         }
         OwnershipChecker checker = new OwnershipChecker(program, validatedShortAliases);
+        checker.importedInterfaces.putAll(linkedInterfaces);
         for (Map.Entry<String, Ast.ClassDecl> entry : linkedClasses.entrySet()) {
             String name = entry.getKey();
             Ast.ClassDecl declaration = entry.getValue();
@@ -698,6 +699,8 @@ public final class OwnershipChecker {
             }
         }
 
+        checkInterfaceReceivers(klass);
+
         if (klass.constructor() != null) {
             Ast.ConstructorDecl constructor = klass.constructor();
             Scope scope = new Scope(null);
@@ -849,7 +852,7 @@ public final class OwnershipChecker {
     }
 
     /** True when any statement/expression in {@code node} assigns `self.<field>`. */
-    static boolean assignsSelfField(Object node) {
+    public static boolean assignsSelfField(Object node) {
         if (node instanceof Ast.AssignExpr assign
                 && assign.target() instanceof Ast.MemberExpr member
                 && member.receiver() instanceof Ast.NameExpr receiver
@@ -887,10 +890,12 @@ public final class OwnershipChecker {
         private final List<Ast.MethodDecl> linked = new ArrayList<>();
 
         public MethodExports(Ast.Program source, Map<String, Ast.ClassDecl> linkedClasses,
-                             Map<String, Ast.ModuleDecl> linkedModules) {
+                             Map<String, Ast.ModuleDecl> linkedModules,
+                             Map<String, Ast.InterfaceDecl> linkedInterfaces) {
             // Analysis must not invalidate checked Task admissions on a cached program.
             checker = new OwnershipChecker(new Ast.Program(
                     source.namespace(), source.imports(), source.modules(), source.exports()));
+            checker.importedInterfaces.putAll(linkedInterfaces);
             linkedClasses.forEach(checker.classes::putIfAbsent);
             linkedClasses.values().forEach(klass -> linked.addAll(klass.methods()));
             // A method that forwards an array to an imported read-only formal reads it too.
@@ -1381,7 +1386,7 @@ public final class OwnershipChecker {
         return receiverWriters.contains(method);
     }
 
-    private static boolean declaresWritableReceiver(Ast.MethodDecl method) {
+    public static boolean declaresWritableReceiver(Ast.MethodDecl method) {
         return AnnotationExpander.isGeneratedFromJsonSetter(method) || method.explicitReceiverType() != null
                 && method.explicitReceiverType().isBorrow() && method.explicitReceiverType().mutableBorrow();
     }
@@ -1410,13 +1415,64 @@ public final class OwnershipChecker {
         return null;
     }
 
+    /** Interfaces imported by name. Only their receiver modes are used here. */
+    private final Map<String, Ast.InterfaceDecl> importedInterfaces = new HashMap<>();
+
+    private Ast.InterfaceDecl receiverInterface(String name) {
+        Ast.InterfaceDecl local = findInterface(name);
+        return local != null ? local : importedInterfaces.get(name);
+    }
+
+    /** An implementation must agree with its interface on whether the method writes (atto-spec chapter 27). */
+    private void checkInterfaceReceivers(Ast.ClassDecl klass) {
+        if (klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract()) return;
+        List<Ast.TypeRef> pending = new ArrayList<>(klass.interfaces());
+        for (Ast.ClassDecl base : ancestorsOf(klass)) pending.addAll(base.interfaces());
+        Set<Ast.InterfaceDecl> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        while (!pending.isEmpty()) {
+            Ast.InterfaceDecl iface = receiverInterface(pending.removeLast().name());
+            if (iface == null || iface.moduleContract() || !seen.add(iface)) continue;
+            pending.addAll(iface.parents());
+            for (Ast.InterfaceMember member : iface.members()) {
+                if (!(member instanceof Ast.InterfaceFunctionDecl slot)) continue;
+                Ast.MethodDecl method = findInstanceMethod(
+                        klass, slot.name(), slot.parameters().size(), new LinkedHashSet<>());
+                if (method == null || method.isAbstract()) continue; // TypeChecker reports a missing one
+                boolean writes = declaresWritableReceiver(method) || writesReceiver(method);
+                if (writes == slot.mutableReceiver()) continue;
+                String name = "method '" + klass.name() + "." + method.name() + "'";
+                String required = "interface method '" + iface.name() + "." + slot.name() + "'";
+                throw error(E_MUTABILITY, writes
+                        ? name + " writes its object, but " + required + " is read-only; declare that with (mut self)"
+                        : name + " only reads its object, but " + required
+                                + " is declared with (mut self); declare the method with (mut self) too");
+            }
+        }
+    }
+
+    /** The interface method that a call through {@code type} selects, or null. */
+    private Ast.InterfaceFunctionDecl interfaceMethod(
+            Ast.TypeRef type, String name, int arity, Set<Ast.InterfaceDecl> seen) {
+        Ast.InterfaceDecl iface = type == null ? null : receiverInterface(type.name());
+        if (iface == null || iface.moduleContract() || !seen.add(iface)) return null;
+        for (Ast.InterfaceMember member : iface.members()) {
+            if (member instanceof Ast.InterfaceFunctionDecl slot && slot.name().equals(name)
+                    && slot.parameters().size() == arity) return slot;
+        }
+        for (Ast.TypeRef parent : iface.parents()) {
+            Ast.InterfaceFunctionDecl slot = interfaceMethod(parent, name, arity, seen);
+            if (slot != null) return slot;
+        }
+        return null;
+    }
+
     private static boolean declaresReadonlyReceiver(Ast.MethodDecl method) {
         Ast.TypeRef receiver = method.explicitReceiverType();
         return receiver != null ? !receiver.isBorrow() || !receiver.mutableBorrow()
                 : method.annotations().stream().anyMatch(a -> a.name().equals("$ReadonlySelf"));
     }
 
-    private static boolean infersReceiver(Ast.MethodDecl method) {
+    public static boolean infersReceiver(Ast.MethodDecl method) {
         return !method.isStatic() && !method.isAbstract() && method.explicitReceiverType() == null
                 && method.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"));
     }
@@ -1526,6 +1582,9 @@ public final class OwnershipChecker {
             Ast.ClassDecl owner = heldClass(member.receiver(), name, klass);
             if (owner == null) {
                 Ast.TypeRef type = heldType(member.receiver(), name, klass);
+                Ast.InterfaceFunctionDecl slot =
+                        interfaceMethod(type, member.member(), arity, new LinkedHashSet<>());
+                if (slot != null) return slot.mutableReceiver();
                 return type != null && COLLECTION_WRITES.contains(member.member())
                         && Set.of("Array", "List", "Vector").contains(type.name());
             }
@@ -5123,6 +5182,11 @@ public final class OwnershipChecker {
             Ast.ClassDecl klass = concreteReceiver == null ? null : findClass(concreteReceiver.name());
             ResolvedMethod target = klass == null ? null
                     : findMethodTarget(klass, concreteReceiver, member.member(), call.arguments().size(), new LinkedHashSet<>());
+            Ast.InterfaceFunctionDecl slot = klass != null ? null
+                    : interfaceMethod(concreteReceiver, member.member(), call.arguments().size(), new LinkedHashSet<>());
+            if (slot != null && slot.mutableReceiver()) {
+                ensureMutableReceiver(member.receiver(), scope, "mutable interface receiver '" + slot.name() + "'");
+            }
             if (target != null) {
                 Ast.MethodDecl method = target.method();
                 if (AnnotationExpander.isGeneratedFromJsonSetter(method)) {
