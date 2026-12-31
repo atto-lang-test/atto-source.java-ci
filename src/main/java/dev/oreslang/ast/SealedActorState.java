@@ -36,6 +36,9 @@ public final class SealedActorState {
         return field.startsWith(PREFIX) ? field.substring(PREFIX.length()) : field;
     }
 
+    /** Whether {@code field} is a hidden field that only a lowered guard can name. */
+    public static boolean isHidden(String field) { return field.startsWith(PREFIX); }
+
     /** Whether {@code field} is part of the sealed state of a lowered {@code actor}. */
     public static boolean seals(Ast.ClassDecl actor, String field) {
         return actor != null && actor.fields().stream().anyMatch(f -> f.name().equals(hiddenField(field)));
