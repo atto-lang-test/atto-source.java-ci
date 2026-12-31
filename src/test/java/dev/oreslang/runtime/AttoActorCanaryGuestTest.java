@@ -314,7 +314,8 @@ final class AttoActorCanaryGuestTest {
                 } else {
                     synchronized (cohort) { // the cohort cannot hear of the crash before it routes the actor
                         first.send(7L);
-                        await("crash", () -> !first.isAlive());
+                        // Deregistered, so routing it takes no actor lock, which the dying actor now holds.
+                        await("crash", () -> host.actors.codeImageFor(first).isEmpty());
                         assertFalse(cohort.member(early).terminated());
                         assertEquals(OK, cohort.startCanary(start, 0, 1).status());
                     }
