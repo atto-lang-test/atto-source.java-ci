@@ -74,8 +74,13 @@ final class AttoSealedStateCells implements AutoCloseable {
                     case Long number -> words[i] = number;
                     case Boolean flag -> words[i] = flag ? 1 : 0;
                     case String string -> {
-                        boolean wide = string.chars().anyMatch(c -> c > 0xFF);
-                        encoded[i] = encode(string, wide);
+                        if (string.length() > MAX_TEXT_CHARS) {
+                            throw new IllegalArgumentException("sealed String exceeds scalar slot bound");
+                        }
+                        byte[] narrow = string.getBytes(StandardCharsets.ISO_8859_1);
+                        // Comparing the round trip is much faster than testing each character.
+                        boolean wide = !new String(narrow, StandardCharsets.ISO_8859_1).equals(string);
+                        encoded[i] = wide ? twoBytesEach(string) : narrow;
                         words[i] = ((long) encoded[i].length << 1) | (wide ? 1 : 0);
                         ActorNativeArena.Region current = text[fields[i]];
                         if (encoded[i].length > (current == null ? 0 : current.capacity())) {
@@ -102,11 +107,7 @@ final class AttoSealedStateCells implements AutoCloseable {
         for (ActorNativeArena.Region outgrown : grown) if (outgrown != null) outgrown.close();
     }
 
-    private static byte[] encode(String value, boolean wide) {
-        if (value.length() > MAX_TEXT_CHARS) {
-            throw new IllegalArgumentException("sealed String exceeds scalar slot bound");
-        }
-        if (!wide) return value.getBytes(StandardCharsets.ISO_8859_1);
+    private static byte[] twoBytesEach(String value) {
         byte[] bytes = new byte[value.length() * Character.BYTES];
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer().put(value);
         return bytes;
