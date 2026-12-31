@@ -154,6 +154,16 @@ public interface DurableActorStore {
         throw new UnsupportedOperationException("durable activation wake claims are not supported");
     }
 
+    /** Whether the actor was ever provisioned here. A read or decode failure throws; it is not "no". */
+    default boolean exists(Address address) {
+        throw new UnsupportedOperationException("durable actor lookup is not supported");
+    }
+
+    /** Provision an actor with its initial state. False, and no change, if it already exists. */
+    default boolean bootstrap(Address address, Snapshot initial) {
+        throw new UnsupportedOperationException("durable actor provisioning is not supported");
+    }
+
     /** Atomically increments a persisted activation epoch before admitting guest work. */
     Activation activate(Address address);
 
