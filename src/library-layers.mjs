@@ -117,6 +117,15 @@ export function inspectAtto(source,layer){
       if(next==='module' && t[i+1]?.kind==='word' && t[i+2]?.kind==='word' &&
           at(t,i+3)==='from' && t[i+3]?.kind==='word' && t[i+4]?.kind==='string'){
         p=t[i+4].value;i+=4;
+      }else if(next==='module' && t[i+1]?.kind==='word' && t[i+2]?.kind==='word' &&
+          at(t,i+3)==='as' && t[i+3]?.kind==='word' && t[i+4]?.kind==='word' &&
+          at(t,i+5)==='from' && t[i+5]?.kind==='word' && t[i+6]?.kind==='string'){
+        // An alias is only for a unit that declares a module of the same name,
+        // such as std/policy/io importing core/io.
+        const name=at(t,i+2);
+        if(!t.some((x,j)=>x.kind==='word'&&x.value==='module'&&at(t,j-1)==='define'&&at(t,j+1)===name))
+          FAIL('E_LIBRARY_IMPORT','import alias without a name clash: '+name);
+        p=t[i+6].value;i+=6;
       }else if(t[i+1]?.kind==='string'){p=t[i+1].value;i++;}
       else FAIL('E_LIBRARY_IMPORT','unrecognized import syntax');
       if(t[i].escaped)FAIL('E_LIBRARY_IMPORT','escaped library import: '+p);

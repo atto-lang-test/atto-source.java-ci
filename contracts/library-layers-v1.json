@@ -931,7 +931,9 @@
     {
       "path": "stdlib/std/policy/io.atto",
       "layer": "std",
-      "imports": [],
+      "imports": [
+        "stdlib/core/io.atto"
+      ],
       "capabilities": [
         "allocator"
       ],
@@ -1103,7 +1105,9 @@
     {
       "path": "stdlib/alloc/small_ascii_builder.atto",
       "layer": "alloc",
-      "imports": [],
+      "imports": [
+        "stdlib/core/io.atto"
+      ],
       "capabilities": [
         "allocator"
       ],

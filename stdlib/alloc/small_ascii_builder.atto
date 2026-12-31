@@ -1,6 +1,8 @@
 // Seven ASCII bytes in a positive signed word. Length preserves leading NULs.
 // No secondary buffer, no truncation or replacement on invalid input.
-define pub class SmallAsciiBuilder as
+import module io from "atto.core/io";
+
+define pub class SmallAsciiBuilder implements io.ByteSource as
   private let mut int bits = 0;
   private let mut int used = 0;
 

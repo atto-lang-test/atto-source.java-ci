@@ -1,6 +1,13 @@
 // Guest for stdlib/alloc/small_ascii_builder.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
+// Knows only the interface, as a writer would.
+fnc total(io.ByteSource source): int {
+  let mut int sum = 0;
+  for (let int i = 0; i < source.byte_len(); set i <- i + 1) do set sum <- sum + source.byte_at(i); done
+  return sum;
+}
+
 pub fnc main(): int {
   let mut SmallAsciiBuilder text = new SmallAsciiBuilder();
   if text.byte_len() != 0 || text.byte_at(0) != -1 do return 2; fi
@@ -15,6 +22,7 @@ pub fnc main(): int {
     if text.byte_at(index + 1) != -1 || text.byte_at(-1) != -1 do return 6; fi
   done
   if text.append(65) || text.byte_len() != 7 || text.byte_at(6) != 0 || text.byte_at(1) != 127 do return 7; fi
+  if total(text) != 319 do return 11; fi
   text.clear();
   if text.byte_len() != 0 || text.byte_at(0) != -1 do return 8; fi
   // Seven times the largest value still fits, and nothing is left from before.
