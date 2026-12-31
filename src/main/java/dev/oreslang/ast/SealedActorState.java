@@ -209,7 +209,7 @@ public final class SealedActorState {
         return new Ast.ClassDecl(actor.name(), actor.visibility(), actor.isAbstract(), actor.actorKind(),
                 actor.genericParameters(), actor.parents(), actor.interfaces(), fields, actor.constructor(),
                 actor.methods(), actor.actorConcurrency(), List.of(), actor.annotations(),
-                actor.actorMessageContract());
+                actor.actorMessageContract(), actor.migrations());
     }
 
     /**
@@ -243,7 +243,7 @@ public final class SealedActorState {
         return new Ast.ClassDecl(actor.name(), actor.visibility(), actor.isAbstract(), actor.actorKind(),
                 actor.genericParameters(), actor.parents(), actor.interfaces(), fields, constructor,
                 methods, actor.actorConcurrency(), List.of(), actor.annotations(),
-                actor.actorMessageContract());
+                actor.actorMessageContract(), actor.migrations());
     }
 
     private static List<?> code(Ast.ClassDecl actor) {
