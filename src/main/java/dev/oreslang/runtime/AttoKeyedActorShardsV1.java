@@ -679,7 +679,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
         }
 
         @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) throws Exception {
+                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
             byte[] once = checkpoint;
             checkpoint = null;
             return delegate.restoreActorState(type, Objects.requireNonNull(once, "checkpoint already used"), context);
@@ -720,7 +720,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             return moved;
         }
         @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) {
+                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) {
             throw new IllegalStateException("a handed-off actor is never started");
         }
         @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
