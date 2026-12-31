@@ -140,10 +140,10 @@ final class SourceActorTaskBlockExecutionTest {
         PolyglotException error = assertThrows(PolyglotException.class, () -> run("""
                 define serial actor Worker as
                   let int count;
-                  on_start(): void { self.count = 7; return; }
+                  on_start(): void { self.handle_state(critical-write |s| -> { s.count = 7; }); return; }
                   susp receive(ActorMail<String> mail): void {
                     let Future<int> child = task {
-                      return self.count;
+                      return self.handle_state(critical-read |s| -> s.count);
                     };
                     self.end();
                     return;
@@ -157,7 +157,7 @@ final class SourceActorTaskBlockExecutionTest {
                   return;
                 }
                 """));
-        assertTrue(error.getMessage().contains("independent task cannot capture actor self"), error::getMessage);
+        assertTrue(error.getMessage().contains("uses handle_state inside a closure or task"), error::getMessage);
     }
 
     @Test

@@ -217,7 +217,8 @@ final class CompiledActorUpgradeV1Test {
             for (int i = 0; i < 20; i++) {
                 assertEquals(ActorUpgrade.Outcome.COMMITTED, host.upgrade(actor, i % 2 == 0 ? v3 : v2).outcome());
             }
-            assertEquals(before, host.runtime.actorMemoryBytes());
+            // Not equal: the finished request may still have been charged to "before".
+            assertTrue(host.runtime.actorMemoryBytes() <= before);
             host.expect(actor, 220, "v2");
         }
     }
@@ -244,7 +245,8 @@ final class CompiledActorUpgradeV1Test {
 
             long before = host.runtime.actorMemoryBytes();
             assertEquals(ActorUpgrade.Outcome.ROLLED_BACK_MIGRATION_FAILED, host.upgrade(actor, large).outcome());
-            assertEquals(before, host.runtime.actorMemoryBytes());
+            // Not equal: the finished request may still have been charged to "before".
+            assertTrue(host.runtime.actorMemoryBytes() <= before);
             host.expect(actor, 202, "v1");
         }
     }

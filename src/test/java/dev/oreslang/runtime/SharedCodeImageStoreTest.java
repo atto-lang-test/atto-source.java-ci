@@ -135,7 +135,7 @@ final class SharedCodeImageStoreTest {
                   let int count = 0;
 
                   receive(ActorMail<String> mail): void {
-                    self.count = self.count + 1;
+                    self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
                     self.end();
                     return;
                   }
