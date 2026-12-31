@@ -916,17 +916,17 @@ public final class Parser {
     }
 
 
+    static Ast.Expr parseInterpolatedExpression(String source) {
+        return parseInterpolatedExpression(source, null, java.util.Set.of());
+    }
+
     /**
      * Parse one entire interpolation as an expression, never a statement.
      * Nested cpu/gpu domains cannot bypass the compilation-unit preflight.
      * {@code receiver} is the enclosing method's name for its receiver, or null for {@code self}.
      */
-    static Ast.Expr parseInterpolatedExpression(String source) {
-        return parseInterpolatedExpression(source, java.util.Set.of(), null);
-    }
-
     private static Ast.Expr parseInterpolatedExpression(
-            String source, java.util.Set<String> modulePaths, String receiver) {
+            String source, String receiver, java.util.Set<String> modulePaths) {
         Parser parser = new Parser(DottedModuleNames.joinInterpolation(new Lexer(source).scan(), modulePaths));
         parser.modulePaths = modulePaths; // for a template inside this interpolation
         if (receiver != null) parser.renameReceiver(receiver);
@@ -13633,7 +13633,7 @@ public final class Parser {
                     "ATTO_STRICT_TEMPLATE_UNSUPPORTED: only static Record template labels are supported");
             String receiver = receiverName;
             return TemplateLiterals.lower(previous().lexeme(),
-                    source -> parseInterpolatedExpression(source, modulePaths, receiver));
+                    source -> parseInterpolatedExpression(source, receiver, modulePaths));
         }
         if (match(SYMBOL_LITERAL)) return new Ast.LiteralExpr(dev.oreslang.runtime.OresSymbol.process(previous().lexeme()));
         if (match(TRUE)) return new Ast.LiteralExpr(Boolean.TRUE);
