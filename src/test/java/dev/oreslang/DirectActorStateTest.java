@@ -84,7 +84,7 @@ final class DirectActorStateTest {
         String actor = """
                 define serial actor Counter as
                   let Map<string, int> totals;
-                  let List<int> seen;
+                  let mut List<int> seen;
                   let int count = 0;
                   on_start(): void {
                     val totals = Map.of<string, int>();
@@ -107,6 +107,7 @@ final class DirectActorStateTest {
                 """;
         assertEquals("31|72", run(actor));
         for (String[] refused : new String[][] {
+                {"let mut List<int> seen;", "let List<int> seen;", "cannot mutate through read-only field 'seen'"},
                 {"s.seen.add(mail.value);", "self.seen.add(mail.value);", "use 's', not 'self'"},
                 {"s.seen.add(mail.value);", "s.seen.missing(mail.value);", "is not a built-in Map or List method"},
                 {"s.seen.add(mail.value);", "s.count.set(1, 2);", "is not declared as a built-in Map or List"},

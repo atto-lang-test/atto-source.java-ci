@@ -6381,7 +6381,9 @@ public final class OwnershipChecker {
             if (klass != null) {
                 Ast.FieldDecl field = findField(klass, member.member(), new LinkedHashSet<>());
                 if (field != null && !field.mutableReferent()) {
-                    throw error(E_MUTABILITY, "cannot mutate through read-only field '" + member.member() + "'");
+                    throw error(E_MUTABILITY, "cannot mutate through read-only field '"
+                            + (dev.oreslang.ast.SealedActorState.isHidden(member.member())
+                                    ? dev.oreslang.ast.SealedActorState.sourceName(member.member()) : member.member()) + "'");
                 }
             }
             ensureMutableReceiver(member.receiver(), scope, what);
