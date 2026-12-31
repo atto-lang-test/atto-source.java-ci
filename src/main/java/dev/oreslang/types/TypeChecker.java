@@ -1972,9 +1972,6 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     "*_blocking function '" + fn.name() + "' must declare suspends");
         if (fn.trapped()) {
-            if (fn.suspends()) {
-                throw new IllegalArgumentException("suspending trap callables require a verified inline unwind boundary");
-            }
             if (fn.generator()) {
                 throw new IllegalArgumentException("trap generators are not enabled until the trap boundary spans generator suspension");
             }
