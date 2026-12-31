@@ -126,3 +126,104 @@ fn library_units_have_no_namespace_header() {
         "// use namespace x;\nimport namespace x from \"atto.core/x\";\n"
     ));
 }
+
+/// Counts parameters declared with an ownership operator, such as
+/// `take! T name`. A call like `f(take! name)` has no type, so it does not count.
+fn declared_with_an_operator(line: &str) -> usize {
+    let words = words(line);
+    let is_name = |at: usize| {
+        words
+            .get(at)
+            .is_some_and(|word| word.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+    };
+    let is = |at: usize, text: &str| words.get(at).is_some_and(|word| word == text);
+    let mut count = 0;
+    for (start, word) in words.iter().enumerate() {
+        if !["take!", "borrow!", "share!", "copy!"].contains(&word.as_str()) {
+            continue;
+        }
+        let mut at = start + 1 + usize::from(is(start + 1, "mut"));
+        if !is_name(at) {
+            continue;
+        }
+        at += 1;
+        while is(at, ".") && is_name(at + 1) {
+            at += 2;
+        }
+        if is(at, "<") {
+            let mut depth = 0;
+            while let Some(word) = words.get(at) {
+                depth += i32::from(word == "<") - i32::from(word == ">");
+                at += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if is_name(at) && (is(at + 1, ",") || is(at + 1, ")")) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// atto-spec (language/checked-handle-call-loans-v1.md) allows ownership operators
+/// at calls only. These parameters still carry one because a compiler that passes
+/// the unit's guest does not accept the new form yet. Lower a number when you
+/// convert a parameter. Do not raise one.
+const OPERATORS_LEFT_IN_SIGNATURES: [(&str, usize); 16] = [
+    ("stdlib/actor/actor_heap.atto", 2),
+    ("stdlib/alloc/box.atto", 2),
+    ("stdlib/alloc/option_with.atto", 11),
+    ("stdlib/alloc/policy/vec.atto", 1),
+    ("stdlib/alloc/result_with.atto", 10),
+    ("stdlib/alloc/set.atto", 21),
+    ("stdlib/alloc/slab.atto", 2),
+    ("stdlib/alloc/string.atto", 6),
+    ("stdlib/alloc/weak.atto", 1),
+    ("stdlib/core/collection.atto", 6),
+    ("stdlib/std/incremental/single_key_transaction.atto", 3),
+    ("stdlib/std/json_text_object.atto", 1),
+    ("stdlib/std/policy/io.atto", 1),
+    ("stdlib/std/reflect.atto", 2),
+    ("stdlib/std/time.atto", 3),
+    ("stdlib/std/zorde.atto", 1),
+];
+
+#[test]
+fn signatures_gain_no_ownership_operators() {
+    let mut files = Vec::new();
+    sources(Path::new("stdlib"), &mut files);
+    let mut found: Vec<(String, usize)> = files
+        .iter()
+        .map(|file| {
+            let source = fs::read_to_string(file).unwrap();
+            let count = source.lines().map(declared_with_an_operator).sum();
+            (file.display().to_string(), count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    found.sort();
+    let allowed: Vec<(String, usize)> = OPERATORS_LEFT_IN_SIGNATURES
+        .iter()
+        .map(|(file, count)| (file.to_string(), *count))
+        .collect();
+    assert_eq!(
+        found, allowed,
+        "write `T name` for a parameter that is only read"
+    );
+
+    for (line, count) in [
+        ("pub contains(borrow! Handle handle): bool {", 1),
+        (
+            "pub f(borrow! mut Array<int> a, take! m.T<Array<int>> b) {",
+            2,
+        ),
+        ("fnc may_upgrade(borrow! WeakKey key, int domain,", 1),
+        ("pub contains(Handle handle): bool {", 0),
+        ("return f(take! handle, borrow! mut next);", 0),
+        ("self.write_to(borrow! mut next, 0);", 0),
+    ] {
+        assert_eq!(declared_with_an_operator(line), count, "{line}");
+    }
+}

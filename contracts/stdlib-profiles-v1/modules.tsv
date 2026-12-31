@@ -11,6 +11,7 @@ stdlib/alloc/bounds.atto	alloc	-	general
 stdlib/alloc/box.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/byte_array.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/byte_region.atto	alloc	classes,mutable_receivers,module_imports	general
+stdlib/alloc/callable.atto	alloc	collections_closures	general
 stdlib/alloc/dense_index.atto	alloc	-	general
 stdlib/alloc/deque.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/drop.atto	alloc	classes,mutable_receivers,collections_closures	general
@@ -18,12 +19,14 @@ stdlib/alloc/env.atto	alloc	-	general
 stdlib/alloc/io_copy.atto	alloc	classes,mutable_receivers,module_imports	general
 stdlib/alloc/layout_policy.atto	alloc	int64_exact	general
 stdlib/alloc/linked_list.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
+stdlib/alloc/option_with.atto	alloc	collections_closures	general
 stdlib/alloc/perf_trace_buffer.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/policy/arena_lifecycle.atto	alloc	-	general
 stdlib/alloc/policy/vec.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/pool.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/reactive.atto	alloc	module_imports	general
 stdlib/alloc/region.atto	alloc	classes,mutable_receivers	general
+stdlib/alloc/result_with.atto	alloc	collections_closures	general
 stdlib/alloc/secure.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/set.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/slab.atto	alloc	classes,mutable_receivers,collections_closures	general

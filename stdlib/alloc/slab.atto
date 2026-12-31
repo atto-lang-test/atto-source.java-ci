@@ -71,7 +71,7 @@ define module slab as
       return Ok(new Handle(share! self.owner_token, self.domain, index, 1));
     }
 
-    pub contains(borrow! Handle handle): bool {
+    pub contains(Handle handle): bool {
       if self.closed || !handle.matches_owner(borrow! self.owner_token) ||
          handle.domain != self.domain ||
          handle.slot < 0 || handle.slot >= self.values.size ||
@@ -82,12 +82,12 @@ define module slab as
              self.generations.get(handle.slot) == handle.generation;
     }
 
-    pub read(borrow! Handle handle): Result<int, String> {
+    pub read(Handle handle): Result<int, String> {
       if !self.contains(handle) do return Err("InvalidHandle"); fi
       return Ok(self.values.get(handle.slot));
     }
 
-    pub replace(mut self)(borrow! Handle handle, int value): bool {
+    pub replace(mut self)(Handle handle, int value): bool {
       if !self.contains(handle) do return false; fi
       self.values.set(handle.slot, value);
       return true;
@@ -95,7 +95,7 @@ define module slab as
 
     // Removal invalidates the old handle, including when the same slot is reused.
     // A slot at generation INT_MAX is quarantined forever (no ABA wrap).
-    pub remove(mut self)(borrow! Handle handle): Result<int, String> {
+    pub remove(mut self)(Handle handle): Result<int, String> {
       if !self.contains(handle) do return Err("InvalidHandle"); fi
       let int index = handle.slot;
       let int previous = self.values.get(index);

@@ -26,9 +26,10 @@ test('explicit grants and transitive closure precede lowering',()=>{
   assert.deepEqual(plan('alloc',[arena,mem],['allocator']).ordered,[mem,arena]);
   assert.throws(()=>plan('std',[io],['allocator']),/missing os.stdio/);
   assert.deepEqual(plan('std',[io],['os.stdio']).required,['os.stdio']);
-  const ops='stdlib/std/byte_ops.atto';
-  assert.throws(()=>plan('std',[ops]),/missing allocator/);
-  assert.deepEqual(plan('std',[ops,io],['allocator','os.stdio']).required,['allocator','os.stdio']);
+  const buffer='stdlib/std/buffer.atto';
+  assert.throws(()=>plan('std',[buffer]),/missing allocator/);
+  assert.deepEqual(plan('std',['stdlib/std/byte_ops.atto']).required,[]);
+  assert.deepEqual(plan('std',[buffer,io],['allocator','os.stdio']).required,['allocator','os.stdio']);
 });
 
 test('compiler selection does not bypass structural or evidence validation',()=>{

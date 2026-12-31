@@ -114,7 +114,7 @@ define module actor_heap as
       return Ok(new HeapHandle(share! self.owner_token, self.incarnation, self.blocks.size - 1, 1));
     }
 
-    pub contains(borrow! HeapHandle handle): bool {
+    pub contains(HeapHandle handle): bool {
       if self.closed || !handle.matches_owner(borrow! self.owner_token) ||
          handle.incarnation != self.incarnation ||
          handle.block_index < 0 || handle.block_index >= self.blocks.size ||
@@ -125,7 +125,7 @@ define module actor_heap as
       return blk.is_active() && blk.token() == handle.generation;
     }
 
-    pub read(borrow! HeapHandle handle, int index): Result<int, String> {
+    pub read(HeapHandle handle, int index): Result<int, String> {
       if !self.contains(borrow! handle) do return Err("InvalidHandle"); fi
       let Block blk = self.blocks.get(handle.block_index);
       if index < 0 || index >= blk.length() do
@@ -134,7 +134,7 @@ define module actor_heap as
       return Ok(self.words.get(blk.start + index));
     }
 
-    pub write(mut self)(borrow! HeapHandle handle, int index, int value): bool {
+    pub write(mut self)(HeapHandle handle, int index, int value): bool {
       if !self.contains(borrow! handle) do return false; fi
       val int position = handle.block_index;
       val int length = self.blocks[position].length();
@@ -146,7 +146,7 @@ define module actor_heap as
 
     // Zeroes all words in the physical extent, refunds once and invalidates
     // the handle. Generation exhaustion permanently quarantines the extent.
-    pub release(mut self)(borrow! HeapHandle handle): bool {
+    pub release(mut self)(HeapHandle handle): bool {
       if !self.contains(borrow! handle) do return false; fi
       val int index = handle.block_index;
       val int start = self.blocks[index].start;
