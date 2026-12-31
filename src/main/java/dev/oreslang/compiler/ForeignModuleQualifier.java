@@ -460,7 +460,8 @@ final class ForeignModuleQualifier {
                 node.genericParameters(),
                 parameters,
                 returnType,
-                effects);
+                effects,
+                node.mutableReceiver());
     }
 
     private Ast.InterfaceFieldDecl rewriteInterfaceFieldDecl(Ast.InterfaceFieldDecl node, Set<String> scope) {

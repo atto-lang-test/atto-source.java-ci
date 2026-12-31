@@ -5348,12 +5348,9 @@ public final class TypeChecker {
                     yield Primitive.INT;
                 }
                 case "eq", "neq", "==", "!=" -> {
-                    // Revalidate the typed AST: future macro/annotation expansion
-                    // must not synthesize a legacy operator past lexical admission.
-                    if (strictAttoEquality
-                            && (binary.operator().equals("==") || binary.operator().equals("!="))) {
-                        throw new IllegalArgumentException(
-                                "ATTO_STRICT_INVALID_EQUALITY_TOKEN: use eq / neq / !eq");
+                    if (binary.operator().equals("==") || binary.operator().equals("!=")) {
+                        requireKnownIdentity(left, binary.operator());
+                        requireKnownIdentity(right, binary.operator());
                     }
                     requireEqualityComparable(left, right);
                     if (strictAttoEquality && Types.isNumeric(deref(left))
@@ -7848,12 +7845,7 @@ public final class TypeChecker {
                 };
             }
             Type sumReceiver = receiverDispatchType(deref(receiver));
-            if (sumReceiver instanceof Named nominal
-                    && dev.oreslang.ast.SealedActorState.seals(findClass(nominal.name()), member.member())) {
-                throw new IllegalArgumentException("ACTOR_STATE_GUARD: sealed state '" + member.member()
-                        + "' of actor '" + nominal.name()
-                        + "' is reachable only through self.handle_state(critical-read|critical-write |s| -> ...)");
-            }
+            if (sumReceiver instanceof Named nominal) requireUnsealed(findClass(nominal.name()), member.member());
             if (sumReceiver instanceof Named processType
                     && processType.arguments().isEmpty()) {
                 if (processType.name().equals("ChildProcess")) {
@@ -10550,9 +10542,16 @@ public final class TypeChecker {
                 || dev.oreslang.ast.SealedActorState.isHidden(field.field().name())) return;
         String name = field.field().name();
         throw new IllegalArgumentException("E_SEALED: actor '" + actor.name() + "' may handle several messages at once, "
-                + "so its state '" + name + "' cannot be read or written directly; declare it in state { ... } and use "
+                + "so its state '" + name + "' cannot be read or written directly; use "
                 + "self.handle_state(critical-read |s| -> s." + name + ") or self.handle_state(critical-write |s| -> ...), "
                 + "or handle one message at a time with 'define serial actor " + actor.name() + "'");
+    }
+
+    /** Refuses a direct name for a field that only a guard may reach. */
+    private static void requireUnsealed(Ast.ClassDecl actor, String field) {
+        if (!dev.oreslang.ast.SealedActorState.seals(actor, field)) return;
+        throw new IllegalArgumentException("E_SEALED: sealed state '" + field + "' of actor '" + actor.name()
+                + "' is reachable only through self.handle_state(critical-read|critical-write |s| -> ...)");
     }
 
     private Type objectDestructureMemberType(Type source, String memberName) {
@@ -11575,6 +11574,7 @@ public final class TypeChecker {
         if (receiver instanceof Named named) {
             Ast.ClassDecl klass = findClass(named.name());
             if (klass != null) {
+                requireUnsealed(klass, member.member());
                 ResolvedField field = findFieldTarget(klass, named, member.member(), new LinkedHashSet<>());
                 if (field != null) {
                     requireClassMemberVisible(
@@ -15196,6 +15196,19 @@ public final class TypeChecker {
         if (typesMayOverlap(a, b) || assignable(a, b) || assignable(b, a)) return;
         throw new IllegalArgumentException(
                 "equality operands have disjoint value domains: " + left + " and " + right);
+    }
+
+    /** `==` means identity for a class and value for a scalar, so a bare T decides neither. */
+    private void requireKnownIdentity(Type type, String operator) {
+        Type value = deref(type);
+        boolean generic = value instanceof Generic
+                || value instanceof Union union && union.options().stream()
+                        .anyMatch(option -> deref(option) instanceof Generic);
+        if (generic) {
+            throw new IllegalArgumentException("E_GENERIC_IDENTITY: '" + operator + "' on generic type "
+                    + value + " would compare identity for a class and value for a scalar; use '"
+                    + (operator.equals("==") ? "eq" : "neq") + "'");
+        }
     }
 
     private void requireIdentityBearing(Type type, String where) {
