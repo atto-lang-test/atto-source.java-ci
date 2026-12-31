@@ -319,6 +319,88 @@ final class SourceActorHotUpgradeGuestTest {
         }
     }
 
+    /** A message class that holds another class, in the unit that both actor versions import. */
+    private static final String PAYMENTS = """
+            define pub class Money as
+              pub val int amount;
+              pub val int scale;
+            end
+
+            define enum Method { Card { digits: int }, Cash }
+
+            define pub class Pair<T> as
+              pub val T first;
+              pub val T second;
+            end
+
+            define pub class Payment as
+              pub val int id;
+              pub val Money price;
+              pub val Method paid_by;
+              pub val Pair<int> range;
+              pub val Option<Payment> refund;
+            end
+            """;
+
+    private static String cashier(String payments, String body) {
+        return """
+                import class Payment from './%s';
+                define serial actor Counter as
+                  let int count = 5;
+                  receive(ActorMail<Payment> mail): void {
+                    %s
+                    return;
+                  }
+                end
+                pub routine main(): void { return; }
+                """.formatted(payments, body);
+    }
+
+    /**
+     * atto-cbc21 HU18: every type name is unchanged, but the new code would read a
+     * queued Payment as another shape. HU19: comments, method bodies and an equal
+     * copy of the types do not stand in the way.
+     */
+    @Test
+    void messageTypesAreComparedByDefinitionNotByName() throws Exception {
+        record Case(String payments, boolean admitted) { }
+        for (Case each : new Case[]{
+                new Case("// A comment.\n" + PAYMENTS, true),
+                new Case(PAYMENTS.replace("pub val int scale;", "pub val int cents;"), false),
+                new Case(PAYMENTS.replace("pub val int scale;", "pub val String scale;"), false),
+                new Case(PAYMENTS.replace("pub val int scale;", "pub let int scale;"), false),
+                new Case(PAYMENTS.replace("  pub val int scale;\n", ""), false),
+                new Case(PAYMENTS.replace("digits: int", "digits: String"), false),
+                new Case(PAYMENTS.replace(", Cash }", ", Cash, Voucher }"), false),
+                new Case(PAYMENTS.replace("pub val T second;", "pub val Option<T> second;"), false),
+                new Case(PAYMENTS.replace("Pair<int> range", "Pair<bool> range"), false),
+                new Case(PAYMENTS.replace("Option<Payment> refund", "Option<Money> refund"), false)}) {
+            assertNotEquals(PAYMENTS, each.payments());
+            Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
+            ActorRuntime.ActorRef<Object> spawned = null;
+            try {
+                context.eval(Source.newBuilder(OresLanguage.ID, PAYMENTS, "payments-v1.atto").buildLiteral());
+                context.eval(Source.newBuilder(OresLanguage.ID, each.payments(), "payments-v2.atto").buildLiteral());
+                Linked linked = link(context, cashier("payments-v1.atto", ""), cashier("payments-v2.atto", "val int unused = 1;"));
+                ActorRuntime.ActorRef<Object> ref = linked.runtime().actors().spawnCodeActor(
+                        ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), linked.v1(), "Counter");
+                spawned = ref;
+                ref.ready().get(10, TimeUnit.SECONDS);
+                if (each.admitted()) {
+                    assertEquals(ActorUpgrade.Outcome.COMMITTED,
+                            ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
+                } else {
+                    var refusal = assertThrows(IllegalArgumentException.class,
+                            () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())), each.payments());
+                    assertTrue(refusal.getMessage().contains("message ABI"), refusal::getMessage);
+                    assertTrue(ref.isAlive());
+                }
+            } finally {
+                shutDown(context, spawned);
+            }
+        }
+    }
+
     /** Golden case 2: a let -> val flip changes the descriptor but still carries. */
     private static final String V2_FLIPPED_MUTABILITY = """
             define actor Counter as
