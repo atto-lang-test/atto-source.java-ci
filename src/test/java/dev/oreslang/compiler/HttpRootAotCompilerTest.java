@@ -198,6 +198,88 @@ final class HttpRootAotCompilerTest {
         }
     }
 
+    @Test @Timeout(40)
+    void compiledConditionalActorsRetireBranchLocalsAndStreamThroughLoop() throws Exception {
+        Path entry = Files.writeString(root.resolve("conditional.atto"), """
+                define isolated actor Worker as
+                  susp receive(ActorMail<String> mail): void {
+                    val request = http.claim(mail.value);
+                    if request.target eq "/binary" do
+                      await request.start(200, "application/octet-stream");
+                      loop {
+                        val Array<int> chunk = await request.read_chunk(7);
+                        if chunk.size eq 0 do break; fi
+                        await request.write_bytes(chunk);
+                      }
+                      await request.finish();
+                    elif request.target eq "/abort" do
+                      request.abort();
+                      self.end();
+                      return;
+                    elif request.target eq "/missing" do
+                      val Option<int> missing = None;
+                      missing.unwrap();
+                    else
+                      await request.respond(201, "text/plain", request.query("value"));
+                    fi
+                    self.end();
+                    return;
+                  }
+                end
+                define isolated actor BrokenStartup as
+                  on_start(): void { panic new Error("startup refused"); }
+                  receive(ActorMail<String> mail): void { self.end(); return; }
+                end
+                pub susp fnc main(): void {
+                  val handler = http.handler("Worker");
+                  val broken = http.handler("BrokenStartup");
+                  val server = http.listen("127.0.0.1", 0, 16, 1024, 10000);
+                  stdio.println(server.port);
+                  loop {
+                    val request = await server.accept();
+                    if request.target eq "/__stop" do
+                      await request.respond(200, "text/plain", "stop");
+                      break;
+                    elif request.target eq "/startup" do
+                      broken.dispatch(borrow! request);
+                    else
+                      handler.dispatch(borrow! request);
+                    fi
+                  }
+                  await server.shutdown(1000);
+                  stdio.println(server.active);
+                  return;
+                }
+                """);
+        Path output = root.resolve("conditional-classes");
+        var generated = HttpRootAotCompiler.compile(entry, Map.of(), output);
+        assertTrue(generated.javaSources().values().stream().anyMatch(code -> code.contains(".readChunk(") && code.contains("pc = ")));
+        Process process = launch(generated, output, "--allow-net-listen=127.0.0.1:0");
+        try (var stdout = new BufferedReader(new InputStreamReader(process.getInputStream()));
+             var client = HttpClient.newHttpClient()) {
+            int port = Integer.parseInt(stdout.readLine());
+            byte[] body = new byte[113];
+            for (int i = 0; i < body.length; i++) body[i] = (byte) (i * 177);
+            var binary = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/binary"))
+                    .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+            var echoed = client.send(binary, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, echoed.statusCode());
+            assertArrayEquals(body, echoed.body());
+            var text = client.send(request(port, "/echo?value=source", ""), HttpResponse.BodyHandlers.ofString());
+            assertEquals(201, text.statusCode());
+            assertEquals("source", text.body());
+            assertEquals(500, client.send(request(port, "/abort", ""), HttpResponse.BodyHandlers.ofString()).statusCode());
+            assertEquals(500, client.send(request(port, "/missing", ""), HttpResponse.BodyHandlers.ofString()).statusCode());
+            assertEquals(500, client.send(request(port, "/startup", ""), HttpResponse.BodyHandlers.ofString()).statusCode());
+            assertEquals("stop", client.send(request(port, "/__stop", ""), HttpResponse.BodyHandlers.ofString()).body());
+            assertEquals("0", stdout.readLine());
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), () -> readError(process));
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
     @Test
     void unsupportedNonparkingRootLoopHasNoArtifact() throws Exception {
         Path entry = Files.writeString(root.resolve("loop.atto"), """

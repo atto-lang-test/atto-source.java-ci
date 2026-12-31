@@ -831,7 +831,8 @@ public final class StaticNominalAotCompiler {
                     assignment(assign, depth + 1);
                 } else if (stmt instanceof Ast.ExprStmt expr) {
                     Value value = expression(expr.expression(), false, depth + 1);
-                    if (value.type != VOID) throw unsupported("discarded value requires drop lowering");
+                    if (value.type != VOID && !detachedHttpResponse(expr.expression(), value))
+                        throw unsupported("discarded value requires drop lowering");
                     line(value.code + ";");
                 } else if (stmt instanceof Ast.IfStmt conditional) {
                     boolean first = true;
@@ -1311,6 +1312,19 @@ public final class StaticNominalAotCompiler {
         private String checkedInt(Value value) {
             require(INT, value.type);
             return "Math.toIntExact(" + value.code + ")";
+        }
+
+        private boolean detachedHttpResponse(Ast.Expr expression, Value value) {
+            // A direct response starts an operation owned by the admitted HTTP
+            // transport. Dropping its Future handle has no cancellation effect.
+            // Only this resolved exchange operation may discard a Future here.
+            if (actorDemand == null || !future(VOID).equals(value.type)
+                    || !(expression instanceof Ast.CallExpr call) || call.typeArgumentsPresent()
+                    || call.origin() != Ast.CallOrigin.DIRECT || call.arguments().size() != 3
+                    || !(call.callee() instanceof Ast.MemberExpr member) || !member.member().equals("respond")
+                    || !(member.receiver() instanceof Ast.NameExpr name)) return false;
+            Local receiver = locals.get(name.name());
+            return receiver != null && receiver.type == EXCHANGE;
         }
 
         private Value httpProperty(Value value, String name) {

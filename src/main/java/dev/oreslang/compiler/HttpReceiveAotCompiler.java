@@ -16,9 +16,9 @@ import java.util.Map;
 import java.util.Set;
 
 /** Closed, statically dispatched HTTP receive classfile lowering.
- * The production source graph is checked first. Only stateless ordinary
- * actors, straight-line HTTP operations, scalar header branches, bounded
- * cooperative member calls and typed terminal response helpers are admitted. The generated receive is an actual scheduler Task with
+ * The production source graph is checked first. Checked scalar/nominal
+ * values, scoped actor state, HTTP operations and bounded control flow are
+ * lowered to a scheduler Task with
  * explicit resume labels. No guest parser, AST evaluator, or runtime
  * compiler is needed by the generated class. Whole-program AOT linking and
  * native-image execution are separate from this classfile stage.
@@ -31,10 +31,14 @@ public final class HttpReceiveAotCompiler {
 
     private enum Kind {
         TEXT("String"), INT("long"), BOOL("boolean"), EXCHANGE("NativeHttp.Exchange"),
-        BODY("OresFuture<Object>"), RESPONSE("OresFuture<Object>"), NOMINAL(null), VOID("void");
+        BODY("OresFuture<Object>"), RESPONSE("OresFuture<Object>"), IO("OresFuture<Object>"),
+        CHUNK_READ("OresFuture<Object>"), CHUNK("java.util.List<?>"), OPTION_INT("java.util.OptionalLong"),
+        NOMINAL(null), VOID("void");
         final String javaType;
         Kind(String javaType) { this.javaType = javaType; }
-        boolean affine() { return this == EXCHANGE || this == BODY || this == RESPONSE; }
+        boolean future() { return this == BODY || this == RESPONSE || this == IO || this == CHUNK_READ; }
+        boolean affine() { return this == EXCHANGE || this == CHUNK || future(); }
+        boolean reference() { return affine() || this == TEXT || this == NOMINAL || this == OPTION_INT; }
     }
     private record Local(Kind kind, String javaName, StaticNominalAotCompiler.NominalAbi nominal) {
         String javaType() { return nominal == null ? kind.javaType : nominal.javaType(); }
@@ -45,6 +49,8 @@ public final class HttpReceiveAotCompiler {
     private record UnitModule(String unit, Ast.ModuleDecl module) { }
     private record Helper(UnitModule owner, Ast.FunctionDecl fn) { }
     private record Terminal(Helper helper, StaticNominalAotCompiler.NominalAbi nominal) { }
+    private record Flow(Map<String, Local> locals, Set<String> moved, boolean claimed, boolean ended) { }
+    private record Loop(Flow entry, int head, int exit, List<Flow> breaks) { }
 
     public record Generated(String javaSource, String binaryName, String actorName,
                             String entrySourceDigest, Map<String, String> sourceDigests,
@@ -122,13 +128,13 @@ public final class HttpReceiveAotCompiler {
         if (receives.size() != 1) throw unsupported("missing or ambiguous receive");
         Ast.MethodDecl method = receives.getFirst();
         if (!method.name().equals("receive") || method.isStatic() || method.isAbstract()
-                || method.async() || !method.suspends() || method.critical() || method.structural()
+                || method.async() || method.critical() || method.structural()
                 || method.explicitReceiverType() != null || !method.genericParameters().isEmpty()
                 || !stateAnnotations(method, sealed) || !method.effects().equals(Ast.EffectSpec.none())
                 || !type(method.returnType(), "void") || method.parameters().size() != 1
                 || method.parameters().stream().anyMatch(p -> p.structural() || p.mutable() || p.consuming())
                 || !type(method.parameters().getFirst().type(), "ActorMail", "String"))
-            throw unsupported("expected susp receive(ActorMail<String>) returning void");
+            throw unsupported("expected receive(ActorMail<String>) returning void");
         if (shadowsHttp(owner) || method.parameters().getFirst().name().equals("http")
                 || method.parameters().getFirst().name().equals("self"))
             throw unsupported("ambiguous builtin HTTP binding");
@@ -139,15 +145,16 @@ public final class HttpReceiveAotCompiler {
         boolean hasStartup = false;
         for (Ast.MethodDecl member : actor.methods()) {
             if (member == method) continue;
-            if (sealed && member.name().equals("on_start") && !hasStartup) {
+            if (member.name().equals("on_start") && !hasStartup) {
                 Frame init = new Frame(owner, "", false);
-                init.sealedActor = actor;
+                if (sealed) init.sealedActor = actor;
                 init.startup(member);
                 startup = init.code.toString();
                 hasStartup = true;
             } else frame.addCooperativeMember(member);
         }
         int pc = frame.receive(method.body());
+        if (!method.suspends() && pc != 0) throw unsupported("synchronous receive cannot park");
         String actorKind = actor.actorKind().name();
         String actorLiteral = quote(actorName);
         boolean serial = actor.actorConcurrency().serialReceive();
@@ -168,6 +175,14 @@ public final class HttpReceiveAotCompiler {
                     /** Trusted static launcher entry; no source program or AST is installed. */
                     public static ActorRuntime.ActorCodeExecutor install(SharedCodeImageStore store, NativeHttp http) {
                         return new %s(store.publishCompiled(%s.class.getName(), "%s"), http);
+                    }
+                    private static final class SourcePanic extends RuntimeException implements UntrappableTaskFailure {
+                        SourcePanic(String message) { super(message, null, true, false); }
+                    }
+                    private static void panic(String message) { throw new SourcePanic(message); }
+                    private static long unwrapInt(java.util.OptionalLong value) {
+                        if (value.isEmpty()) throw GuestOrdinaryThrow.signal(GuestErrorValue.optionUnwrap());
+                        return value.getAsLong();
                     }
                     @Override public SharedCodeImageStore.CodeImage codeImage() { return image; }
                     private record State(ActorRuntime.ActorId ownerActorId%s)
@@ -211,16 +226,22 @@ public final class HttpReceiveAotCompiler {
                             var quota = LogicalStackQuota.enterHeapTurn(logicalDepth, logicalQuota);
                             try {
                                 return resumeTurn(resume);
+                            } catch (Exception | Error failure) {
+                                retireFrame();
+                                throw failure;
                             } finally {
                                 LogicalStackQuota.exitHeapTurn(quota);
                                 TaskContext.install(previous);
                             }
                         }
+                        private void retireFrame() {
+                            token = null;
+                %s
+                            pc = -1;
+                        }
                         private OresScheduler.Step<Object> resumeTurn(OresScheduler.Resume resume) throws Exception {
                             if (OresScheduler.cancellationCleanupTurn()) {
-                                token = null;
-                %s
-                                pc = -1;
+                                retireFrame();
                                 return OresScheduler.done(null);
                             }
                             if (resume.failure() != null) {
@@ -231,9 +252,11 @@ public final class HttpReceiveAotCompiler {
                             }
                             if (resume.initial() != (pc == 0))
                                 throw new IllegalStateException("compiled HTTP continuation phase mismatch");
-                            switch (pc) {
+                            while (true) {
+                                switch (pc) {
                 %s
-                                default: throw new IllegalStateException("compiled HTTP continuation already retired");
+                                    default: throw new IllegalStateException("compiled HTTP continuation already retired");
+                                }
                             }
                         }
                     }
@@ -246,7 +269,7 @@ public final class HttpReceiveAotCompiler {
         String initialize = sealed ? stateInitialization(actor, serial) + "\n        try {\n" + startup
                 + "\n            return new State(context.self().id(), state);\n"
                 + "        } catch (RuntimeException | Error failure) { state.close(); throw failure; }"
-                : "return new State(context.self().id());";
+                : startup + "return new State(context.self().id());";
         String identity = NamespaceArtifactIdentity.sourceDigest(actorName + template + initialize
                 + checkedDigests.values().stream().sorted().toList() + frame.code.toString() + helperCode);
         String className = "HttpReceive_" + identity;
@@ -283,6 +306,15 @@ public final class HttpReceiveAotCompiler {
                 + String.join(", ", entries) + "), java.util.Set.of(" + String.join(", ", immutable) + "), " + serial + ");";
     }
 
+    private boolean preludeError(UnitModule owner) {
+        if (shadowsBuiltin(owner, "Error")) return false;
+        var matches = graph.build().units().get(owner.unit).program().modules().stream()
+                .flatMap(module -> module.declarations().stream())
+                .filter(declaration -> declaration instanceof Ast.ClassDecl c && c.name().equals("Error"))
+                .map(declaration -> (Ast.ClassDecl) declaration).toList();
+        return matches.size() == 1 && dev.oreslang.types.TypeChecker.isPreludeClass(matches.getFirst());
+    }
+
     private boolean shadowsHttp(UnitModule owner) { return shadowsBuiltin(owner, "http"); }
 
     private boolean shadowsBuiltin(UnitModule owner, String builtin) {
@@ -293,7 +325,8 @@ public final class HttpReceiveAotCompiler {
         return imported || builtin.equals(program.namespace()) || program.modules().stream().anyMatch(m -> m.name().equals(builtin)
                 || m.declarations().stream().anyMatch(d -> d instanceof Ast.FieldDecl f && f.name().equals(builtin)
                         || d instanceof Ast.FunctionDecl fn && fn.name().equals(builtin)
-                        || d instanceof Ast.ClassDecl c && c.name().equals(builtin)));
+                        || d instanceof Ast.ClassDecl c && c.name().equals(builtin)
+                            && !(builtin.equals("Error") && dev.oreslang.types.TypeChecker.isPreludeClass(c))));
     }
 
     private void addDigest(String unit) {
@@ -311,9 +344,10 @@ public final class HttpReceiveAotCompiler {
         final StringBuilder fields = new StringBuilder(), cleanup = new StringBuilder(), code = new StringBuilder();
         int nextLocal;
         int nextPc;
+        int suspensions;
+        int emittedStatements;
         boolean claimed;
         boolean ended;
-        boolean responseAwaited;
 
         Frame(UnitModule owner, String mail, boolean receiving) {
             this.owner = owner; this.mail = mail; this.receiving = receiving;
@@ -322,7 +356,7 @@ public final class HttpReceiveAotCompiler {
             if (method.isStatic() || method.isAbstract() || method.async() || method.suspends()
                     || method.critical() || method.structural() || method.explicitReceiverType() != null
                     || !method.genericParameters().isEmpty() || !method.parameters().isEmpty()
-                    || !stateAnnotations(method, true) || !method.effects().equals(Ast.EffectSpec.none())
+                    || !stateAnnotations(method, sealedActor != null) || !method.effects().equals(Ast.EffectSpec.none())
                     || !type(method.returnType(), "void") || method.body().size() > MAX_STATEMENTS)
                 throw unsupported("unsupported sealed lifecycle method");
             for (Ast.Stmt stmt : method.body()) {
@@ -338,6 +372,11 @@ public final class HttpReceiveAotCompiler {
                     Expr value = expression(guard, 0);
                     require(value, Kind.VOID);
                     statement(value.java + ";");
+                } else if (stmt instanceof Ast.ExprStmt expression && stmt == method.body().getLast()
+                        && expression.expression() instanceof Ast.RuntimeCallExpr panic && panic.operation().equals("panic")
+                        && panic.arguments().size() == 1 && panic.arguments().getFirst() instanceof Ast.NewExpr error
+                        && type(error.type(), "Error") && error.arguments().size() == 1 && preludeError(owner)) {
+                    statement("panic(" + scalar(error.arguments().getFirst(), Kind.TEXT, 0) + ");");
                 } else if (!(stmt instanceof Ast.ReturnStmt ret && ret.value() == null && stmt == method.body().getLast())) {
                     throw unsupported("unsupported sealed lifecycle statement");
                 }
@@ -378,7 +417,7 @@ public final class HttpReceiveAotCompiler {
             locals.put(name, local);
             if (receiving) {
                 fields.append("        private ").append(local.javaType()).append(' ').append(local.javaName).append(";\n");
-                if (kind.affine() || kind == Kind.TEXT || kind == Kind.NOMINAL)
+                if (kind.reference())
                     cleanup.append("                ").append(local.javaName).append(" = null;\n");
             }
             return local;
@@ -389,86 +428,182 @@ public final class HttpReceiveAotCompiler {
             if (value.kind != expected) throw unsupported("expected " + expected + " value");
         }
         int receive(List<Ast.Stmt> body) {
-            if (body.isEmpty() || body.size() > MAX_STATEMENTS) throw unsupported("receive statement budget");
+            if (body.isEmpty()) throw unsupported("empty receive body");
             statement("case 0:");
-            for (int i = 0; i < body.size(); i++) {
-                Ast.Stmt stmt = body.get(i);
+            if (block(body, null, 0)) throw unsupported("explicit receive return required on every reachable exit");
+            return suspensions;
+        }
+
+        private Flow snapshot() { return new Flow(new LinkedHashMap<>(locals), new HashSet<>(moved), claimed, ended); }
+        private void restore(Flow flow) {
+            locals.clear(); locals.putAll(flow.locals);
+            moved.clear(); moved.addAll(flow.moved);
+            claimed = flow.claimed; ended = flow.ended;
+        }
+        private void requireSettled(Local local, String name) {
+            if (local.kind.future() && !moved.contains(name))
+                throw unsupported("live operation Future leaves its lexical receive scope: " + name);
+        }
+        private void exitScope(Flow entry) {
+            for (String name : List.copyOf(locals.keySet())) {
+                if (entry.locals.containsKey(name)) continue;
+                Local local = locals.remove(name);
+                requireSettled(local, name);
+                if (local.kind.reference()) statement(local.javaName + " = null;");
+                moved.remove(name);
+            }
+        }
+        private void join(Flow entry, List<Flow> paths) {
+            restore(entry);
+            for (Flow path : paths) {
+                if (!path.locals.equals(entry.locals)) throw unsupported("incompatible actor lexical scope join");
+                moved.addAll(path.moved);
+                claimed |= path.claimed;
+                ended |= path.ended;
+            }
+        }
+        private int label() { return ++nextPc; }
+        private void go(int label) { statement("pc = " + label + "; continue;"); }
+        private void startLabel(int label) { statement("case " + label + ":"); }
+
+        private boolean block(List<Ast.Stmt> body, Loop loop, int depth) {
+            if (depth > MAX_STATEMENTS) throw unsupported("receive block nesting budget");
+            boolean reachable = true;
+            for (Ast.Stmt stmt : body) {
+                if (!reachable) throw unsupported("unreachable receive statement");
+                if (++emittedStatements > MAX_STATEMENTS * 4) throw unsupported("receive statement budget");
                 if (ended && !(stmt instanceof Ast.ReturnStmt)) throw unsupported("work after self.end()");
-                if (stmt instanceof Ast.BindingStmt b) {
-                    if (b.kind() == Ast.BindingKind.LET || b.initializer() == null || b.inferredTypeName() != null)
-                        throw unsupported("mutable or inferred-type binding");
-                    if (b.initializer() instanceof Ast.AwaitExpr await) {
-                        Kind result = suspend(await);
-                        if (result != Kind.TEXT) throw unsupported("only body_text has a binding result");
-                        Local l = bind(b.name(), result);
-                        statement(l.javaName + " = (String) resume.value();");
-                    } else if (b.initializer() instanceof Ast.CallExpr call
-                            && call.callee() instanceof Ast.MemberExpr member
-                            && member.receiver() instanceof Ast.NameExpr name && name.name().equals("self")
-                            && cooperativeMembers.containsKey(member.member())) {
-                        if (!call.arguments().isEmpty() || call.typeArgumentsPresent() || call.origin() != Ast.CallOrigin.DIRECT)
-                            throw unsupported("invalid cooperative member call");
-                        // The callee is statically bounded and has no live state
-                        // or locals. Inline its resume label, charging the same
-                        // logical source call before the scheduler handoff.
-                        statement("LogicalStackQuota.chargeHeapCall();");
-                        yieldTurn();
-                        Expr result = cooperativeMembers.get(member.member());
-                        Local l = bind(b.name(), result.kind);
-                        statement(l.javaName + " = " + result.java + ";");
-                    } else {
-                        Expr value = expression(b.initializer(), 0);
-                        if ((value.kind.affine() || value.kind == Kind.NOMINAL) && !(b.initializer() instanceof Ast.CallExpr))
-                            throw unsupported("affine binding requires a fresh operation result");
-                        Local l = bind(b.name(), value.kind, value.nominal);
-                        statement(l.javaName + " = " + value.java + ";");
-                        after(value);
-                    }
-                } else if (stmt instanceof Ast.ExprStmt e) {
-                    if (e.expression() instanceof Ast.AwaitExpr await) {
-                        if (suspend(await) != Kind.VOID) throw unsupported("discarded body result");
-                    } else if (cooperate(e.expression())) {
-                        yieldTurn();
-                    } else {
-                        Expr value = expression(e.expression(), 0);
-                        require(value, Kind.VOID);
-                        statement(value.java + ";");
-                        after(value);
-                    }
-                } else if (stmt instanceof Ast.IfStmt condition) {
-                    emitHeaderBranch(condition);
-                } else if (stmt instanceof Ast.ReturnStmt r && r.value() == null && i == body.size() - 1) {
-                    if (!claimed || !responseAwaited || locals.entrySet().stream()
-                            .anyMatch(l -> l.getValue().kind.affine() && !moved.contains(l.getKey())))
-                        throw unsupported("receive must await and retire its claimed response");
-                    statement("pc = -1; token = null;");
-                    code.append(cleanup);
-                    statement("return OresScheduler.done(null);");
+                if (stmt instanceof Ast.BindingStmt binding) bindStatement(binding);
+                else if (stmt instanceof Ast.ExprStmt expr) expressionStatement(expr);
+                else if (stmt instanceof Ast.IfStmt conditional) reachable = conditional(conditional, loop, depth + 1);
+                else if (stmt instanceof Ast.LoopStmt repeated) reachable = loop(repeated, depth + 1);
+                else if (stmt instanceof Ast.BreakStmt || stmt instanceof Ast.ContinueStmt) {
+                    if (loop == null) throw unsupported("loop control outside loop");
+                    exitScope(loop.entry);
+                    if (stmt instanceof Ast.BreakStmt) {
+                        loop.breaks.add(snapshot());
+                        go(loop.exit);
+                    } else backedge(loop);
+                    reachable = false;
+                } else if (stmt instanceof Ast.ReturnStmt returned && returned.value() == null) {
+                    locals.forEach((name, local) -> requireSettled(local, name));
+                    // Transport owns the outstanding exchange independently of
+                    // this source frame. A guest may intentionally omit a response;
+                    // the provider's deadline/actor-retirement policy settles it.
+                    statement("retireFrame(); return OresScheduler.done(null);");
+                    reachable = false;
                 } else throw unsupported("unsupported receive statement: " + stmt.getClass().getSimpleName());
             }
-            if (!(body.getLast() instanceof Ast.ReturnStmt)) throw unsupported("explicit receive return required");
-            return nextPc;
+            return reachable;
+        }
+
+        private void bindStatement(Ast.BindingStmt b) {
+            if (b.kind() == Ast.BindingKind.LET || b.initializer() == null || b.inferredTypeName() != null)
+                throw unsupported("mutable or inferred-type binding");
+            if (b.initializer() instanceof Ast.AwaitExpr await) {
+                Kind result = suspend(await);
+                if (result != Kind.TEXT && result != Kind.CHUNK) throw unsupported("unsupported await binding result");
+                if (result == Kind.CHUNK && !type(b.declaredType(), "Array", "int") && b.declaredType() != null)
+                    throw unsupported("read_chunk requires Array<int> result");
+                Local l = bind(b.name(), result);
+                statement(l.javaName + (result == Kind.TEXT ? " = (String) resume.value();" : " = (java.util.List<?>) resume.value();"));
+            } else if (b.initializer() instanceof Ast.CallExpr call
+                    && call.callee() instanceof Ast.MemberExpr member
+                    && member.receiver() instanceof Ast.NameExpr name && name.name().equals("self")
+                    && cooperativeMembers.containsKey(member.member())) {
+                if (!call.arguments().isEmpty() || call.typeArgumentsPresent() || call.origin() != Ast.CallOrigin.DIRECT)
+                    throw unsupported("invalid cooperative member call");
+                statement("LogicalStackQuota.chargeHeapCall();");
+                yieldTurn();
+                Expr result = cooperativeMembers.get(member.member());
+                Local l = bind(b.name(), result.kind);
+                statement(l.javaName + " = " + result.java + ";");
+            } else {
+                Expr value;
+                if (type(b.declaredType(), "Option", "int") && b.initializer() instanceof Ast.NameExpr name
+                        && name.name().equals("None") && !locals.containsKey("None") && !shadowsBuiltin(owner, "None"))
+                    value = expr(Kind.OPTION_INT, "java.util.OptionalLong.empty()");
+                else value = expression(b.initializer(), 0);
+                if ((value.kind.affine() || value.kind == Kind.NOMINAL) && !(b.initializer() instanceof Ast.CallExpr))
+                    throw unsupported("affine binding requires a fresh operation result");
+                Local l = bind(b.name(), value.kind, value.nominal);
+                statement(l.javaName + " = " + value.java + ";");
+                after(value);
+            }
+        }
+        private void expressionStatement(Ast.ExprStmt stmt) {
+            if (stmt.expression() instanceof Ast.AwaitExpr await) {
+                if (suspend(await) != Kind.VOID) throw unsupported("discarded body result");
+            } else if (cooperate(stmt.expression())) yieldTurn();
+            else {
+                Expr value = expression(stmt.expression(), 0);
+                if (!(value.kind == Kind.INT && stmt.expression() instanceof Ast.CallExpr call
+                        && call.callee() instanceof Ast.MemberExpr member && member.member().equals("unwrap")
+                        && member.receiver() instanceof Ast.NameExpr name && local(name.name()).kind == Kind.OPTION_INT))
+                    require(value, Kind.VOID);
+                statement(value.java + ";");
+                after(value);
+            }
+        }
+
+        private boolean conditional(Ast.IfStmt conditional, Loop loop, int depth) {
+            if (conditional.branches().isEmpty() || conditional.branches().size() > MAX_STATEMENTS)
+                throw unsupported("conditional statement budget");
+            Flow entry = snapshot();
+            int done = label();
+            List<Integer> labels = new ArrayList<>();
+            for (Ast.IfBranch branch : conditional.branches()) {
+                int arm = label(); labels.add(arm);
+                String condition = scalar(branch.condition(), Kind.BOOL, 0);
+                statement("if (" + condition + ") { pc = " + arm + "; continue; }");
+            }
+            if (!snapshot().equals(entry)) throw unsupported("branch condition changes actor ownership");
+            int otherwise = conditional.elseBody().isEmpty() ? done : label();
+            go(otherwise);
+            List<Flow> paths = new ArrayList<>();
+            for (int i = 0; i < labels.size(); i++) {
+                restore(entry); startLabel(labels.get(i));
+                if (block(conditional.branches().get(i).body(), loop, depth)) {
+                    exitScope(entry); paths.add(snapshot()); go(done);
+                }
+            }
+            if (otherwise == done) paths.add(entry);
+            else {
+                restore(entry); startLabel(otherwise);
+                if (block(conditional.elseBody(), loop, depth)) {
+                    exitScope(entry); paths.add(snapshot()); go(done);
+                }
+            }
+            if (paths.isEmpty()) { restore(entry); return false; }
+            join(entry, paths); startLabel(done);
+            return true;
+        }
+
+        private boolean loop(Ast.LoopStmt repeated, int depth) {
+            // Every backedge has already traversed this first suspension site.
+            // No unbounded host busy loop or synthesized cooperative yield.
+            if (repeated.body().isEmpty() || !startsWithPark(repeated.body().getFirst()))
+                throw unsupported("receive loop must start with a checked await or cooperate");
+            Flow entry = snapshot();
+            Loop loop = new Loop(entry, label(), label(), new ArrayList<>());
+            go(loop.head); startLabel(loop.head);
+            if (block(repeated.body(), loop, depth)) { exitScope(entry); backedge(loop); }
+            if (loop.breaks.isEmpty()) { restore(entry); return false; }
+            join(entry, loop.breaks); startLabel(loop.exit);
+            return true;
+        }
+        private boolean startsWithPark(Ast.Stmt stmt) {
+            return stmt instanceof Ast.BindingStmt binding && binding.initializer() instanceof Ast.AwaitExpr
+                    || stmt instanceof Ast.ExprStmt expr && (expr.expression() instanceof Ast.AwaitExpr || cooperate(expr.expression()));
+        }
+        private void backedge(Loop loop) {
+            if (!snapshot().equals(loop.entry)) throw unsupported("receive loop changes an outer ownership capability");
+            go(loop.head);
         }
         void yieldTurn() {
-            statement("pc = " + (++nextPc) + "; return OresScheduler.cooperate();");
-            statement("case " + nextPc + ":");
-        }
-        void emitHeaderBranch(Ast.IfStmt condition) {
-            if (condition.branches().isEmpty() || condition.branches().size() > MAX_STATEMENTS)
-                throw unsupported("conditional statement budget");
-            boolean first = true;
-            for (Ast.IfBranch branch : condition.branches()) {
-                String test = scalar(branch.condition(), Kind.BOOL, 0);
-                statement((first ? "if (" : "else if (") + test + ") {");
-                headerBlock(branch.body());
-                statement("}");
-                first = false;
-            }
-            if (!condition.elseBody().isEmpty()) {
-                statement("else {");
-                headerBlock(condition.elseBody());
-                statement("}");
-            }
+            suspensions++;
+            statement("pc = " + label() + "; return OresScheduler.cooperate();");
+            startLabel(nextPc);
         }
         void headerBlock(List<Ast.Stmt> body) {
             if (body.size() > MAX_STATEMENTS) throw unsupported("header branch statement budget");
@@ -491,22 +626,27 @@ public final class HttpReceiveAotCompiler {
                     && name.name().equals("sleep") && !locals.containsKey(name.name()) && !mail.equals(name.name())
                     && !shadowsBuiltin(owner, name.name()) && call.arguments().size() == 1) {
                 String millis = scalar(call.arguments().getFirst(), Kind.INT, 0);
-                statement("pc = " + (++nextPc) + "; return http.actorSleep(" + millis + ");");
+                suspensions++;
+                statement("pc = " + label() + "; return http.actorSleep(" + millis + ");");
                 statement("case " + nextPc + ":");
                 return Kind.VOID;
             }
             Expr value = expression(await.expression(), 0);
-            if (!(value.kind == Kind.BODY || value.kind == Kind.RESPONSE)) throw unsupported("unsupported await value");
+            if (!value.kind.future()) throw unsupported("unsupported await value");
             statement("{ var future = " + value.java + ";");
             after(value);
             if (await.expression() instanceof Ast.NameExpr n) {
                 moved.add(n.name());
                 statement(locals.get(n.name()).javaName + " = null;");
             }
-            statement("pc = " + (++nextPc) + "; return OresScheduler.await(future); }");
-            statement("case " + nextPc + ":");
-            if (value.kind == Kind.RESPONSE) responseAwaited = true;
-            return value.kind == Kind.BODY ? Kind.TEXT : Kind.VOID;
+            suspensions++;
+            statement("pc = " + label() + "; return OresScheduler.await(future); }");
+            startLabel(nextPc);
+            return switch (value.kind) {
+                case BODY -> Kind.TEXT;
+                case CHUNK_READ -> Kind.CHUNK;
+                default -> Kind.VOID;
+            };
         }
 
         Expr expression(Ast.Expr e, int depth) {
@@ -568,6 +708,8 @@ public final class HttpReceiveAotCompiler {
                 if (receiving && n.name().equals(mail) && m.member().equals("value"))
                     return expr(Kind.TEXT, "token");
                 Local receiver = local(n.name());
+                if (receiver.kind == Kind.CHUNK && m.member().equals("size"))
+                    return expr(Kind.INT, "(long)" + receiver.javaName + ".size()");
                 if (receiver.kind == Kind.EXCHANGE) {
                     var property = HttpExchangeAotProperties.resolve(m.member());
                     if (property != null) {
@@ -580,13 +722,31 @@ public final class HttpReceiveAotCompiler {
                     }
                 }
             }
-            if (e instanceof Ast.BinaryExpr b && Set.of("eq", "neq").contains(b.operator())) {
-                Expr lhs = expression(b.left(), depth + 1), rhs = expression(b.right(), depth + 1);
-                if (lhs.kind != rhs.kind || lhs.kind.affine() || lhs.kind == Kind.NOMINAL || lhs.kind == Kind.VOID
-                        || !lhs.after.isEmpty() || !rhs.after.isEmpty()) throw unsupported("unsupported equality operands");
-                String eq = lhs.kind == Kind.TEXT ? lhs.java + ".equals(" + rhs.java + ")"
-                        : "(" + lhs.java + " == " + rhs.java + ")";
-                return expr(Kind.BOOL, b.operator().equals("eq") ? eq : "!" + eq);
+            if (e instanceof Ast.BinaryExpr binary) {
+                Expr lhs = expression(binary.left(), depth + 1), rhs = expression(binary.right(), depth + 1);
+                boolean scalar = lhs.kind == Kind.TEXT || lhs.kind == Kind.INT || lhs.kind == Kind.BOOL;
+                if (!scalar || lhs.kind != rhs.kind || !lhs.after.isEmpty() || !rhs.after.isEmpty())
+                    throw unsupported("unsupported scalar binary operands");
+                String left = lhs.java, right = rhs.java, args = left + ", " + right;
+                String operator = binary.operator();
+                if (operator.equals("eq") || operator.equals("neq")) {
+                    String eq = lhs.kind == Kind.TEXT ? "(" + left + ").equals(" + right + ")"
+                            : "(" + left + " == " + right + ")";
+                    return expr(Kind.BOOL, operator.equals("eq") ? eq : "!(" + eq + ")");
+                }
+                if (lhs.kind == Kind.TEXT && operator.equals("+")) return expr(Kind.TEXT, "(" + left + " + " + right + ")");
+                if (lhs.kind == Kind.BOOL && Set.of("&&", "||").contains(operator))
+                    return expr(Kind.BOOL, "(" + left + " " + operator + " " + right + ")");
+                if (lhs.kind != Kind.INT) throw unsupported("unsupported scalar binary operation");
+                return switch (operator) {
+                    case "+" -> expr(Kind.INT, "Math.addExact(" + args + ")");
+                    case "-" -> expr(Kind.INT, "Math.subtractExact(" + args + ")");
+                    case "*" -> expr(Kind.INT, "Math.multiplyExact(" + args + ")");
+                    case "/" -> expr(Kind.INT, "StrictIntegerArithmetic.div(" + args + ")");
+                    case "%" -> expr(Kind.INT, "StrictIntegerArithmetic.rem(" + args + ")");
+                    case "<", "<=", ">", ">=" -> expr(Kind.BOOL, "(" + left + " " + operator + " " + right + ")");
+                    default -> throw unsupported("unsupported scalar binary operation");
+                };
             }
             if (e instanceof Ast.ConditionalExpr c) {
                 Expr condition = expression(c.condition(), depth + 1);
@@ -609,7 +769,7 @@ public final class HttpReceiveAotCompiler {
                     return expr(Kind.EXCHANGE, "http.claim(token)");
                 }
                 if (receiver.equals("self") && m.member().equals("end") && receiving && args.isEmpty()
-                        && responseAwaited && !ended) {
+                        && !ended) {
                     ended = true;
                     return expr(Kind.VOID, "runtime.endCurrentActor()");
                 }
@@ -620,11 +780,31 @@ public final class HttpReceiveAotCompiler {
                         if (accessor == null || !args.isEmpty()) throw unsupported("unsupported compiled nominal member");
                         return expr(scalarKind(accessor.kind()), exchange.javaName + "." + accessor.javaName() + "()");
                     }
+                    if (exchange.kind == Kind.OPTION_INT && m.member().equals("unwrap") && args.isEmpty())
+                        return expr(Kind.INT, "unwrapInt(" + exchange.javaName + ")");
                     if (exchange.kind != Kind.EXCHANGE) throw unsupported("unsupported method receiver");
-                    if (Set.of("header", "query").contains(m.member()) && args.size() == 1)
+                    if (Set.of("header", "query", "param", "cookie").contains(m.member()) && args.size() == 1)
                         return expr(Kind.TEXT, exchange.javaName + "." + m.member() + "(" + scalar(args.getFirst(), Kind.TEXT, depth) + ")");
                     if (m.member().equals("body_text") && args.isEmpty() && receiving)
                         return expr(Kind.BODY, exchange.javaName + ".bodyText()");
+                    if (m.member().equals("param_at") && args.size() == 2)
+                        return expr(Kind.TEXT, exchange.javaName + ".paramAt(" + scalar(args.get(0), Kind.TEXT, depth)
+                                + ", Math.toIntExact(" + scalar(args.get(1), Kind.INT, depth) + "))");
+                    if (receiving && m.member().equals("read_chunk") && args.size() == 1)
+                        return expr(Kind.CHUNK_READ, exchange.javaName + ".readChunk(Math.toIntExact("
+                                + scalar(args.getFirst(), Kind.INT, depth) + "))");
+                    if (receiving && m.member().equals("start") && args.size() == 2)
+                        return expr(Kind.IO, exchange.javaName + ".start(Math.toIntExact(" + scalar(args.get(0), Kind.INT, depth)
+                                + "), " + scalar(args.get(1), Kind.TEXT, depth) + ")");
+                    if (receiving && m.member().equals("write") && args.size() == 1)
+                        return expr(Kind.IO, exchange.javaName + ".write(" + scalar(args.getFirst(), Kind.TEXT, depth) + ")");
+                    if (receiving && m.member().equals("write_bytes") && args.size() == 1)
+                        return expr(Kind.IO, exchange.javaName + ".writeBytes(" + scalar(args.getFirst(), Kind.CHUNK, depth) + ")");
+                    if (receiving && args.isEmpty() && Set.of("finish", "abort").contains(m.member())) {
+                        moved.add(receiver);
+                        return new Expr(m.member().equals("finish") ? Kind.RESPONSE : Kind.VOID,
+                                exchange.javaName + "." + m.member() + "()", List.of(exchange.javaName + " = null;"));
+                    }
                     if (m.member().equals("set_header") && args.size() == 2)
                         return expr(Kind.VOID, exchange.javaName + ".setHeader(" + scalar(args.get(0), Kind.TEXT, depth)
                                 + ", " + scalar(args.get(1), Kind.TEXT, depth) + ")");
