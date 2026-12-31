@@ -631,6 +631,10 @@ public final class ActorRuntime implements AutoCloseable {
      * Immutable terminal child metadata delivered on the supervisor CONTROL
      * plane. It intentionally contains no Throwable, stack, message string or
      * actor-owned object.
+     *
+     * @param cleanupIncomplete the supervisor's limit passed while the child still
+     *     held resources. They stay charged and quarantined until released, and
+     *     the child must not be treated as retired.
      */
     public record ActorFailureNotice(
             ActorId actor,
@@ -639,7 +643,14 @@ public final class ActorRuntime implements AutoCloseable {
             ActorKind actorKind,
             ActorFailureKind failureKind,
             long sequence,
-            String diagnosticType) {
+            String diagnosticType,
+            boolean cleanupIncomplete) {
+        /** A notice published after the child released everything it held. */
+        public ActorFailureNotice(ActorId actor, long generation, Optional<ActorId> parent,
+                ActorKind actorKind, ActorFailureKind failureKind, long sequence, String diagnosticType) {
+            this(actor, generation, parent, actorKind, failureKind, sequence, diagnosticType, false);
+        }
+
         public ActorFailureNotice {
             Objects.requireNonNull(actor, "actor");
             Objects.requireNonNull(parent, "parent");
@@ -8854,6 +8865,33 @@ public final class ActorRuntime implements AutoCloseable {
         }
     }
 
+    /** Actor slots free now. Retiring and quarantined actors still hold theirs. */
+    int freeActorSlots() {
+        synchronized (runtimeLifecycleLock) {
+            return dispatcherConfig.maxActors() - actorCount.get() - retiringActors.size();
+        }
+    }
+
+    /** Whether a stopped actor's own code, or its task cleanup, may still be running. */
+    boolean stillExecuting(ActorRef<?> ref) {
+        ActorCell<?> cell = actors.get(ref.id());
+        if (cell == null || cell.ref != ref) return false;
+        synchronized (cell.lifecycleLock) {
+            return cell.activeTurns != 0 || cell.sourceStopCleanupPending;
+        }
+    }
+
+    /** Ask a supervisor to look at its pending restarts again on its own turn. */
+    void recheckRestarts(ActorRef<?> supervisor) {
+        ActorCell<?> cell = actors.get(supervisor.id());
+        if (cell == null || cell.ref != supervisor) return;
+        synchronized (cell.lifecycleLock) {
+            if (cell.stopped.get()) return;
+            cell.directorRetirementPending = true;
+        }
+        cell.schedule();
+    }
+
     private boolean unregisterActor(ActorCell<?> cell) {
         // Keep the actor discoverable through creator-owned ActorGroup cleanup.
         // The subsequent directory removal is not a physical notification receipt.
@@ -11799,6 +11837,10 @@ public final class ActorRuntime implements AutoCloseable {
         // done callbacks. Removing a child edge cannot release that subtree.
         private int pendingDirectorRetirements;
         private volatile boolean finalizationFailed;
+        /** Limit on this child's retirement, on the runtime clock; 0 when its parent sets none. */
+        private volatile long cleanupDeadline;
+        /** Guarded by the parent's lifecycleLock: the parent already has this child's failure. */
+        private boolean cleanupReported;
         private final AtomicLong supervisorFairnessYields = new AtomicLong();
         private int consecutiveSupervisorControls;
         private final Set<OresFuture<?>> pendingOperations = ConcurrentHashMap.newKeySet();
@@ -12716,18 +12758,36 @@ public final class ActorRuntime implements AutoCloseable {
         private void mintTerminalNoticeIfAbsent() {
             Throwable terminalOutput = ref.terminationCause.get();
             if (terminalOutput == null || ref.terminalFailureNotice.get() != null) return;
-            ref.terminalFailureNotice.compareAndSet(
-                    null,
-                    new ActorFailureNotice(
-                            ref.id(),
-                            ref.generation(),
-                            parent == null
-                                    ? Optional.empty()
-                                    : Optional.of(parent.ref.id()),
-                            kind,
-                            actorFailureKind(terminalOutput),
-                            nextSupervisorControlSequence(),
-                            boundedDiagnosticType(terminalOutput)));
+            ref.terminalFailureNotice.compareAndSet(null, failureNotice(terminalOutput, false));
+        }
+
+        private ActorFailureNotice failureNotice(Throwable terminal, boolean cleanupIncomplete) {
+            return new ActorFailureNotice(
+                    ref.id(),
+                    ref.generation(),
+                    parent == null ? Optional.empty() : Optional.of(parent.ref.id()),
+                    kind,
+                    actorFailureKind(terminal),
+                    nextSupervisorControlSequence(),
+                    boundedDiagnosticType(terminal),
+                    cleanupIncomplete);
+        }
+
+        /**
+         * The supervisor's limit passed before this child finished retiring.
+         * Reports the failure anyway and releases nothing. The child keeps its
+         * identity, actor slot and memory charge until it really retires.
+         */
+        private void reportIncompleteCleanup() {
+            Throwable terminal = ref.terminationCause.get();
+            if (terminal == null) return; // a deliberate stop is not a failure
+            synchronized (parent.lifecycleLock) {
+                if (cleanupReported || !parent.children.contains(this)
+                        || parent.stopped.get() || parent.finalized || parent.forceKillFenced) return;
+                if (!parent.childControl.publish(failureNotice(terminal, true))) return;
+                cleanupReported = true;
+            }
+            parent.schedule();
         }
 
         /**
@@ -13299,6 +13359,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         private void childFinalized(ActorCell<?> child) {
             boolean reschedule = false;
+            if (child.cleanupDeadline != 0) MonotonicTimerDriver.shared().cancel(child.cleanupDeadline);
             synchronized (lifecycleLock) {
                 if (!children.remove(child)) {
                     throw new IllegalStateException(
@@ -13309,7 +13370,10 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 ActorFailureNotice notice =
                         child.ref.terminalFailureNotice.get();
-                if (notice == null) {
+                if (child.cleanupReported) {
+                    // Its one failure notice was published at the deadline and is
+                    // settled or transferred independently of this retirement.
+                } else if (notice == null) {
                     childControl.retireGracefully(
                             child.ref.id(), child.ref.generation());
                     rootSupervisionControl.retireGracefully(
@@ -13937,6 +14001,8 @@ public final class ActorRuntime implements AutoCloseable {
                             rootSupervisionControl.retireGracefully(
                                     controlNotice.actor(),
                                     controlNotice.generation());
+                            // The restart needs the CONTROL slots this just freed.
+                            if (controlNotice.cleanupIncomplete()) directorRetirementPending = true;
                             if (consecutiveSupervisorControls < MAX_SUPERVISOR_CONTROL_BURST) {
                                 consecutiveSupervisorControls++;
                             }
@@ -14395,6 +14461,16 @@ public final class ActorRuntime implements AutoCloseable {
                 // STOP is single-shot. Reentrant supervisor/host requests must
                 // not re-close a channel or reset the cleanup admission fence.
                 if (!stopped.compareAndSet(false, true)) return;
+                if (parent != null
+                        && parent.behaviorFactory instanceof SupervisorStrategy.SupervisorFactory<?> director) {
+                    try {
+                        cleanupDeadline = MonotonicTimerDriver.shared().armAfter(
+                                director.retirementLimit().toNanos(), this::reportIncompleteCleanup);
+                    } catch (RejectedExecutionException timersFull) {
+                        // STOP must still complete. The parent then hears of a
+                        // failure only once this child has retired.
+                    }
+                }
                 if (physicalResources != null) physicalResources.seal();
                 receiveAdmission.fence();
                 // Capture only the sealed compiler-owned region. This is a
