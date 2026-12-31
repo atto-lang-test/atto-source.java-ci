@@ -2303,6 +2303,11 @@ public final class OresEvalRootNode extends RootNode {
             // call-launched task must carry it to keep routines non-reentrant.
             private Set<Ast.FunctionDecl> routineAncestry = Set.of();
             private Ast.Expr pendingTailReturn;
+            // The call of `await f(...)` being evaluated, and who owns the
+            // source tasks it starts. Evaluating its receiver can queue the
+            // invocation past the synchronous OWNED_CALLEE_SINK scope.
+            private Ast.CallExpr pendingOwnedCall;
+            private java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> pendingOwnedSink;
 
             @Override
             public OresScheduler.Step<Object> resume(
@@ -6073,7 +6078,11 @@ public final class OresEvalRootNode extends RootNode {
                                     ? new ArrayList<>() : null;
                     java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> previousSink =
                             OWNED_CALLEE_SINK.get();
-                    if (callees != null) OWNED_CALLEE_SINK.set(callees::add);
+                    if (callees != null) {
+                        OWNED_CALLEE_SINK.set(callees::add);
+                        task.pendingOwnedCall = (Ast.CallExpr) awaited.expression();
+                        task.pendingOwnedSink = callees::add;
+                    }
                     else if (previousSink != null) OWNED_CALLEE_SINK.remove();
                     try {
                         evalSuspendableExpr(
@@ -6100,6 +6109,8 @@ public final class OresEvalRootNode extends RootNode {
                                     }
                                 });
                     } finally {
+                        task.pendingOwnedCall = null;
+                        task.pendingOwnedSink = null;
                         if (previousSink == null) OWNED_CALLEE_SINK.remove();
                         else OWNED_CALLEE_SINK.set(previousSink);
                     }
@@ -7641,6 +7652,13 @@ public final class OresEvalRootNode extends RootNode {
             }
             final boolean tail = isTailPositionCall(task.pendingTailReturn, call);
             if (tail) task.pendingTailReturn = null;
+            // Claimed only by this exact awaited call, never by calls nested in it.
+            final java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> ownedSink =
+                    task.pendingOwnedCall == call ? task.pendingOwnedSink : null;
+            if (ownedSink != null) {
+                task.pendingOwnedCall = null;
+                task.pendingOwnedSink = null;
+            }
             Ast.CallExpr implicit;
             try {
                 implicit = implicitSelfMethodCall(call, env);
@@ -7930,8 +7948,9 @@ public final class OresEvalRootNode extends RootNode {
                                             continuation.accept(t2, null, failure3);
                                             return;
                                         }
-                                        completeSourceInvocation(
-                                                t2, invocation, declaredFuture, env, continuation, tail);
+                                        completeOwnedSourceInvocation(
+                                                t2, invocation, declaredFuture, env, continuation, tail,
+                                                ownedSink);
                                     });
                         });
                 return;
@@ -7990,6 +8009,30 @@ public final class OresEvalRootNode extends RootNode {
             return returned instanceof Ast.ConditionalExpr conditional
                     && (isTailPositionCall(conditional.whenTrue(), call)
                             || isTailPositionCall(conditional.whenFalse(), call));
+        }
+
+        /** Runs the invocation of an awaited call with its callee ownership in force. */
+        private void completeOwnedSourceInvocation(
+                SourceTask task,
+                Invocation invocation,
+                boolean declaredFuture,
+                Env env,
+                SourceValueCont continuation,
+                boolean tail,
+                java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> ownedSink) {
+            if (ownedSink == null) {
+                completeSourceInvocation(task, invocation, declaredFuture, env, continuation, tail);
+                return;
+            }
+            java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> previous =
+                    OWNED_CALLEE_SINK.get();
+            OWNED_CALLEE_SINK.set(ownedSink);
+            try {
+                completeSourceInvocation(task, invocation, declaredFuture, env, continuation, tail);
+            } finally {
+                if (previous == null) OWNED_CALLEE_SINK.remove();
+                else OWNED_CALLEE_SINK.set(previous);
+            }
         }
 
         private void completeSourceInvocation(

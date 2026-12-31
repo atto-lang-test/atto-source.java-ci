@@ -232,6 +232,34 @@ final class StreamCombineGuestTest {
                 """));
     }
 
+    /** Ownership survives callbacks and a chain evaluated in several steps. */
+    @Test
+    void mergeCancelThroughChainedCallbacks() throws Exception {
+        assertEquals("d#cancelled12", run("""
+                fnc pick(int x): int { return x; }
+                pub susp fnc main(): void {
+                  val Channel<int> a = Channel.new<int>(8);
+                  val Channel<int> b = Channel.new<int>(8);
+                  let Future<void> t = task {
+                    defer stdio.stdout.write("d");
+                    val n = await Stream.merge([Stream.from_ch(a).filter(|int x| -> x > 0).map(|int x| -> pick(x)), Stream.from_ch(b)]).map(|int x| -> pick(x)).collect(4);
+                    return;
+                  };
+                  let mut int i = 0;
+                  while i < 300 {
+                    rt cooperate;
+                    i = i + 1;
+                  }
+                  t.cancel();
+                  stdio.stdout.write(await t.get_done());
+                  writech a, 1;
+                  writech b, 2;
+                  stdio.stdout.write(readch a);
+                  stdio.stdout.write(readch b);
+                }
+                """));
+    }
+
     /** The same holds for a single awaited pull. */
     @Test
     void mergeCancelNext() throws Exception {
