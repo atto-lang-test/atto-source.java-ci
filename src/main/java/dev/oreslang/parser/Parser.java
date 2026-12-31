@@ -916,10 +916,6 @@ public final class Parser {
     }
 
 
-    static Ast.Expr parseInterpolatedExpression(String source) {
-        return parseInterpolatedExpression(source, null);
-    }
-
     /**
      * Parse one entire interpolation as an expression, never a statement.
      * Nested cpu/gpu domains cannot bypass the compilation-unit preflight.

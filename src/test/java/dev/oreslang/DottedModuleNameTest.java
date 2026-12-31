@@ -58,6 +58,24 @@ final class DottedModuleNameTest {
     }
 
     @Test
+    void aTemplateSeesBothADottedModuleAndTheRenamedReceiver() throws Exception {
+        assertEquals("<c>:c", run("""
+                define module foo.bar as
+                  pub fnc wrap(string s): string { return "<" + s + ">"; }
+                end
+                define class Counter as
+                  pub let string name = "c";
+                  pub show(mut me)(): void { stdio.stdout.write(`${foo.bar.wrap(me.name)}:${me.name}`); return; }
+                end
+                pub routine main(): void {
+                  val mut c = new Counter();
+                  c.show();
+                  return;
+                }
+                """));
+    }
+
+    @Test
     void qualifiedMembersRunInOneFile() throws Exception {
         assertEquals("42|3|7", run("""
                 define module foo.bar.baz as
