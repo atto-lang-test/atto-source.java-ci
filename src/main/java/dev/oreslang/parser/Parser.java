@@ -151,6 +151,8 @@ public final class Parser {
     }
 
     private final List<Token> tokens;
+    /** Dotted module names of this file. Template interpolations are parsed separately and need them. */
+    private java.util.Set<String> modulePaths;
     private final Map<String, VerifiedQuantityUnit> dimensions = new HashMap<>();
     private final Map<String, VerifiedQuantityUnit> units = new HashMap<>();
     private final Set<String> canonicalUnitDimensions = new HashSet<>();
@@ -670,7 +672,9 @@ public final class Parser {
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
-        this.tokens = new ArrayList<>(lowerStateContainers(tokens, stateContainerRanges)); // see renameReceiver
+        DottedModuleNames.Joined joined = DottedModuleNames.join(tokens);
+        this.modulePaths = joined.paths();
+        this.tokens = new ArrayList<>(lowerStateContainers(joined.tokens(), stateContainerRanges)); // see renameReceiver
         // A public parser must not trust an externally supplied Token stream to
         // have come from Lexer. In particular, a synthesized IDENT("unsafe")
         // must not bypass the same G0 admission gate as ordinary source text.
@@ -913,7 +917,7 @@ public final class Parser {
 
 
     static Ast.Expr parseInterpolatedExpression(String source) {
-        return parseInterpolatedExpression(source, null);
+        return parseInterpolatedExpression(source, null, java.util.Set.of());
     }
 
     /**
@@ -921,8 +925,10 @@ public final class Parser {
      * Nested cpu/gpu domains cannot bypass the compilation-unit preflight.
      * {@code receiver} is the enclosing method's name for its receiver, or null for {@code self}.
      */
-    private static Ast.Expr parseInterpolatedExpression(String source, String receiver) {
-        Parser parser = new Parser(new Lexer(source).scan());
+    private static Ast.Expr parseInterpolatedExpression(
+            String source, String receiver, java.util.Set<String> modulePaths) {
+        Parser parser = new Parser(DottedModuleNames.joinInterpolation(new Lexer(source).scan(), modulePaths));
+        parser.modulePaths = modulePaths; // for a template inside this interpolation
         if (receiver != null) parser.renameReceiver(receiver);
         for (Token token : parser.tokens) {
             if (token.type() == UNSAFE) {
@@ -2087,28 +2093,29 @@ public final class Parser {
 
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         rejectModuleCompilerAnnotations(annotations);
-        String name = consume(IDENT, "expected flat module name").lexeme();
+        // DottedModuleNames has already joined `foo.bar.baz` into one IDENT.
+        String name = consume(IDENT, "expected module name").lexeme();
         if (ROOT_MODULE.equals(name)) {
             throw error(previous(), "module name '" + ROOT_MODULE + "' is reserved for file-root declarations");
         }
-        if (name.equals(ROOT_MODULE)) {
-            throw error(previous(), "module name '" + ROOT_MODULE + "' is reserved for file-root declarations");
+        if (check(DOT)) throw error(peek(), "expected an identifier after '.' in module name");
+        if (name.chars().filter(c -> c == '.').count() >= DottedModuleNames.MAX_COMPONENTS) {
+            throw error(previous(), "module name exceeds " + DottedModuleNames.MAX_COMPONENTS + " components");
         }
-        if (check(DOT)) throw error(peek(), "modules cannot be nested or dotted");
         List<Ast.TypeRef> contracts = match(CONFORMS) ? parseTypeRefList() : List.of();
-        // Canonical module syntax is "define module Name as ... end".
+        // "define module Name as ... end" or "define module Name { ... }".
         // Keep the pre-"as" spelling accepted while existing source migrates.
-        match(AS);
+        Token.Type closing = !match(AS) && match(LBRACE) ? RBRACE : END;
         List<Ast.Decl> declarations = new ArrayList<>();
         List<ForwardType> enclosing = moduleForwards;
         List<ForwardType> forwards = new ArrayList<>();
         moduleForwards = forwards;
         try {
-            while (!check(END) && !check(EOF)) {
+            while (!check(closing) && !check(EOF)) {
                 Ast.Decl declaration = parseModuleMember();
                 if (declaration != null) declarations.add(declaration);
             }
-            consume(END, "expected 'end' to close module " + name);
+            consume(closing, "expected '" + (closing == END ? "end" : "}") + "' to close module " + name);
             validateForwardTypes(forwards, declarations, "module " + name);
         } finally {
             moduleForwards = enclosing;
@@ -13626,7 +13633,7 @@ public final class Parser {
                     "ATTO_STRICT_TEMPLATE_UNSUPPORTED: only static Record template labels are supported");
             String receiver = receiverName;
             return TemplateLiterals.lower(previous().lexeme(),
-                    source -> parseInterpolatedExpression(source, receiver));
+                    source -> parseInterpolatedExpression(source, receiver, modulePaths));
         }
         if (match(SYMBOL_LITERAL)) return new Ast.LiteralExpr(dev.oreslang.runtime.OresSymbol.process(previous().lexeme()));
         if (match(TRUE)) return new Ast.LiteralExpr(Boolean.TRUE);
