@@ -1,7 +1,7 @@
-name: java actor retirement and pinned cleanup
+name: java actor mail carry-over
 on:
   push:
-    branches: ["mirror/actor-retirement-20261231"]
+    branches: ["mirror/actor-mail-20261231"]
 permissions:
   contents: read
 concurrency:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [750a531a26d63fabee4870469f8fde9e8e8cabdf, a12c042b4bbf269ed085428beb0eb39ee53e12b7]
+        ref: [b4448ff82fec88d2c9191007cdf74cf9f2ed8ab9]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { repository: atto-lang/atto-source.java, ref: "${{ matrix.ref }}", persist-credentials: false }
@@ -34,10 +34,10 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
-      REF: a12c042b4bbf269ed085428beb0eb39ee53e12b7
+      REF: b4448ff82fec88d2c9191007cdf74cf9f2ed8ab9
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { repository: atto-lang/atto-source.java, ref: a12c042b4bbf269ed085428beb0eb39ee53e12b7, persist-credentials: false }
+        with: { repository: atto-lang/atto-source.java, ref: b4448ff82fec88d2c9191007cdf74cf9f2ed8ab9, persist-credentials: false }
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with: { distribution: graalvm, java-version: '25' }
       - name: Run this shard's classes
