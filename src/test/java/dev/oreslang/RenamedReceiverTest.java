@@ -76,6 +76,19 @@ final class RenamedReceiverTest {
         assertTrue(message.contains("names its receiver 'this'"), message);
     }
 
+    @Test void stringInterpolationSeesTheRenamedReceiver() throws Exception {
+        String label = """
+                define class Label as
+                  let String text = "ab";
+                  pub show(mut this)(String tail) -> String { return `${this.text}${`-${this.text}`}${tail}`; }
+                end
+                pub fnc main(): int { val l = new Label(); if l.show("!") eq "ab-ab!" do return 42; fi return 1; }
+                """;
+        assertEquals(42, run(label));
+        String message = rejection(label.replace("-${this.text}", "-${self.text}"));
+        assertTrue(message.contains("names its receiver 'this'"), message);
+    }
+
     @Test void theReceiverCannotBeShadowedOrDiscarded() {
         rejection(COUNTER.replace("(int by)", "(int this)"));
         rejection(COUNTER.replace("{ set this", "{ let int this = 1; set this"));

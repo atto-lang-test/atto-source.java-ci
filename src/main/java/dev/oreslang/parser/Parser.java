@@ -879,9 +879,11 @@ public final class Parser {
     /**
      * Parse one entire interpolation as an expression, never a statement.
      * Nested cpu/gpu domains cannot bypass the compilation-unit preflight.
+     * {@code receiver} is the enclosing method's name for its receiver, or null for {@code self}.
      */
-    static Ast.Expr parseInterpolatedExpression(String source) {
+    private static Ast.Expr parseInterpolatedExpression(String source, String receiver) {
         Parser parser = new Parser(new Lexer(source).scan());
+        if (receiver != null) parser.renameReceiver(receiver);
         for (Token token : parser.tokens) {
             if (token.type() == UNSAFE) {
                 throw parser.error(token, "unsafe is reserved until checked unsafe effects and backend lowering exist");
@@ -892,6 +894,7 @@ public final class Parser {
         }
         Ast.Expr result = parser.parseExpression();
         parser.consume(EOF, "expected end of template interpolation expression");
+        if (receiver != null) parser.rejectSelfInRenamedMethod(0);
         return result;
     }
 
@@ -4348,7 +4351,9 @@ public final class Parser {
     private Ast.MethodDecl parseMethod(List<Ast.Annotation> annotations, Modifiers mods,
                                        boolean enclosingAbstractClass, boolean allowWrapped) {
         java.util.NavigableMap<Integer, Token> outer = renamedReceiver;
+        String outerName = receiverName;
         renamedReceiver = null;
+        receiverName = null;
         int start = current;
         try {
             Ast.MethodDecl method = parseMethodDeclaration(
@@ -4359,11 +4364,14 @@ public final class Parser {
             // Tokens after this method belong to other declarations.
             if (renamedReceiver != null) renamedReceiver.tailMap(current, true).forEach(tokens::set);
             renamedReceiver = outer;
+            receiverName = outerName;
         }
     }
 
     /** Original tokens of the method being parsed when its receiver is renamed, by index. */
     private java.util.NavigableMap<Integer, Token> renamedReceiver;
+    /** The receiver's name in that method; null while it is {@code self}. */
+    private String receiverName;
 
     /**
      * {@code name(mut this)(params)} names the receiver {@code this}. The
@@ -4373,13 +4381,13 @@ public final class Parser {
      * A declaration of the same name is then not an identifier, which is how
      * shadowing the receiver is rejected.
      */
-    private void renameReceiver(Token name) {
-        if (name.lexeme().equals("_")) throw error(name, "'_' cannot name a mutable receiver");
+    private void renameReceiver(String name) {
+        receiverName = name;
         renamedReceiver = new java.util.TreeMap<>();
         for (int i = current; i < tokens.size(); i++) {
             Token token = tokens.get(i);
-            if (token.type() != IDENT || !token.lexeme().equals(name.lexeme())) continue;
-            Token.Type before = tokens.get(i - 1).type();
+            if (token.type() != IDENT || !token.lexeme().equals(name)) continue;
+            Token.Type before = i == 0 ? null : tokens.get(i - 1).type();
             if (before == DOT || before == DOUBLE_COLON) continue; // a member with the same name
             renamedReceiver.put(i, token);
             tokens.set(i, new Token(SELF, token.lexeme(), token.line(), token.column()));
@@ -4391,7 +4399,7 @@ public final class Parser {
         for (int i = start; i < current; i++) {
             if (tokens.get(i).type() == SELF && !renamedReceiver.containsKey(i)) {
                 throw error(tokens.get(i), "this method names its receiver '"
-                        + renamedReceiver.firstEntry().getValue().lexeme() + "'; 'self' is not bound here");
+                        + receiverName + "'; 'self' is not bound here");
             }
         }
     }
@@ -4410,7 +4418,9 @@ public final class Parser {
         // `mut name` followed by `)(` has no type, so it cannot be a parameter.
         if (check(MUT) && checkNext(IDENT) && current + 3 < tokens.size()
                 && tokens.get(current + 2).type() == RPAREN && tokens.get(current + 3).type() == LPAREN) {
-            renameReceiver(tokens.get(current + 1));
+            Token receiver = tokens.get(current + 1);
+            if (receiver.lexeme().equals("_")) throw error(receiver, "'_' cannot name a mutable receiver");
+            renameReceiver(receiver.lexeme());
         }
         boolean mutableReceiver = check(MUT) && checkNext(SELF);
         if (mods.isStatic && (check(SELF) || mutableReceiver)) {
@@ -13477,7 +13487,9 @@ public final class Parser {
         if (match(TEMPLATE_LITERAL)) {
             if (strictStaticTemplateKeys) throw error(previous(),
                     "ATTO_STRICT_TEMPLATE_UNSUPPORTED: only static Record template labels are supported");
-            return TemplateLiterals.lower(previous().lexeme());
+            String receiver = receiverName;
+            return TemplateLiterals.lower(previous().lexeme(),
+                    source -> parseInterpolatedExpression(source, receiver));
         }
         if (match(SYMBOL_LITERAL)) return new Ast.LiteralExpr(dev.oreslang.runtime.OresSymbol.process(previous().lexeme()));
         if (match(TRUE)) return new Ast.LiteralExpr(Boolean.TRUE);
