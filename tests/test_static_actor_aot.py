@@ -84,15 +84,15 @@ class StaticActorPilotTests(unittest.TestCase):
 
     def test_use_after_stop_refused(self):
         self.rejects("message send to nonexistent or retired actor",
-                     self.source.read_text().replace("stop first;", "stop first;\n  first.send(7);"))
+                     self.source.read_text().replace("stop! first;", "stop! first;\n  first.send(7);"))
 
     def test_double_stop_refused(self):
         self.rejects("invalid or already retired actor handle",
-                     self.source.read_text().replace("stop first;", "stop first;\n  stop first;"))
+                     self.source.read_text().replace("stop! first;", "stop! first;\n  stop! first;"))
 
     def test_actor_leak_refused(self):
         self.rejects("actor handle not stopped before return",
-                     self.source.read_text().replace("stop second;", ""))
+                     self.source.read_text().replace("stop! second;", ""))
 
     def test_unknown_actor_type_refused(self):
         self.rejects("unknown actor type",
@@ -172,7 +172,7 @@ class StaticActorPilotTests(unittest.TestCase):
     def test_guard_cannot_escape_before_actor_retirement(self):
         self.rejects("guard may exit only after all actor handles are stopped",
                      self.source.read_text().replace(
-                         "stop first;", "guard true { return 7; }\n  stop first;"))
+                         "stop! first;", "guard true { return 7; }\n  stop! first;"))
 
     def test_guard_rejects_int_truthiness(self):
         self.rejects("guard condition must be a bool literal",
@@ -220,7 +220,7 @@ class StaticActorPilotTests(unittest.TestCase):
     def test_guard_rejects_extra_effect_after_early_return(self):
         self.rejects("expected '}'",
                      self.source.read_text().replace(
-                         "return 43;", "guard false { return 7; stop first; }\n  return 43;"))
+                         "return 43;", "guard false { return 7; stop! first; }\n  return 43;"))
 
     def test_guard_rejects_i64_overflow_before_native_artifact(self):
         self.rejects("exceeds the AttoLang native i64 range",
@@ -349,7 +349,7 @@ class StaticActorPilotTests(unittest.TestCase):
     def test_caret_guard_cannot_bypass_actor_retirement(self):
         self.rejects("guard may exit only after all actor handles are stopped",
                      self.source.read_text().replace(
-                         "stop first;", "guard false { ^ 7; }\n  stop first;"))
+                         "stop! first;", "guard false { ^ 7; }\n  stop! first;"))
 
     def test_infix_caret_is_not_xor_and_emits_no_artifact(self):
         self.rejects("expected ';'", self.source.read_text().replace(
