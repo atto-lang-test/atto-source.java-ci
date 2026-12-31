@@ -1,23 +1,63 @@
-> **AI agent instructions (organization-wide):** Before working on code, issues, or pull requests, read and follow the [organization `AGENTS.md`](https://github.com/atto-lang/.github/blob/main/AGENTS.md), including its **merge-first stealth-development policy**. Honor any repository-local `AGENTS.md`, explicit holds, and GitHub-enforced rules.
+# atto-source.graal
 
-# atto-source.java
+**The Atto compiler and runtime built on Truffle and Graal.** It runs Atto programs with a Truffle interpreter that Graal optimizes while the program runs. The goal is one Native Image that starts fast and still optimizes hot code.
 
-## Guest execution requirements
+Its sibling, [atto-source.java](https://github.com/atto-lang/atto-source.java), compiles Atto programs directly instead, before they run. The two split from one repository on 2026-12-31.
 
-[Atto execution policy](https://github.com/atto-lang/atto-spec/pull/951) requires **full guest AOT** even during development and debugging. OresVM dispatches compiled entries. No Atto interpreter, first-use compilation or fallback is permitted. Reject unsupported paths before emitting executable code.
+| | **atto-source.graal** (this repo) | [**atto-source.java**](https://github.com/atto-lang/atto-source.java) |
+| --- | --- | --- |
+| How a program runs | Truffle interprets it, then Graal optimizes hot code while it runs | Compiled to JVM classes before it runs |
+| Output | A Native Image containing the Atto runtime and Graal's optimizer | A Native Image of your program, or a jar |
+| Best for | Full language coverage and long-running programs that benefit from run-time optimization | Native Image: CLIs and Lambda functions. Jar: long-running servers |
+| Works today | Everything the Java backend runs on `main` | Small numeric programs on `main`; HTTP servers on an open branch |
+| Main gap | Graal can't optimize Atto code yet | Covers only part of the language |
 
-JIT may only optimize existing compiled paths or instrument authorized side effects such as logs and traces. Sealed images forbid both forms of JIT. Test the same artifact with JIT disabled first. Compare results, errors, application effects and cleanup after enabling and removing optional probes. Qualify guest and process zero-GC separately.
+**Use this repository** for the widest language support. **Use [atto-source.java](https://github.com/atto-lang/atto-source.java)** for small programs that must start fast, once it supports the features you need.
+
+## Current limits
+
+- **Graal can't optimize Atto code yet.** The evaluator is ordinary Java code behind a Truffle boundary, so Graal never sees the Atto program. In a test with the optimizer on, a hot Atto loop caused zero Graal compilations.
+- **It is slower than the direct compiler.** On the same Spin server test, the JVM build handled about 13,400 requests a second and the direct compiler about 82,900. The target is 60,000.
+- **The fix is a rewrite of the evaluator's hot paths as Truffle nodes.** That work happens here. The old evaluator keeps running everything not yet converted.
+- The Spin, CLI, NATS, Pingora and graph demos depend on pull requests that are not on `main` yet.
+
+## Build and run
+
+Use Oracle GraalVM 25.3.4.1. With an older GraalVM 25, Truffle fails its version check and falls back to an interpreter with no optimizer.
+
+```sh
+mvn -DskipTests package dependency:build-classpath -Dmdep.outputFile=target/classpath.txt
+java --enable-native-access=ALL-UNNAMED \
+  -cp "target/classes:$(cat target/classpath.txt)" \
+  dev.oreslang.launcher.OresMain examples/together.ores
+```
+
+Native Image builds:
+
+| Command | Output | Graal's optimizer |
+| --- | --- | --- |
+| `mvn -Pnative-hybrid -DskipTests package` | `target/ores-hybrid` | Included. This is the target build |
+| `mvn -Pnative-aot -DskipTests package` | `target/ores-aot` | Left out. Interpreter only |
+
+Run the tests with `mvn test`.
+
+## Execution rules
+
+These follow the execution-mode decision of 2026-12-31.
+
+- Truffle on GraalVM is the way this backend runs Atto, on the JVM or in a Native Image. Guest code may be interpreted first and optimized while it runs.
+- Reject programs that fail parsing, type or ownership checks before running guest code. Optimization must not change results, errors, application effects or cleanup.
+- Report the mode of every run: JVM or Native Image, and optimizing or interpreter-only runtime.
+- A Truffle run is not full guest AOT. Sealed images still forbid interpreters and JIT.
+- Qualify guest and process zero-GC separately.
+
+The parser, type and ownership checkers, actor runtime and standard library exist in both repositories and must stay identical for now. A change to shared code needs a matching pull request in the other repository.
 
 **Dependency linkage and call dispatch are independent.** Static linkage includes a dependency in the image. Dynamic linkage binds an authenticated, ABI-compatible precompiled module before its initializers run. Either can use a fixed call target or select among admitted compiled targets at runtime. For example, a shared library can export one fixed function, and a static executable can use a vtable. Mixed linkage chooses per dependency. Sealed builds require static guest linkage but still permit closed dynamic dispatch. Neither choice authorizes runtime compilation or live rebinding. Only actors may upgrade under the separate generation protocol. See [package linkage](https://github.com/atto-lang/atto-spec/blob/main/language/package-linkage-profiles-v1.md).
 
-Validate linked guest methods, including cold dispatch, resume and cleanup. A Native Image packaging a Truffle evaluator cannot qualify. Treat interpreter-based experiments below as historical implementation evidence only.
-
-
-AttoLang compiler and actor runtime targeting the JVM, GraalVM, and GraalVM Native Image AOT.
-
 ## Naming and specification migration
 
-This is the canonical [AttoLang backend repository](https://github.com/atto-lang/atto-source.java). Use `.atto` for portable AttoLang source and update local remotes to `https://github.com/atto-lang/atto-source.java.git`; do not use historical repository links or naming in new examples.
+This is the canonical AttoLang backend repository for Truffle on GraalVM. Use `.atto` for portable AttoLang source; do not use historical repository links or naming in new examples.
 
 AttoLang (formerly Oreslang / ores-lang) uses `atto` as the canonical developer CLI and `attoc` as the compiler CLI where implemented. These are cross-backend naming targets, not a claim that this backend already installs both commands. Preserve verified historical executable, fixture and ABI identifiers until compatible replacements are independently tested. Record exact source head, actual executable names, supported help/version behavior, valid and invalid `.atto` inputs, and alias equivalence before certifying CLI parity.
 
@@ -25,35 +65,22 @@ AttoLang (formerly Oreslang / ores-lang) uses `atto` as the canonical developer 
 - **Positive and negative guest execution evidence:** [atto-platform-conformance](https://github.com/atto-lang/atto-platform-conformance) and [atto-compilers-parity-testing](https://github.com/atto-lang/atto-compilers-parity-testing). Report `passed`, `failed`, `unsupported` or `not executed`, and pin exact compiler, source tree, target and toolchain.
 - **Portable shared sources and target constraints:** [atto-common-source](https://github.com/atto-lang/atto-common-source) and [atto-target-profiles](https://github.com/atto-lang/atto-target-profiles). Keep backend-specific gaps explicit, and do not infer guest parity from host tests or zero-step CI runs.
 
-## Scope
-
-This repository is intended to host the Java/GraalVM compiler backend, actor runtime integration, and supporting build and conformance tooling.
-
-## Status
-
-Repository initialization and implementation status should be checked against the source tree and CI. This README describes the intended scope and does not assert that every feature is implemented.
-
 ## Ecosystem
 
 - [AttoLang language organization](https://github.com/atto-lang)
 - [Atto commercial infrastructure](https://github.com/atto-co)
 
-## Development
-
-See the repository's source tree, workflows, and contribution documentation for verified build and test instructions. Do not assume cross-backend parity without executed conformance results.
-
 ## Repository ownership and contribution routing
 
-**Belongs here:** Java/GraalVM compiler, JVM execution, Graal Native Image AOT path, Java host-library import admission, actor-owned heap/stack runtime and guest execution tests.
+**Belongs here:** The Truffle evaluator and its nodes, Graal optimization, Native Images that include the optimizing runtime, Java host-library import admission, actor-owned heap/stack runtime and guest execution tests.
 
-**Belongs elsewhere:** Normative semantics live in atto-spec; portable .atto library source belongs in atto-common-source; LLVM/.NET/Rust/Wasm implementation must remain in their own backend repos.
+**Belongs elsewhere:** Direct compilation of Atto to JVM classes lives in atto-source.java. Normative semantics live in atto-spec; portable .atto library source belongs in atto-common-source; LLVM/.NET/Rust/Wasm implementations must remain in their own backend repos.
 
 **Security and portability boundary:** Host Java/Graal library calls require explicit capabilities, ownership and lifetime fencing. Native Image compilation or Epsilon host smoke alone is not proof of zero GC, isolation or guest-level parity.
 
 AttoLang is the canonical project identity. Use `.atto` source, `atto-*` package and repository names, and the active AttoLang CLI contract for current documentation. Do not duplicate normative semantics from [atto-spec](https://github.com/atto-lang/atto-spec).
 
 **Evidence gate:** record exact compiler/runtime head and tree, target/toolchain, nonzero executed steps, positive and negative guest results, and explicit passed/failed/unsupported/not-executed states. Host-only CI and `steps=[]` do not establish guest support. README scope is not a feature-completeness claim.
-
 
 ## Zero-GC execution options
 
