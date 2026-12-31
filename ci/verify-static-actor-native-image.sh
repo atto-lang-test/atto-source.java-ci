@@ -29,7 +29,7 @@ case "$source" in
 esac
 if [[ "$source" == "fixtures/m4/shared_actor_counter.atto" ]]; then
   exact_blob="$(git hash-object "$source")"
-  if [[ "$exact_blob" != "0f9aca24deb195d7f604a1bfb944e237629803f4" ]]; then
+  if [[ "$exact_blob" != "7cd7440192f8393e451a287743e2cbcd4602170f" ]]; then
     echo "ATTO_M4_JAVA_REFUSED: not the identical M4 source Git blob" >&2; exit 2;
   fi
   echo "ATTO_M4_IDENTICAL_SOURCE_GIT_BLOB=$exact_blob"
