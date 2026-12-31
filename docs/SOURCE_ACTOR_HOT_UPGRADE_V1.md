@@ -20,7 +20,9 @@ move an actor between generations.
    is SHA-256:
    - `codeSha256`: may differ;
    - `stateSchemaSha256`: the effective persistent fields;
-   - `messageAbiSha256`: the `receive(ActorMail<T>)` parameter and result;
+   - `messageAbiSha256`: the `receive(ActorMail<T>)` parameter and result, with
+     the full definition of every class, enum and alias inside them. Interfaces,
+     `Object` and types that cannot be resolved match only identical code;
    - `controlContractSha256`: kind, serial receive, `tear_down`, and the
      child-failure policy.
 
