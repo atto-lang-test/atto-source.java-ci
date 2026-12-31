@@ -774,10 +774,7 @@ public final class OwnershipChecker {
                 Ast.ClassDecl base = readonlySlotOwner(klass, method);
                 if (base != null) {
                     throw error(E_MUTABILITY, "method '" + klass.name() + "." + method.name()
-                            + (importedWriters.contains(method)
-                                    ? "' has an override in another file that writes its object, but it overrides '"
-                                    : "' writes its object, but it overrides '")
-                            + base.name() + "." + method.name()
+                            + "' writes its object, but it overrides '" + base.name() + "." + method.name()
                             + "', which is declared read-only with (self)");
                 }
             }

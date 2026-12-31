@@ -105,13 +105,13 @@ final class ImportedOverrideWriteTest {
     }
 
     @Test
-    void anOverrideTwoFilesAwayFromTheReadOnlySlotIsNamed() {
+    void aReadOnlySlotTwoFilesAwayRejectsTheOverrideItself() {
         String top = COUNTER.replace("bump(): int", "bump(self): int");
         String middle = derived(NAMED, "Counter", READS);
-        String bottom = "import class Writer from \"./middle.atto\";\ndefine class Last extends Writer as\n  "
+        String bottom = NAMED + "import class Writer from \"./middle.atto\";\ndefine class Last extends Writer as\n  "
                 + WRITES + "\nend\n";
         links("base.atto", top, "middle.atto", middle, "bottom.atto", bottom.replace(WRITES, READS));
-        rejects(List.of("'Writer.bump' has an override in another file that writes its object", "'Counter.bump'"),
+        rejects(List.of("'Last.bump' writes its object", "'Counter.bump'"),
                 "base.atto", top, "middle.atto", middle, "bottom.atto", bottom);
     }
 
