@@ -533,6 +533,12 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
         private static final ThreadLocal<RoutineFrameState> ACTIVE_ROUTINES = new ThreadLocal<>();
+        /**
+         * Depth of synchronous lambda bodies on this thread. Such a body has no
+         * continuation, so a callee it needs a value from cannot hand back a
+         * scheduled Future.
+         */
+        private static final ThreadLocal<int[]> SYNC_LAMBDA_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
         private static final Object UNINITIALIZED_FIELD = new Object();
 
         private enum InvocationKind {
@@ -2320,9 +2326,14 @@ public final class OresEvalRootNode extends RootNode {
                 RoutineFrameState previousRoutines = ACTIVE_ROUTINES.get();
                 if (routineAncestry.isEmpty()) ACTIVE_ROUTINES.remove();
                 else ACTIVE_ROUTINES.set(RoutineFrameState.inheriting(routineAncestry));
+                // A task resumed on this thread has its own continuation.
+                int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
+                int previousSyncDepth = syncDepth[0];
+                syncDepth[0] = 0;
                 try {
                     return resumeTurn(resume);
                 } finally {
+                    syncDepth[0] = previousSyncDepth;
                     if (previousRoutines == null) ACTIVE_ROUTINES.remove();
                     else ACTIVE_ROUTINES.set(previousRoutines);
                     dev.oreslang.runtime.LogicalStackQuota.exitHeapTurn(heapTurn);
@@ -3667,6 +3678,51 @@ public final class OresEvalRootNode extends RootNode {
                             new IdentityHashMap<>()));
             callableSuspensionCache.put(key, result);
             return result;
+        }
+
+        /**
+         * A callable that only loops or recurses normally runs as a resumable
+         * SourceTask. When a synchronous lambda body calls it, it runs in place:
+         * otherwise the lambda would compute with the task's Future. Callables
+         * that wait themselves still go to the scheduler.
+         */
+        private boolean runsAsSourceTask(Ast.FunctionDecl fn) {
+            return functionContainsPotentialSuspension(fn)
+                    && !(runsInsideSyncLambda() && !fn.suspends() && !waitsDirectly(fn.body()));
+        }
+
+        private boolean runsAsSourceTask(Ast.MethodDecl method) {
+            return methodContainsPotentialSuspension(method)
+                    && !(runsInsideSyncLambda() && !method.suspends() && !waitsDirectly(method.body()));
+        }
+
+        private static boolean runsInsideSyncLambda() {
+            return SYNC_LAMBDA_DEPTH.get()[0] > 0
+                    && (ActorRuntime.inActorExecution() || OresScheduler.current() != null);
+        }
+
+        private static boolean waitsDirectly(Object node) {
+            if (node instanceof Ast.AwaitExpr || node instanceof Ast.SelectStmt
+                    || node instanceof Ast.SelectExpr || node instanceof Ast.DynamicSelectExpr
+                    || node instanceof Ast.ChannelOpExpr || node instanceof Ast.TaskScopeStmt
+                    || node instanceof Ast.RuntimeCallExpr runtime
+                        && runtime.operation().equals("cooperate")) return true;
+            if (node instanceof Ast.LambdaExpr) return false; // waits, if at all, when it is called
+            if (node instanceof java.util.Collection<?> items) {
+                for (Object item : items) if (waitsDirectly(item)) return true;
+                return false;
+            }
+            if (!(node instanceof Record record)) return false;
+            for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+                Class<?> type = component.getType();
+                if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+                try {
+                    if (waitsDirectly(component.getAccessor().invoke(record))) return true;
+                } catch (ReflectiveOperationException unknownShape) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** Cached: may this statement run on the synchronous fast path? */
@@ -8721,7 +8777,7 @@ public final class OresEvalRootNode extends RootNode {
                 // Imported calls may select the scheduler path. Keep the trap
                 // wrapper around that path as well as direct execution.
                 if (fn.trapped() && !fn.async()) return callFunctionBodyRaw(fn, normalized);
-                if (fn.async() || functionContainsPotentialSuspension(fn)) {
+                if (fn.async() || runsAsSourceTask(fn)) {
                     OresFuture<Object> future =
                             startSourceFunctionTask(
                                     fn,
@@ -9007,7 +9063,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object callFunctionBodyRaw(Ast.FunctionDecl fn, List<?> args) {
-            if (!fn.trapped() || fn.async() || functionContainsPotentialSuspension(fn)) {
+            if (!fn.trapped() || fn.async() || runsAsSourceTask(fn)) {
                 // SourceTask owns the trap boundary for scheduled execution.
                 return callFunctionBodyUnchecked(fn, args);
             }
@@ -9047,7 +9103,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object callFunctionBodyUnchecked(Ast.FunctionDecl fn, List<?> args) {
-            if (fn.async() || functionContainsPotentialSuspension(fn)) {
+            if (fn.async() || runsAsSourceTask(fn)) {
                 OresFuture<Object> future =
                         startSourceFunctionTask(
                                 fn,
@@ -9297,7 +9353,7 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalArgumentException(
                         "method " + method.name() + " arity mismatch");
             }
-            if (method.async() || methodContainsPotentialSuspension(method)) {
+            if (method.async() || runsAsSourceTask(method)) {
                 OresFuture<Object> future =
                         startSourceMethodTask(method, receiver, args);
                 // The task completion is an implementation envelope, not an
@@ -11832,6 +11888,8 @@ public final class OresEvalRootNode extends RootNode {
                     if (args.size() != formals.size()) throw new IllegalArgumentException("lambda arity mismatch");
                     Env local = new Env(captured, nonLexical);
                     bindCallableArguments(local, formals, args, "lambda");
+                    int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
+                    syncDepth[0]++;
                     try {
                         if (lambda.expressionBody() != null) {
                             // An expression-bodied lambda's sole expression is
@@ -11849,6 +11907,8 @@ public final class OresEvalRootNode extends RootNode {
                         return signal.value;
                     } catch (BreakSignal | ContinueSignal signal) {
                         throw new IllegalStateException("loop control cannot cross a lambda boundary", signal);
+                    } finally {
+                        syncDepth[0]--;
                     }
                 });
             }
@@ -14706,7 +14766,7 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalArgumentException(
                         "static function " + fn.name() + " arity mismatch");
             }
-            if (fn.async() || methodContainsPotentialSuspension(fn)) {
+            if (fn.async() || runsAsSourceTask(fn)) {
                 OresFuture<Object> future =
                         startSourceMethodTask(
                                 fn,

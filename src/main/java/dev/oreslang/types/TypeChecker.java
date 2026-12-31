@@ -6702,11 +6702,16 @@ public final class TypeChecker {
                                     "self.send expects exactly one outbound value");
                         }
                         Type payload = typeOf(call.arguments().getFirst(), env, generics, self);
-                        validateActorCallableBoundaryType(
-                                payload,
-                                currentActorKind,
-                                false,
-                                "self.send outbound value");
+                        // A child's undeclared output type stays unknown here, but
+                        // the value already crossed an actor boundary as owned data.
+                        if (!(payload == Unknown.INSTANCE && isReceivedActorOutput(
+                                call.arguments().getFirst(), env, generics, self))) {
+                            validateActorCallableBoundaryType(
+                                    payload,
+                                    currentActorKind,
+                                    false,
+                                    "self.send outbound value");
+                        }
                         if (currentClassOwner != null) {
                             StreamPorts ports = streamPortsForClass(
                                     currentClassOwner, nominalClassType(currentClassOwner));
@@ -11401,6 +11406,13 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     where + " must be concrete owned task-safe data; borrows, futures, mutexes, functions, actor values, host capabilities, and unresolved generics cannot cross an async task boundary");
         }
+    }
+
+    private boolean isReceivedActorOutput(
+            Ast.Expr value, Env env, Set<String> generics, Type self) {
+        return value instanceof Ast.MemberExpr member && member.member().equals("value")
+                && deref(typeOf(member.receiver(), env, generics, self)) instanceof Named output
+                && output.name().equals("ActorOutput");
     }
 
     private void validateActorCallableBoundaryType(

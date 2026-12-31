@@ -119,6 +119,8 @@ public final class OwnershipChecker {
     private BorrowMirLoanReplayV3.Collector loanV3;
     private final RuntimeParkingLoanGraph runtimeParking = new RuntimeParkingLoanGraph();
     private Object currentParkingCallable;
+    /** Array whose own map/filter/reduce callback is being checked. */
+    private VarState callbackReadSource;
     private int lambdaBodyDepth;
     // Conservative stand-in only for unproved call targets in the staged typed lane.
     private final Object unresolvedParkingTarget = new Object();
@@ -4628,6 +4630,32 @@ public final class OwnershipChecker {
                             isCopyType(mapValue) ? ValueKind.COPY : ValueKind.MOVE_ONLY, null);
                 };
             }
+            // Array map/filter/reduce call their inline callback before they
+            // return, so the callback may read the same Array through a loan.
+            if (concreteReceiver != null
+                    && concreteReceiver.name().equals("Array")
+                    && findClass("Array") == null
+                    && Set.of("map", "filter", "reduce").contains(member.member())
+                    && member.receiver() instanceof Ast.NameExpr source
+                    && scope.lookup(source.name()) != null
+                    && !call.arguments().isEmpty()
+                    && call.arguments().getLast() instanceof Ast.LambdaExpr callback) {
+                VarState root = scope.lookup(source.name());
+                requireUsable(root, source.name(), false);
+                recordUnresolvedRuntimeParkingCall(scope, "collection callback");
+                for (Ast.Expr argument : call.arguments().subList(0, call.arguments().size() - 1)) {
+                    if (containsMutexGuardType(checkExpr(argument, scope, true).type)) {
+                        throw error(E_GUARD, "guard-bearing values cannot cross an arbitrary call boundary");
+                    }
+                }
+                callbackReadSource = root;
+                try {
+                    checkLambda(callback, scope, null);
+                } finally {
+                    callbackReadSource = null;
+                }
+                return new ValueInfo(Ast.TypeRef.inferred(), ValueKind.MOVE_ONLY, null);
+            }
             Ast.ClassDecl klass = concreteReceiver == null ? null : findClass(concreteReceiver.name());
             ResolvedMethod target = klass == null ? null
                     : findMethodTarget(klass, concreteReceiver, member.member(), call.arguments().size(), new LinkedHashSet<>());
@@ -6220,11 +6248,20 @@ public final class OwnershipChecker {
         boolean nonLexical = lambda.nonLexical() || outer.descendantsNonLexical();
         CaptureSet captures = nonLexical ? new CaptureSet() : collectCaptures(lambda, outer, recursiveBinding);
         Scope closure = new Scope(null, nonLexical);
+        VarState readSource = callbackReadSource;
+        callbackReadSource = null; // never extends to a closure nested in the callback
 
         for (Capture capture : captures.values.values()) {
             VarState source = capture.source;
             source.debugName = capture.name;
             requireUsable(source, capture.name, capture.write);
+            if (source == readSource && !capture.write && source.kind == ValueKind.MOVE_ONLY) {
+                VarState loan = new VarState(source.type, false, ValueKind.IMM_BORROW, Origin.CAPTURE);
+                loan.debugName = capture.name;
+                loan.borrowSource = source;
+                closure.define(capture.name, loan);
+                continue;
+            }
 
             // An owned-looking wrapper can still hold a lexical loan.
             // Capturing it in a closure would extend that loan beyond its
