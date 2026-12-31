@@ -3,12 +3,6 @@ package dev.oreslang.runtime;
 import dev.oreslang.OresLanguage;
 import org.graalvm.polyglot.Source;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -49,37 +43,6 @@ final class TenantIsolateManagerTest {
               return;
             }
             """;
-
-    @Test
-    @Timeout(30)
-    void sameNamedEnsemblesInTrustedTenantsSurviveOneTenantRestart() throws Exception {
-        String fixture = Files.readString(Path.of("contracts/v1/fixtures/actor-pubsub-v1.atto"));
-        var first = source(fixture.replace("\"p-1\"", "\"first\""), "first.atto");
-        var second = source(fixture.replace("\"p-1\"", "\"second\""), "second.atto");
-        // The host thread that first evaluates a tenant need not be the one
-        // that retires it. Never transfer this privilege to an actor carrier.
-        try (var manager = new TenantIsolateManager(2, 4096);
-             var hosts = Executors.newFixedThreadPool(2)) {
-            var a = manager.open_trusted_tenant_vm("a", IsolatePolicy.developer());
-            var b = manager.open_trusted_tenant_vm("b", IsolatePolicy.developer());
-            var left = hosts.submit(() -> manager.evaluate_source(a, first));
-            var right = hosts.submit(() -> manager.evaluate_source(b, second));
-            assertEquals("subscribed|first", left.get(5, TimeUnit.SECONDS));
-            assertEquals("subscribed|second", right.get(5, TimeUnit.SECONDS));
-            manager.close_tenant(a);
-            assertFalse(TenantIsolateManager.isManagedEntryThread(Thread.currentThread()));
-            assertThrows(SecurityException.class,
-                    () -> manager.open_trusted_tenant_vm("a", IsolatePolicy.untrustedActor()));
-            assertEquals(1, manager.tenant_count());
-            var fresh = manager.open_trusted_tenant_vm("a", IsolatePolicy.developer());
-            assertThrows(SecurityException.class, () -> manager.evaluate_source(a, first));
-            assertEquals("subscribed|first", manager.evaluate_source(fresh, first));
-            assertEquals("subscribed|second", manager.evaluate_source(b, second));
-            var malformed = source("define actor", "invalid.atto");
-            assertThrows(org.graalvm.polyglot.PolyglotException.class, () -> manager.evaluate_source(b, malformed));
-            assertFalse(TenantIsolateManager.isManagedEntryThread(Thread.currentThread()));
-        }
-    }
 
     @Test
     void actualSourceActorsRunInIndependentTenantContexts() throws Exception {

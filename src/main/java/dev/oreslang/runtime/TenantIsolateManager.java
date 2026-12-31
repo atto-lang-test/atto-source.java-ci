@@ -31,30 +31,6 @@ import java.util.Objects;
 public final class TenantIsolateManager implements AutoCloseable {
     private static final int MAX_TENANTS = 128;
     private static final int MAX_OUTPUT_BYTES = 1024 * 1024;
-    private static final ThreadLocal<Tenant> MANAGED_ENTRY = new ThreadLocal<>();
-
-    /** Truffle thread admission for a serialized, host-authorized eval or close only. */
-    public static boolean isManagedEntryThread(Thread thread) {
-        if (thread != Thread.currentThread()) {
-            return false;
-        }
-        Tenant tenant = MANAGED_ENTRY.get();
-        return tenant != null && Thread.holdsLock(tenant);
-    }
-
-    private static void enterTenant(Tenant tenant, Runnable operation) {
-        // A pooled embedder can retire a tenant on a different thread from
-        // its first evaluation. Never leave an entry permit on the host pool.
-        if (!Thread.holdsLock(tenant) || MANAGED_ENTRY.get() != null) {
-            throw new IllegalStateException("invalid tenant context entry");
-        }
-        MANAGED_ENTRY.set(tenant);
-        try {
-            operation.run();
-        } finally {
-            MANAGED_ENTRY.remove();
-        }
-    }
 
     /** Opaque, identity-checked host authority, not a serializable ActorRef. */
     public static final class TenantHandle {
@@ -211,7 +187,7 @@ public final class TenantIsolateManager implements AutoCloseable {
             // with prior diagnostics even when a later guest is quiet.
             tenant.output.discard();
             tenant.errorOutput.discard();
-            enterTenant(tenant, () -> tenant.context.eval(source));
+            tenant.context.eval(source);
             return tenant.output.drain();
         }
     }
@@ -250,7 +226,7 @@ public final class TenantIsolateManager implements AutoCloseable {
                 // Do not re-close an already retired context if two trusted
                 // callers raced on this same tenant handle.
                 try {
-                    enterTenant(tenant, tenant.context::close);
+                    tenant.context.close();
                     tenant.physicallyClosed = true;
                 } catch (RuntimeException | Error failure) {
                     tenant.state = TenantState.QUARANTINED;
@@ -319,8 +295,7 @@ public final class TenantIsolateManager implements AutoCloseable {
     }
 
     private static void require_host_turn() {
-        if (MANAGED_ENTRY.get() != null
-                || ActorRuntime.inActorExecution()
+        if (ActorRuntime.inActorExecution()
                 || ActorRuntime.inActorGroupMailmanExecution()
                 || OresScheduler.current() != null) {
             throw new SecurityException(
