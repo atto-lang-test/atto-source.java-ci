@@ -31,6 +31,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 @Timeout(60)
 final class ActorInstanceMailTest {
     private static final IsolatePolicy POLICY = IsolatePolicy.developer();
+    /**
+     * Some workers here block their thread on purpose, and a queued turn can wait
+     * behind a blocked thread. Default pools are too small for that on small machines.
+     */
+    private static final ActorRuntime.DispatcherConfig THREADS =
+            new ActorRuntime.DispatcherConfig(8, 8, 64, 4_096);
 
     // Child factories must be stateless, so workers report through test-owned statics.
     private static final Queue<String> STARTED = new ConcurrentLinkedQueue<>();
@@ -88,7 +94,7 @@ final class ActorInstanceMailTest {
     @EnumSource(value = ActorRuntime.ActorKind.class, names = {"SHARED", "PRIVATE"})
     void queuedMailAndMailSentDuringTheRestartArriveInOrder(ActorRuntime.ActorKind kind) throws Exception {
         Children children = new Children();
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             supervise(runtime, Mode.ONE_FOR_ONE, 5, children, spec("a", kind, Restart.PERMANENT));
             var a = instance(children, "a");
             a.send("hold-fail");
@@ -110,7 +116,7 @@ final class ActorInstanceMailTest {
     @EnumSource(value = Mode.class, names = {"ONE_FOR_ALL", "REST_FOR_ONE"})
     void aSiblingStoppedForAGroupRestartKeepsItsMail(Mode mode) throws Exception {
         Children children = new Children();
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             supervise(runtime, mode, 5, children,
                     spec("a", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT),
                     spec("b", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT),
@@ -133,7 +139,7 @@ final class ActorInstanceMailTest {
     @Test
     void mailOfAChildThatIsNotReplacedIsCountedAndItsMemoryReturned() throws Exception {
         Children children = new Children();
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             supervise(runtime, Mode.ONE_FOR_ONE, 5, children,
                     spec("a", ActorRuntime.ActorKind.PRIVATE, Restart.TEMPORARY));
             var a = instance(children, "a");
@@ -154,7 +160,7 @@ final class ActorInstanceMailTest {
     @Test
     void aDeliberateStopEndsTheInstance() throws Exception {
         Children children = new Children();
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             supervise(runtime, Mode.ONE_FOR_ONE, 5, children,
                     spec("a", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT));
             var a = instance(children, "a");
@@ -174,7 +180,7 @@ final class ActorInstanceMailTest {
     @Test
     void aSupervisorOutOfRestartsReportsTheMailItWasHolding() throws Exception {
         Children children = new Children();
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             var supervisor = supervise(runtime, Mode.ONE_FOR_ONE, 1, children,
                     spec("a", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT),
                     spec("b", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT));
@@ -197,7 +203,7 @@ final class ActorInstanceMailTest {
 
     @Test
     void anActorWithoutASupervisorReportsWhatItDropped() throws Exception {
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             ActorRuntime.ActorRef<String> alone = runtime.spawnShared(ActorInstanceMailTest::worker);
             alone.send("hold-fail");
             assertTrue(entered.await(5, TimeUnit.SECONDS));
@@ -212,7 +218,7 @@ final class ActorInstanceMailTest {
     void heldMailIsBoundedLikeAMailbox() throws Exception {
         Children children = new Children();
         CountDownLatch cleanupMayFinish = new CountDownLatch(1);
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             supervise(runtime, Mode.ONE_FOR_ONE, 5, children,
                     spec("a", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT));
             var a = instance(children, "a");
@@ -242,7 +248,7 @@ final class ActorInstanceMailTest {
     /** A send that loses to a stop says TERMINATED, whichever admission step it had reached. */
     @Test
     void aSendRacingAStopFailsAsTerminated() throws Exception {
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             for (int round = 0; round < 2_000; round++) {
                 ActorRuntime.ActorRef<String> one = runtime.spawnPrivate(ActorInstanceMailTest::worker);
                 one.send("fail");
@@ -256,8 +262,8 @@ final class ActorInstanceMailTest {
     }
 
     /**
-     * Several producers, a crash every few messages, and a supervisor killed in
-     * the middle. Every accepted message was started once or was counted.
+     * Several producers, crashes, cancellations from outside, and a supervisor
+     * killed in the middle. Every accepted message was started once or was counted.
      */
     @ParameterizedTest
     @ValueSource(ints = {1, 2, 3, 4, 5, 6})
@@ -265,7 +271,7 @@ final class ActorInstanceMailTest {
         Children children = new Children();
         AtomicLong accepted = new AtomicLong();
         int producers = 4;
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             var kind = seed % 2 == 0 ? ActorRuntime.ActorKind.PRIVATE : ActorRuntime.ActorKind.SHARED;
             var supervisor = supervise(runtime, Mode.ONE_FOR_ONE, 4_096, children,
                     spec("a", kind, Restart.PERMANENT));
@@ -292,7 +298,13 @@ final class ActorInstanceMailTest {
                     }
                 }));
             }
-            await(() -> children.starts("a") > 20 + seed, "restarts under load");
+            // A stop from outside can land between taking a message and starting it.
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < until && children.starts("a") < 1_500) {
+                a.current().ifPresent(ActorRuntime.ActorRef::cancel);
+                Thread.onSpinWait();
+            }
+            assertTrue(children.starts("a") > 20, "restarts under load");
             supervisor.cancel();
             for (Thread thread : threads) thread.join();
             assertTrue(supervisor.awaitTermination(10, TimeUnit.SECONDS));
