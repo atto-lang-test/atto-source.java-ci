@@ -151,4 +151,17 @@ final class StaticNominalAotCoverageTest {
         assertEquals(before, after);
         assertFalse(before.toLowerCase(java.util.Locale.ROOT).contains("cover"));
     }
+
+    @Test
+    void codeThatCanNeverRunStaysInTheMapAtZero() throws Exception {
+        Covered covered = covered("""
+            fnc down(int n): void { if n > 0 do return down(n - 1); fi }
+            pub fnc main(): int { down(3); return 7; val x = 2; }
+            """);
+        assertEquals(7, covered.status);
+        assertEquals(4, covered.counts.get("down/1"));
+        assertEquals(3, covered.counts.get("down/1/g0"));
+        assertEquals(1, covered.counts.get("main/0/site/1"));
+        assertEquals(0, covered.counts.get("main/0/site/2"));
+    }
 }
