@@ -129,6 +129,9 @@ public final class PackageGraph {
                 }
                 wanted.add(name + "@" + dependency.version());
             });
+            // The lock sorts whole "name@version" strings, which is not name order:
+            // "a.http2@1.0.0" comes before "a.http@1.0.0".
+            wanted.sort(null);
             if (!wanted.equals(entry.deps())) {
                 throw PackageLock.bad("does not match the dependencies of '" + manifest.name() + "'; regenerate it");
             }

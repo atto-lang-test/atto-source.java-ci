@@ -137,13 +137,15 @@ final class SelectValueFormsTest {
                   let Channel<int> feed;
 
                   on_start(): void {
-                    self.feed = Channel.new<int>(4);
+                    val fresh = Channel.new<int>(4);
+                    self.handle_state(critical-write |s| -> { s.feed = fresh; });
                     return;
                   }
 
                   receive(ActorMail<int> mail): void {
-                    writech self.feed, mail.value;
-                    val int doubled = await select { when readch self.feed: int v -> v * 11 };
+                    val feed = self.handle_state(critical-read |s| -> s.feed);
+                    writech feed, mail.value;
+                    val int doubled = await select { when readch feed: int v -> v * 11 };
                     stdio.stdout.write(doubled);
                     stdio.stdout.write("|");
                     if mail.value == 2 then

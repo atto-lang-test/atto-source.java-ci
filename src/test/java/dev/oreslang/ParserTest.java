@@ -852,9 +852,8 @@ final class ParserTest {
                 pub fnc bad() => void { return; }
                 """));
 
-        assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
-                type Bad = () -> void;
-                """));
+        assertEquals(Parser.parse("type Same = () => void;").modules().getFirst().declarations().toString(),
+                Parser.parse("type Same = () -> void;").modules().getFirst().declarations().toString());
     }
     @Test
     void namedExecutableCallablesAcceptColonOrSlimArrowReturns() {
@@ -907,7 +906,7 @@ final class ParserTest {
                   let balance = 100;
 
                   pub fnc withdraw(int amount): void {
-                    self.balance = self.balance - amount;
+                    self.handle_state(critical-write |s| -> { s.balance = s.balance - amount; });
                     return;
                   }
                 }
@@ -978,7 +977,7 @@ final class ParserTest {
                   let int balance = 100;
 
                   pub fnc read(): int {
-                    return self.balance;
+                    return self.handle_state(critical-read |s| -> s.balance);
                   }
                 }
 
@@ -1061,7 +1060,7 @@ final class ParserTest {
                       let Array<int> items = [1, 2, 3];
 
                       pub fnc leak(): Array<int> {
-                        return self.items;
+                        return self.handle_state(critical-read |s| -> s.items);
                       }
                     }
                     """));
@@ -1077,7 +1076,7 @@ final class ParserTest {
                       let balance = 100;
 
                       pub fnc current(): int {
-                        return self.balance;
+                        return self.handle_state(critical-read |s| -> s.balance);
                       }
                     }
                     """));

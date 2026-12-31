@@ -688,7 +688,7 @@ final class LanguageHardeningTest {
                   let balance = 100;
 
                   pub fnc current(): int {
-                    return self.balance;
+                    return self.handle_state(critical-read |s| -> s.balance);
                   }
                 }
                 """));

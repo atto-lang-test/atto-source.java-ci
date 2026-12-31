@@ -21,11 +21,19 @@ import java.util.stream.Collectors;
  * {@code self} and an outside reference all name a field that does not exist.
  *
  * <p>No lock is taken. ActorRuntime runs at most one turn of an actor at a
- * time, and an admitted body has no call, suspension, loop, early exit or
- * nested guard, so nothing else of that actor can run before the guard ends.
+ * time, and an admitted body has no suspension, loop, early exit or nested
+ * guard. It may call only a built-in Map or List method on a state field, so
+ * nothing else of that actor can run before the guard ends.
  */
 public final class SealedActorState {
     private static final String PREFIX = "$state_";
+    /** Marks a collection method a guard calls, until {@link #lower} has checked the field's type. */
+    private static final String GUARDED_CALL = "$guarded_";
+    private static final Set<String> COLLECTIONS = Set.of("Map", "List", "Array");
+    /** Built-in Map and List methods: they run to completion and call no guest code. */
+    private static final Set<String> COLLECTION_READS = Set.of("get", "get_copy", "get_optional");
+    private static final Set<String> COLLECTION_WRITES =
+            Set.of("set", "put", "delete", "add", "push", "pop", "reserve", "sort", "sort_desc");
 
     private SealedActorState() { }
 
@@ -136,8 +144,24 @@ public final class SealedActorState {
                 case Ast.ConditionalExpr choice -> new Ast.ConditionalExpr(
                         expression(choice.condition(), locals),
                         expression(choice.whenTrue(), locals), expression(choice.whenFalse(), locals));
+                case Ast.CallExpr call when call.origin() == Ast.CallOrigin.DIRECT && !call.typeArgumentsPresent()
+                        && call.callee() instanceof Ast.MemberExpr method
+                        && method.receiver() instanceof Ast.MemberExpr field
+                        && field.receiver() instanceof Ast.NameExpr owner && owner.name().equals(binder) ->
+                        collectionCall(state(field), method.member(), call.arguments(), locals);
                 default -> throw unsupported(expr);
             };
+        }
+
+        private Ast.Expr collectionCall(Ast.MemberExpr field, String method, List<Ast.Expr> arguments, Set<String> locals) {
+            boolean writes = COLLECTION_WRITES.contains(method);
+            if (!writes && !COLLECTION_READS.contains(method)) {
+                throw refused("'" + method + "' is not a built-in Map or List method; a guard cannot call, "
+                        + "send, spawn or suspend");
+            }
+            if (writes && !writable) throw refused("critical-read cannot change a state field with '" + method + "'");
+            return new Ast.CallExpr(new Ast.MemberExpr(field, GUARDED_CALL + method),
+                    arguments.stream().map(argument -> expression(argument, locals)).toList());
         }
 
         private Ast.Expr plainName(Ast.NameExpr name) {
@@ -148,19 +172,21 @@ public final class SealedActorState {
 
         private static IllegalArgumentException unsupported(Object node) {
             return refused(node.getClass().getSimpleName()
-                    + " is not allowed inside handle_state; a guard cannot call, suspend, loop, return or nest");
+                    + " is not allowed inside handle_state; a guard cannot call (except a Map or List method on a "
+                    + "state field), suspend, loop, return or nest");
         }
     }
 
     /** Replaces each actor's sealed schema with its hidden private fields. */
     public static Ast.Program lower(Ast.Program program) {
+        Set<String> declared = classNames(program);
         boolean changed = false;
         List<Ast.ModuleDecl> modules = new ArrayList<>();
         for (Ast.ModuleDecl module : program.modules()) {
             List<Ast.Decl> declarations = new ArrayList<>();
             boolean moduleChanged = false;
             for (Ast.Decl declaration : module.declarations()) {
-                Ast.Decl lowered = declaration instanceof Ast.ClassDecl klass ? lower(klass) : declaration;
+                Ast.Decl lowered = declaration instanceof Ast.ClassDecl klass ? lower(klass, declared) : declaration;
                 moduleChanged |= lowered != declaration;
                 declarations.add(lowered);
             }
@@ -178,7 +204,18 @@ public final class SealedActorState {
                         || a.name().equals(dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY));
     }
 
-    public static Ast.ClassDecl lower(Ast.ClassDecl actor) {
+    public static Set<String> classNames(Ast.Program program) {
+        return program.modules().stream().flatMap(module -> module.declarations().stream())
+                .filter(Ast.ClassDecl.class::isInstance).map(klass -> ((Ast.ClassDecl) klass).name())
+                .collect(Collectors.toSet());
+    }
+
+    /** {@code declared} names the classes of the program: a user's Map is not the built-in one. */
+    public static Ast.ClassDecl lower(Ast.ClassDecl actor, Set<String> declared) {
+        return checkCollectionCalls(lowerFields(actor), declared);
+    }
+
+    private static Ast.ClassDecl lowerFields(Ast.ClassDecl actor) {
         boolean lowered = actor.fields().stream().anyMatch(field -> field.name().startsWith(PREFIX));
         if (actor.sealedStateFields().isEmpty()) {
             return !lowered && usesGuard(code(actor), false) ? guardPlainFields(actor) : actor;
@@ -213,10 +250,9 @@ public final class SealedActorState {
     }
 
     /**
-     * Guards over plain {@code let} fields. A serial actor may also name such a
-     * field directly, so its guards take the plain name. In any other actor only
-     * a guard may name it, so each guarded field takes its hidden name and a
-     * direct access is refused like one to {@code state { ... }}.
+     * Guards over plain {@code let} fields. Only a guard may name an actor's
+     * state, whether or not the actor is serial, so each guarded field takes its
+     * hidden name and a direct access is refused like one to {@code state { ... }}.
      */
     private static Ast.ClassDecl guardPlainFields(Ast.ClassDecl actor) {
         if (actor.actorKind() == Ast.ActorKind.NONE || actor.fields().isEmpty()) {
@@ -228,21 +264,14 @@ public final class SealedActorState {
         checkReferences(actor, actor.fields().stream().map(Ast.FieldDecl::name)
                 .collect(Collectors.toSet()), code(actor));
         List<Ast.FieldDecl> fields = actor.fields();
-        List<Ast.MethodDecl> methods = actor.methods();
-        Ast.ConstructorDecl constructor = actor.constructor();
-        if (actor.actorConcurrency().serialReceive()) {
-            methods = methods.stream().map(method -> (Ast.MethodDecl) withPlainNames(method)).toList();
-            constructor = (Ast.ConstructorDecl) withPlainNames(constructor);
-        } else {
-            Set<String> guarded = new HashSet<>();
-            collectGuarded(code(actor), guarded);
-            fields = fields.stream().map(field -> !guarded.contains(field.name()) ? field
-                    : new Ast.FieldDecl(hiddenField(field.name()), Ast.Visibility.PRIVATE, field.bindingKind(),
-                            field.type(), field.annotations(), field.initializer(), field.mutableReferent())).toList();
-        }
+        Set<String> guarded = new HashSet<>();
+        collectGuarded(code(actor), guarded);
+        fields = fields.stream().map(field -> !guarded.contains(field.name()) ? field
+                : new Ast.FieldDecl(hiddenField(field.name()), Ast.Visibility.PRIVATE, field.bindingKind(),
+                        field.type(), field.annotations(), field.initializer(), field.mutableReferent())).toList();
         return new Ast.ClassDecl(actor.name(), actor.visibility(), actor.isAbstract(), actor.actorKind(),
-                actor.genericParameters(), actor.parents(), actor.interfaces(), fields, constructor,
-                methods, actor.actorConcurrency(), List.of(), actor.annotations(),
+                actor.genericParameters(), actor.parents(), actor.interfaces(), fields, actor.constructor(),
+                actor.methods(), actor.actorConcurrency(), List.of(), actor.annotations(),
                 actor.actorMessageContract(), actor.migrations());
     }
 
@@ -255,20 +284,47 @@ public final class SealedActorState {
         for (Object child : children(node)) collectGuarded(child, fields);
     }
 
-    /** A copy of {@code node} whose guards name plain fields; parts without a guard are shared. */
-    private static Object withPlainNames(Object node) {
-        if (node instanceof Ast.MemberExpr member && isHidden(member.member())) {
-            return new Ast.MemberExpr(member.receiver(), sourceName(member.member()));
+    /** Admits a guard's collection calls once the field's declared type is known. */
+    private static Ast.ClassDecl checkCollectionCalls(Ast.ClassDecl actor, Set<String> declared) {
+        if (!callsCollection(code(actor))) return actor;
+        Set<String> collections = actor.fields().stream()
+                .filter(field -> field.type() != null && COLLECTIONS.contains(field.type().name())
+                        && !declared.contains(field.type().name()))
+                .map(Ast.FieldDecl::name).collect(Collectors.toSet());
+        return new Ast.ClassDecl(actor.name(), actor.visibility(), actor.isAbstract(), actor.actorKind(),
+                actor.genericParameters(), actor.parents(), actor.interfaces(), actor.fields(),
+                (Ast.ConstructorDecl) plainCalls(actor, collections, actor.constructor()),
+                actor.methods().stream().map(m -> (Ast.MethodDecl) plainCalls(actor, collections, m)).toList(),
+                actor.actorConcurrency(), actor.sealedStateFields(), actor.annotations(),
+                actor.actorMessageContract(), actor.migrations());
+    }
+
+    private static boolean callsCollection(Object node) {
+        if (node instanceof Ast.MemberExpr member && member.member().startsWith(GUARDED_CALL)) return true;
+        for (Object child : children(node)) if (callsCollection(child)) return true;
+        return false;
+    }
+
+    /** A copy of {@code node} with the call marks removed; parts without one are shared. */
+    private static Object plainCalls(Ast.ClassDecl actor, Set<String> collections, Object node) {
+        if (node instanceof List<?> list) return list.stream().map(part -> plainCalls(actor, collections, part)).toList();
+        if (node == null || !callsCollection(node)) return node;
+        if (node instanceof Ast.MemberExpr member && member.member().startsWith(GUARDED_CALL)) {
+            String field = ((Ast.MemberExpr) member.receiver()).member();
+            String method = member.member().substring(GUARDED_CALL.length());
+            if (!collections.contains(field)) {
+                throw refused("state field '" + sourceName(field) + "' of actor '" + actor.name()
+                        + "' is not declared as a built-in Map or List, so a guard cannot call '" + method + "' on it");
+            }
+            return new Ast.MemberExpr(member.receiver(), method);
         }
-        if (node instanceof List<?> list) return list.stream().map(SealedActorState::withPlainNames).toList();
-        if (node == null || !usesGuard(node, false)) return node;
         RecordComponent[] components = node.getClass().getRecordComponents();
         Class<?>[] types = new Class<?>[components.length];
         Object[] values = new Object[components.length];
         try {
             for (int i = 0; i < components.length; i++) {
                 types[i] = components[i].getType();
-                values[i] = withPlainNames(components[i].getAccessor().invoke(node));
+                values[i] = plainCalls(actor, collections, components[i].getAccessor().invoke(node));
             }
             return node.getClass().getDeclaredConstructor(types).newInstance(values);
         } catch (ReflectiveOperationException failure) {
