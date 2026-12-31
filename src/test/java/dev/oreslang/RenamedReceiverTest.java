@@ -95,6 +95,45 @@ final class RenamedReceiverTest {
         assertTrue(rejection(COUNTER.replace("(mut this)", "(mut _)")).contains("cannot name a mutable receiver"));
     }
 
+    @Test void aReadOnlyReceiverMayHaveItsOwnParentheses() throws Exception {
+        String type = "define class C as pub let int n = 40; pub ping(self)(int by): int { return self.n + by; } "
+                + "pub seen(self)(): int { return self.n; } end\n"
+                + "fnc use(borrow C c): int { return c.ping(2) + c.seen() - 40; }\n"
+                + "pub fnc main(): int { val C c = new C(); return use(borrow! c); }";
+        assertEquals(42, run(type));
+        for (String bad : new String[] {
+                type.replace("{ return self.n; }", "{ self.n = 1; return self.n; }"),
+                type.replace("(self)()", "(self)(self)"),
+                type.replace("(self)()", "(self)(mut self)"),
+                type.replace("pub seen(self)()", "pub ping(self, int by)")}) {
+            assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(bad));
+        }
+    }
+
+    @Test void aMethodHasOneReceiver() throws Exception {
+        String source = """
+                define class Counter as
+                  pub let int value = 1;
+                  pub change%s: int { %s.value = 9; return %s.value; }
+                end
+                pub fnc main(): int { val c = new Counter(); return c.change() + 33; }
+                """;
+        for (String once : new String[]{"()", "(mut self) ()", "(mut self)"}) {
+            assertEquals(42, run(source.formatted(once, "self", "self")), once);
+        }
+        for (String twice : new String[]{"(mut self) (mut self)", "(mut self) (self)", "(mut self, mut self)",
+                "(mut self) (mut self, int n)", "(mut self) (int n, mut self)", "(self, self)"}) {
+            String message = rejection(source.formatted(twice, "self", "self"));
+            assertTrue(message.contains("a method has one receiver"), twice + ": " + message);
+        }
+        for (String twice : new String[]{"(mut this) (mut self)", "(mut this) (mut this)"}) {
+            String message = rejection(source.formatted(twice, "this", "this"));
+            assertTrue(message.contains("a method has one receiver"), twice + ": " + message);
+        }
+        rejection(source.formatted("(mut self) (mut this)", "self", "self"));
+        assertNotNull(Parser.parse(source.formatted("(mut self) (self other)", "self", "self")));
+    }
+
     @Test void aMutableParameterIsStillAParameter() throws Exception {
         assertEquals(42, run("""
                 define class Box as
