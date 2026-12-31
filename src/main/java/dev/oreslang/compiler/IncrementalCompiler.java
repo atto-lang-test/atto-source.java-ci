@@ -518,7 +518,8 @@ public final class IncrementalCompiler {
                                 && klass.actorKind() == Ast.ActorKind.NONE) {
                             String qualified = imported.namespace() + "." + klass.name();
                             Ast.ClassDecl linkedClass =
-                                    ForeignModuleQualifier.qualify(imported.namespace(), module, klass);
+                                    dev.oreslang.ast.SealedActorState.lower(
+                                            ForeignModuleQualifier.qualify(imported.namespace(), module, klass));
                             if (ownershipClasses.putIfAbsent(qualified, linkedClass) != null
                                     || linked.putIfAbsent(qualified, linkedClass) != null) {
                                 throw new IllegalArgumentException(
@@ -577,7 +578,8 @@ public final class IncrementalCompiler {
                             // Signatures name sibling module classes by short
                             // name; the importer only reaches them as alias.X.
                             Ast.ClassDecl linkedClass =
-                                    ForeignModuleQualifier.qualify(moduleAlias, selected, klass);
+                                    dev.oreslang.ast.SealedActorState.lower(
+                                            ForeignModuleQualifier.qualify(moduleAlias, selected, klass));
                             if (ownershipClasses.putIfAbsent(qualified, linkedClass) != null
                                     || linked.putIfAbsent(qualified, linkedClass) != null) {
                                 throw new IllegalArgumentException(

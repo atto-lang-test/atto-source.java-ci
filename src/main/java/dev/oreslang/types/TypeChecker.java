@@ -480,6 +480,16 @@ public final class TypeChecker {
         }
     }
 
+    /** Replaces checked sealed state with its hidden private actor fields. */
+    private static Ast.Program lowerSealedActorState(Ast.Program program) {
+        for (Ast.ModuleDecl module : program.modules()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (declaration instanceof Ast.ClassDecl actor) rejectForgedActorStateIntrinsic(actor);
+            }
+        }
+        return dev.oreslang.ast.SealedActorState.lower(program);
+    }
+
     private static void rejectUnprovedNamedReturn(String name, Ast.TypeRef result) {
         if (result != null && "infer".equals(result.name())
                 && result.arguments().isEmpty() && !result.inferArguments()) {
@@ -489,7 +499,6 @@ public final class TypeChecker {
     }
 
     public static TypeCheckResult checkTypesWithDiagnostics(Ast.Program program) {
-        rejectUnloweredSealedActorState(program);
         return checkTypesWithDiagnostics(program, false);
     }
 
@@ -603,6 +612,7 @@ public final class TypeChecker {
         if (preludeProfile == null) {
             throw new IllegalArgumentException("prelude profile cannot be null");
         }
+        program = lowerSealedActorState(program);
         rejectUnloweredCheckedEffects(program);
         program = AnnotationExpander.expand(program);
         // Expansion can synthesize declarations; recheck before type or
@@ -875,7 +885,7 @@ public final class TypeChecker {
         if (linkedClasses == null || linkedAliases == null) {
             throw new IllegalArgumentException("linked public classes/aliases cannot be null");
         }
-        rejectUnloweredSealedActorState(program);
+        program = lowerSealedActorState(program);
         rejectUnloweredCheckedEffects(program);
         for (Ast.ClassDecl linked : linkedClasses.values()) {
             rejectForgedActorStateIntrinsic(linked);
