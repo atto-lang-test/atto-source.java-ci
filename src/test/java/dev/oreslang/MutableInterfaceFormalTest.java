@@ -273,4 +273,22 @@ final class MutableInterfaceFormalTest {
                 }
                 """);
     }
+
+    @Test
+    void plainGenericParameterThatEscapesStaysOwned() throws Exception {
+        // Each body compiled before plain generic parameters could be loans.
+        String program = GENERIC + """
+                fnc hold<T>(T value): T { return value; }
+                fnc captured(Pair<int> pair): (fnc() => int) { return || -> pair.total(); }
+                fnc passed(Pair<int> pair): Pair<int> { return hold<Pair<int>>(pair); }
+                pub fnc main(): void {
+                  let read = captured(new Pair<int>(7, 20));
+                  stdio.stdout.write(read());
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(passed(new Pair<int>(7, 1)).total());
+                  return;
+                }
+                """;
+        assertEquals("42 23", run(program));
+    }
 }

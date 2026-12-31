@@ -180,4 +180,12 @@ final class FrozenSharedOwnerTest {
                     """, "E_MOVED");
         }
     }
+
+    @Test void closureKeepsTheParameterItCaptures() throws Exception {
+        assertEquals("42", run(READERS + "fnc later(Shared<Witness> owner): (fnc() => int) { return || -> owner.value; }\n", """
+                val Shared<Witness> owner = share! new Witness();
+                let read = later(share! owner);
+                stdio.stdout.write(read());
+                """));
+    }
 }
