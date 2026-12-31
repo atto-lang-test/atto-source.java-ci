@@ -13921,6 +13921,9 @@ public final class ActorRuntime implements AutoCloseable {
                                     activeEnvelope.sequence(),
                                     (M) activeEnvelope.value());
                             synchronized (lifecycleLock) {
+                                // STOP may have won since the gate above. It has then fenced
+                                // this admission, and stopping is not an actor failure.
+                                if (finalized || stopped.get()) break;
                                 if (activeReceivePermit != null) {
                                     throw new IllegalStateException(
                                             "actor receive permit retained across fresh DATA dispatch");
