@@ -19,6 +19,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: actor-state-region-physical-turn-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   exact-production-host:
     # Cross-repository PRs cannot silently substitute source with a foreign

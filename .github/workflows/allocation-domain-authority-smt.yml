@@ -7,6 +7,9 @@ on:
       - '.github/workflows/allocation-domain-authority-smt.yml'
 permissions:
   contents: read
+concurrency:
+  group: allocation-domain-authority-smt-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   prove:
     runs-on: ubuntu-24.04

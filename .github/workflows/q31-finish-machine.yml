@@ -4,6 +4,9 @@ on:
     paths: ['formal/q31-merge-machine.smt2','formal/q31-finish-machine.smt2','formal/q31-finish-order.smt2','.github/workflows/q31-finish-machine.yml']
 permissions:
   contents: read
+concurrency:
+  group: q31-finish-machine-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   proof:
     runs-on: ubuntu-24.04

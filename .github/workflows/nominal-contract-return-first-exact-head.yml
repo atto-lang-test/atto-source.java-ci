@@ -7,6 +7,9 @@ on:
       - '.github/workflows/nominal-contract-return-first-exact-head.yml'
 permissions:
   contents: read
+concurrency:
+  group: nominal-contract-return-first-exact-head-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   parser-checker:
     runs-on: ubuntu-24.04

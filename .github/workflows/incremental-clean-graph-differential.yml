@@ -10,6 +10,9 @@ on:
     branches: ['test/2611-clean-incremental-differential-20261203']
 permissions:
   contents: read
+concurrency:
+  group: incremental-clean-graph-differential-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   differential:
     runs-on: ubuntu-24.04

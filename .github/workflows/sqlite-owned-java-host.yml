@@ -10,6 +10,9 @@ on:
       - '.github/workflows/sqlite-owned-java-host.yml'
 permissions:
   contents: read
+concurrency:
+  group: sqlite-owned-java-host-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host:
     runs-on: ubuntu-latest

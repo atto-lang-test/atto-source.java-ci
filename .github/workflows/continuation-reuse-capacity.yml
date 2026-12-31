@@ -13,6 +13,9 @@ on:
       - '.github/workflows/continuation-reuse-capacity.yml'
 permissions:
   contents: read
+concurrency:
+  group: continuation-reuse-capacity-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   proof:
     runs-on: ubuntu-24.04

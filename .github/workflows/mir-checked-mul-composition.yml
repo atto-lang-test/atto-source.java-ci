@@ -7,6 +7,9 @@ on:
     paths: ['src/main/java/dev/oreslang/compiler/LinkedScalarMir.java', 'tools/formal-standalone/MirCheckedMulCompositionHarness.java', '.github/workflows/mir-checked-mul-composition.yml']
 permissions:
   contents: read
+concurrency:
+  group: mir-checked-mul-composition-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   mir:
     runs-on: ubuntu-24.04

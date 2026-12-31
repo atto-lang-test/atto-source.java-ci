@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: hot-code-generations-exact-head-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   java-actor-image-retention:
     runs-on: ubuntu-24.04

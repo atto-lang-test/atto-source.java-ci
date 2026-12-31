@@ -22,6 +22,9 @@ on:
       - '.github/workflows/p0-static-proof-helpers.yml'
 permissions:
   contents: read
+concurrency:
+  group: p0-static-proof-helpers-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   compiler-helper-tests:
     runs-on: ubuntu-24.04

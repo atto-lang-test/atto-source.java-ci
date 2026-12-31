@@ -13,6 +13,9 @@ permissions:
 env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target/otel/rust-build
 
+concurrency:
+  group: otel-java-real-guest-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   otel-source-only-guardrails:
     name: OTel bounded guest harness negative controls (NOT guest execution)

@@ -6,6 +6,9 @@ on:
       - '.github/workflows/left-right-java-host-probe.yml'
 permissions:
   contents: read
+concurrency:
+  group: left-right-java-host-probe-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   probe:
     runs-on: ubuntu-latest

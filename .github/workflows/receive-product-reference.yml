@@ -10,6 +10,9 @@ on:
       - '.github/workflows/receive-product-reference.yml'
 permissions:
   contents: read
+concurrency:
+  group: receive-product-reference-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   reference:
     runs-on: ubuntu-latest

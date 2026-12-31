@@ -9,6 +9,9 @@ on:
       - .github/workflows/hardware-mailbox-predicate.yml
 permissions:
   contents: read
+concurrency:
+  group: hardware-mailbox-predicate-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   guest:
     runs-on: ubuntu-24.04

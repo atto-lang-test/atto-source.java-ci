@@ -7,6 +7,9 @@ on:
       - 'src/main/java/**'
 permissions:
   contents: read
+concurrency:
+  group: count-add-parity-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   parity:
     runs-on: ubuntu-24.04

@@ -10,6 +10,9 @@ on:
       - '.github/workflows/checked-memory-budget-java.yml'
 permissions:
   contents: read
+concurrency:
+  group: checked-memory-budget-java-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host:
     runs-on: ubuntu-24.04

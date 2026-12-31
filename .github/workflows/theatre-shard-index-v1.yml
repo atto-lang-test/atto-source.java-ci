@@ -7,6 +7,9 @@ on:
       - '.github/workflows/theatre-shard-index-v1.yml'
 permissions:
   contents: read
+concurrency:
+  group: theatre-shard-index-v1-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   shard-index:
     runs-on: ubuntu-latest

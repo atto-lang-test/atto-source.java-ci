@@ -6,6 +6,9 @@ on:
     paths: ['src/main/java/dev/oreslang/runtime/ProxySessionKeysV1.java', 'tools/formal-standalone/ProxySessionKeysHarness.java', '.github/workflows/proxy-session-keys.yml']
 permissions:
   contents: read
+concurrency:
+  group: proxy-session-keys-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   keys:
     runs-on: ubuntu-latest

@@ -4,6 +4,9 @@ on:
     paths: ['src/main/java/dev/oreslang/compiler/ScalarBlockMir.java','src/main/java/dev/oreslang/compiler/ScalarBlockStackPlan.java','tools/formal-standalone/ScalarBlockBranchCellBoundHarness.java','.github/workflows/scalar-branch-cell-bound.yml']
 permissions:
   contents: read
+concurrency:
+  group: scalar-branch-cell-bound-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host:
     runs-on: ubuntu-24.04

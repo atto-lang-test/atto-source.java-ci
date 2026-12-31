@@ -7,6 +7,9 @@ on:
     paths: ['src/main/java/dev/oreslang/runtime/ActorNativeArena.java','src/main/java/dev/oreslang/runtime/PhysicalLedgerArenaBudget.java','src/main/java/dev/atto/runtime/memory/PhysicalReservationLedgerV1.java','src/test/java/dev/oreslang/runtime/PhysicalLedgerArenaBudgetTest.java','.github/workflows/native-arena-physical-ledger.yml']
 permissions:
   contents: read
+concurrency:
+  group: native-arena-physical-ledger-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   native:
     runs-on: ubuntu-24.04

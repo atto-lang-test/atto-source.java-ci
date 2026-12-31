@@ -10,6 +10,9 @@ on:
       - '.github/workflows/durable-counter-jvm-native.yml'
 permissions:
   contents: read
+concurrency:
+  group: durable-counter-jvm-native-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   jvm-native:
     runs-on: ubuntu-24.04

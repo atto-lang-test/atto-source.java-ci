@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: actor-native-storage-standalone-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   storage-jdk25-jni:
     runs-on: ubuntu-24.04

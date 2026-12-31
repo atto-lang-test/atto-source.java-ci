@@ -10,6 +10,9 @@ on:
       - '.github/workflows/m8-typed-ir-native.yml'
 permissions:
   contents: read
+concurrency:
+  group: m8-typed-ir-native-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   m8-restricted-ir-native:
     runs-on: ubuntu-24.04

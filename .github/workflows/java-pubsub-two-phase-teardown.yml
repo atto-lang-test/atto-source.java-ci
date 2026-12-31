@@ -8,6 +8,9 @@ on:
       - '.github/workflows/java-pubsub-two-phase-teardown.yml'
 permissions:
   contents: read
+concurrency:
+  group: java-pubsub-two-phase-teardown-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host:
     runs-on: ubuntu-24.04

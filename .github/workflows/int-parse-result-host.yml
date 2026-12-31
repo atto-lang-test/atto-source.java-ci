@@ -9,6 +9,9 @@ on:
       - '.github/workflows/int-parse-result-host.yml'
 permissions:
   contents: read
+concurrency:
+  group: int-parse-result-host-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host-result:
     runs-on: ubuntu-24.04

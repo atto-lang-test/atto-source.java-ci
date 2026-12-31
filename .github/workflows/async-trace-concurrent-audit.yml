@@ -7,6 +7,9 @@ on:
       - '.github/workflows/async-trace-concurrent-audit.yml'
 permissions:
   contents: read
+concurrency:
+  group: async-trace-concurrent-audit-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   concurrent-audit:
     runs-on: ubuntu-24.04

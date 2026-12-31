@@ -10,6 +10,9 @@ on:
     branches: ['formal/2499-transactional-import-cache-reference-20261203']
 permissions:
   contents: read
+concurrency:
+  group: strict-import-transaction-reference-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   bounded-reference:
     runs-on: ubuntu-latest

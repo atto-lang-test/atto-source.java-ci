@@ -9,6 +9,9 @@ on:
       - '.github/workflows/deferred-cancel-retirement-gates.yml'
 permissions:
   contents: read
+concurrency:
+  group: deferred-cancel-retirement-gates-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   qualification:
     runs-on: ubuntu-24.04

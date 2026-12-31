@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: atto-java-exact-head-receipts-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   atto-exact-head-jvm:
     runs-on: ubuntu-24.04

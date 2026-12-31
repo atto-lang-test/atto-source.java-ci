@@ -9,6 +9,9 @@ on:
       - '.github/workflows/pair-token-kind-refinement.yml'
 permissions:
   contents: read
+concurrency:
+  group: pair-token-kind-refinement-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   token-kind:
     runs-on: ubuntu-24.04

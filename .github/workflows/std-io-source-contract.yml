@@ -13,6 +13,9 @@ on:
       - 'tests/std_io_contract.test.mjs'
       - '.github/workflows/std-io-source-contract.yml'
   workflow_dispatch:
+concurrency:
+  group: std-io-source-contract-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   source-contract-only:
     runs-on: ubuntu-latest

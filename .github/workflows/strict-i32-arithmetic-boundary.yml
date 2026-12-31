@@ -13,6 +13,9 @@ on:
       - '.github/workflows/strict-i32-arithmetic-boundary.yml'
 permissions:
   contents: read
+concurrency:
+  group: strict-i32-arithmetic-boundary-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   proof:
     runs-on: ubuntu-24.04

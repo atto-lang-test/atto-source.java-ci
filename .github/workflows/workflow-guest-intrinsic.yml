@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: workflow-guest-intrinsic-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   parser-runtime-intrinsic:
     runs-on: ubuntu-latest

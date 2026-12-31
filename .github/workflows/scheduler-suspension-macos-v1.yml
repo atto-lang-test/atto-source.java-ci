@@ -9,6 +9,9 @@ on:
       - '.github/workflows/scheduler-suspension-macos-v1.yml'
 permissions:
   contents: read
+concurrency:
+  group: scheduler-suspension-macos-v1-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   exact-head-macos:
     runs-on: macos-15

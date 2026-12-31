@@ -7,6 +7,9 @@ on:
     paths: ['src/main/java/dev/oreslang/runtime/PhaseLockedIntervalSchedule.java', 'src/main/java/dev/oreslang/runtime/OresTimers.java', 'src/test/java/dev/oreslang/runtime/PhaseLockedIntervalScheduleTest.java', '.github/workflows/phase-locked-receipt-host.yml']
 permissions:
   contents: read
+concurrency:
+  group: phase-locked-receipt-host-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   timer:
     runs-on: ubuntu-24.04

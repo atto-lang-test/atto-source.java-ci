@@ -9,6 +9,9 @@ on:
       - '.github/workflows/sequence-write-history-induction.yml'
 permissions:
   contents: read
+concurrency:
+  group: sequence-write-history-induction-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   proof:
     runs-on: ubuntu-24.04

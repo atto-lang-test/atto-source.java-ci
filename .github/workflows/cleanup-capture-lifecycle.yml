@@ -11,6 +11,9 @@ on:
       - .github/workflows/cleanup-capture-lifecycle.yml
 permissions:
   contents: read
+concurrency:
+  group: cleanup-capture-lifecycle-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   proof:
     runs-on: ubuntu-24.04

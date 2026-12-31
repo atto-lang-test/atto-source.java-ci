@@ -50,6 +50,9 @@ on:
       - 'tests/test_verify_github_run_evidence.py'
 permissions:
   contents: read
+concurrency:
+  group: private-ci-mirror-preflight-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   preflight-regressions:
     runs-on: ubuntu-24.04

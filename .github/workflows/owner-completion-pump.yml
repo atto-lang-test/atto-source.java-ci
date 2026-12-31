@@ -7,6 +7,9 @@ on:
       - '.github/workflows/owner-completion-pump.yml'
 permissions:
   contents: read
+concurrency:
+  group: owner-completion-pump-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   pump:
     runs-on: ubuntu-24.04

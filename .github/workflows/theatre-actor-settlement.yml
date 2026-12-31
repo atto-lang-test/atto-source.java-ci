@@ -4,6 +4,9 @@ on:
     paths: ['src/test/java/dev/oreslang/runtime/TheatreActorSettlementTest.java','src/main/java/dev/oreslang/runtime/ActorRuntime.java','.github/workflows/theatre-actor-settlement.yml']
 permissions:
   contents: read
+concurrency:
+  group: theatre-actor-settlement-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   actor:
     runs-on: ubuntu-24.04

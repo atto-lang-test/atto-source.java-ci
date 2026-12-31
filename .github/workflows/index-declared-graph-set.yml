@@ -9,6 +9,9 @@ on:
       - '.github/workflows/index-declared-graph-set.yml'
 permissions:
   contents: read
+concurrency:
+  group: index-declared-graph-set-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   declared-graph:
     runs-on: ubuntu-24.04

@@ -7,6 +7,9 @@ on:
       - '.github/workflows/quantum-trace-v1.yml'
 permissions:
   contents: read
+concurrency:
+  group: quantum-trace-v1-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host-primitive:
     runs-on: ubuntu-24.04

@@ -8,6 +8,9 @@ on:
       - '.github/workflows/index-cfg-exact-head.yml'
 permissions:
   contents: read
+concurrency:
+  group: index-cfg-exact-head-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   scalar-cfg:
     runs-on: ubuntu-24.04

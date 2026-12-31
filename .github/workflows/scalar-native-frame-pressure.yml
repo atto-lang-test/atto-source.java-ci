@@ -7,6 +7,9 @@ on:
     paths: ['src/main/java/dev/oreslang/compiler/ScalarBlock*.java','tools/formal-standalone/Scalar*java','tools/formal-standalone/scalar-native-frame-gate.sh','.github/workflows/scalar-native-frame-pressure.yml']
 permissions:
   contents: read
+concurrency:
+  group: scalar-native-frame-pressure-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   verify:
     runs-on: ubuntu-24.04

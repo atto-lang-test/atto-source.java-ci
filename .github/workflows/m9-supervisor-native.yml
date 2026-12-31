@@ -15,6 +15,9 @@ on:
       - '.github/workflows/m9-supervisor-native.yml'
 permissions:
   contents: read
+concurrency:
+  group: m9-supervisor-native-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   m9-java-real-native:
     runs-on: ubuntu-24.04

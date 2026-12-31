@@ -7,6 +7,9 @@ on:
       - '.github/workflows/dotted-record-pun-exact-head.yml'
 permissions:
   contents: read
+concurrency:
+  group: dotted-record-pun-exact-head-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   parser:
     runs-on: ubuntu-24.04

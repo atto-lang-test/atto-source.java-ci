@@ -7,6 +7,9 @@ on:
       - '.github/workflows/namespace-separation-507.yml'
 permissions:
   contents: read
+concurrency:
+  group: namespace-separation-507-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   boundary:
     runs-on: ubuntu-24.04

@@ -4,6 +4,9 @@ on:
     paths: ['formal/q31-chunk-admission.smt2','formal/q31-finish-order.smt2','tests/q31-chunk-merge-invalid.c','tests/q31-chunk-merge-reference.c','.github/workflows/q31-chunk-admission.yml']
 permissions:
   contents: read
+concurrency:
+  group: q31-chunk-admission-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   reference:
     runs-on: ubuntu-24.04

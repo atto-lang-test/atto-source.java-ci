@@ -7,6 +7,9 @@ on:
       - 'ci/compiler/verify-structural-binding.sh'
 permissions:
   contents: read
+concurrency:
+  group: structural-binding-java-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   shape:
     runs-on: ubuntu-24.04

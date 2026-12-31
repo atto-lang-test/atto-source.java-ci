@@ -6,6 +6,9 @@ on:
     paths: ['src/main/java/dev/oreslang/runtime/Proxy*SessionV1.java', 'src/main/java/dev/oreslang/runtime/ProxySessionKeysV1.java', 'src/main/java/dev/oreslang/runtime/ProxyStreamCreditLedgerV1.java', 'tools/formal-standalone/ProxyFramedSessionHarness.java', 'tools/formal-standalone/ProxyInboundHarness.java', '.github/workflows/proxy-framed-session.yml']
 permissions:
   contents: read
+concurrency:
+  group: proxy-framed-session-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   transport:
     runs-on: ubuntu-latest

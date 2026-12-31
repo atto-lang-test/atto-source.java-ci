@@ -10,6 +10,9 @@ on:
       - '.github/workflows/std-async-runtime.yml'
 permissions:
   contents: read
+concurrency:
+  group: std-async-runtime-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   qualification:
     runs-on: ubuntu-latest

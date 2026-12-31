@@ -8,6 +8,9 @@ on:
       - '.github/workflows/std-metrics-json-zorde-guest-admission.yml'
 permissions:
   contents: read
+concurrency:
+  group: std-metrics-json-zorde-guest-admission-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   host-only:
     runs-on: ubuntu-24.04

@@ -2,6 +2,9 @@ name: Bounded queue scalar guest and proof
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: bounded-queue-scalar-trial-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   scalar-queue:
     runs-on: ubuntu-24.04
