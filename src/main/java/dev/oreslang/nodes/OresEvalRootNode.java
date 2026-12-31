@@ -2545,7 +2545,7 @@ public final class OresEvalRootNode extends RootNode {
                     // Async trap may settle Err only from the terminal SourceFlow
                     // after cleanup, not from an unexpected evaluator exception.
                     if (!cancellationUnwinding && function != null
-                            && function.trapped() && !function.async()
+                            && function.trapped() && !trapsAcrossSuspension(function)
                             && isTrappableFailure(failure)) {
                         return OresScheduler.done(trapErr(failure));
                     }
@@ -2877,14 +2877,9 @@ public final class OresEvalRootNode extends RootNode {
                     case NORMAL -> done(shapeSourceReturn(null, null));
                     case RETURN -> done(shapeSourceReturn(flow.value(), null));
                     case THROW -> {
-                        if (function != null && function.trapped() && function.async()) {
+                        if (function != null && trapsAcrossSuspension(function)) {
                             Throwable failure = flow.failure();
-                            // A failed checked cast is raised by the evaluator itself, with
-                            // no cause and suppression disabled, so it hides nothing.
-                            boolean failedCast = failure instanceof OresCastError
-                                    && !cancellationUnwinding && activeCleanup.isEmpty();
-                            if (failedCast || dev.oreslang.runtime.AsyncTrapAdmission.accepts(
-                                    failure, cancellationUnwinding, activeCleanup.isEmpty())) {
+                            if (settlesAsTrapErr(failure, 0)) {
                                 done(trapErr(failure));
                             } else {
                                 // Preserve wrapper/suppression information. A
@@ -2903,6 +2898,20 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
 
+            /** @param callerCleanups cleanup frames that were already active when the callee started */
+            private boolean settlesAsTrapErr(Throwable failure, int callerCleanups) {
+                boolean cleanupRetired = activeCleanup.size() == callerCleanups;
+                // A failed checked cast is raised by the evaluator itself, with
+                // no cause and suppression disabled, so it hides nothing.
+                boolean failedCast = failure instanceof OresCastError
+                        && !cancellationUnwinding && cleanupRetired;
+                boolean sourceThrow = failure instanceof GuestThrow
+                        && dev.oreslang.runtime.AsyncTrapAdmission.acceptsThrow(
+                                failure, cancellationUnwinding, cleanupRetired);
+                return failedCast || sourceThrow || dev.oreslang.runtime.AsyncTrapAdmission.accepts(
+                        failure, cancellationUnwinding, cleanupRetired);
+            }
+
             private Object shapeSourceReturn(
                     Object value,
                     Throwable ignored) {
@@ -2912,7 +2921,7 @@ public final class OresEvalRootNode extends RootNode {
                         function != null
                                 ? "function " + function.name()
                                 : "method " + method.name();
-                if (function != null && function.trapped() && function.async()
+                if (function != null && trapsAcrossSuspension(function)
                         && (cancellationUnwinding || !activeCleanup.isEmpty())) {
                     throw new IllegalStateException(
                             "async trap attempted success before physical cleanup");
@@ -7796,6 +7805,11 @@ public final class OresEvalRootNode extends RootNode {
          * Indirect/instance-method, actor scalar and native backends need
          * separate lowering. This path does not fabricate their support.
          */
+        /** A trap whose Result settles only after every suspension and cleanup of the body. */
+        private static boolean trapsAcrossSuspension(Ast.FunctionDecl fn) {
+            return fn.trapped() && (fn.async() || fn.suspends());
+        }
+
         private void runInlineSuspendsFunction(
                 SourceTask task,
                 Ast.FunctionDecl function,
@@ -7825,6 +7839,7 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
 
+            final int callerCleanups = task.activeCleanup.size();
             task.inlineSuspendsDepth++;
             final boolean[] delivered = { false };
             try {
@@ -7852,13 +7867,21 @@ public final class OresEvalRootNode extends RootNode {
                                         ? flow.value() : null;
                                 result = shapeReturnedValue(function.returnType(), raw,
                                         "function " + function.name());
+                                if (function.trapped()) result = trapOk(result);
                             } catch (RuntimeException | Error failure) {
                                 continuation.accept(task, null, failure);
                                 return;
                             }
                             continuation.accept(task, result, null);
                         }
-                        case THROW -> continuation.accept(task, null, flow.failure());
+                        case THROW -> {
+                            if (function.trapped() && task.settlesAsTrapErr(flow.failure(), callerCleanups)) {
+                                continuation.accept(task, trapErr(flow.failure()), null);
+                            } else {
+                                continuation.accept(task, null,
+                                        recordSuspendingBoundary(function, flow.failure()));
+                            }
+                        }
                         case BREAK, CONTINUE -> continuation.accept(task, null,
                                 new IllegalStateException(
                                         "loop control escaped a suspends function boundary"));
@@ -7867,8 +7890,14 @@ public final class OresEvalRootNode extends RootNode {
             } catch (RuntimeException | Error failure) {
                 if (delivered[0]) throw failure;
                 task.inlineSuspendsDepth--;
-                continuation.accept(task, null, failure);
+                continuation.accept(task, null, recordSuspendingBoundary(function, failure));
             }
+        }
+
+        /** Names the suspending callee in the source trace, as a task boundary does. */
+        private Throwable recordSuspendingBoundary(Ast.FunctionDecl function, Throwable failure) {
+            return dev.oreslang.runtime.SourceBoundaryTrace.record(
+                    failure, codeUnitId, function.name(), "suspending function");
         }
 
         private static void rejectUnloweredNamedArguments(
@@ -9036,7 +9065,7 @@ public final class OresEvalRootNode extends RootNode {
             if (fn.actorKind() == Ast.ActorKind.NONE) {
                 // Imported calls may select the scheduler path. Keep the trap
                 // wrapper around that path as well as direct execution.
-                if (fn.trapped() && !fn.async()) return callFunctionBodyRaw(fn, normalized);
+                if (fn.trapped() && !trapsAcrossSuspension(fn)) return callFunctionBodyRaw(fn, normalized);
                 if (fn.async() || runsAsSourceTask(fn)) {
                     OresFuture<Object> future =
                             startSourceFunctionTask(
@@ -9323,7 +9352,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private Object callFunctionBodyRaw(Ast.FunctionDecl fn, List<?> args) {
-            if (!fn.trapped() || fn.async() || runsAsSourceTask(fn)) {
+            if (!fn.trapped() || trapsAcrossSuspension(fn) || runsAsSourceTask(fn)) {
                 // SourceTask owns the trap boundary for scheduled execution.
                 return callFunctionBodyUnchecked(fn, args);
             }
