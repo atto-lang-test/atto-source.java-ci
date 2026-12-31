@@ -178,11 +178,11 @@ class Parser:
                 seen.add(variable)
                 live[variable] = actor_name
                 actions.append(("spawn", variable, actor_name))
-            # The bare statement stays only for the shared M4 source, whose bytes
-            # are pinned by atto-platform-conformance. `stop` itself is a name.
-            elif token == "stop!" or (token == "stop"
-                    and self.tokens[self.pos + 1:self.pos + 2] != ["."]):
-                self.take()
+            elif token == "stop" and self.tokens[self.pos + 1:self.pos + 2] != ["."]:
+                # `stop` is an ordinary name, so `stop.send(1);` is a message.
+                raise CompileError("E_STOP_REQUIRES_BANG: write 'stop! handle;' to stop an actor")
+            elif token == "stop!":
+                self.take("stop!")
                 variable = self.identifier()
                 self.take(";")
                 if variable not in live:
