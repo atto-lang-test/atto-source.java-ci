@@ -442,6 +442,12 @@ public final class Parser {
      */
     private boolean declaresStateAuthority;
 
+    /** Plain fields of the actor being parsed. With them, {@code using} only limits the guards of its hook. */
+    private List<Ast.FieldDecl> plainActorFields = List.of();
+    /** Guard kinds the method being parsed declares over plain fields, or null without a declaration. */
+    private java.util.Set<String> declaredGuards;
+    private String guardedMethod;
+
     /** Whether `(critical-read|critical-write |s| ->` starts at {@code open}. */
     private boolean actorGuardAt(int open) {
         if (open + 7 >= tokens.size() || tokens.get(open).type() != LPAREN
@@ -467,6 +473,11 @@ public final class Parser {
     private Object parseActorGuard(boolean statementPosition) {
         Token open = peek();
         boolean writes = guardWrites(current);
+        String mode = writes ? "write" : "read";
+        if (declaredGuards != null && !declaredGuards.contains(mode)) {
+            throw error(open, "E_STATE_EFFECT: " + guardedMethod + " uses critical-" + mode
+                    + " and must declare 'using state." + mode + "'");
+        }
         String binder = tokens.get(current + 5).lexeme();
         current += 8;
         dev.oreslang.ast.SealedActorState.Guard guard = new dev.oreslang.ast.SealedActorState.Guard(binder, writes);
@@ -648,7 +659,8 @@ public final class Parser {
             declarations.add(new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
                     klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
                     klass.fields(), klass.constructor(), methods, klass.actorConcurrency(),
-                    klass.sealedStateFields(), klass.annotations(), klass.actorMessageContract()));
+                    klass.sealedStateFields(), klass.annotations(), klass.actorMessageContract(),
+                    klass.migrations()));
         }
         return changed
                 ? new Ast.ModuleDecl(module.name(), module.annotations(), module.contracts(), declarations)
@@ -1351,7 +1363,7 @@ public final class Parser {
                         klass = new Ast.ClassDecl(klass.name(), klass.visibility(), klass.isAbstract(),
                                 klass.actorKind(), klass.genericParameters(), klass.parents(), klass.interfaces(),
                                 klass.fields(), klass.constructor(), klass.methods(), klass.actorConcurrency(),
-                                klass.sealedStateFields(), marked, klass.actorMessageContract());
+                                klass.sealedStateFields(), marked, klass.actorMessageContract(), klass.migrations());
                     }
                     rootDeclarations.add(recordVisibility(klass, modifiers));
                     continue;
@@ -1527,7 +1539,7 @@ public final class Parser {
                                     klass.actorKind(), klass.genericParameters(), klass.parents(),
                                     klass.interfaces(), klass.fields(), klass.constructor(), klass.methods(),
                                     klass.actorConcurrency(), klass.sealedStateFields(), marked,
-                                    klass.actorMessageContract());
+                                    klass.actorMessageContract(), klass.migrations());
                         }
                         rootDeclarations.add(declaration);
                     }
@@ -3644,12 +3656,14 @@ public final class Parser {
         if (!braceStyle) match(AS);
         Token.Type terminator = braceStyle ? RBRACE : END;
         List<Ast.FieldDecl> fields = new ArrayList<>();
+        plainActorFields = fields;
         List<Ast.MethodDecl> methods = new ArrayList<>();
         // Sealed actor state is typed, private AST metadata: NEVER an
         // ordinary Actor/Class field, mutable Java object or user-visible
         // state-loan capability. SealedActorState lowers it at admission.
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
+        List<PendingMigration> pendingMigrations = new ArrayList<>();
         Token machineStart = null;
         FlatActorMachine machine = null;
         int requestConcurrency = 1;
@@ -3676,6 +3690,16 @@ public final class Parser {
                     throw error(peek(), "E_MACHINE_GRAPH: duplicate state machine");
                 machineStart = peek();
                 machine = parseFlatActorMachine();
+                continue;
+            }
+            if (isContextualIdentifier("upgrade") && nextLexemeIs("from")
+                    || isContextualIdentifier("downgrade") && nextLexemeIs("to")) {
+                if (!annotations.isEmpty() || mods.visibilitySeen || mods.async
+                        || mods.suspends || mods.generator || mods.isStatic || mods.isAbstract
+                        || mods.shared || mods.untrusted || mods.structural
+                        || mods.nonLexical || mods.trapped)
+                    throw error(peek(), "a migration block cannot have modifiers or annotations");
+                pendingMigrations.add(parseActorMigration());
                 continue;
             }
             if (isContextualIdentifier("state") && checkNext(LBRACE)) {
@@ -3936,11 +3960,24 @@ public final class Parser {
         consume(terminator, braceStyle
                 ? "expected '}' to close actor " + name
                 : "expected 'end' to close actor " + name);
+        plainActorFields = List.of();
+        declaredGuards = null;
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
         if (declaredSealedState && !fields.isEmpty())
             throw error(previous(), "sealed actor state cannot mix ordinary actor fields");
+        List<Ast.MethodDecl> ownMethods = List.copyOf(methods);
+        List<dev.oreslang.ast.ActorMigration> migrations = new ArrayList<>();
+        for (PendingMigration pending : pendingMigrations) {
+            try {
+                migrations.add(lowerActorMigration(pending, migrations.size(), fields, sealedStateFields,
+                        ownMethods, methods));
+                dev.oreslang.ast.ActorMigration.requireDistinct(migrations);
+            } catch (IllegalArgumentException refused) {
+                throw error(pending.start(), refused.getMessage());
+            }
+        }
         if (inspectMachines) {
             if (machine != null || declaredSealedState)
                 machineInspections.add(new ActorMachineInspection(name, declaredSealedState, sealedStateFields, machine));
@@ -3951,7 +3988,110 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, new Ast.ActorMessageContract(receives, sends));
+                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, sends), migrations);
+    }
+
+    /** A migration block as written. It is checked once the actor's own fields and on_start are known. */
+    private record PendingMigration(Token start, boolean reverse, List<dev.oreslang.ast.ActorMigration.Field> header,
+                                    String from, String to, List<Object> steps) { }
+
+    private PendingMigration parseActorMigration() {
+        Token start = advance();
+        boolean reverse = start.lexeme().equals("downgrade");
+        String title = dev.oreslang.ast.ActorMigration.title(reverse);
+        advance(); // from, to
+        List<dev.oreslang.ast.ActorMigration.Field> header = new ArrayList<>();
+        java.util.Set<String> names = new java.util.HashSet<>();
+        consume(LPAREN, "expected '(' after " + title);
+        do {
+            Token at = peek();
+            String type = dev.oreslang.ast.ActorMigration.fieldType(parseTypeRef());
+            if (type == null) throw error(at, title + ": state fields are int, bool or String here");
+            String name = consume(IDENT, "expected a field name").lexeme();
+            if (!names.add(name)) throw error(previous(), title + ": duplicate field '" + name + "'");
+            header.add(new dev.oreslang.ast.ActorMigration.Field(name, type));
+        } while (match(COMMA));
+        consume(RPAREN, "expected ')' after the fields of the other version");
+        consume(AS, "expected 'as' after the fields of the other version");
+        consume(PIPE, "expected '|'");
+        String from = consume(IDENT, "expected a name for the state being read").lexeme();
+        consume(COMMA, "expected ','");
+        String to = consume(IDENT, "expected a name for the state being built").lexeme();
+        consume(PIPE, "expected '|'");
+        consume(ARROW, "expected '->'");
+        consume(LBRACE, "expected '{'");
+        List<Object> steps = new ArrayList<>();
+        while (!check(RBRACE) && !check(EOF)) {
+            if (peek().lexeme().equals("drop") && nextLexemeIs("!") || peek().lexeme().equals("drop!")) {
+                if (advance().lexeme().equals("drop")) advance();
+                if (!isContextualIdentifier(from)) throw error(peek(), title + ": drop! takes a field of '" + from + "'");
+                advance();
+                consume(DOT, "expected '.'");
+                steps.add(consume(IDENT, "expected a field name").lexeme());
+            } else if (isContextualIdentifier(to) && checkNext(DOT)) {
+                advance();
+                advance();
+                String field = consume(IDENT, "expected a field name").lexeme();
+                consume(EQUAL, "expected '='");
+                steps.add(new dev.oreslang.ast.ActorMigration.Assignment(field, parseExpression()));
+            } else {
+                throw error(peek(), "E_UPGRADE_MIGRATE_IMPURE: a migration block may only assign fields of '" + to
+                        + "' and drop! fields of '" + from + "'");
+            }
+            consume(SEMICOLON, "expected ';'");
+        }
+        consume(RBRACE, "unterminated migration block");
+        return new PendingMigration(start, reverse, header, from, to, steps);
+    }
+
+    private static dev.oreslang.ast.ActorMigration lowerActorMigration(
+            PendingMigration block, int index, List<Ast.FieldDecl> fields,
+            List<Ast.ProtectedStateField> sealed, List<Ast.MethodDecl> own, List<Ast.MethodDecl> functions) {
+        String title = dev.oreslang.ast.ActorMigration.title(block.reverse());
+        List<dev.oreslang.ast.ActorMigration.Field> ownFields = dev.oreslang.ast.ActorMigration.fields(fields, sealed);
+        if (ownFields == null || ownFields.isEmpty()) {
+            throw new IllegalArgumentException(title + ": the actor needs state fields of type int, bool or String");
+        }
+        var ownSchema = dev.oreslang.ast.ActorMigration.schema(ownFields);
+        var otherSchema = dev.oreslang.ast.ActorMigration.schema(block.header());
+        if (ownSchema.equals(otherSchema)) {
+            throw new IllegalArgumentException(title
+                    + ": these are the actor's own fields, so there is nothing to migrate");
+        }
+        if (block.from().equals(block.to()) || java.util.stream.Stream.of(block.from(), block.to())
+                .anyMatch(name -> ownSchema.containsKey(name) || otherSchema.containsKey(name))) {
+            throw new IllegalArgumentException(title + ": the two binders need names of their own");
+        }
+        var source = block.reverse() ? ownFields : block.header();
+        var target = block.reverse() ? otherSchema : ownSchema;
+        java.util.Set<String> readable = dev.oreslang.ast.ActorMigration.schema(source).keySet();
+        java.util.Set<String> read = new java.util.HashSet<>();
+        List<String> dropped = new ArrayList<>();
+        java.util.LinkedHashMap<String, Ast.Expr> computed = new java.util.LinkedHashMap<>();
+        for (Object step : block.steps()) {
+            if (step instanceof dev.oreslang.ast.ActorMigration.Assignment assignment) {
+                String field = assignment.field();
+                if (!target.containsKey(field)) throw new IllegalArgumentException("unknown actor field '" + field + "'");
+                if (computed.containsKey(field)) {
+                    throw new IllegalArgumentException(
+                            "E_UPGRADE_STATE_DUPLICATED: field '" + field + "' is assigned twice");
+                }
+                computed.put(field, dev.oreslang.ast.ActorMigration.pure(
+                        assignment.value(), block.from(), readable, dropped, read));
+            } else {
+                String field = (String) step;
+                if (!readable.contains(field)) throw new IllegalArgumentException("unknown actor field '" + field + "'");
+                if (dropped.contains(field)) throw new IllegalArgumentException("field '" + field + "' is dropped twice");
+                dropped.add(field);
+            }
+        }
+        var migration = new dev.oreslang.ast.ActorMigration(index, block.reverse(), block.header(),
+                List.copyOf(computed.keySet()), dropped);
+        migration.requireDisposed(ownFields, read, block.from());
+        migration.requireSourced(ownFields, dev.oreslang.ast.ActorMigration.literals(fields, sealed, own));
+        computed.forEach((field, value) -> functions.add(dev.oreslang.ast.ActorMigration.function(
+                migration.function(field), source, target.get(field), value)));
+        return migration;
     }
 
     private void validateActorFieldModifiers(Modifiers modifiers) {
@@ -4641,6 +4781,7 @@ public final class Parser {
                 : validateReturnFirstType(prefixReturnType, annotations);
         Ast.EffectSpec effects = parseCheckedEffects();
         declaresStateAuthority = matchContextualIdentifier("using");
+        declaredGuards = null;
         if (declaresStateAuthority) {
             annotations = new ArrayList<>(annotations);
             java.util.Set<String> modes = new java.util.HashSet<>();
@@ -4654,6 +4795,13 @@ public final class Parser {
                         ? dev.oreslang.runtime.SealedScalarState.READ_AUTHORITY
                         : dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY, List.of()));
             } while (match(COMMA));
+            if (!plainActorFields.isEmpty()) {
+                annotations.removeIf(annotation -> annotation.name().equals(dev.oreslang.runtime.SealedScalarState.READ_AUTHORITY)
+                        || annotation.name().equals(dev.oreslang.runtime.SealedScalarState.WRITE_AUTHORITY));
+                declaredGuards = modes;
+                guardedMethod = name;
+                declaresStateAuthority = false;
+            }
         }
         // An abstract class may declare required slots as `name(args): Type;`.
         // Such signatures are abstract, but remain private unless explicitly pub.
@@ -12306,7 +12454,44 @@ public final class Parser {
                         !name.name().equals("Error")), arguments);
             }
         }
-        return new Ast.CallExpr(callee, parseCallArgumentsUntil(terminator));
+        return new Ast.CallExpr(callee, lowerSuspendingWorkers(callee, parseCallArgumentsUntil(terminator)));
+    }
+
+    /**
+     * A std.async worker slot admits suspension. Lower `susp |x| -> body` there to
+     * `|x| -> task { return body; }`: the worker child awaits the handle it
+     * returns, owns it, and cancels it when the child is cancelled.
+     */
+    private static List<Ast.Expr> lowerSuspendingWorkers(Ast.Expr callee, List<Ast.Expr> arguments) {
+        if (!(callee instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr factory) || !factory.name().equals("Future")) {
+            return arguments;
+        }
+        int slot = switch (member.member()) {
+            case "map_limit" -> 2;
+            case "parallel_limit" -> 0;
+            default -> -1;
+        };
+        if (slot < 0 || arguments.size() <= slot) return arguments;
+        List<Ast.Expr> lowered = new ArrayList<>(arguments);
+        Ast.Expr worker = arguments.get(slot);
+        if (slot == 0 && worker instanceof Ast.ListExpr steps) {
+            lowered.set(slot, new Ast.ListExpr(
+                    steps.elements().stream().map(Parser::lowerSuspendingWorker).toList(),
+                    steps.explicitArrayConstructor()));
+        } else {
+            lowered.set(slot, lowerSuspendingWorker(worker));
+        }
+        return lowered;
+    }
+
+    private static Ast.Expr lowerSuspendingWorker(Ast.Expr worker) {
+        if (!(worker instanceof Ast.LambdaExpr lambda) || !lambda.suspends()) return worker;
+        List<Ast.Stmt> body = lambda.blockBody() != null
+                ? lambda.blockBody() : List.of(new Ast.ReturnStmt(lambda.expressionBody()));
+        Ast.TaskExpr task = new Ast.TaskExpr(Ast.ExecutionDomain.CPU, body, false, false, false,
+                null, null, List.of(), lambda.declaredReturnType());
+        return new Ast.LambdaExpr(lambda.parameters(), task, null, lambda.nonLexical(), null, true);
     }
 
     // Bounded literal-led direct and one-member invocation in explicit
@@ -12390,7 +12575,7 @@ public final class Parser {
                 rejectUnsupportedActorFactory(expr);
                 List<Ast.Expr> args = parseCallArgumentsUntil(RPAREN);
                 consume(RPAREN, "expected ')' after arguments");
-                expr = new Ast.CallExpr(expr, typeArguments, args);
+                expr = new Ast.CallExpr(expr, typeArguments, lowerSuspendingWorkers(expr, args));
             } else if (check(QUESTION) && adjacent(previous(), peek()) && current + 1 < tokens.size()
                     && java.util.Set.of(SEMICOLON, RPAREN, COMMA, RBRACKET, RBRACE)
                             .contains(tokens.get(current + 1).type())) {
@@ -13807,10 +13992,12 @@ public final class Parser {
             return parseLambda(false, true);
         }
         if (check(SUSPENDS) && checkNext(PIPE)) {
-            // `susp |x| -> e`: the marker is admitted, but lambda bodies are still
-            // checked as non-suspending, so an awaiting body fails closed.
+            // `susp |x| -> e` keeps its marker, so the checker can reject it in
+            // every slot that excludes suspension (atto-spec EFFECT-001..005).
             advance();
-            return parsePipeLambda(false);
+            Ast.LambdaExpr lambda = parsePipeLambda(false);
+            return new Ast.LambdaExpr(lambda.parameters(), lambda.expressionBody(), lambda.blockBody(),
+                    lambda.nonLexical(), lambda.declaredReturnType(), true);
         }
         if (check(PIPE)) return parsePipeLambda(false);
         if (check(LPAREN) && looksLikeLambda()) return parseLambda(false);
@@ -14535,8 +14722,10 @@ public final class Parser {
         // A failed type probe cannot consume an expression-bodied lambda.
         int start = current;
         Ast.TypeRef resultType = null;
+        // `|x| -> task { ... }` returns a task handle; `task` is not a result type.
+        boolean taskBody = check(IDENT) && peek().lexeme().equals("task") && checkNext(LBRACE);
         try {
-            resultType = parseTypeRef();
+            if (!taskBody) resultType = parseTypeRef();
         } catch (IllegalArgumentException ignored) {
             // Not a type header: parse the existing expression-body grammar.
         }
@@ -15174,6 +15363,10 @@ public final class Parser {
     private boolean checkNextLexeme(String lexeme) {
         return current + 1 < tokens.size() && tokens.get(current + 1).type() == IDENT
                 && tokens.get(current + 1).lexeme().equals(lexeme);
+    }
+    /** Like {@link #checkNextLexeme}, for a word that is a keyword elsewhere. */
+    private boolean nextLexemeIs(String lexeme) {
+        return current + 1 < tokens.size() && tokens.get(current + 1).lexeme().equals(lexeme);
     }
     private Token advance() { if (!check(EOF)) current++; return previous(); }
     private Token peek() { return tokens.get(current); }
