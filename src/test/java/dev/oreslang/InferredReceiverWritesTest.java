@@ -80,6 +80,16 @@ final class InferredReceiverWritesTest {
         assertEquals(42, run(type + READ_ONLY));
     }
 
+    @Test void aParameterDoesNotBecomeWritableThroughItsFields() {
+        String type = OUTER.replace("BODY", "return 1;");
+        String main = "pub fnc main(): int { val mut Outer o = new Outer(); return use(borrow! o); }";
+        for (String write : new String[] {"o.items.add(1);", "o.inner.add(1);"}) {
+            String message = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(
+                    type + "fnc use(Outer o): int { " + write + " return 1; }\n" + main)).getMessage();
+            assertTrue(message.contains("through immutable borrow 'o'"), message);
+        }
+    }
+
     private static final String BASE = """
             define class P as
               pub let int n = 0;

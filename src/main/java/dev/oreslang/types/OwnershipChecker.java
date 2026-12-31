@@ -1501,7 +1501,10 @@ public final class OwnershipChecker {
             Ast.CallExpr call, String name, Ast.ClassDecl klass, Set<Ast.MethodDecl> called) {
         int arity = call.arguments().size();
         Ast.MethodDecl target = null;
-        if (call.callee() instanceof Ast.MemberExpr member && rootedAt(member.receiver(), name)) {
+        // A class parameter becomes writable only by a call on the parameter itself.
+        // A write through one of its fields needs a declared `mut` parameter.
+        if (call.callee() instanceof Ast.MemberExpr member && (name.equals("self")
+                ? rootedAt(member.receiver(), name) : isName(member.receiver(), name))) {
             Ast.ClassDecl owner = heldClass(member.receiver(), name, klass);
             if (owner == null) {
                 Ast.TypeRef type = heldType(member.receiver(), name, klass);
@@ -1516,7 +1519,8 @@ public final class OwnershipChecker {
             if (declaresWritableReceiver(target) || writesReceiver(target)) return true;
             called.add(target);
         }
-        // `f(borrow! name.x)` is an exclusive loan when f declares a `mut` formal.
+        if (!name.equals("self")) return false;
+        // `f(borrow! self.x)` is an exclusive loan when f declares a `mut` formal.
         Ast.FunctionDecl fn = directCallee(call);
         for (int i = 0; i < arity; i++) {
             if (!(call.arguments().get(i) instanceof Ast.RuntimeCallExpr loan) || !loan.operation().equals("borrow")
