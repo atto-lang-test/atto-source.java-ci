@@ -1,7 +1,7 @@
 name: java actor retirement stack
 on:
   push:
-    branches: ["mirror/actor-mail-final-20261231"]
+    branches: ["mirror/actor-merge-20261231"]
 permissions:
   contents: read
 concurrency:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [48f87ccdaa99a71cdf3e681e4d5873e76adfab91]
+        ref: [675dadfb30e6cab7b474b9a038d0af2727fc37bc, 6cd2a2699e33434659b313cfb38d1f362bc457f0, 30ba8fb8d17a372db315591807a5c209fa10fd8d]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { repository: atto-lang/atto-source.java, ref: "${{ matrix.ref }}", persist-credentials: false }
@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [48f87ccdaa99a71cdf3e681e4d5873e76adfab91]
+        ref: [30ba8fb8d17a372db315591807a5c209fa10fd8d]
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       REF: ${{ matrix.ref }}
