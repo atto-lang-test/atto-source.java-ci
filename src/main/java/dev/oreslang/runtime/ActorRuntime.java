@@ -119,7 +119,12 @@ public final class ActorRuntime implements AutoCloseable {
              * (spawn, STOP-then-respawn, hot reload) is a new cell with a new
              * ordinal and generation, so incarnations never share a domain.
              */
-            ExecutionContext logical) { }
+            ExecutionContext logical) {
+        ActorExecutionContext withCodeImage(SharedCodeImageStore.CodeImage image) {
+            return new ActorExecutionContext(runtime, actorId, actorGeneration, kind, policy,
+                    executionDomain, image, sourceActorType, logical);
+        }
+    }
 
     /**
      * Executes the actor turn synchronously on the calling scheduler worker.
@@ -12598,11 +12603,19 @@ public final class ActorRuntime implements AutoCloseable {
                         return Optional.of(candidateImage);
                     }
                 };
-                restored = Objects.requireNonNull(migrates
+                // A compiled image may allocate state only under its own turn
+                // identity, so install the candidate's for exactly this call.
+                ActorExecutionContext installedTurn = CURRENT_ACTOR_EXECUTION.get();
+                CURRENT_ACTOR_EXECUTION.set(installedTurn.withCodeImage(candidateImage));
+                try {
+                    restored = Objects.requireNonNull(migrates
                                 ? candidate.migrateActorState(codeActorType,
                                         installedIdentity.stateDescriptor(), checkpoint.clone(), restoreContext)
                                 : candidate.restoreActorState(codeActorType, checkpoint.clone(), restoreContext),
                         "restored source actor state");
+                } finally {
+                    CURRENT_ACTOR_EXECUTION.set(installedTurn);
+                }
                 if (!ref.id().equals(restored.ownerActorId())) {
                     throw new SecurityException("restored source actor state names a different owner");
                 }
@@ -13113,11 +13126,21 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        /**
+         * Work a new turn could actually do. A turn that ends without counting a
+         * ready upgrade strands it: its own schedule() saw this turn still running.
+         */
         private boolean hasQueuedWorkLocked() {
             return !sourceTaskMailbox.isEmpty()
                     || (!stopped.get() && (!continuationMailbox.isEmpty()
                             || (!sourceReceiveSuspended && childControl.hasPending())
-                            || (sourceDataAdmissibleLocked() && !mailbox.isEmpty())));
+                            || userMailRunnableLocked()
+                            || (pendingUpgrade != null && generationDrainedLocked())));
+        }
+
+        /** A pending upgrade freezes user mail, so queued mail is not work until it settles. */
+        private boolean userMailRunnableLocked() {
+            return sourceDataAdmissibleLocked() && pendingUpgrade == null && !mailbox.isEmpty();
         }
 
         private void mintTerminalNoticeIfAbsent() {
@@ -14256,7 +14279,7 @@ public final class ActorRuntime implements AutoCloseable {
                         if (envelope == null && !stopped.get()) {
                             boolean ordinaryRunnable =
                                     !continuationMailbox.isEmpty()
-                                    || (sourceDataAdmissibleLocked() && !mailbox.isEmpty());
+                                    || userMailRunnableLocked();
                             boolean fairnessYield =
                                     consecutiveSupervisorControls >= MAX_SUPERVISOR_CONTROL_BURST
                                     && ordinaryRunnable;

@@ -607,6 +607,9 @@ public final class NativeHttp implements AutoCloseable {
         return claimDispatch(token, null);
     }
 
+    /** Host-only observation: true until an actor has claimed this transfer. */
+    boolean transferPending(String token) { return transfers.containsKey(token); }
+
     /** Compiler-only bridge: typed unary mail contains no transferable write ticket. */
     public UnaryExchange claimUnary(String token, String handlerType) {
         Exchange exchange = claimDispatch(token, Objects.requireNonNull(handlerType));
@@ -1393,7 +1396,7 @@ public final class NativeHttp implements AutoCloseable {
             return moveTo(destination, "manual", "manual", "unscoped", 0, 0, false, false, false);
         }
 
-        private String moveTo(ActorRuntime.ActorRef<?> destination, String handlerType,
+        String moveTo(ActorRuntime.ActorRef<?> destination, String handlerType,
                               String binding, String authorityClass, long scopeGeneration,
                               long sequence, boolean attested, boolean ownsActorLifetime, boolean unary) {
             synchronized (state) {

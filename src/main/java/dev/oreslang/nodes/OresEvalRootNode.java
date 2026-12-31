@@ -15,6 +15,7 @@ import dev.oreslang.types.ReadonlyShapeProjectionV1;
 import dev.oreslang.types.TypeChecker;
 import dev.oreslang.parser.Parser;
 import dev.oreslang.runtime.OresContext;
+import dev.oreslang.runtime.SourceActorCheckpointCodecV1;
 import dev.oreslang.runtime.SourceTextTail;
 import dev.oreslang.runtime.SourceStdin;
 import dev.oreslang.runtime.SourceActorPipe;

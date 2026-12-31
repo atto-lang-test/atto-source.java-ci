@@ -1,4 +1,4 @@
-package dev.oreslang.nodes;
+package dev.oreslang.runtime;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -22,12 +22,12 @@ import java.util.Objects;
  * graphs fail closed rather than silently serializing JVM identities,
  * capabilities, actor refs, closures or native handles.
  */
-final class SourceActorCheckpointCodecV1 {
+public final class SourceActorCheckpointCodecV1 {
     private static final byte[] MAGIC = "ATTOAS01".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_BYTES = 1_048_576;
 
-    record Field(String name, String type) {
-        Field {
+    public record Field(String name, String type) {
+        public Field {
             if (name == null || name.isBlank()) throw new IllegalArgumentException("blank field name");
             if (!List.of("int", "bool", "string").contains(type))
                 throw new IllegalArgumentException("unsupported actor checkpoint field type: " + type);
@@ -36,7 +36,7 @@ final class SourceActorCheckpointCodecV1 {
 
     private SourceActorCheckpointCodecV1() { }
 
-    static String digest(String canonical) {
+    public static String digest(String canonical) {
         Objects.requireNonNull(canonical, "canonical");
         try {
             return HexFormat.of().formatHex(
@@ -47,7 +47,7 @@ final class SourceActorCheckpointCodecV1 {
         }
     }
 
-    static String schemaSha256(String actorTypeName, List<Field> fields) {
+    public static String schemaSha256(String actorTypeName, List<Field> fields) {
         if (actorTypeName == null || actorTypeName.isBlank())
             throw new IllegalArgumentException("blank actor type");
         StringBuilder canonical = new StringBuilder("atto-source-actor-state-v1\n")
@@ -58,7 +58,7 @@ final class SourceActorCheckpointCodecV1 {
         return digest(canonical.toString());
     }
 
-    static byte[] encode(List<Field> fields, Map<String, Object> values) {
+    public static byte[] encode(List<Field> fields, Map<String, Object> values) {
         Objects.requireNonNull(fields, "fields");
         Objects.requireNonNull(values, "values");
         if (values.size() != fields.size())
@@ -112,7 +112,7 @@ final class SourceActorCheckpointCodecV1 {
         return out.toByteArray();
     }
 
-    static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) {
+    public static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(bytes, "bytes");
         if (bytes.length > MAX_BYTES || bytes.length < MAGIC.length + 4)

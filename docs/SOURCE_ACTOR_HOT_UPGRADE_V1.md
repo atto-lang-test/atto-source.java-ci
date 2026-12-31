@@ -54,6 +54,25 @@ The format is `SourceActorCheckpointCodecV1`:
 Only these three scalar types are supported in v1. Any other field type is
 refused, with no silent serialization of refs, capabilities or handles.
 
+## Directly compiled actors
+
+`HttpReceiveAotCompiler` and `HttpUnaryAotCompiler` emit the upgrade hooks into
+each actor class as build-time constants (`CompiledActorUpgradeV1`). An upgrade
+between two compiled classes needs no source, AST or interpreter.
+
+- **State:** a field with the same name and type carries over. A new field
+  starts at its literal. Removing, renaming or retyping a field is refused
+  before anything changes. `on_start` does not run again.
+- **Turn:** the candidate's code image is the current turn identity only while
+  its state is being allocated. Failure keeps the old image and state.
+- **Identity:** the state, DATA and CONTROL ids shared with the other backends
+  are unchanged. A Java-only `java.direct` suffix refuses a switch between a
+  compiled and an interpreted actor.
+
+This covers one actor at a time. A `NativeHttp` worker pool still starts
+replacement workers from the code it was opened with, so upgrading a pool is
+separate work. The path has not been run in a Native Image.
+
 ## Director inventory
 
 A trusted Java host can register a linked actor using `SupervisorStrategy.ChildSpec.source`.
@@ -96,3 +115,6 @@ incarnations using the committed image and the normal actor initializer.
 - `DirectorInventoryTest`: linked source versions under a nested Director,
   authenticated inventory, same-incarnation rollback, and restart after a
   guest failure using the committed executor.
+- `CompiledActorUpgradeV1Test`: directly compiled actors over real HTTP: state
+  kept across code and schema changes, refusals, a request in progress
+  finishing on the old version, and a stateless `unary http` actor.
