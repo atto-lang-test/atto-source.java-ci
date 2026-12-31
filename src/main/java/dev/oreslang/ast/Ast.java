@@ -743,8 +743,12 @@ public final class Ast {
             ActorConcurrency actorConcurrency,
             List<ProtectedStateField> sealedStateFields,
             List<Annotation> annotations,
-            ActorMessageContract actorMessageContract) implements Decl {
+            ActorMessageContract actorMessageContract,
+            List<ActorMigration> migrations) implements Decl {
         public ClassDecl {
+            migrations = List.copyOf(migrations);
+            if (actorKind == ActorKind.NONE && !migrations.isEmpty())
+                throw new IllegalArgumentException("ordinary classes cannot declare state migrations");
             actorConcurrency = java.util.Objects.requireNonNull(actorConcurrency);
             annotations = List.copyOf(annotations);
             actorMessageContract = java.util.Objects.requireNonNull(actorMessageContract);
@@ -764,6 +768,19 @@ public final class Ast {
                 if (!fields.isEmpty())
                     throw new IllegalArgumentException("sealed actor state cannot mix ordinary actor fields");
             }
+        }
+
+        /** Declarations without {@code upgrade from} or {@code downgrade to} blocks. */
+        public ClassDecl(String name, Visibility visibility, boolean isAbstract,
+                         ActorKind actorKind, List<String> genericParameters,
+                         List<TypeRef> parents, List<TypeRef> interfaces,
+                         List<FieldDecl> fields, ConstructorDecl constructor,
+                         List<MethodDecl> methods, ActorConcurrency actorConcurrency,
+                         List<ProtectedStateField> sealedStateFields,
+                         List<Annotation> annotations, ActorMessageContract actorMessageContract) {
+            this(name, visibility, isAbstract, actorKind, genericParameters,
+                    parents, interfaces, fields, constructor, methods, actorConcurrency,
+                    sealedStateFields, annotations, actorMessageContract, List.of());
         }
 
         /** Annotated call sites (main) default to no receives/sends contract. */
@@ -3017,8 +3034,9 @@ public final class Ast {
         public boolean explicitStruct() { return kind == ObjectKind.EXPLICIT_STRUCT; }
     }
 
+    /** {@code suspends} records a source {@code susp} marker; a checker must never erase it. */
     public record LambdaExpr(List<Param> parameters, Expr expressionBody, List<Stmt> blockBody,
-                             boolean nonLexical, TypeRef declaredReturnType) implements Expr {
+                             boolean nonLexical, TypeRef declaredReturnType, boolean suspends) implements Expr {
         /** Standalone `_ : T -> e`: accepts and discards any statically resolved arity. */
         public static final String DISCARD_REST = "$discard_rest";
         public boolean discardsRest() {
@@ -3032,6 +3050,10 @@ public final class Ast {
                 throw new IllegalArgumentException(
                         "lambda requires exactly one expression body or block body");
             }
+        }
+        public LambdaExpr(List<Param> parameters, Expr expressionBody, List<Stmt> blockBody,
+                          boolean nonLexical, TypeRef declaredReturnType) {
+            this(parameters, expressionBody, blockBody, nonLexical, declaredReturnType, false);
         }
         public LambdaExpr(List<Param> parameters, Expr expressionBody, List<Stmt> blockBody,
                           boolean nonLexical) {
