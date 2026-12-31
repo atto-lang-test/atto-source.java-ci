@@ -297,15 +297,15 @@ public final class IncrementalCompiler {
         }
         // A method may write its object through a class from another unit, in any import order.
         boolean settled;
+        int known;
         do {
-            settled = true;
-            for (var exports : exportsById.values()) {
-                if (exports.addWriters(writers)) settled = false;
-            }
+            known = writers.size();
+            for (var exports : exportsById.values()) exports.addWriters(writers);
             methodOrigins.forEach((linked, original) -> {
                 if (writers.contains(original)) writers.add(linked);
+                else if (writers.contains(linked)) writers.add(original); // its override is in the importer
             });
-        } while (!settled);
+        } while (writers.size() != known);
         // Likewise, a function may pass its array on to a reader in another unit.
         do {
             settled = true;
@@ -334,6 +334,8 @@ public final class IncrementalCompiler {
                 // Binding changes may alter exposed identities even when the
                 // raw public declaration text is unchanged.
                 abiChanged.add(id);
+                // An override in another file can change how this file's own calls check.
+                dirty.add(id);
             }
         }
 
@@ -385,7 +387,8 @@ public final class IncrementalCompiler {
                         modulesById.containsKey(id) ? modulesById.get(id) // the same parameters as in readSlots
                                 : linkedImportedModules(id, parsed.get(id), parsed, normalizedImportResolutions),
                         linkedImportedFunctions(id, parsed.get(id), parsed, normalizedImportResolutions),
-                        contracts, readSlots, writers, OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots));
+                        contracts, readSlots, writers, OwnershipChecker.writerKeys(parsed.get(id), writers),
+                        OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots));
             } catch (IllegalArgumentException invalid) {
                 Ast.Program sourceProgram = parsed.get(id);
                 String moduleName = sourceProgram.modules().size() == 1
