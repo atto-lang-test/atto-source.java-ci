@@ -244,7 +244,9 @@ public:
         expect(":");
         const auto initial = literal();
         if (sealed) { if (token_ == ";") advance(); expect("}"); }
-        expect("receive"); expect("("); expect("int");
+        expect("receive"); expect("(");
+        if (token_ != "ActorMail") fail("receive parameter must be ActorMail<T>");
+        advance(); expect("<"); expect("int"); expect(">");
         const auto message = ident();
         if (field == "_" || message == "_" || actor == "_" || message == field)
             fail("invalid actor, field or message binding");
@@ -280,7 +282,7 @@ public:
             else {
                 expect("{"); projection(); expect("="); projection();
                 subtract = token_ == "-"; if (subtract) advance(); else expect("+");
-                expect(message); expect(";"); expect("return"); projection(); expect(";"); expect("}");
+                expect(message); expect("."); expect("value"); expect(";"); expect("return"); projection(); expect(";"); expect("}");
             }
             expect(")"); if (token_ == ";") advance();
             expect("end"); expect("end"); if (!token_.empty()) fail("trailing actor source");
@@ -289,7 +291,7 @@ public:
         expect(field); expect("="); expect(field);
         const bool subtract = token_ == "-";
         if (!subtract) expect("+"); else advance();
-        expect(message);
+        expect(message); expect("."); expect("value");
         if (token_ == ";") advance();
         expect("return"); expect(field);
         if (token_ == ";") advance();
