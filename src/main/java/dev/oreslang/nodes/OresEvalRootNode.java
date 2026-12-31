@@ -1140,7 +1140,7 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         /** LLVM-identical {@code protocol_canonical}: receive(ActorMail<P>) is on_message(P). */
-        private static String canonicalProtocol(String actorTypeName, Ast.MethodDecl receive) {
+        private String canonicalProtocol(String actorTypeName, Ast.MethodDecl receive) {
             Ast.TypeRef mail = receive.parameters().getFirst().type();
             Ast.TypeRef payload = mail != null && "ActorMail".equals(mail.name())
                     && mail.arguments().size() == 1 ? mail.arguments().getFirst() : mail;
@@ -1397,15 +1397,86 @@ public final class OresEvalRootNode extends RootNode {
             };
         }
 
-        private static String canonicalUpgradeType(Ast.TypeRef type) {
+        /** Types with one meaning in every version of a program, so their name and arguments are enough. */
+        private static final java.util.Set<String> BUILTIN_MESSAGE_TYPES = java.util.Set.of(
+                "int", "bool", "float", "string", "String", "bytes", "void", "char", "byte",
+                "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64",
+                "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64",
+                "List", "Map", "Set", "Tuple", "Option", "Result", "Box", "Channel", "Future", "Fnc",
+                "HttpRequest", "HttpResponse", "HttpClientResponse");
+
+        /**
+         * A message type by name and full definition: two versions may keep every
+         * type name and still change a class or enum inside the message
+         * (atto-cbc21 HU18). Scalars keep the spelling LLVM hashes.
+         */
+        private String canonicalUpgradeType(Ast.TypeRef type) {
+            return canonicalUpgradeType(type, java.util.Set.of(), new ArrayList<>());
+        }
+
+        private String canonicalUpgradeType(Ast.TypeRef type, java.util.Set<String> parameters, List<Object> open) {
             if (type == null) return "<none>";
-            if (type.arguments().isEmpty()) return type.name();
-            StringBuilder out = new StringBuilder(type.name()).append('<');
-            for (int i = 0; i < type.arguments().size(); i++) {
-                if (i != 0) out.append(',');
-                out.append(canonicalUpgradeType(type.arguments().get(i)));
+            // An address is compared by the actor it names, never by that actor's protocol.
+            if (type.name().equals("ActorRef")) return plainType(type);
+            String arguments = type.arguments().isEmpty() ? "" : type.arguments().stream()
+                    .map(argument -> canonicalUpgradeType(argument, parameters, open))
+                    .collect(java.util.stream.Collectors.joining(",", "<", ">"));
+            if (parameters.contains(type.name())) return type.name() + arguments;
+            return definition(type.name(), open) + arguments;
+        }
+
+        private static String plainType(Ast.TypeRef type) {
+            return type.arguments().isEmpty() ? type.name() : type.arguments().stream()
+                    .map(Evaluator::plainType)
+                    .collect(java.util.stream.Collectors.joining(",", type.name() + "<", ">"));
+        }
+
+        private String definition(String name, List<Object> open) {
+            NominalEnumRegistry.EnumType union = nominalEnums.enums().get(name);
+            if (union != null) {
+                return nested("enum " + name, union, open, () -> union.cases().stream()
+                        .map(each -> each.name() + "=" + each.tag() + ":"
+                                + canonicalUpgradeType(each.payload(), java.util.Set.of(), open) + ";")
+                        .collect(java.util.stream.Collectors.joining()));
             }
-            return out.append('>').toString();
+            Ast.TypeAliasDecl alias = findTypeAlias(name);
+            if (alias != null) {
+                return nested("type " + name, alias, open, () -> canonicalUpgradeType(
+                        alias.target(), java.util.Set.copyOf(alias.genericParameters()), open));
+            }
+            Ast.ClassDecl local = findClass(name);
+            if (local != null) return classDefinition(local, open);
+            // context is null when a unit is only checked: its imports are not linked.
+            ClassFacade imported = context == null ? null : importedConstructibleClass(name);
+            if (imported != null) return imported.owner().classDefinition(imported.klass(), open);
+            if (findInterface(name) == null && (BUILTIN_MESSAGE_TYPES.contains(name) || name.startsWith("$"))) {
+                return name;
+            }
+            // Not comparable here, so only the very same code may take over.
+            return name + "?" + SourceActorCheckpointCodecV1.digest(codeUnitId + "\n" + program);
+        }
+
+        private String classDefinition(Ast.ClassDecl klass, List<Object> open) {
+            // A user class that extends List holds elements beside its fields.
+            java.util.Set<String> parameters = java.util.Set.copyOf(klass.genericParameters());
+            return nested("class " + klass.name(), klass, open, () -> klass.parents().stream()
+                    .map(parent -> "is " + canonicalUpgradeType(parent, parameters, open) + ";")
+                    .collect(java.util.stream.Collectors.joining()) + klass.fields().stream()
+                    .map(field -> field.bindingKind() + (field.mutableReferent() ? " mut " : " ") + field.name()
+                            + ":" + canonicalUpgradeType(field.type(), parameters, open) + ";")
+                    .collect(java.util.stream.Collectors.joining()));
+        }
+
+        /** A type inside its own definition is written as how far out it is. */
+        private static String nested(String title, Object declaration, List<Object> open,
+                                     java.util.function.Supplier<String> body) {
+            for (int depth = 1; depth <= open.size(); depth++) {
+                if (open.get(open.size() - depth) == declaration) return title + "^" + depth;
+            }
+            open.add(declaration);
+            String text = title + "{" + body.get() + "}";
+            open.removeLast();
+            return text;
         }
 
         @Override
