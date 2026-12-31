@@ -307,6 +307,13 @@ public final class ActorRuntime implements AutoCloseable {
         return current == null ? null : current.codeImage();
     }
 
+    /** The private heap of the actor whose turn this thread is running, or null outside a turn. */
+    static ActorNativeArena currentActorHeap() {
+        ActorRuntime runtime = currentActorRuntime();
+        ActorCell<?> cell = runtime == null ? null : runtime.currentActor.get();
+        return cell == null ? null : cell.heap;
+    }
+
     /** Compiler-only actor declaration name admitted for this source turn. */
     static String currentSourceActorType() {
         ActorExecutionContext current = CURRENT_ACTOR_EXECUTION.get();
@@ -13007,7 +13014,8 @@ public final class ActorRuntime implements AutoCloseable {
             boolean virtualPhysicalCleanupComplete = true;
             SealedActorStateRegion sealedState = sealedRegion(state);
             if (sealedState != null) {
-                try { sealedState.close(); }
+                // Off the actor's turn: its heap closes below and frees the cells.
+                try { sealedState.closeWithHeap(); }
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
                 catch (Throwable failure) { recordFinalizationFailure(failure); }
             }
