@@ -153,6 +153,35 @@ final class DottedModuleNameTest {
         SecurityException failure = assertThrows(SecurityException.class,
                 () -> CapabilityChecker.check(program, IsolatePolicy.developer()));
         assertTrue(failure.getMessage().contains("untrusted actor cannot"), failure::getMessage);
+        Ast.Program template = Parser.parse("""
+                import module foo.bar from "./library.atto";
+                pub untrusted actor fnc worker(): void { val s = `${foo.bar.run()}`; return; }
+                """);
+        assertThrows(SecurityException.class, () -> CapabilityChecker.check(template, IsolatePolicy.developer()));
+    }
+
+    @Test
+    void templateInterpolationsCallModules() throws Exception {
+        for (String name : List.of("store", "user.store")) {
+            String module = "define module " + name + " { pub fnc size(): string { return \"1\"; } }\n";
+            for (String template : List.of("`n=${" + name + ".size()}`", "`n=${`${" + name + ".size()}`}`")) {
+                assertEquals("n=1", run(module
+                        + "pub routine main(): void { stdio.stdout.write(" + template + "); return; }"), template);
+            }
+        }
+        Files.writeString(temp.resolve("library.atto"),
+                "define pub module user.store { pub fnc size(): string { return \"2\"; } }\n");
+        assertEquals("n=2", run("""
+                import module user.store from "./library.atto";
+                pub routine main(): void { stdio.stdout.write(`n=${user.store.size()}`); return; }
+                """));
+        // The names in an interpolation belong to the enclosing scope, in both directions.
+        String module = "define module user.store { pub fnc size(): string { return \"1\"; } }\n";
+        for (String body : List.of("return `${user.store.size()}`;", "val s = user.store.size(); return `${user}`;")) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> Parser.parse(module + "fnc f(string user): string { " + body + " }"), body);
+            assertTrue(failure.getMessage().contains("E_MODULE_PATH_AMBIGUOUS"), failure::getMessage);
+        }
     }
 
     private static List<String> names(Ast.Program program) {

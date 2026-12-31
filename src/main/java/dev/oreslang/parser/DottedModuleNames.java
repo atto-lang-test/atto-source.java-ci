@@ -22,7 +22,10 @@ final class DottedModuleNames {
 
     private DottedModuleNames() { }
 
-    static List<Token> join(List<Token> tokens) {
+    /** The joined tokens, and the dotted paths that qualify a member in this file. */
+    record Joined(List<Token> tokens, Set<String> paths) { }
+
+    static Joined join(List<Token> tokens) {
         Set<String> dotted = new HashSet<>();
         Set<String> single = new HashSet<>();
         // Index of a header path's first token -> its component count.
@@ -45,7 +48,7 @@ final class DottedModuleNames {
                 at = end + 1;
             } while (imported && type(tokens, at - 1) == COMMA);
         }
-        if (heads.isEmpty()) return tokens;
+        if (heads.isEmpty()) return new Joined(tokens, Set.of());
 
         List<Token> joined = new ArrayList<>(tokens.size());
         Set<String> bare = new HashSet<>();
@@ -57,6 +60,7 @@ final class DottedModuleNames {
                 uses.clear();
                 bare.clear();
             }
+            if (token.type() == TEMPLATE_LITERAL) names(token.lexeme(), dotted, single, uses, bare);
             Integer head = heads.get(i);
             int count = head != null ? head : 0;
             boolean component = token.type() == IDENT && (i == 0 || tokens.get(i - 1).type() != DOT);
@@ -73,7 +77,44 @@ final class DottedModuleNames {
             }
         }
         rejectAmbiguous(uses, bare);
+        return new Joined(joined, Set.copyOf(dotted));
+    }
+
+    /**
+     * Joins the tokens of one template interpolation. It has no module headers
+     * of its own, so the enclosing file supplies the paths. {@link #join} has
+     * already checked its names.
+     */
+    static List<Token> joinInterpolation(List<Token> tokens, Set<String> dotted) {
+        if (dotted.isEmpty()) return tokens;
+        List<Token> joined = new ArrayList<>(tokens.size());
+        for (int i = 0; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            int count = i > 0 && tokens.get(i - 1).type() == DOT ? 0 : usedPath(tokens, i, dotted);
+            if (count == 0) {
+                joined.add(token);
+            } else {
+                joined.add(new Token(IDENT, path(tokens, i, count), token.line(), token.column()));
+                i += 2 * count - 2;
+            }
+        }
         return joined;
+    }
+
+    /** Collects the names inside a template's interpolations, which share the enclosing scope. */
+    private static void names(String template, Set<String> dotted, Set<String> single,
+                              List<Token> uses, Set<String> bare) {
+        TemplateLiterals.lower(template, source -> {
+            List<Token> tokens = new Lexer(source).scan();
+            for (int i = 0; i < tokens.size(); i++) {
+                Token token = tokens.get(i);
+                if (token.type() == TEMPLATE_LITERAL) names(token.lexeme(), dotted, single, uses, bare);
+                if (token.type() != IDENT || i > 0 && tokens.get(i - 1).type() == DOT) continue;
+                if (usedPath(tokens, i, dotted) > 0) uses.add(token);
+                else if (!single.contains(token.lexeme())) bare.add(token.lexeme());
+            }
+            return new dev.oreslang.ast.Ast.LiteralExpr("");
+        });
     }
 
     /** {@code define module}, with visibility on either side of {@code define}. */

@@ -150,6 +150,8 @@ public final class Parser {
     }
 
     private final List<Token> tokens;
+    /** Dotted module names of this file. Template interpolations are parsed separately and need them. */
+    private java.util.Set<String> modulePaths;
     private final Map<String, VerifiedQuantityUnit> dimensions = new HashMap<>();
     private final Map<String, VerifiedQuantityUnit> units = new HashMap<>();
     private final Set<String> canonicalUnitDimensions = new HashSet<>();
@@ -630,7 +632,9 @@ public final class Parser {
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
-        this.tokens = List.copyOf(lowerStateContainers(DottedModuleNames.join(tokens), stateContainerRanges));
+        DottedModuleNames.Joined joined = DottedModuleNames.join(tokens);
+        this.modulePaths = joined.paths();
+        this.tokens = List.copyOf(lowerStateContainers(joined.tokens(), stateContainerRanges));
         // A public parser must not trust an externally supplied Token stream to
         // have come from Lexer. In particular, a synthesized IDENT("unsafe")
         // must not bypass the same G0 admission gate as ordinary source text.
@@ -881,7 +885,12 @@ public final class Parser {
      * Nested cpu/gpu domains cannot bypass the compilation-unit preflight.
      */
     static Ast.Expr parseInterpolatedExpression(String source) {
-        Parser parser = new Parser(new Lexer(source).scan());
+        return parseInterpolatedExpression(source, java.util.Set.of());
+    }
+
+    private static Ast.Expr parseInterpolatedExpression(String source, java.util.Set<String> modulePaths) {
+        Parser parser = new Parser(DottedModuleNames.joinInterpolation(new Lexer(source).scan(), modulePaths));
+        parser.modulePaths = modulePaths; // for a template inside this interpolation
         for (Token token : parser.tokens) {
             if (token.type() == UNSAFE) {
                 throw parser.error(token, "unsafe is reserved until checked unsafe effects and backend lowering exist");
@@ -13421,7 +13430,8 @@ public final class Parser {
         if (match(TEMPLATE_LITERAL)) {
             if (strictStaticTemplateKeys) throw error(previous(),
                     "ATTO_STRICT_TEMPLATE_UNSUPPORTED: only static Record template labels are supported");
-            return TemplateLiterals.lower(previous().lexeme());
+            return TemplateLiterals.lower(previous().lexeme(),
+                    source -> parseInterpolatedExpression(source, modulePaths));
         }
         if (match(SYMBOL_LITERAL)) return new Ast.LiteralExpr(dev.oreslang.runtime.OresSymbol.process(previous().lexeme()));
         if (match(TRUE)) return new Ast.LiteralExpr(Boolean.TRUE);
