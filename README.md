@@ -53,7 +53,7 @@ Run the tests with `mvn test`.
 
 ## Execution rules
 
-These follow the execution-mode decision of 2026-12-31.
+These follow the [execution-mode decision of 2026-12-31](https://github.com/atto-lang/atto-spec/blob/main/decisions/2026-12-31-backend-execution-modes.md).
 
 - Truffle on GraalVM is the way this backend runs Atto, on the JVM or in a Native Image. Guest code may be interpreted first and optimized while it runs.
 - Reject programs that fail parsing, type or ownership checks before running guest code. Optimization must not change results, errors, application effects or cleanup.
