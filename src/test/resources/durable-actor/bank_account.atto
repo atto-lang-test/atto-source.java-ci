@@ -1,16 +1,18 @@
-// A bank account as two pure functions. Amounts are in cents.
+// A bank account that survives crashes. Amounts are in cents.
+define durable actor BankAccount implements EventSourced<int, int, int> as
+  state { let int balance = 0; }
 
-// Returns the event to store, which is the change in balance.
-// Returns 0 to refuse the command.
-pub fnc decide(i32 balance, i32 change): i32 {
-  if (change < -1000000) { return 0; }
-  if (change > 1000000) { return 0; }
-  if (balance + change < 0) { return 0; }
-  if (balance + change > 1000000) { return 0; }
-  return change;
-}
+  // Turns a requested change into the event to store, or refuses it.
+  pure decide(int balance, int change): Result<Array<int>, string> {
+    if (change == 0) { return Ok([]); }
+    const int after = balance + change;
+    if (after < 0) { return Err("insufficient funds"); }
+    if (after > 1000000) { return Err("balance limit"); }
+    return Ok([change]);
+  }
 
-// Used for a new event and for replay, so both give the same balance.
-pub fnc apply_event(i32 balance, i32 change): i32 {
-  return balance + change;
-}
+  // Used for new events and for replay, so both give the same balance.
+  pure apply_event(int balance, int change): int {
+    return balance + change;
+  }
+end
