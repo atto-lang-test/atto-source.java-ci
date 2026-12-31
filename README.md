@@ -1,8 +1,15 @@
 # atto-source.java
 
-**The direct Atto compiler for the JVM.** This repository compiles Atto programs to JVM classes before they run. Those classes become a Native Image, for CLIs and Lambda functions that must start fast, or a jar, for long-running servers.
+**The direct, full-AOT Atto compiler for the JVM. It does not use Truffle.** It compiles Atto source to JVM classes before the program runs. Those classes become a Native Image or a jar.
 
-Its sibling, [atto-source.graal](https://github.com/atto-lang/atto-source.graal), runs Atto with a Truffle interpreter that Graal optimizes while the program runs. The two split from one repository on 2026-12-31.
+| Question | Answer |
+| --- | --- |
+| Does it use Truffle? | **No.** Compiled programs contain no Truffle and no Atto interpreter |
+| Does it use Graal? | **Only as a build tool.** GraalVM Native Image turns the classes into an executable. The jar path doesn't need GraalVM |
+| Is it full AOT? | **Yes, for the Atto program.** Atto becomes JVM bytecode at build time. Native Image then compiles that to machine code, with no JIT when it runs |
+| What about the jar? | Atto is still compiled ahead of time, but the JVM's normal JIT compiles hot bytecode while it runs |
+
+The old Truffle interpreter is still in this repository. It belongs to the sibling, [atto-source.graal](https://github.com/atto-lang/atto-source.graal), and will be removed here once the direct compiler can replace it. The two split from one repository on 2026-12-31.
 
 | | [**atto-source.graal**](https://github.com/atto-lang/atto-source.graal) | **atto-source.java** (this repo) |
 | --- | --- | --- |
@@ -19,12 +26,13 @@ Its sibling, [atto-source.graal](https://github.com/atto-lang/atto-source.graal)
 - **The main compiler isn't on `main` yet.** It is in a stack of open pull requests that ends at [#4064](https://github.com/atto-lang/atto-source.java/pull/4064). On `main`, only small numeric programs compile directly.
 - **It doesn't cover the whole language.** The open branch compiles Spin HTTP servers, including their actors. Other kinds of programs aren't proven.
 - **Speed so far, on that branch:** a one-minute Spin run handled 73,103 requests a second as a Native Image and 82,378 as classes on the JVM. The target is 60,000.
+- **The jar isn't packaged yet.** The compiler writes a class folder, which runs with the Atto runtime classes and a small native library. A compiled Spin server started and answered requests this way on standard Temurin 25, and loaded no Truffle or Graal classes. The classes target Java 22 or newer.
 - Startup time and memory for a small CLI haven't been measured.
-- **The Truffle interpreter is still here.** It stays until the direct compiler is on `main` and runs what the interpreter runs there today. Send new interpreter work to [atto-source.graal](https://github.com/atto-lang/atto-source.graal).
+- **`main` still runs most programs with the old Truffle interpreter.** It stays until the direct compiler is on `main` and runs what the interpreter runs there today. Send new interpreter work to [atto-source.graal](https://github.com/atto-lang/atto-source.graal).
 
 ## Build and run
 
-Use Oracle GraalVM 25.3.4.1. With an older GraalVM 25, Truffle fails its version check and falls back to an interpreter with no optimizer.
+Use Oracle GraalVM 25.3.4.1 to build this repository and its Native Images.
 
 ```sh
 mvn -DskipTests package dependency:build-classpath -Dmdep.outputFile=target/classpath.txt
