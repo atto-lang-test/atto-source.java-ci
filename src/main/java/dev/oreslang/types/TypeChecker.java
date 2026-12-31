@@ -6040,6 +6040,9 @@ public final class TypeChecker {
                 }
                 return Primitive.STRING;
             }
+            if (isStringFromCodepoints(call, env)) {
+                return typeStringFromCodepoints(call, env, generics, self);
+            }
             String integerIntrinsic = integerIntrinsicName(call, env);
             if (integerIntrinsic != null) {
                 return typeIntegerIntrinsicCall("Integer", integerIntrinsic, call, env, generics, self);
@@ -9821,6 +9824,36 @@ public final class TypeChecker {
             case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
             default -> null;
         };
+    }
+
+    /**
+     * {@code String.from_codepoints(points)}, a sealed intrinsic. A local,
+     * import, module or class named String takes precedence.
+     */
+    private boolean isStringFromCodepoints(Ast.CallExpr call, Env env) {
+        return call.callee() instanceof Ast.MemberExpr member
+                && member.member().equals("from_codepoints")
+                && member.receiver() instanceof Ast.NameExpr owner
+                && owner.name().equals("String")
+                && env.lookup("String") == null
+                && !importedNames.contains("String")
+                && !modules.containsKey("String")
+                && findClass("String") == null;
+    }
+
+    /** Borrows an {@code Array<int>} and returns {@code Result<String, Error>}. */
+    private Type typeStringFromCodepoints(
+            Ast.CallExpr call, Env env, Set<String> generics, Type self) {
+        if (call.typeArgumentsPresent()) {
+            throw new IllegalArgumentException("String.from_codepoints does not accept type arguments");
+        }
+        if (call.arguments().size() != 1
+                || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
+            throw new IllegalArgumentException("String.from_codepoints expects exactly one Array<int> argument");
+        }
+        requireAssignable(deref(typeOf(call.arguments().getFirst(), env, generics, self)),
+                new ListType(Primitive.INT), "String.from_codepoints argument");
+        return new Named("Result", List.of(Primitive.STRING, new Named("Error", List.of())));
     }
 
     /** Sealed Math unary namespace; lexical/imported/user Math always wins. */
