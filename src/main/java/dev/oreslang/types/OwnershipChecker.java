@@ -378,6 +378,11 @@ public final class OwnershipChecker {
             if (checker.hasLinkedOwnershipSignature(fn)) checker.linkedImportedFunctions.put(local, fn);
         });
         checker.linkModules(linkedModules);
+        for (Ast.FunctionDecl fn : linkedFunctions(linkedModules, linkedFunctions)) {
+            for (Ast.Param param : fn.parameters()) {
+                if (linkedReads.contains(param)) checker.importedReadLoans.add(param);
+            }
+        }
         checker.validate(program);
         if (exportedModes != null && !exportedModes.equals(
                 exportedMethodModes(program, checker.exportedMethodReads()))) {
@@ -385,6 +390,17 @@ public final class OwnershipChecker {
         }
         checker.publishTaskAdmissions();
         return program;
+    }
+
+    private static List<Ast.FunctionDecl> linkedFunctions(
+            Map<String, Ast.ModuleDecl> modules, Map<String, Ast.FunctionDecl> named) {
+        List<Ast.FunctionDecl> found = new ArrayList<>(named.values());
+        for (Ast.ModuleDecl module : modules.values()) {
+            for (Ast.Decl declaration : module.declarations()) {
+                if (declaration instanceof Ast.FunctionDecl fn) found.add(fn);
+            }
+        }
+        return found;
     }
 
     /** Public signatures of imported modules, by local alias. Their bodies are not checked here. */
@@ -892,6 +908,8 @@ public final class OwnershipChecker {
     public static final class MethodExports {
         private final OwnershipChecker checker;
         private final List<Ast.MethodDecl> linked = new ArrayList<>();
+        private final List<Ast.Param> linkedParams = new ArrayList<>();
+        private boolean readsKnown;
 
         public MethodExports(Ast.Program source, Map<String, Ast.ClassDecl> linkedClasses,
                              Map<String, Ast.ModuleDecl> linkedModules,
@@ -904,6 +922,8 @@ public final class OwnershipChecker {
             linkedClasses.values().forEach(klass -> linked.addAll(klass.methods()));
             // A method that forwards an array to an imported read-only formal reads it too.
             checker.linkModules(linkedModules);
+            linked.forEach(method -> linkedParams.addAll(method.parameters()));
+            linkedFunctions(linkedModules, Map.of()).forEach(fn -> linkedParams.addAll(fn.parameters()));
         }
 
         /**
@@ -930,9 +950,20 @@ public final class OwnershipChecker {
             return added;
         }
 
-        /** Call after addWriters has settled: an argument that is written is not a read. */
-        public Set<Ast.Param> reads() {
-            return checker.exportedMethodReads();
+        /**
+         * Adds to {@code reads} each public parameter of this unit that is only read, given
+         * the imported ones already there. Returns whether it added any; repeat as for
+         * addWriters. Call after that has settled: an argument that is written is not a read.
+         */
+        public boolean addReads(Set<Ast.Param> reads) {
+            boolean news = !readsKnown;
+            for (Ast.Param param : linkedParams) {
+                if (reads.contains(param)) news |= checker.importedReadLoans.add(param);
+            }
+            if (!news) return false;
+            readsKnown = true;
+            checker.implicitBorrowParams = null;
+            return reads.addAll(checker.exportedMethodReads());
         }
     }
 
@@ -940,6 +971,14 @@ public final class OwnershipChecker {
         Set<Ast.Param> reads = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         for (var module : checkedProgram.modules()) {
             for (var decl : module.declarations()) {
+                if (decl instanceof Ast.FunctionDecl fn && fn.visibility() == Ast.Visibility.PUBLIC
+                        && hasLinkedOwnershipSignature(fn)) {
+                    if (implicitBorrowParams == null) computeImplicitBorrowParams();
+                    for (var param : fn.parameters()) {
+                        Ast.Param loan = implicitBorrowParams.get(param);
+                        if (loan != null && !loan.type().mutableBorrow()) reads.add(param);
+                    }
+                }
                 if (!(decl instanceof Ast.ClassDecl klass) || klass.visibility() != Ast.Visibility.PUBLIC
                         || klass.actorKind() != Ast.ActorKind.NONE || !klass.genericParameters().isEmpty()) continue;
                 for (var method : klass.methods()) {
@@ -961,6 +1000,9 @@ public final class OwnershipChecker {
         List<Boolean> modes = new ArrayList<>();
         for (var module : program.modules()) {
             for (var decl : module.declarations()) {
+                if (decl instanceof Ast.FunctionDecl fn && fn.visibility() == Ast.Visibility.PUBLIC) {
+                    for (var param : fn.parameters()) modes.add(reads.contains(param));
+                }
                 if (!(decl instanceof Ast.ClassDecl klass) || klass.visibility() != Ast.Visibility.PUBLIC) continue;
                 for (var method : klass.methods()) {
                     if (method.visibility() == Ast.Visibility.PUBLIC) {
@@ -989,10 +1031,10 @@ public final class OwnershipChecker {
     private Set<Ast.Param> implicitBorrowOwnedByOverride;
 
     private Ast.Param effectiveParam(Ast.Param param) {
-        if (foreignParams.contains(param)) return param;
         if (implicitBorrowParams == null) computeImplicitBorrowParams();
         Ast.Param byIdentity = implicitBorrowParams.get(param);
         if (byIdentity != null) return byIdentity;
+        if (foreignParams.contains(param)) return param;
         if (implicitBorrowDeclared.containsKey(param)) return param;
         if (implicitBorrowAmbiguous.contains(param)) return param;
         return implicitBorrowByValue.getOrDefault(param, param);
@@ -1028,6 +1070,12 @@ public final class OwnershipChecker {
             implicitBorrowDeclared.put(candidate.getKey(), candidate.getKey());
             implicitBorrow(candidate.getKey(), candidate.getValue());
         }
+        // Install only exact formal identities mapped by the linker. Do not
+        // let unrelated equal-looking local signatures opt into this proof.
+        for (Ast.Param param : importedReadLoans) {
+            implicitBorrowParams.put(param, new Ast.Param(
+                    Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false));
+        }
         // Fixed point: a parameter passed on to an owned formal is itself
         // consumed, so it is owned too. Demotion is monotone, so this ends.
         boolean changed = true;
@@ -1041,17 +1089,6 @@ public final class OwnershipChecker {
                                         arrayForwards.getOrDefault(param, Set.of())))) {
                     implicitBorrowParams.remove(param);
                     changed = true;
-                }
-            }
-        }
-        // Install only exact formal identities mapped by the linker. Do not
-        // let unrelated equal-looking local signatures opt into this proof.
-        for (var klass : linkedClassLayouts) {
-            for (var method : klass.methods()) {
-                for (var param : method.parameters()) {
-                    if (!importedReadLoans.contains(param)) continue;
-                    implicitBorrowParams.put(param, new Ast.Param(
-                            Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false));
                 }
             }
         }
@@ -5328,9 +5365,9 @@ public final class OwnershipChecker {
                 return new ValueInfo(callResult, kindOfType(callResult), null);
             }
             if (klass == null && concreteReceiver != null) {
-                ResolvedInterfaceMethod slot = findInterfaceMethod(
+                ResolvedInterfaceMethod resolved = findInterfaceMethod(
                         concreteReceiver, member.member(), call.arguments().size(), new HashSet<>());
-                if (slot != null) return checkInterfaceCall(call, member, slot, scope);
+                if (resolved != null) return checkInterfaceCall(call, member, resolved, scope);
             }
         }
 
