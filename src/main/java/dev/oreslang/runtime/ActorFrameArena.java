@@ -21,6 +21,7 @@ final class ActorFrameArena {
     private static final class Stack {
         Frame top;
         boolean suspended;
+        boolean denied;
     }
     // Leaf token: capabilities never retain the arena or other frame payloads.
     private final Object arenaIdentity = new Object();
@@ -81,7 +82,7 @@ final class ActorFrameArena {
     synchronized ExecutionContext newActorTaskExecution(long schedulerDomain, ExecutionContext parent) {
         if (schedulerDomain <= 0) throw new IllegalArgumentException("invalid scheduler domain");
         if (parent != null && (parent.id().runtimeDomain() != schedulerDomain
-                || !issued.containsKey(parent)))
+                || !issued.containsKey(parent) || issued.get(parent).denied))
             throw new SecurityException("parent execution is not exactly issued in this arena");
         long parentExecution = parent == null ? 0 : parent.id().execution();
         requireExecutable();
@@ -104,7 +105,7 @@ final class ActorFrameArena {
     private Stack stack(ExecutionContext e) {
         domain(e);
         Stack s = issued.get(e);
-        if (s == null) throw new SecurityException("unissued or settled execution");
+        if (s == null || s.denied) throw new SecurityException("unissued, denied or settled execution");
         return s;
     }
     private Stack top(ExecutionContext e, FrameRef f) {
@@ -117,6 +118,28 @@ final class ActorFrameArena {
         if (offset < 0 || length < 0 || offset > f.bytes.length || length > f.bytes.length - offset)
             throw new IndexOutOfBoundsException("frame bounds");
     }
+    /**
+     * A fresh scheduler execution can fail before its first guest instruction.
+     * Check the aggregate limits under the publication lock, before raw push
+     * could poison the entire arena. The scheduler terminates the rejected
+     * execution. Already suspended callers still own their charged frames
+     * and must be able to unwind their defers on the authenticated carrier.
+     */
+    synchronized FrameRef admitSourceRoot(ExecutionContext e, int size) {
+        Stack s = stack(e);
+        requireExecutable();
+        if (s.top != null || s.suspended) throw protocol();
+        if (size <= 0) throw new IllegalArgumentException("invalid source root size");
+        if (frames == maxFrames || size > maxBytes - usedBytes) {
+            // An already issued ticket remains reserved until quiescence, but can
+            // never acquire a frame or create children, even after a refund.
+            s.denied = true;
+            String limit = frames == maxFrames ? "frame count" : "frame bytes";
+            throw new LogicalStackOverflowException("actor-source-task/" + limit, frames, frames, false);
+        }
+        return push(e, size);
+    }
+
     synchronized FrameRef push(ExecutionContext e, int size) {
         return pushInitialized(e, size, null);
     }
