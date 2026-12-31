@@ -67,32 +67,55 @@ The test is intentionally run only under full Java/Truffle dependency compilatio
 
 Keep this PR draft; execute pinned JDBC and real ActorRuntime tests on an approved runner before merger.
 
-## Durable actor crash test (2026-12-31)
+## Event-sourced actors written in Atto (2026-12-31)
 
-`DurableActorCrashTest` runs a bank account actor in its own process, kills that
-process with SIGKILL and starts a new owner on the same SQLite file.
+A durable actor can now be declared in Atto and compiled to a class file:
 
-| Case | Result required |
-|---|---|
-| Killed after commit, before the reply | The retry returns the original receipt; no second event |
-| Killed before commit | The retry applies the command once |
-| Old owner wakes up after a new one started | Its write is refused with `STALE_EPOCH` |
-| Operation ID reused for another request | `OP_ID_CONFLICT`; nothing changes |
-| Killed at random moments in a stream of commands | Every command is stored exactly once |
+```sh
+java -cp ... dev.oreslang.launcher.OresMain --event-sourced-actor-v1 bank_account.atto -o DIRECTORY
+```
 
-**Order of steps.** The owner looks the operation ID up *before* it decides. The
-store refuses a retry that carries a recomputed result, so deciding first turns a
-valid retry into an error. `ActorRuntimeCommandPersistenceIntegrationTestMain`
-did that and had failed since #3349; it now sends the recorded result.
+The complete example is `src/test/resources/durable-actor/bank_account.atto`. It
+declares one `int` of state and two pure functions: `decide` turns a command
+into events or refuses it, and `apply_event` folds one event into the state.
 
-**What is Atto.** `decide` and `apply_event` are Atto functions
-(`src/test/resources/durable-actor/bank_account.atto`), compiled to a class file
-before the first process starts. The actor, the store and the order of steps are
-Java host code.
+`EventSourcedActorSourceV1` compiles it. `EventSourcedActorV1` runs it and fixes
+the order of steps:
 
-**Not covered.** An event-sourced actor declared in Atto source, power loss
-(SIGKILL keeps the kernel's file cache), several nodes, Native Image, and stored
-receipts for refused commands: a refusal is not recorded, so a retry decides again.
+1. Fence older owners, then replay every stored event.
+2. Look the operation ID up. If it is stored, return the original result.
+3. Call `decide`.
+4. Call `apply_event` on the new events, in memory. If that overflows, refuse the
+   command. Otherwise the event would be stored and every later replay would fail.
+5. Store the events and the resulting state in one transaction.
+6. Publish the new state and reply.
 
-To repeat a random run, pass `-Ddurable.crash.seed=N -Ddurable.crash.kills=N`.
-Timing also depends on the machine, so a seed does not reproduce a run exactly.
+One command is in flight at a time. At most 256 more can wait.
+
+What the compiler accepts:
+
+- State, command and event are `int`, and the error is a `string`. The signatures
+  must match exactly. Other types and members, such as `receive`, are rejected.
+- Bodies can use `const`, `if`, `return`, `+ - *`, comparisons and boolean
+  operators. They cannot call anything, so they cannot have effects.
+- Constant overflow is rejected with `E_CONST_OVERFLOW`. Overflow at run time
+  refuses the command with `ArithmeticOverflowError`.
+
+What callers need to know:
+
+- `OUTCOME_UNKNOWN` means the command may be stored. The actor stops. Ask the next
+  owner with the same operation ID and the same command.
+- Refusals and empty decisions are not stored, so a retry decides again and can
+  get a different answer.
+- The host must authenticate the tenant and the entity, and give each owner a
+  higher epoch than the one before. Two owners with the same epoch are not fenced
+  from each other.
+- Replay reads the whole stream. There are no snapshots yet.
+- Building an actor needs a full JDK, because the compiler uses `javac`.
+
+`EventSourcedActorV1Test` covers the compiler and the runtime.
+`DurableActorCrashTest` runs the example in its own process, kills it with SIGKILL
+between the steps and at random moments, and recovers in a new process. To repeat
+a random run, pass `-Ddurable.crash.seed=N -Ddurable.crash.kills=N`.
+
+Not covered: power loss, Native Image, and owners on different machines.
