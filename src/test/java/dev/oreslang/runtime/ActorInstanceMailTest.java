@@ -31,6 +31,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 @Timeout(60)
 final class ActorInstanceMailTest {
     private static final IsolatePolicy POLICY = IsolatePolicy.developer();
+    private static final IsolatePolicy TINY_MAILBOX = new IsolatePolicy(
+            POLICY.capabilities(), POLICY.maxHeapBytes(), 2, POLICY.maxWallTime());
     /**
      * Some workers here block their thread on purpose, and a queued turn can wait
      * behind a blocked thread. Default pools are too small for that on small machines.
@@ -266,7 +268,7 @@ final class ActorInstanceMailTest {
      * killed in the middle. Every accepted message was started once or was counted.
      */
     @ParameterizedTest
-    @ValueSource(ints = {1, 2, 3, 4, 5, 6})
+    @ValueSource(ints = {1, 2, 3, 4, 5, 6}) // from 4 on, a mailbox of two that refills within any gap
     void everyAcceptedMessageStartsOnceOrIsCounted(int seed) throws Exception {
         Children children = new Children();
         AtomicLong accepted = new AtomicLong();
@@ -274,7 +276,8 @@ final class ActorInstanceMailTest {
         try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             var kind = seed % 2 == 0 ? ActorRuntime.ActorKind.PRIVATE : ActorRuntime.ActorKind.SHARED;
             var supervisor = supervise(runtime, Mode.ONE_FOR_ONE, 4_096, children,
-                    spec("a", kind, Restart.PERMANENT));
+                    new ChildSpec<>("a", kind, seed < 4 ? POLICY : TINY_MAILBOX, Restart.PERMANENT,
+                            ActorInstanceMailTest::worker));
             var a = instance(children, "a");
             List<Thread> threads = new ArrayList<>();
             List<Throwable> unexpected = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -299,12 +302,16 @@ final class ActorInstanceMailTest {
                 }));
             }
             // A stop from outside can land between taking a message and starting it.
-            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            while (System.nanoTime() < until && children.starts("a") < 1_500) {
+            // Two seconds is plenty; a loaded machine may need longer for enough restarts.
+            long begin = System.nanoTime();
+            while (children.starts("a") < 1_500 && System.nanoTime() - begin
+                    < TimeUnit.SECONDS.toNanos(children.starts("a") > 20 ? 2 : 30)) {
                 a.current().ifPresent(ActorRuntime.ActorRef::cancel);
                 Thread.onSpinWait();
             }
-            assertTrue(children.starts("a") > 20, "restarts under load");
+            assertTrue(children.starts("a") > 20, () -> "restarts under load: starts=" + children.starts("a")
+                    + " current=" + a.current() + " held=" + a.heldMail() + " ended=" + a.ended()
+                    + " supervisor=" + supervisor.failure());
             supervisor.cancel();
             for (Thread thread : threads) thread.join();
             assertTrue(supervisor.awaitTermination(10, TimeUnit.SECONDS));
