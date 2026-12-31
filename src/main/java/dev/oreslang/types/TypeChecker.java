@@ -6420,6 +6420,9 @@ public final class TypeChecker {
                     && streamCall.receiver() instanceof Ast.NameExpr streamFactory
                     && isBuiltinStreamName(streamFactory.name())
                     && env.lookup("Stream") == null) {
+                if (streamCall.member().equals("merge") || streamCall.member().equals("zip")) {
+                    return checkStreamCombination(call, streamCall.member(), env, generics, self);
+                }
                 if (!streamCall.member().equals("from_ch")) {
                     throw new IllegalArgumentException("unknown Stream member " + streamCall.member());
                 }
@@ -13753,6 +13756,43 @@ public final class TypeChecker {
         return new Named("Stream", List.of(result));
     }
 
+    /** Stream.merge([a, b]) keeps one element type; Stream.zip(a, b) builds a tuple. */
+    private Type checkStreamCombination(
+            Ast.CallExpr call, String operation, Env env, Set<String> generics, Type self) {
+        String op = "Stream." + operation;
+        if (call.typeArgumentsPresent()) {
+            throw new IllegalArgumentException(op + " does not accept call-site type arguments");
+        }
+        if (call.arguments().stream().anyMatch(argument ->
+                argument instanceof Ast.SpreadExpr || argument instanceof Ast.NamedArgExpr)) {
+            throw new IllegalArgumentException(op + " requires positional arguments");
+        }
+        if (operation.equals("merge")) {
+            if (call.arguments().size() != 1) {
+                throw new IllegalArgumentException(op + " expects one list of Streams");
+            }
+            Type input = deref(typeOf(call.arguments().getFirst(), env, generics, self));
+            if (input instanceof ListType list && isStreamType(list.element())) return list.element();
+            throw new IllegalArgumentException(op + " expects a nonempty List<Stream<T>> with one element type; got " + input);
+        }
+        if (call.arguments().size() < 2) {
+            throw new IllegalArgumentException(op + " expects two or more Streams");
+        }
+        List<Type> elements = new ArrayList<>(call.arguments().size());
+        for (Ast.Expr argument : call.arguments()) {
+            Type stream = deref(typeOf(argument, env, generics, self));
+            if (!isStreamType(stream)) {
+                throw new IllegalArgumentException(op + " expects Stream arguments; got " + stream);
+            }
+            elements.add(((Named) stream).arguments().getFirst());
+        }
+        return new Named("Stream", List.of(new Tuple(elements)));
+    }
+
+    private static boolean isStreamType(Type type) {
+        return type instanceof Named named && named.name().equals("Stream") && named.arguments().size() == 1;
+    }
+
     private static Type streamValueType(Type type) {
         if (type instanceof StringLiteral) return Primitive.STRING;
         if (type instanceof dev.oreslang.types.Types.BoolLiteral) return Primitive.BOOL;
@@ -17317,6 +17357,14 @@ public final class TypeChecker {
                     "non-generic built-in type '" + ref.name() + "' cannot accept type arguments");
         }
 
+        if (isBuiltinStreamName(ref.name()) && !generics.contains("Stream")) {
+            if (ref.inferArguments() || ref.arguments().size() != 1) {
+                throw new IllegalArgumentException("Stream requires exactly one explicit type argument");
+            }
+            Type streamed = resolve(ref.arguments().getFirst(), generics, self);
+            validateChannelPayloadType(streamed, "Stream<T>");
+            return new Named("Stream", List.of(streamed));
+        }
         if (Set.of("BoundedQueue", "QueueTicket", "QueuePush", "QueuePop").contains(ref.name()) && findClass(ref.name()) == null) {
             if (ref.name().equals("QueueTicket")) {
                 if (ref.inferArguments() || !ref.arguments().isEmpty()) throw new IllegalArgumentException("QueueTicket requires no type arguments");
@@ -17330,14 +17378,6 @@ public final class TypeChecker {
             return new Named(ref.name(), List.of(element));
         }
 
-        if (isBuiltinStreamName(ref.name()) && !generics.contains("Stream")) {
-            if (ref.inferArguments() || ref.arguments().size() != 1) {
-                throw new IllegalArgumentException("Stream requires exactly one explicit type argument");
-            }
-            Type streamed = resolve(ref.arguments().getFirst(), generics, self);
-            validateChannelPayloadType(streamed, "Stream<T>");
-            return new Named("Stream", List.of(streamed));
-        }
         return switch (ref.name()) {
             case "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "int", "uint", "bigint" -> Primitive.INT;
             case "f32", "f64", "float" -> Primitive.FLOAT;

@@ -507,7 +507,7 @@ final class StdAsyncCompositionTest {
     /** No consumer: limit (2) + output capacity (1) items are taken; the producer then stalls. */
     @Test
     void channelStageBackpressuresItsProducer() throws Exception {
-        assertEquals("produced=3", run("""
+        assertEquals("produced=3|123|stage=3", run("""
                 // Nobody reads `output` (capacity 1). With limit 2 the stage may hold at most
                 // 2 items in flight plus 1 buffered result: the rendezvous producer must stall
                 // after 3 items instead of the stage buffering everything.
@@ -544,6 +544,15 @@ final class StdAsyncCompositionTest {
                   }
                   producer.cancel();
                   await producer.get_done();
+                  // Finish the stage: a pending channel operation left at exit
+                  // keeps its process-wide registration.
+                  input.close();
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(readch output);
+                  stdio.stdout.write(readch output);
+                  stdio.stdout.write(readch output);
+                  stdio.stdout.write("|stage=");
+                  stdio.stdout.write(await stage);
                 }
                 """));
     }
