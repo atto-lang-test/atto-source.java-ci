@@ -676,8 +676,9 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             this.checkpoint = checkpoint.clone();
         }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) throws Exception {
+        @Override public ActorRuntime.ActorOwnedGuestState initializeActorWithArgs(
+                String type, ActorRuntime.ActorContext<Object> context, List<Object> arguments) throws Exception {
+            if (!arguments.isEmpty()) throw new SecurityException("a restored actor takes no startup arguments");
             byte[] once = checkpoint;
             checkpoint = null;
             return delegate.restoreActorState(type, Objects.requireNonNull(once, "checkpoint already used"), context);
@@ -717,8 +718,8 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             handoff.checkpoint = snapshot;
             return moved;
         }
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) {
+        @Override public ActorRuntime.ActorOwnedGuestState initializeActorWithArgs(
+                String type, ActorRuntime.ActorContext<Object> context, List<Object> arguments) {
             throw new IllegalStateException("a handed-off actor is never started");
         }
         @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
