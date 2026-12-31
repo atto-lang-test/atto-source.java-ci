@@ -5832,11 +5832,19 @@ public final class TypeChecker {
                     Env.Binding binding = env.lookup(name);
                     if (binding == null) return null;
                     Type type = binding.type();
-                    if (type == Primitive.INT) return "int";
+                    if (type == Primitive.INT) {
+                        // The checked guard may return a capture or use it in
+                        // int arithmetic. Erased numeric types cannot attest
+                        // an exact source width in the closed AOT profile.
+                        if (closedAotNominals && !"int".equals(strictNumericName(env.lookupStrictSourceType(name))))
+                            return null;
+                        return "int";
+                    }
                     if (type == Primitive.BOOL || type instanceof Types.BoolLiteral) return "bool";
                     if (type == Primitive.STRING || type instanceof Types.StringLiteral) return "String";
                     return null;
                 });
+                if (closedAotNominals && result.equals("int")) checkedAotBuiltinIntScopes.put(runtime, env);
                 return resolve(Ast.TypeRef.simple(result), generics, self);
             }
             if (runtime.operation().equals(Ast.VerifiedI64.CHECK_REFINEMENT)) {
@@ -8294,6 +8302,8 @@ public final class TypeChecker {
             if (member.receiver() instanceof Ast.NameExpr clockName && clockName.name().equals("process")
                     && env.lookup("process") == null
                     && (member.member().equals("monotonic_ns") || member.member().equals("unix_ms"))) {
+                if (closedAotNominals && canonicalStdoutRoot(clockName.name(), env))
+                    checkedAotBuiltinIntCallableScopes.put(member, env);
                 return new Function(List.of(), Primitive.INT);
             }
             if (member.receiver() instanceof Ast.NameExpr root
