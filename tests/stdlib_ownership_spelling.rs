@@ -171,7 +171,7 @@ fn declared_with_an_operator(line: &str) -> usize {
 /// at calls only. These parameters still carry one because a compiler that passes
 /// the unit's guest does not accept the new form yet. Lower a number when you
 /// convert a parameter. Do not raise one.
-const OPERATORS_LEFT_IN_SIGNATURES: [(&str, usize); 16] = [
+const OPERATORS_LEFT_IN_SIGNATURES: [(&str, usize); 14] = [
     ("stdlib/actor/actor_heap.atto", 2),
     ("stdlib/alloc/box.atto", 2),
     ("stdlib/alloc/option_with.atto", 11),
@@ -179,11 +179,9 @@ const OPERATORS_LEFT_IN_SIGNATURES: [(&str, usize); 16] = [
     ("stdlib/alloc/result_with.atto", 10),
     ("stdlib/alloc/set.atto", 21),
     ("stdlib/alloc/slab.atto", 2),
-    ("stdlib/alloc/string.atto", 6),
     ("stdlib/alloc/weak.atto", 1),
     ("stdlib/core/collection.atto", 6),
     ("stdlib/std/incremental/single_key_transaction.atto", 3),
-    ("stdlib/std/json_text_object.atto", 1),
     ("stdlib/std/policy/io.atto", 1),
     ("stdlib/std/reflect.atto", 2),
     ("stdlib/std/time.atto", 3),

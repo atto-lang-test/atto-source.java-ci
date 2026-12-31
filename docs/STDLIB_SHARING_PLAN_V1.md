@@ -315,6 +315,10 @@ In this repository (CI workflow `freestanding-library-layers.yml`):
   `cargo test`, covering 26 cases (the 19 cases from the retired Python tests
   plus domain paths, in-place outputs, lock byte compatibility and the ratio).
 
+In `generated-interfaces.yml`: the `.attoh`, `.atto.h`, `.attoabi` and `.attoi`
+files of the units in `contracts/generated-interfaces-v1.json` match what the
+pinned compiler writes. See [SHARED_STDLIB.md](SHARED_STDLIB.md#generated-interfaces).
+
 In each compiler repository, once it adopts a lock:
 
 ```sh
