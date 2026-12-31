@@ -19,14 +19,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
 import static dev.oreslang.runtime.AttoActorCohortGuestTest.SALT;
-import static dev.oreslang.runtime.AttoActorCohortGuestTest.V1;
-import static dev.oreslang.runtime.AttoActorCohortGuestTest.V1_SLOW;
-import static dev.oreslang.runtime.AttoActorCohortGuestTest.V2;
-import static dev.oreslang.runtime.AttoActorCohortGuestTest.V3_UNHEALTHY;
-import static dev.oreslang.runtime.AttoActorCohortGuestTest.V4_NEW_FIELD;
 import static dev.oreslang.runtime.AttoActorCohortGuestTest.assertAssignment;
 import static dev.oreslang.runtime.AttoActorCohortGuestTest.await;
-import static dev.oreslang.runtime.AttoActorCohortGuestTest.counter;
 import static dev.oreslang.runtime.AttoActorCohortGuestTest.nextOutput;
 import static dev.oreslang.runtime.deploy.AttoDeployRouteV1.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -38,19 +32,53 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @Timeout(120)
 final class AttoActorCanaryGuestTest {
-    /** Counts double, and crashes on 7. */
-    private static final String V2_CRASHES_ON_7 = counter("", """
-                self.count = self.count + mail.value + mail.value;
-                self.send(self.count + 0 / (mail.value - 7));""");
-    /** Announces the turn, is busy for mail.value iterations, then crashes. */
-    private static final String V1_SLOW_CRASH = counter("", """
-                self.send(0);
-                let int i = mail.value;
-                loop {
-                  if i <= 0 then break; fi
-                  i = i - 1;
+    /**
+     * State is reached only through handle_state, as atto-platform-conformance
+     * actors/fail/189 requires. {@code before} runs first; {@code reply} sees
+     * the new count as {@code total}.
+     */
+    private static String counter(String moreState, String before, String added, String reply) {
+        return """
+                define actor Counter as
+                  state {
+                    let int count: 0
+                %s
+                  }
+
+                  receive(ActorMail<int> mail): void {
+                %s
+                    self.handle_state(critical-write |s| -> { s.count = s.count + %s; });
+                    val total = self.handle_state(critical-read |s| -> s.count);
+                    self.send(%s);
+                    return;
+                  }
+                end
+
+                pub routine main(): void {
+                  return;
                 }
-                self.send(1 / i);""");
+                """.formatted(moreState, before, added, reply);
+    }
+
+    /** Announces the turn with 0, then is busy for mail.value iterations. */
+    private static final String BUSY_LOOP = """
+                    self.send(0);
+                    let int i = mail.value;
+                    loop {
+                      if i <= 0 then break; fi
+                      i = i - 1;
+                    }
+            """;
+    private static final String V1 = counter("", "", "mail.value", "total");
+    /** Counts double. */
+    private static final String V2 = counter("", "", "mail.value + mail.value", "total");
+    private static final String V2_CRASHES_ON_7 =
+            counter("", "", "mail.value + mail.value", "total + 0 / (mail.value - 7)");
+    private static final String V3_UNHEALTHY = counter("", "", "mail.value", "0 - total");
+    private static final String V4_NEW_FIELD = counter("    let int bonus: 1000", "", "mail.value",
+            "total + self.handle_state(critical-read |s| -> s.bonus)");
+    private static final String V1_SLOW = counter("", BUSY_LOOP, "1", "total");
+    private static final String V1_SLOW_CRASH = counter("", BUSY_LOOP, "1", "total / i");
 
     private static CanaryPolicy policy(long minSamples, long maxTicks, long maxFailures,
                                        Predicate<AttoActorCohortV1.Member> healthy, Integer... steps) {
