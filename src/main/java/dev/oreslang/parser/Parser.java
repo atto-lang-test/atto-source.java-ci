@@ -630,7 +630,7 @@ public final class Parser {
         this.singletonCheckOnly = singletonCheckOnly;
         this.attoCallableVersion = version;
         this.canonicalAttoSource = canonicalAttoSource;
-        this.tokens = List.copyOf(lowerStateContainers(tokens, stateContainerRanges));
+        this.tokens = List.copyOf(lowerStateContainers(DottedModuleNames.join(tokens), stateContainerRanges));
         // A public parser must not trust an externally supplied Token stream to
         // have come from Lexer. In particular, a synthesized IDENT("unsafe")
         // must not bypass the same G0 admission gate as ordinary source text.
@@ -2035,28 +2035,29 @@ public final class Parser {
 
     private Ast.ModuleDecl parseModule(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
         rejectModuleCompilerAnnotations(annotations);
-        String name = consume(IDENT, "expected flat module name").lexeme();
+        // DottedModuleNames has already joined `foo.bar.baz` into one IDENT.
+        String name = consume(IDENT, "expected module name").lexeme();
         if (ROOT_MODULE.equals(name)) {
             throw error(previous(), "module name '" + ROOT_MODULE + "' is reserved for file-root declarations");
         }
-        if (name.equals(ROOT_MODULE)) {
-            throw error(previous(), "module name '" + ROOT_MODULE + "' is reserved for file-root declarations");
+        if (check(DOT)) throw error(peek(), "expected an identifier after '.' in module name");
+        if (name.chars().filter(c -> c == '.').count() >= DottedModuleNames.MAX_COMPONENTS) {
+            throw error(previous(), "module name exceeds " + DottedModuleNames.MAX_COMPONENTS + " components");
         }
-        if (check(DOT)) throw error(peek(), "modules cannot be nested or dotted");
         List<Ast.TypeRef> contracts = match(CONFORMS) ? parseTypeRefList() : List.of();
-        // Canonical module syntax is "define module Name as ... end".
+        // "define module Name as ... end" or "define module Name { ... }".
         // Keep the pre-"as" spelling accepted while existing source migrates.
-        match(AS);
+        Token.Type closing = !match(AS) && match(LBRACE) ? RBRACE : END;
         List<Ast.Decl> declarations = new ArrayList<>();
         List<ForwardType> enclosing = moduleForwards;
         List<ForwardType> forwards = new ArrayList<>();
         moduleForwards = forwards;
         try {
-            while (!check(END) && !check(EOF)) {
+            while (!check(closing) && !check(EOF)) {
                 Ast.Decl declaration = parseModuleMember();
                 if (declaration != null) declarations.add(declaration);
             }
-            consume(END, "expected 'end' to close module " + name);
+            consume(closing, "expected '" + (closing == END ? "end" : "}") + "' to close module " + name);
             validateForwardTypes(forwards, declarations, "module " + name);
         } finally {
             moduleForwards = enclosing;

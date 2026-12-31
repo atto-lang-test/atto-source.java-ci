@@ -35,10 +35,11 @@ final class IncrementalFunctorStaticTest {
                 fnc x(): void { return; }
                 """).namespace());
 
-        assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
+        // A dotted name is still one flat module, not a nested one.
+        assertEquals("company.payments", Parser.parse("""
                 define module company.payments
                 end
-                """));
+                """).modules().getFirst().name());
 
         assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
                 define module outer
