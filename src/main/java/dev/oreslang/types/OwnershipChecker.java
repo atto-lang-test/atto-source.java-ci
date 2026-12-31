@@ -9039,7 +9039,7 @@ public final class OwnershipChecker {
                 || scope.lookup("Integer") != null || modules.contains("Integer")
                 || importedFncs.contains("Integer") || findClass("Integer") != null) return null;
         return switch (member.member()) {
-            case "rem", "mod", "pow", "bitXor", "abs", "neg" -> Ast.TypeRef.simple("int");
+            case "rem", "mod", "div_trunc", "pow", "bitXor", "abs", "neg" -> Ast.TypeRef.simple("int");
             case "toFloatExact" -> Ast.TypeRef.simple("float");
             default -> null;
         };

@@ -10737,7 +10737,7 @@ public final class OresEvalRootNode extends RootNode {
                     || hostClasses.containsKey("Integer")
                     || hostFunctions.containsKey("Integer")) return null;
             return switch (member.member()) {
-                case "rem", "mod", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
+                case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
                 default -> null;
             };
         }
@@ -10807,12 +10807,19 @@ public final class OresEvalRootNode extends RootNode {
             long right = integralLong(values.get(1));
             // As with '/', a zero divisor is a guest failure in every arithmetic
             // profile; it must never escape as a host ArithmeticException.
-            if (right == 0 && (operation.equals("rem") || operation.equals("mod"))) {
+            boolean quotient = operation.equals("div_trunc");
+            if (right == 0 && (quotient || operation.equals("rem") || operation.equals("mod"))) {
                 throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
                         dev.oreslang.runtime.GuestErrorValue.divisionByZero());
             }
+            // The one quotient that does not fit in an int.
+            if (quotient && right == -1 && left == Long.MIN_VALUE) {
+                throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
+                        dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow());
+            }
             return switch (operation) {
                 case "rem" -> dev.oreslang.runtime.StrictIntegerArithmetic.rem(left, right);
+                case "div_trunc" -> dev.oreslang.runtime.StrictIntegerArithmetic.div(left, right);
                 case "mod" -> dev.oreslang.runtime.StrictIntegerArithmetic.mod(left, right);
                 case "pow" -> {
                     try {
