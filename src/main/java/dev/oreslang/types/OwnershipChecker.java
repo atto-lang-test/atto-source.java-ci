@@ -2708,7 +2708,11 @@ public final class OwnershipChecker {
                             copied = new ValueInfo(proven, ValueKind.COPY, null);
                         }
                     } else if (runtime.operation().equals("copy!!")) {
-                        throw error(E_COPY_GRAPH_UNPROVEN, "copy!! requires a proven independent value");
+                        Ast.TypeRef element = primitiveElementRead(argument, scope);
+                        if (element == null) {
+                            throw error(E_COPY_GRAPH_UNPROVEN, "copy!! requires a proven independent value");
+                        }
+                        copied = new ValueInfo(element, ValueKind.COPY, null);
                     } else if (source.type != null && withCopyEligibleClass(source.type)
                             && source.kind != ValueKind.MUT_BORROW
                             && !scope.hasLiveMutexGuard()) {
@@ -8999,6 +9003,26 @@ public final class OwnershipChecker {
                     || hasLocalTypeAliasNamed(slot.name())) return false;
         }
         return true;
+    }
+
+    /**
+     * The element type of `sequence.get(index)` when the sequence is built in
+     * and its elements are primitive Copy values; otherwise null. Such a read
+     * leaves the sequence untouched and yields an independent value.
+     */
+    private Ast.TypeRef primitiveElementRead(Ast.Expr expr, Scope scope) {
+        if (!(expr instanceof Ast.CallExpr call) || call.arguments().size() != 1
+                || call.typeArgumentsPresent()
+                || !(call.callee() instanceof Ast.MemberExpr member)
+                || !member.member().equals("get")) return null;
+        CopyPolicyProjection policy = copyProjectionPolicy(member.receiver(), scope);
+        if (policy != null && policy.noCopy()) return null;
+        Ast.TypeRef sequence = receiverType(member.receiver(), scope);
+        if (sequence != null && sequence.isBorrow()) sequence = sequence.borrowedTarget();
+        if (!isBuiltinSequence(sequence)) return null;
+        Ast.TypeRef element = sequence.arguments().getFirst();
+        return isPrimitiveCopyType(element) && isCopyType(element)
+                && !hasLocalTypeAliasNamed(element.name()) ? element : null;
     }
 
     /** A built-in growable sequence whose elements are all Copy. */

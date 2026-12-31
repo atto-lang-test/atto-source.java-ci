@@ -51,4 +51,49 @@ final class SetArrowComputedValueGuestTest {
                     () -> OresCompiler.parseAndTypeCheck(program(body)), body);
         }
     }
+
+    private static final String CHAIN = """
+            pub define class Look as
+              pub get(int i): int { return i; }
+            end
+            pub define class Chain as
+              let mut Array<int> next = new Array<int>();
+              let mut Array<bool> live = new Array<bool>();
+              let mut Array<string> names = new Array<string>();
+              let Look look = new Look();
+              pub constructor() {
+                self.next.add(1); self.next.add(2); self.next.add(42);
+                self.live.add(false); self.live.add(true); self.names.add("a");
+              }
+              pub walk(): int {
+                let int at = 0;
+                let bool ok = false;
+                for (let int i = 0; i < 3; set i <- i + 1) { set at <- self.next.get(at); }
+                set ok <- self.live.get(1);
+                let int seen = 0;
+                set seen <- self.look.get(4);
+                return ok && seen == 4 && self.next.size == 3 && self.next.get(0) == 1 ? at : 1;
+              }
+              %s
+            end
+            pub fnc main(): int { let Chain c = new Chain(); return c.walk(); }
+            """;
+
+    @Test
+    void primitiveElementReadsFromFieldsRunAsGuests() throws Exception {
+        String source = CHAIN.formatted("");
+        assertNotNull(OresCompiler.parseAndTypeCheck(source));
+        try (Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(false).build()) {
+            assertEquals(42L, context.eval(Source.newBuilder(OresLanguage.ID, source,
+                    "set-arrow-element.atto").build()).asLong());
+        }
+    }
+
+    @Test
+    void nonPrimitiveElementReadsStillNeedAProof() {
+        String method = "pub bad(): int { let string s = \"\"; set s <- self.names.get(0); return 0; }";
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> OresCompiler.parseAndTypeCheck(CHAIN.formatted(method)));
+        assertTrue(String.valueOf(failure.getMessage()).contains("E_COPY_GRAPH_UNPROVEN"), failure.getMessage());
+    }
 }
