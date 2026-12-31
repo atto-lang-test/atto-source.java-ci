@@ -1,5 +1,6 @@
 package dev.oreslang.runtime;
 
+import dev.oreslang.compiler.ActorImageCli;
 import dev.oreslang.compiler.HttpReceiveAotCompiler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -89,6 +90,18 @@ final class CompiledActorUpgradeV1Test {
             loaders.add(loader);
             return (ActorRuntime.ActorCodeExecutor) loader.loadClass(generated.binaryName())
                     .getMethod("install", SharedCodeImageStore.class, NativeHttp.class).invoke(null, store, http);
+        }
+
+        /** Compile to an image file and load it back, as an operator would. */
+        ActorImageV1.Loaded load(String source, String actor) throws Exception {
+            Path image = root.resolve("image" + builds);
+            return ActorImageV1.load(image, image(source, actor, image), store, http);
+        }
+
+        String image(String source, String actor, Path image) throws Exception {
+            Path entry = root.resolve("image-unit" + builds++ + ".atto");
+            Files.writeString(entry, source);
+            return ActorImageCli.build(entry, actor, Map.of(), image);
         }
 
         java.util.concurrent.CompletableFuture<HttpResponse<String>> start(
@@ -289,5 +302,93 @@ final class CompiledActorUpgradeV1Test {
             assertEquals(java.util.Set.of("211 v2", "241 v2"),
                     java.util.Set.of(host.answer(pool), host.answer(pool)));
         }
+    }
+
+    @Test @Timeout(60)
+    void imageLoadsIntoARunningProgramAndItsClassesAreFreedAfterwards() throws Exception {
+        try (var host = new Host()) {
+            var first = host.compile(V1, "Counter");
+            var actor = host.runtime.spawnCodeActor(ActorRuntime.ActorKind.SHARED, first, "Counter");
+            var pool = host.http.handler(first, "Counter", ActorRuntime.ActorKind.SHARED).pooled(1);
+            host.expect(actor, 201, "v1");
+            assertEquals("201 v1", host.answer(pool));
+
+            var second = switchTo(host, actor, pool, V2);
+            host.expect(actor, 211, "v2");
+            assertEquals("211 v2", host.answer(pool));
+
+            switchTo(host, actor, pool, V3);
+            host.expect(actor, 221, "v3");
+            assertEquals("221 v3", host.answer(pool));
+            for (int i = 0; second.get() != null && i < 100; i++) {
+                System.gc();
+                Thread.sleep(50);
+            }
+            assertNull(second.get(), "the replaced image is still reachable");
+            host.expect(actor, 231, "v3");
+        }
+    }
+
+    private java.lang.ref.WeakReference<ClassLoader> switchTo(Host host, ActorRuntime.ActorRef<Object> actor,
+            NativeHttp.Handler pool, String source) throws Exception {
+        var image = host.load(source, "Counter");
+        assertEquals("Counter", image.actorType());
+        assertEquals(ActorUpgrade.Outcome.COMMITTED, host.upgrade(actor, image.code()).outcome());
+        assertEquals(new NativeHttp.PoolUpgrade(1, null), pool.upgrade(image.code(), DRAIN).get(10, TimeUnit.SECONDS));
+        return new java.lang.ref.WeakReference<>(image.code().getClass().getClassLoader());
+    }
+
+    @Test @Timeout(60)
+    void unexpectedImagesAreRefused() throws Exception {
+        try (var host = new Host()) {
+            Path file = root.resolve("good");
+            String digest = host.image(V2, "Counter", file);
+            byte[] good = Files.readAllBytes(file);
+            assertEquals("Counter", ActorImageV1.load(file, digest, host.store, host.http).actorType());
+            assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> host.image(V2, "Counter", file));
+
+            // The operator named other bytes.
+            refused(host, V1.getBytes(), digest, "SHA-256 is");
+            refused(host, good, null, "SHA-256 is");
+            // The right digest of a file that is not a usable image.
+            refused(host, V1.getBytes(), "not an actor image");
+            refused(host, java.util.Arrays.copyOf(good, good.length - 1), "truncated");
+            refused(host, java.util.Arrays.copyOf(good, good.length + 1), "trailing bytes");
+            refused(host, patch(good, "Counter", "Counted"), "does not fit this program");
+            refused(host, patch(good, "ATTOIMG1", "ATTOIMG2"), "not an actor image");
+            // Compiled against a runtime with another method.
+            refused(host, patch(good, "publishCompiled", "publishCompiles"),
+                    "this program has no dev.oreslang.runtime.SharedCodeImageStore.publishCompiles");
+
+            Path outside = root.resolve("outside");
+            Files.createDirectories(outside.resolve("dev/oreslang/runtime"));
+            Files.write(outside.resolve("dev/oreslang/runtime/NativeHttp.class"), new byte[8]);
+            var error = assertThrows(IllegalArgumentException.class, () -> ActorImageV1.write(outside,
+                    "dev.oreslang.runtime.NativeHttp", "Counter", root.resolve("outside.image")));
+            assertTrue(error.getMessage().contains("is outside"), error::getMessage);
+        }
+    }
+
+    private void refused(Host host, byte[] image, String message) throws Exception {
+        refused(host, image, java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(image)), message);
+    }
+
+    private void refused(Host host, byte[] image, String digest, String message) throws Exception {
+        Path file = root.resolve("refused" + host.builds++);
+        Files.write(file, image);
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> ActorImageV1.load(file, digest, host.store, host.http));
+        assertTrue(error.getMessage().contains(message), error::getMessage);
+    }
+
+    /** Replace the first occurrence, keeping every length. */
+    private static byte[] patch(byte[] bytes, String from, String to) {
+        assertEquals(from.length(), to.length());
+        var latin = java.nio.charset.StandardCharsets.ISO_8859_1;
+        String text = new String(bytes, latin);
+        int at = text.indexOf(from);
+        assertTrue(at >= 0, from);
+        return (text.substring(0, at) + to + text.substring(at + from.length())).getBytes(latin);
     }
 }

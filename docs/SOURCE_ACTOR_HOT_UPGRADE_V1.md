@@ -75,6 +75,32 @@ between two compiled classes needs no source, AST or interpreter.
   restarted workers start on the new code. The upgrade stops at the first
   worker that rolls back, leaving a mixed pool; calling it again continues.
 
+### Loading a new version into a running program
+
+`ActorImageCli ENTRY.atto ACTOR IMAGE` compiles one actor, packs its class files
+into `IMAGE` and prints the SHA-256 of that file. The running program loads it:
+
+```java
+var image = ActorImageV1.load(path, sha256, store, http);
+pool.upgrade(image.code(), drainDeadline);                               // a worker pool
+runtime.upgrade(ref, ActorUpgrade.sourceCheckpoint(image.code())).get(); // or one actor
+```
+
+- An image holds compiled classes only. Nothing is compiled or interpreted in
+  the running program.
+- Only the bytes whose SHA-256 was given are loaded.
+- The image is refused if it calls a runtime method or field that this program
+  does not have, or if it contains a class outside `dev.oreslang.generated`.
+  Its bytecode is verified at the same time. No actor has changed by then.
+- An image's classes are collected once nothing uses them. The store keeps the
+  small identity record of each image until it closes.
+- The digest proves which image it is, not that it is safe. An image runs with
+  the authority of the program, so tenant code must not be loaded this way. It
+  belongs in its tenant VM.
+
+There is no operator command for this yet; the host program calls the API. A
+Native Image cannot load class files, so this needs a JVM.
+
 The path has not been run in a Native Image.
 
 ## Director inventory
