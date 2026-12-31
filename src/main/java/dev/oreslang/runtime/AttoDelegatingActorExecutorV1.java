@@ -1,6 +1,7 @@
 package dev.oreslang.runtime;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * An executor that behaves exactly like {@code delegate}. Subclasses override
@@ -23,21 +24,42 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
         return delegate.crossBackendImageIds(type);
     }
 
-    /** One start path, so a subclass that changes how an actor begins overrides only the other method. */
-    @Override public final ActorRuntime.ActorOwnedGuestState initializeActor(
-            String type, ActorRuntime.ActorContext<Object> context) throws Exception {
-        return initializeActorWithArgs(type, context, List.of());
+    /** Any way of starting the wrapped actor: bare, with positional arguments or with named fields. */
+    @FunctionalInterface
+    interface Start {
+        ActorRuntime.ActorOwnedGuestState on(ActorRuntime.ActorCodeExecutor executor) throws Exception;
     }
 
-    @Override public ActorRuntime.ActorOwnedGuestState initializeActorWithArgs(
+    /** The one start path. A subclass that changes how an actor begins overrides only this. */
+    ActorRuntime.ActorOwnedGuestState begin(
+            String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
+        return start.on(delegate);
+    }
+
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActor(
+            String type, ActorRuntime.ActorContext<Object> context) throws Exception {
+        return begin(type, context, executor -> executor.initializeActor(type, context));
+    }
+
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActorWithArgs(
             String type, ActorRuntime.ActorContext<Object> context, List<Object> arguments) throws Exception {
-        return delegate.initializeActorWithArgs(type, context, arguments);
+        return begin(type, context, executor -> executor.initializeActorWithArgs(type, context, arguments));
+    }
+
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActor(
+            String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+        return begin(type, context, executor -> executor.initializeActor(type, context, startup));
     }
 
     @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                                        ActorRuntime.ActorInboxMail<Object> mail,
                                        ActorRuntime.ActorContext<Object> context) throws Exception {
         delegate.receiveActor(type, state, mail, context);
+    }
+
+    @Override public void receiveFinished(String type, ActorRuntime.ActorOwnedGuestState state,
+                                          ActorRuntime.ActorContext<Object> context) throws Exception {
+        delegate.receiveFinished(type, state, context);
     }
 
     @Override public void tearDownActor(String type, ActorRuntime.ActorOwnedGuestState state,

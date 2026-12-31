@@ -274,7 +274,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef sends = qualifyType(node.sends(), scope);
         if (receives == node.receives() && emits == node.emits()
                 && sends == node.sends()) return node;
-        return new Ast.ActorMessageContract(receives, emits, sends);
+        return new Ast.ActorMessageContract(receives, emits, sends, node.initInts());
     }
 
     private Ast.ClassDecl rewriteClassDecl(Ast.ClassDecl node, Set<String> outer) {

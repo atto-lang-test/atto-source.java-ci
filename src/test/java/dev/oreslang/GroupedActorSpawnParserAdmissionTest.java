@@ -5,7 +5,7 @@ import dev.oreslang.compiler.OresCompiler;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Empty options normalize to ordinary spawn. Unimplemented option groups fail closed. */
+/** Empty profile normalizes to ordinary spawn; init is preserved and unsupported policies reject. */
 final class GroupedActorSpawnParserAdmissionTest {
     private static String program(String expr) {
         return "pub routine main(): void { val result = " + expr + "; return; }";
@@ -15,12 +15,11 @@ final class GroupedActorSpawnParserAdmissionTest {
         assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
     }
 
-    @Test void unsupportedGroupsBindToSpawnAndFailClosed() {
+    @Test void unsupportedPoliciesCannotExecute() {
         for (String expr : new String[] {
             "await spawn MyActor() with { schedule { max_parallelism = 2; affinity = sticky; } resources { heap_size = 64 * 1024 * 1024; stack_size = 64 * 1024; mailbox_capacity = 1024; } init { name = \"worker-1\"; seed = 42; } }",
             "spawn Worker() with { init { seed = compute(42); } resources { stack_size = 64; } }",
-            "spawn Worker() with { schedule { pool = shared; } }",
-            "spawn Worker() /* comment */ with { init { seed = 42; } }"
+            "spawn Worker() with { schedule { pool = shared; } }"
         }) reject(expr, "E_SPAWN_OPTIONS_UNSUPPORTED");
     }
 
@@ -49,7 +48,7 @@ final class GroupedActorSpawnParserAdmissionTest {
         StringBuilder expr = new StringBuilder("spawn Worker() with { init { ");
         for (int i = 0; i < 256; i++) expr.append("field").append(i).append(" = 1; ");
         String within = expr.toString() + "} }";
-        reject(within, "E_SPAWN_OPTIONS_UNSUPPORTED");
+        assertDoesNotThrow(() -> Parser.parse(program(within)));
         reject(expr.append("overflow = 1; } }").toString(), "E_SPAWN_OPTION_LIMIT");
     }
 

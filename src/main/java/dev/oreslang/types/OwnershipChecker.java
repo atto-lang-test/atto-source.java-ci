@@ -1212,7 +1212,8 @@ public final class OwnershipChecker {
                 Ast.Param param = candidate.getKey();
                 if (!implicitBorrowParams.containsKey(param)) continue;
                 boolean kept = !implicitBorrowParams.keySet().containsAll(arrayForwards.getOrDefault(param, Set.of()))
-                        || findClass(param.type().name()) == null && findInterface(param.type().name()) != null
+                        || (findClass(param.type().name()) == null && findInterface(param.type().name()) != null
+                                || isFrozenSharedType(param.type()))
                         && passesToOwnedFormal(candidate.getValue(), param.name());
                 if (kept) {
                     implicitBorrowParams.remove(param);
@@ -1288,7 +1289,8 @@ public final class OwnershipChecker {
                     Ast.TypeRef type = formal.type();
                     if (type != null && !type.isBorrow() && !formal.structural()
                             && (findClass(type.name()) != null && !isCopyType(type)
-                                    || findInterface(type.name()) != null)
+                                    || findInterface(type.name()) != null
+                                    || isFrozenSharedType(type))
                             && !implicitBorrowParams.containsKey(formal)) return true;
                 }
             }
@@ -1398,15 +1400,17 @@ public final class OwnershipChecker {
                     new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
             return;
         }
-        if (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
-                || type.isTupleType() || type.inferArguments()) return;
-        Ast.ClassDecl klass = findClass(type.name());
-        Ast.InterfaceDecl iface = klass == null ? findInterface(type.name()) : null;
-        if (iface != null ? iface.moduleContract()
-                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type)) return;
-        // An interface value that is matched, cast, kept or held across a
-        // suspension has no loan proof yet, so that formal stays owned.
-        if (iface != null && (containsSuspension(body) || consumesName(body, param.name()))) return;
+        // Shared<T> is one owner of a frozen value. Reading it needs no new owner.
+        boolean shared = isFrozenSharedType(type);
+        if (!shared && (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
+                || type.isTupleType() || type.inferArguments())) return;
+        Ast.ClassDecl klass = shared ? null : findClass(type.name());
+        Ast.InterfaceDecl iface = shared || klass != null ? null : findInterface(type.name());
+        if (!shared && (iface != null ? iface.moduleContract()
+                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type))) return;
+        // An interface or Shared value that is matched, cast, kept or held across
+        // a suspension has no loan proof yet, so that formal stays owned.
+        if (klass == null && (containsSuspension(body) || consumesName(body, param.name()))) return;
         implicitBorrowParams.put(param,
                 new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
     }
@@ -3306,6 +3310,47 @@ public final class OwnershipChecker {
         return result;
     }
 
+    // The bounded parser admits only scalar elements and synchronous, pure clauses.
+    // Keep each source loan live through every dependent clause. A first-source
+    // take precedes the loop snapshot, while a move in a repeated body is illegal.
+    private ValueInfo checkListClause(Ast.CompBody body, int index, Scope scope) {
+        if (index == body.qualifiers().size()) {
+            ValueInfo item = checkExpr(body.projection().value(), scope, true);
+            requireOwnedDispatchResult(item, "list projection");
+            if (item.kind != ValueKind.COPY || containsMutexGuardType(item.type))
+                throw error(E_LIFETIME, "list projection requires an owned scalar");
+            return new ValueInfo(new Ast.TypeRef("List", List.of(item.type), false),
+                    ValueKind.MOVE_ONLY, null);
+        }
+        Ast.CompQualifier clause = body.qualifiers().get(index);
+        if (clause instanceof Ast.CompWhen guard) {
+            checkExpr(guard.predicate(), scope, false);
+            return checkListClause(body, index + 1, scope);
+        }
+        Ast.CompFor generator = (Ast.CompFor) clause;
+        ValueInfo iterable = checkExpr(generator.source(), scope, false);
+        Ast.TypeRef type = iterable.type.isBorrow() ? iterable.type.borrowedTarget() : iterable.type;
+        if (iterable.kind == ValueKind.MUT_BORROW || type.arguments().size() != 1
+                || !(type.name().equals("List") || type.name().equals("Array")))
+            throw error(E_UNSUPPORTED, "list generator requires a list or shared list loan");
+        VarState owner = generator.source() instanceof Ast.NameExpr name
+                ? scope.lookup(name.name()) : iterable.borrowSource;
+        Scope bodyScope = new Scope(scope);
+        Map<VarState,Boolean> before = movedSnapshot(scope);
+        if (owner != null) beginPersistentBorrow(owner, false);
+        try {
+            Ast.TypeRef element = iterableElementType(type, false);
+            bodyScope.define(generator.binder(), new VarState(element, false, false,
+                    kindOfType(element), Origin.LOCAL));
+            ValueInfo result = checkListClause(body, index + 1, bodyScope);
+            rejectLoopMoves(before, scope);
+            return result;
+        } finally {
+            bodyScope.close();
+            if (owner != null) ownershipRoot(owner).immutableBorrows--;
+        }
+    }
+
     private ValueInfo checkExpr(Ast.Expr expr, Scope scope, boolean consuming) {
         if (expr instanceof Ast.MatchExpr match) {
             Ast.TypeRef scrutineeType = syntacticType(match.subject(), scope);
@@ -3588,6 +3633,14 @@ public final class OwnershipChecker {
                     if (!isCopyType(parameters.get(i).type()) || value.kind != ValueKind.COPY
                             || value.type == null || !isCopyType(value.type) || isBorrowValue(value))
                         throw error(E_BORROW, "actor init argument requires a verified Copy value");
+                }
+                if (selection.init() != null) {
+                    checkSuspensionBorrows(scope, "spawn with init");
+                    for (Ast.ObjectField field : selection.init().fields()) {
+                        ValueInfo value = checkExpr(field.value(), scope, false);
+                        if (isBorrowValue(value) || containsMutexGuardType(value.type))
+                            throw error(E_BORROW, "startup data cannot carry a borrow or guard");
+                    }
                 }
                 return new ValueInfo(
                         new Ast.TypeRef(
@@ -4666,6 +4719,8 @@ public final class OwnershipChecker {
             };
             return new ValueInfo(result, kindOfType(result), null);
         }
+        if (expr instanceof Ast.ComprehensionExpr comprehension)
+            return checkListClause(comprehension.body(), 0, scope);
         if (expr instanceof Ast.ListExpr list) {
             Ast.TypeRef elementType = null;
             for (Ast.Expr item : list.elements()) {
@@ -8609,6 +8664,18 @@ public final class OwnershipChecker {
         }
         else if (expr instanceof Ast.SelectExpr e) {
             scanStatements(List.of(e.asStatement()), locals, outer, recursiveBinding, captures);
+        }
+        else if (expr instanceof Ast.ComprehensionExpr comprehension) {
+            Set<String> inner = new HashSet<>(locals);
+            for (Ast.CompQualifier clause : comprehension.body().qualifiers()) {
+                if (clause instanceof Ast.CompFor generator) {
+                    scanExpr(generator.source(), inner, outer, recursiveBinding, captures, false);
+                    inner.add(generator.binder());
+                } else if (clause instanceof Ast.CompWhen guard) {
+                    scanExpr(guard.predicate(), inner, outer, recursiveBinding, captures, false);
+                }
+            }
+            scanExpr(comprehension.body().projection().value(), inner, outer, recursiveBinding, captures, false);
         }
         else if (expr instanceof Ast.ListExpr e) for (Ast.Expr item : e.elements()) scanExpr(item, locals, outer, recursiveBinding, captures, false);
         else if (expr instanceof Ast.TupleExpr e) for (Ast.Expr item : e.elements()) scanExpr(item, locals, outer, recursiveBinding, captures, false);

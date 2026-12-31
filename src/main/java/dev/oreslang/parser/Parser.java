@@ -898,17 +898,17 @@ public final class Parser {
     }
 
     public static VerifiedConditionals parseVerifiedConditionals(String source) {
-        return parseStrictAtto(source, true);
+        return parseStrictAtto(source, true, false);
     }
 
     public static Ast.Program parseStrictAtto(String source) {
-        return parseStrictAtto(source, false).program();
+        return parseStrictAtto(source, false, false).program();
     }
 
     private final List<Ast.Expr> strictValues = new ArrayList<>();
     private boolean pureConditionals;
 
-    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals) {
+    private static VerifiedConditionals parseStrictAtto(String source, boolean pureConditionals, boolean listProfile) {
         List<Token> scanned = new Lexer(source).scan();
         for (int i = 0; i < scanned.size(); i++) {
             Token token = scanned.get(i);
@@ -923,6 +923,7 @@ public final class Parser {
         Parser parser = new Parser(LocalConstantPair.lower(scanned), null, true, false);
         parser.strictStaticTemplateKeys = true;
         parser.pureConditionals = pureConditionals;
+        parser.listProfile = listProfile;
         Ast.Program program = parser.parseProgram();
         if (pureConditionals) ConditionalPurity.check(program, parser.pureFunctionDecls);
         else ConditionalPurity.checkStrict(program, parser.pureFunctionDecls, parser.strictValues);
@@ -2493,9 +2494,6 @@ public final class Parser {
         }
         if (modifiers.isStatic) throw error(previous(), "'static fnc' is only valid inside a class");
         if (modifiers.isAbstract) throw error(previous(), "top-level/module callables cannot be abstract");
-        if (modifiers.trapped && modifiers.suspends) {
-            throw error(previous(), "suspending trap fnc/routine is not enabled until trap spans every await suspension");
-        }
         if (modifiers.trapped && modifiers.generator) {
             throw error(previous(), "trap generator fnc/routine is not enabled until trap spans generator suspension");
         }
@@ -2581,6 +2579,14 @@ public final class Parser {
             modifiers = new Modifiers(m.visibility(), m.visibilitySeen(),
                     m.async() || (asyncGenerator && m.suspends()), asyncGenerator ? false : m.suspends(),
                     true, true, m.structural(), m.nonLexical(), m.trapped(), m.isStatic(),
+                    m.isAbstract(), m.shared(), m.untrusted());
+        }
+        if (modifiers.generator && modifiers.suspends) {
+            // A suspending generator is one protocol (AsyncIterator) in every spelling:
+            // `susp gen*`, `async gen*`, `async generator`.
+            Modifiers m = modifiers;
+            modifiers = new Modifiers(m.visibility(), m.visibilitySeen(), true, false,
+                    true, m.generatorStarred(), m.structural(), m.nonLexical(), m.trapped(), m.isStatic(),
                     m.isAbstract(), m.shared(), m.untrusted());
         }
         List<Ast.Stmt> body;
@@ -3742,6 +3748,7 @@ public final class Parser {
         List<Ast.ProtectedStateField> sealedStateFields = new ArrayList<>();
         boolean declaredSealedState = false;
         List<PendingMigration> pendingMigrations = new ArrayList<>();
+        List<String> initInts = new ArrayList<>();
         Token machineStart = null;
         FlatActorMachine machine = null;
         int requestConcurrency = 1;
@@ -3778,6 +3785,27 @@ public final class Parser {
                         || mods.nonLexical || mods.trapped)
                     throw error(peek(), "a migration block cannot have modifiers or annotations");
                 pendingMigrations.add(parseActorMigration());
+                continue;
+            }
+            if (isContextualIdentifier("init") && checkNext(LBRACE)) {
+                if (!initInts.isEmpty() || !annotations.isEmpty() || mods.visibilitySeen || mods.async
+                        || mods.suspends || mods.generator || mods.isStatic || mods.isAbstract
+                        || mods.shared || mods.untrusted || mods.structural || mods.nonLexical || mods.trapped)
+                    throw error(peek(), "E_INIT_SCHEMA: duplicate or modified init schema");
+                advance();
+                consume(LBRACE, "expected '{' after init");
+                while (!check(RBRACE) && !check(EOF)) {
+                    if (initInts.size() >= 256) throw error(peek(), "E_SPAWN_OPTION_LIMIT");
+                    if (!isContextualIdentifier("int"))
+                        throw error(peek(), "E_INIT_TYPE: only int startup fields are supported");
+                    advance();
+                    String field = consume(IDENT, "expected init field").lexeme();
+                    if (initInts.contains(field)) throw error(previous(), "E_INIT_DUPLICATE: " + field);
+                    initInts.add(field);
+                    consume(SEMICOLON, "expected ';' after init field");
+                }
+                consume(RBRACE, "unterminated init schema");
+                if (initInts.isEmpty()) throw error(previous(), "E_INIT_SCHEMA: empty declaration");
                 continue;
             }
             if (isContextualIdentifier("state") && checkNext(LBRACE)) {
@@ -4046,6 +4074,15 @@ public final class Parser {
                 : "expected 'end' to close actor " + name);
         plainActorFields = List.of();
         declaredGuards = null;
+        if (methods.stream().anyMatch(m -> m.name().equals("take_init")))
+            throw error(previous(), "E_INIT_TAKE: take_init is reserved for actor startup");
+        if (!initInts.isEmpty()) {
+            if (!parents.isEmpty() || !generics.isEmpty() || prefix.transport() != Ast.ActorTransport.GENERIC
+                    || actorKind == Ast.ActorKind.UNTRUSTED)
+                throw error(previous(), "E_INIT_SCHEMA: unsupported actor profile");
+            if (methods.stream().filter(m -> m.name().equals("on_start")).count() != 1)
+                throw error(previous(), "E_INIT_SCHEMA: expected one on_start");
+        }
         if (prefix.serial() && (requestConcurrency != 1 || messageConcurrency != 1)) {
             throw error(previous(), "serial actors require requestConcurrency = 1 and messageConcurrency = 1");
         }
@@ -4072,7 +4109,7 @@ public final class Parser {
                 name, visibility, isAbstract, actorKind, generics, parents, interfaces, fields, null, methods,
                 new Ast.ActorConcurrency(prefix.transport(), requestConcurrency, messageConcurrency,
                         prefix.serial(), prefix.unary()),
-                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, emits, sends), migrations);
+                sealedStateFields, List.of(), new Ast.ActorMessageContract(receives, emits, sends, initInts), migrations);
     }
 
     /** A migration block as written. It is checked once the actor's own fields and on_start are known. */
@@ -5508,7 +5545,6 @@ public final class Parser {
         boolean shared = false;
         boolean untrusted = false;
         boolean visibilitySeen = false;
-        boolean asyncSeen = false;
         boolean suspendsSeen = false;
         boolean generatorSeen = false;
         boolean structuralSeen = false;
@@ -5586,17 +5622,13 @@ public final class Parser {
                 visibilitySeen = true;
                 visibility = Ast.Visibility.PRIVATE;
             } else if (match(ASYNC)) {
-                // The explicitly canonical Atto profile uses the suspension
-                // effect marker, not the legacy async callable modifier.
-                // Preserve the unversioned migration parser's Task/Future
-                // semantics; never silently rewrite async into susp.
-                if (canonicalAttoSource)
-                    throw error(previous(), "E_LEGACY_ASYNC: async modifier is forbidden in canonical Atto; use susp or suspends");
-                if (asyncSeen) throw error(previous(), "duplicate 'async' modifier");
-                asyncSeen = true;
-                async = true;
+                // `async` is an alias of `susp`: a call yields T, not Future<T>.
+                // Decision 2026-12-31 in atto-spec. The formatter prefers `susp`.
+                if (suspendsSeen) throw error(previous(), "duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
+                suspendsSeen = true;
+                suspends = true;
             } else if (match(SUSPENDS) || matchContextualSuspendModifier()) {
-                if (suspendsSeen) throw error(previous(), "duplicate 'suspends' modifier");
+                if (suspendsSeen) throw error(previous(), "duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
                 suspendsSeen = true;
                 suspends = true;
             } else if (match(GENERATOR)) {
@@ -5655,7 +5687,7 @@ public final class Parser {
             throw error(previous(), "duplicate/conflicting visibility modifier");
         }
         if (before.async && after.async) throw error(previous(), "duplicate 'async' modifier");
-        if (before.suspends && after.suspends) throw error(previous(), "duplicate 'suspends' modifier");
+        if (before.suspends && after.suspends) throw error(previous(), "duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
         if (before.async && after.suspends || before.suspends && after.async)
             throw error(previous(), "'async suspends' is redundant; choose one");
         if (before.generator && after.generator) throw error(previous(), "duplicate 'generator' modifier");
@@ -8678,7 +8710,8 @@ public final class Parser {
                 throw error(peek(), "infer<T> requires a struct {...}, record {...}, or tuple (...) literal");
             }
         } else {
-            initializer = parseDirectIntrinsicTupleInitializer(type);
+            initializer = !transfer && (startsListBang() || startsStdComp(BANG))
+                    ? parseComprehensionExpr() : parseDirectIntrinsicTupleInitializer(type);
         }
         if (functionShorthand && !(initializer instanceof Ast.LambdaExpr)) {
             throw error(previous(), "'const fnc' requires a lambda initializer");
@@ -13184,6 +13217,80 @@ public final class Parser {
         return new Ast.TupleExpr(List.copyOf(elements));
     }
 
+    // Contextual list! is restricted to direct local initializers.
+    // Preserve ordinary list(...), receiver.list(...) and lambda arguments.
+    private boolean startsListBang() {
+        return current + 2 < tokens.size() && isContextualIdentifier("list")
+                && checkNext(BANG) && adjacent(peek(), tokens.get(current + 1))
+                && tokens.get(current + 2).type() == FOR;
+    }
+
+    private boolean startsStdComp(Token.Type delimiter) {
+        if (current + 4 >= tokens.size() || !isContextualIdentifier("std") || !checkNext(DOT))
+            return false;
+        Token name = tokens.get(current + 2);
+        Token open = tokens.get(current + 3);
+        return name.type() == IDENT && name.lexeme().equals("comprehension")
+                && open.type() == delimiter && (delimiter != BANG || adjacent(name, open))
+                && tokens.get(current + 4).type() == FOR;
+    }
+
+    private Ast.Expr compOperand(String role) {
+        if (check(COMMA) || check(RPAREN) || check(SEMICOLON) || check(EOF))
+            throw error(peek(), "E_COMP_OPERAND: missing " + role + " expression");
+        return parseExpression();
+    }
+
+    Ast.CompBody parseComprehensionBody() {
+        boolean shortForm = startsListBang();
+        boolean bare = shortForm || startsStdComp(BANG);
+        if (!bare && !startsStdComp(LPAREN)) throw error(peek(), "expected comprehension with leading for");
+        current += shortForm ? 2 : 4;
+        if (bare && adjacent(previous(), peek()))
+            throw error(peek(), "E_COMP_BOUNDARY: separate '!' from 'for'");
+        List<Ast.CompQualifier> qualifiers = new ArrayList<>();
+        // At this boundary only, ARROW belongs to the projection clause.
+        // Inside compOperand it retains its ordinary zero-arity lambda meaning.
+        while (!match(ARROW)) {
+            if (match(FOR)) {
+                Token binder = consume(IDENT, "expected comprehension binding");
+                if (!matchContextualIdentifier("in")) throw error(peek(), "expected 'in' after binding");
+                qualifiers.add(new Ast.CompFor(binder.lexeme(), compOperand("source")));
+            } else if (matchWhenKeyword()) {
+                qualifiers.add(new Ast.CompWhen(compOperand("guard")));
+            } else {
+                throw error(peek(), "E_COMP_CLAUSE: expected 'for', 'when' or '->' in comprehension");
+            }
+            consume(COMMA, "expected ',' after comprehension clause");
+        }
+        Ast.CompProjection projection = new Ast.CompProjection(compOperand("projection"));
+        if (check(COMMA))
+            throw error(peek(), "E_COMP_FINAL: projection must be the final clause");
+        if (bare) {
+            if (!check(SEMICOLON)) throw error(peek(), "expected ';' after comprehension projection");
+        } else {
+            consume(RPAREN, "expected ')' after comprehension projection");
+        }
+        return new Ast.CompBody(qualifiers, projection);
+    }
+
+    // Keep unqualified backends fail-closed until their visitors implement this node.
+    private boolean listProfile;
+
+    static Ast.Program parseListProgram(String source) {
+        return parseStrictAtto(source, false, true).program();
+    }
+
+    private Ast.Expr parseComprehensionExpr() {
+        Token start = peek();
+        var form = startsListBang() ? Ast.ComprehensionForm.LIST_BANG
+                : startsStdComp(BANG) ? Ast.ComprehensionForm.QUALIFIED_BANG
+                : Ast.ComprehensionForm.QUALIFIED_CALL;
+        var body = parseComprehensionBody();
+        if (!listProfile) throw error(start, "E_STD_COMP_LOWERING: use the bounded list AOT compiler");
+        return new Ast.ComprehensionExpr(form, body, start.line(), start.column());
+    }
+
     private void parseQuantityDeclarations() {
         while (check(DEFINE) && checkNext(IDENT)
                 && (tokens.get(current + 1).lexeme().equals("dimension")
@@ -14044,6 +14151,7 @@ public final class Parser {
     }
 
     private Ast.Expr parsePrimary() {
+        if (startsStdComp(LPAREN)) return parseComprehensionExpr();
         Ast.TypeRef leadingResult = tryLeadingLambdaResult();
         if (leadingResult != null) return parsePipeLambda(false, false, leadingResult);
         if (check(LT) && !checkAdjacentPair(LT)) {
@@ -14235,16 +14343,25 @@ public final class Parser {
             if (isContextualIdentifier("with") && checkNext(LBRACE)) {
                 Token site = peek();
                 var options = parseGroupedSpawnOptions(selected);
+                List<Ast.ObjectField> fields = new ArrayList<>();
                 for (var group : options.groups()) {
                     for (var entry : group.entries()) {
+                        if (entry instanceof GroupedSpawnOptions.InitEntry<Ast.Expr> init) {
+                            fields.add(new Ast.ObjectField(init.field(), init.expression(), false));
+                            continue;
+                        }
                         if (!(entry instanceof GroupedSpawnOptions.ResourceEntry<Ast.Expr> resource)
                                 || resource.key() != GroupedSpawnOptions.ResourceKey.MAILBOX_CAPACITY)
-                            throw error(site, "E_SPAWN_OPTIONS_UNSUPPORTED: unsupported schedule, resource or init request");
+                            throw error(site, "E_SPAWN_OPTIONS_UNSUPPORTED: unsupported schedule or resource request");
                         if (!(resource.expression() instanceof Ast.LiteralExpr literal)
                                 || !(literal.value() instanceof Long n) || n < 1 || n > Integer.MAX_VALUE)
                             throw error(site, "E_SPAWN_OPTION_LIMIT: mailbox_capacity must be a positive int literal");
                         capacity = literal;
                     }
+                }
+                if (!fields.isEmpty()) {
+                    if (!args.isEmpty()) throw error(site, "E_INIT_SCHEMA: positional and named startup data");
+                    operands.add(new Ast.ObjectExpr(fields, Ast.ObjectKind.RECORD, List.of()));
                 }
             }
             if (isContextualIdentifier("under") || isContextualIdentifier("with"))
@@ -14405,9 +14522,9 @@ public final class Parser {
         if (match(LBRACKET)) {
             List<Ast.Expr> items = parseArgumentsUntil(RBRACKET);
             if (check(FOR)) {
-                Token first = peek();
-                parseListComprehensionTail(items);
-                throw error(first, "E_LIST_COMPREHENSION_UNSUPPORTED: typed lowering is unavailable");
+                if (items.size() > 1)
+                    throw error(peek(), "E_LIST_COMPREHENSION_MIXED: unexpected 'for' after list entries");
+                throw error(peek(), "E_LIST_PROJECTION_FIRST: 'for' cannot follow a list element");
             }
             consume(RBRACKET, "expected ']'");
             return new Ast.ListExpr(items);
@@ -15209,35 +15326,6 @@ public final class Parser {
             throw error(peek(), "E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! at the call site and mut on the parameter");
         }
         return named && canonicalAttoSource ? parseRecordFieldValue() : parseExpression();
-    }
-
-    // Syntax only. Keep the ordered clause stream outside executable Ast.Expr
-    // until the checker can bind each generator after checking its source.
-    sealed interface ListClause permits GeneratorClause, GuardClause {}
-    record GeneratorClause(Token keyword, Token binder, Ast.Expr source) implements ListClause {}
-    record GuardClause(Token keyword, Ast.Expr predicate) implements ListClause {}
-    record ListComprehensionSyntax(Ast.Expr projection, List<ListClause> clauses, Token close) {
-        ListComprehensionSyntax { clauses = List.copyOf(clauses); }
-    }
-
-    ListComprehensionSyntax parseListComprehensionTail(List<Ast.Expr> items) {
-        if (items.size() != 1)
-            throw error(peek(), "E_LIST_COMPREHENSION_MIXED: expected a single projection");
-        List<ListClause> clauses = new ArrayList<>();
-        do {
-            Token keyword = consume(FOR, "expected 'for' in list comprehension");
-            Token binder = consume(IDENT, "expected a list comprehension binding");
-            if (peek().type() != IDENT || !peek().lexeme().equals("in"))
-                throw error(peek(), "expected 'in' after list comprehension binding");
-            advance();
-            clauses.add(new GeneratorClause(keyword, binder, parseExpression()));
-            while (match(IF)) {
-                Token guard = previous();
-                clauses.add(new GuardClause(guard, parseExpression()));
-            }
-        } while (check(FOR));
-        Token close = consume(RBRACKET, "expected ']' after list comprehension");
-        return new ListComprehensionSyntax(items.getFirst(), clauses, close);
     }
 
     private List<Ast.Expr> parseArgumentsUntil(Token.Type terminator) {

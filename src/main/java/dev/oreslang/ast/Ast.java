@@ -753,9 +753,30 @@ public final class Ast {
      * are distinct from ordinary sends. Supervisor CONTROL messages are outside
      * all three contracts.
      */
-    public record ActorMessageContract(TypeRef receives, TypeRef emits, TypeRef sends) {
+    public record ActorMessageContract(TypeRef receives, TypeRef emits, TypeRef sends, List<String> initInts) {
+        public ActorMessageContract {
+            initInts = List.copyOf(initInts);
+        }
         public ActorMessageContract(TypeRef receives, TypeRef sends) {
             this(receives, null, sends);
+        }
+        public ActorMessageContract(TypeRef receives, TypeRef emits, TypeRef sends) {
+            this(receives, emits, sends, List.of());
+        }
+        /** First slice admits a single unconditional immutable take at startup entry. */
+        public static BindingStmt startupBinding(MethodDecl method) {
+            if (!method.name().equals("on_start") || method.body().isEmpty()
+                    || !(method.body().getFirst() instanceof BindingStmt binding)
+                    || binding.kind() == BindingKind.LET || binding.declaredType() != null
+                    || !(binding.initializer() instanceof CallExpr call)
+                    || call.typeArgumentsPresent() || !call.arguments().isEmpty()
+                    || !(call.callee() instanceof MemberExpr member)
+                    || !member.member().equals("take_init")
+                    || !member.receiver().equals(new NameExpr("self"))) {
+                throw new IllegalArgumentException(
+                        "E_INIT_TAKE: on_start must begin with const data = self.take_init()");
+            }
+            return binding;
         }
         public static ActorMessageContract unspecified() {
             return new ActorMessageContract(null, null, null);
@@ -1771,7 +1792,7 @@ public final class Ast {
     public sealed interface Expr permits LiteralExpr, NameExpr, BinaryExpr, UnaryExpr, AssignExpr, ConditionalExpr, WithExpr, ClosedRecurExpr,
             MatchExpr, TypeTestExpr, PatternTestExpr, CastExpr, CaptureExpr, SpreadExpr, NamedArgExpr,
             CallExpr, RuntimeCallExpr, MemberExpr, IndexExpr, NewExpr, AwaitExpr, TaskExpr, TrapExpr, ChannelOpExpr, DynamicSelectExpr, SelectExpr,
-            ListExpr, TupleExpr, ObjectExpr, LambdaExpr, LocalAggregateConstructExpr,
+            ListExpr, ComprehensionExpr, TupleExpr, ObjectExpr, LambdaExpr, LocalAggregateConstructExpr,
             TypedEmptyAggregateExpr, ContextualEmptyMapExpr, MapLiteralExpr { }
 
     /** Statically named local aggregate constructor; not a dynamic object allocation.
@@ -2950,6 +2971,34 @@ public final class Ast {
             if (explicitAwait && mode != WaitMode.BLOCKING)
                 throw new IllegalArgumentException("awaited dynamic select requires blocking mode");
             if (cases == null) throw new IllegalArgumentException("dynamic select requires a case collection");
+        }
+    }
+
+    // A body is syntax owned by the comprehension, never a free-standing
+    // expression or an argument list. Only the clause operands are expressions.
+    public sealed interface CompQualifier permits CompFor, CompWhen {}
+    public record CompFor(String binder, Expr source) implements CompQualifier {}
+    public record CompWhen(Expr predicate) implements CompQualifier {}
+    public record CompProjection(Expr value) {}
+    public record CompBody(List<CompQualifier> qualifiers, CompProjection projection) {
+        public CompBody {
+            qualifiers = List.copyOf(qualifiers);
+            if (qualifiers.isEmpty() || !(qualifiers.getFirst() instanceof CompFor))
+                throw new IllegalArgumentException("comprehension requires an initial generator");
+            java.util.Objects.requireNonNull(projection);
+        }
+    }
+
+
+    public enum ComprehensionForm { LIST_BANG, QUALIFIED_BANG, QUALIFIED_CALL }
+
+    /** Coordinates refer to the initial list or std token. */
+    public record ComprehensionExpr(ComprehensionForm form, CompBody body,
+                                    int line, int column) implements Expr {
+        public ComprehensionExpr {
+            java.util.Objects.requireNonNull(form);
+            java.util.Objects.requireNonNull(body);
+            if (line < 1 || column < 1) throw new IllegalArgumentException("invalid comprehension location");
         }
     }
 

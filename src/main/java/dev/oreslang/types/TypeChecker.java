@@ -2187,9 +2187,6 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     "*_blocking function '" + fn.name() + "' must declare suspends");
         if (fn.trapped()) {
-            if (fn.suspends()) {
-                throw new IllegalArgumentException("suspending trap callables require a verified inline unwind boundary");
-            }
             if (fn.generator()) {
                 throw new IllegalArgumentException("trap generators are not enabled until the trap boundary spans generator suspension");
             }
@@ -3641,11 +3638,20 @@ public final class TypeChecker {
                 checkedReplySites = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
                 if (actorReceiveHook && method.parameters().size() == 1 && containsReplyStage(method.body()))
                     countReplyStages(method.body(), method.parameters().getFirst().name(), checkedReplySites);
+                List<Ast.Stmt> body = method.body();
+                if (actorStartupHook && !klass.actorMessageContract().initInts().isEmpty()) {
+                    Ast.BindingStmt take = Ast.ActorMessageContract.startupBinding(method);
+                    Map<String, Type> members = new LinkedHashMap<>();
+                    for (String field : klass.actorMessageContract().initInts())
+                        members.put(field, Primitive.INT);
+                    env.define(take.name(), new Record(members, true, AggregateKind.RECORD), take.kind());
+                    body = body.subList(1, body.size());
+                }
                 currentGenericCaller = method;
                 try {
                     String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
                     try {
-                        checkBlock(method.body(), env, generics, returns, callableSelf);
+                        checkBlock(body, env, generics, returns, callableSelf);
                     } catch (IllegalArgumentException refused) {
                         if (migrated == null) throw refused;
                         throw new IllegalArgumentException(migrated + ": " + refused.getMessage(), refused);
@@ -5991,6 +5997,16 @@ public final class TypeChecker {
                         throw new IllegalArgumentException("actor init argument requires resolved type");
                     requireAssignable(actual, expected, "actor init argument " + i);
                 }
+                var missing = new java.util.LinkedHashSet<>(actorClass.actorMessageContract().initInts());
+                if (selection.init() != null) {
+                    for (Ast.ObjectField field : selection.init().fields()) {
+                        if (field.spread() || !missing.remove(field.name()))
+                            throw new IllegalArgumentException("E_INIT_UNKNOWN: " + field.name());
+                        if (deref(typeOf(field.value(), env, generics, self)) != Primitive.INT)
+                            throw new IllegalArgumentException("E_INIT_TYPE: expected int for " + field.name());
+                    }
+                }
+                if (!missing.isEmpty()) throw new IllegalArgumentException("E_INIT_MISSING: " + missing);
                 Type actorType = resolve(created.type(), generics, self);
                 return new Named("ActorRef", List.of(actorType));
             }
@@ -6752,20 +6768,6 @@ public final class TypeChecker {
                         "ByteBuffer.allocate size");
                 return new Named("ByteBuffer", List.of());
             }
-            if (call.callee() instanceof Ast.MemberExpr conversion
-                    && conversion.member().equals("from_codepoints")
-                    && conversion.receiver() instanceof Ast.NameExpr factory
-                    && factory.name().equals("String") && env.lookup("String") == null
-                    && findClass("String") == null && findTypeAlias("String") == null
-                    && !modules.containsKey("String")) {
-                if (call.typeArgumentsPresent() || call.arguments().size() != 1) {
-                    throw new IllegalArgumentException("String.from_codepoints requires one Array<int>");
-                }
-                requireAssignable(typeOf(call.arguments().getFirst(), env, generics, self),
-                        new Borrow(new ListType(Primitive.INT), false),
-                        "argument to String.from_codepoints");
-                return new Named("Result", List.of(Primitive.STRING, TRAP_ERROR));
-            }
             if (call.callee() instanceof Ast.MemberExpr bytesCall
                     && bytesCall.receiver() instanceof Ast.NameExpr bytesFactory
                     && bytesFactory.name().equals("Bytes")
@@ -7502,6 +7504,8 @@ public final class TypeChecker {
                 boolean actorSelf = currentActorKind != Ast.ActorKind.NONE
                         && member.receiver() instanceof Ast.NameExpr selfName
                         && selfName.name().equals("self");
+                if (actorSelf && member.member().equals("take_init"))
+                    throw new IllegalArgumentException("E_INIT_TAKE: only permitted at on_start entry");
                 if (actorSelf && (member.member().equals("on_start")
                         || member.member().equals("init") || member.member().equals("receive"))) {
                     throw new IllegalArgumentException(
@@ -9854,6 +9858,33 @@ public final class TypeChecker {
                 case BLOCKING, IMMEDIATE -> optional;
                 case NONBLOCKING -> new Named("Future", List.of(optional));
             };
+        }
+        if (expr instanceof Ast.ComprehensionExpr comprehension) {
+            Env current = env;
+            for (Ast.CompQualifier clause : comprehension.body().qualifiers()) {
+                if (clause instanceof Ast.CompFor generator) {
+                    // The source sees the previous binding, including when shadowed.
+                    Type source = typeOf(generator.source(), current, generics, self);
+                    if (source instanceof Borrow loan && !loan.mutable()) source = loan.target();
+                    if (!(source instanceof ListType list))
+                        throw new IllegalArgumentException("E_LIST_ITERABLE");
+                    Type element = list.element();
+                    if (element == Unknown.INSTANCE && generator.source() instanceof Ast.ListExpr lit
+                            && lit.elements().isEmpty()) element = Primitive.INT;
+                    if (element != Primitive.INT && element != Primitive.BOOL)
+                        throw new IllegalArgumentException("E_LIST_ELEMENT");
+                    current = new Env(current);
+                    current.define(generator.binder(), element, Ast.BindingKind.CONST);
+                } else if (clause instanceof Ast.CompWhen guard) {
+                    requireAssignable(typeOf(guard.predicate(), current, generics, self),
+                            Primitive.BOOL, "E_LIST_GUARD");
+                }
+            }
+            Type item = widenCollectionElement(typeOf(comprehension.body().projection().value(),
+                    current, generics, self));
+            if (item != Primitive.INT && item != Primitive.BOOL)
+                throw new IllegalArgumentException("E_LIST_PROJECTION");
+            return new ListType(item);
         }
         if (expr instanceof Ast.ListExpr list) {
             if (list.elements().isEmpty()) return new ListType(Unknown.INSTANCE);
@@ -12906,6 +12937,11 @@ public final class TypeChecker {
      * Every sibling and the eventual payload must qualify independently.
      */
     private boolean fitsContinuationFrame(Type type) {
+        // The caller's own channel of Futures stays in the caller's task.
+        if (type instanceof Named named && named.name().equals("Channel")
+                && named.arguments().size() == 1 && findClass("Channel") == null) {
+            return new ContinuationProof().admits(named.arguments().getFirst(), 0);
+        }
         return new ContinuationProof().admits(type, 0);
     }
 
