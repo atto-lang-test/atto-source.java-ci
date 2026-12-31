@@ -1487,6 +1487,13 @@ add_test(NAME scalar_guest_pipeline
     "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/scalar-guests"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_guest.cmake")
 
+add_test(NAME primitive_spellings
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFORGE=$<TARGET_FILE:oresforge>"
+    "-DSCALAR=$<TARGET_FILE:forge_scalar>"
+    "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/primitive-spellings"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/primitive_spellings.cmake")
+
 # Executed generated-native-guest conformance corpus under GCC and Clang.
 add_test(NAME scalar_guest_conformance
   COMMAND "${CMAKE_COMMAND}"
