@@ -228,12 +228,16 @@ A HungryActor is intentionally expensive. It is appropriate when reserving a who
 
 The host actor runtime follows the same scheduling shape as Akka's event-based dispatcher: many actors share an executor, each actor has its own mailbox, and a scheduled actor drains only a bounded number of messages before yielding back to the executor. The configured throughput bound prevents one hot mailbox from monopolizing a worker.
 
-Oreslang deliberately uses two executors:
+Work of different kinds never shares a thread. The pools are:
 
-- **private dispatcher** — private actors, isolation-copy message transport;
+- **one pool per isolated actor** — an `isolated` source actor has a pool of its own with one carrier. The thread is named `own:` and the name of the actor. It starts with the actor, runs its turns and tasks, and ends with it.
 - **shared dispatcher** — shared actors, immutable sharing plus explicit `SyncCell<T>` shared state.
+- **untrusted dispatcher** — untrusted actors.
+- **private dispatcher** — private actors that the host starts, isolated HTTP actors, and isolated actors with state saved by key. These come and go with requests and keys, so they share carriers.
 
-A per-actor atomic scheduling gate ensures only one drain task for that actor is active. The executor may run different turns on different threads; thread identity is never actor identity.
+`--isolated-actors=N` or `ATTO_ISOLATED_ACTORS` limits how many isolated actors with a pool of their own may live at once: 64 by default, 0 to 1024. A spawn past the limit fails with `E_SPAWN_QUOTA`, which `trap!` can take. The place is free again when `get_done` completes. An actor that restarts after a failure gives up its place and takes a new one. These carriers come on top of the CPU budget of `--actor-carriers-max`.
+
+A per-actor atomic scheduling gate ensures only one drain task for that actor is active. A shared pool may run different turns of an actor on different threads; thread identity is never actor identity.
 
 The runtime does not interrupt a carrier thread to stop one actor because that thread belongs to the dispatcher and may subsequently execute unrelated actors. Actor cancellation is observed at compiler-injected scheduler safepoints. Whole-runtime shutdown may interrupt the dispatcher executors.
 
