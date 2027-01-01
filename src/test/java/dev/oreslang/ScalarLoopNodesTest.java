@@ -282,7 +282,7 @@ final class ScalarLoopNodesTest {
             }
             // Division by zero and overflow happen here on purpose; both must match.
             if (random.nextInt(4) == 0) {
-                return "Integer." + List.of("rem", "mod", "div_trunc", "bitXor").get(random.nextInt(4)) + "("
+                return "Integer." + List.of("rem", "mod", "div_trunc", "bit_xor").get(random.nextInt(4)) + "("
                         + number(depth - 1, variables) + ", " + number(depth - 1, variables) + ")";
             }
             String operator = List.of("+", "-", "*", "&", "^^").get(random.nextInt(5));

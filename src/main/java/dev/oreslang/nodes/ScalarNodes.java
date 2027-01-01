@@ -272,7 +272,7 @@ final class ScalarNodes {
             case "div_trunc":
                 if (right == 0 || (left == Long.MIN_VALUE && right == -1)) throw SlowPath.INSTANCE;
                 return left / right;
-            case "bitXor": return left ^ right;
+            case "bit_xor": return left ^ right;
             case "&": return left & right;
             case "|": return left | right;
             case "^^": return left ^ right;
