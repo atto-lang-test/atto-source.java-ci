@@ -34,8 +34,8 @@ For Cranelift it is `env ATTO_NATIVE_RUNTIME=<runtime> sh <atto-source.cranelift
 where the runtime is `src/main/cpp/oreslang/runtime` in atto-source.llvm.
 For .NET it is `<atto-source.net>/scripts/compile-shared-program.sh <compiler folder> <runtime folder>`; the script
 says how to build both folders. It runs programs on CoreCLR, so it does not check NativeAOT.
-Imported units are copied next to the
-program, and `"atto.<unit>"` imports point to those copies, so a run always tests the sources in
+Imported units are copied to the folder `units`
+below the program, and `"atto.<unit>"` imports point to those copies, so a run always tests the sources in
 this checkout, not the ones a compiler ships. A unit that declares no module is imported there with
 `import namespace`, because `import module` may only name a declared module.
 
