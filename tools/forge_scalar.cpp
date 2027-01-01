@@ -240,6 +240,9 @@ int main(int argc, char** argv) {
   } else if (durable) {
     try {
       generated=scalar_codec?std::optional<std::string>(atto::forge::scalar::emit_durable_scalar_v1_cpp(source)):atto::forge::scalar::emit_durable_counter_v1(source);
+    } catch(const atto::forge::scalar::durable_state_sealed& sealed) {
+      ec.clear(); fs::remove(output, ec);
+      return deny(sealed.what());
     } catch(const std::invalid_argument&) {
       ec.clear(); fs::remove(output, ec);
       return deny("E_DURABLE_SCALAR_SCHEMA_V1");

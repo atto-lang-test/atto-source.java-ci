@@ -48,7 +48,8 @@ enum class ParseError {
   protocol_reply_required,
   protocol_reply_mismatch,
   protocol_illegal_message_state,
-  protocol_runtime_unsupported
+  protocol_runtime_unsupported,
+  implicit_widening
 };
 // Stable sanitized diagnostics; never echo user source bytes.
 [[nodiscard]] constexpr std::string_view parse_error_name(ParseError error) noexcept {
@@ -120,6 +121,7 @@ enum class ParseError {
     case ParseError::refinement_call: return "E_REFINEMENT_CALL";
     case ParseError::refinement_cast: return "E_REFINEMENT_CAST";
     case ParseError::i32_range: return "E_I32_RANGE";
+    case ParseError::implicit_widening: return "E_IMPLICIT_WIDENING";
   }
   return "E_PARSE_UNKNOWN";
 }
@@ -445,8 +447,12 @@ class Parser {
       while(r.lo<=r.hi&&(r.holes&bit(r.hi)))--r.hi;
       return r.lo<=r.hi?r:*this;
     }
+    // An untyped literal takes the width of whatever it meets.
+    [[nodiscard]] static Width meet(Width a,Width b){
+      return a==Width::literal?b:b==Width::literal||a==b?a:Width::i64;
+    }
     Range join(Range r) const{
-      return {std::min(lo,r.lo),std::max(hi,r.hi),width==r.width?width:Width::i64,
+      return {std::min(lo,r.lo),std::max(hi,r.hi),meet(width,r.width),
         (!has(0)&&!r.has(0)?1u:0u)|(!has(-1)&&!r.has(-1)?2u:0u)};
     }
     [[nodiscard]] static Range exact(i64 n){return {n,n,Width::literal};}
@@ -696,9 +702,22 @@ class Parser {
     }
     fail(ParseError::unit_name); return false;
   }
-  [[nodiscard]] bool scalar_cast(std::size_t n) {
-    if (dimensionless(n)) return true;
-    fail(ParseError::unit_erasure); return false;
+  // i32 never becomes int without a written conversion.
+  [[nodiscard]] bool not_widened(std::size_t n) {
+    if (ranges_[n].width!=Width::i32) return true;
+    fail(ParseError::implicit_widening); return false;
+  }
+  // A value used as int where no conversion is written.
+  [[nodiscard]] bool plain_int(std::size_t n) {
+    if (!dimensionless(n)) { fail(ParseError::unit_erasure); return false; }
+    return not_widened(n);
+  }
+  // A written conversion to int. Reading a binding yields its own slot, so
+  // this never retypes the binding.
+  [[nodiscard]] std::optional<std::size_t> int_cast(std::size_t n) {
+    if (!dimensionless(n)) { fail(ParseError::unit_erasure); return std::nullopt; }
+    ranges_[n].width=Width::i64;
+    return n;
   }
   [[nodiscard]] const Token& current() const { return tokens_[pos_]; }
   // Keep angle tokens separate in the lexer: nested type closers and
@@ -813,14 +832,25 @@ class Parser {
       }
     }
     const bool arithmetic=n.op==Op::add||n.op==Op::sub||n.op==Op::mul||n.op==Op::div;
-    if(arithmetic){
-      const auto a=ranges_[n.left],b=ranges_[n.right];
-      r.width=(a.width==Width::i64||b.width==Width::i64)?Width::i64:
-              (a.width==Width::i32||b.width==Width::i32)?Width::i32:Width::i64;
-      if(r.width==Width::i32&&((a.width==Width::literal&&!a.within(i32_lo,i32_hi))||(b.width==Width::literal&&!b.within(i32_lo,i32_hi)))){
+    const bool closed=n.op==Op::band||n.op==Op::bor||n.op==Op::bxor||n.op==Op::rem;
+    const bool comparison=n.op==Op::eq||n.op==Op::ne||n.op==Op::lt||n.op==Op::le||n.op==Op::gt||n.op==Op::ge;
+    if(arithmetic||closed||comparison||n.op==Op::choose){
+      const auto a=ranges_[n.op==Op::choose?n.right:n.left];
+      const auto b=ranges_[n.op==Op::choose?static_cast<std::size_t>(n.value):n.right];
+      const auto width=Range::meet(a.width,b.width);
+      if((a.width==Width::i32&&b.width==Width::i64)||(a.width==Width::i64&&b.width==Width::i32)){
+        fail(ParseError::implicit_widening);return std::nullopt;
+      }
+      if(width==Width::i32&&((a.width==Width::literal&&!a.within(i32_lo,i32_hi))||(b.width==Width::literal&&!b.within(i32_lo,i32_hi)))){
         fail(ParseError::i32_range);return std::nullopt;
       }
+      if(arithmetic||closed)r.width=width;
+      // These cannot leave the 32-bit range when both operands are in it.
+      if(closed&&width==Width::i32)r=Range{i32_lo,i32_hi,Width::i32};
     }
+    if(n.op==Op::bnot&&ranges_[n.left].width==Width::i32)r=Range{i32_lo,i32_hi,Width::i32};
+    // Shifts are only defined on int here.
+    if((n.op==Op::shl||n.op==Op::lshr||n.op==Op::ashr)&&(!not_widened(n.left)||!not_widened(n.right)))return std::nullopt;
     const bool check32=(arithmetic||n.op==Op::neg)&&r.width==Width::i32;
     if(check32&&strict_&&!r.within(i32_lo,i32_hi)){fail(ParseError::verify_unproven);return std::nullopt;}
     dims_.push_back(d); scales_.push_back(s); ranges_.push_back(r);
@@ -838,8 +868,9 @@ class Parser {
     while (name("as")) {
       if(take(Kind::question)){fail(ParseError::refinement_cast);return std::nullopt;}
       if (current().kind == Kind::name && (text() == "int" || text() == "i64")) {
-        if (!cast_target() || !scalar_cast(*result)) return std::nullopt;
-        ranges_[*result].width=Width::i64;
+        if (!cast_target()) return std::nullopt;
+        result=int_cast(*result);
+        if (!result) return std::nullopt;
       } else if (const auto* r=refinement_target()) {
         ++pos_;result=checked_refinement(*result,*r);
         if (!result) return std::nullopt;
@@ -879,8 +910,9 @@ class Parser {
       }
       if (!take(Kind::lt)) { fail(ParseError::syntax); return std::nullopt; }
       if (cast && current().kind == Kind::name && (text() == "int" || text() == "i64")) {
-        if (!cast_target() || !scalar_cast(*result)) return std::nullopt;
-        ranges_[*result].width=Width::i64;
+        if (!cast_target()) return std::nullopt;
+        result=int_cast(*result);
+        if (!result) return std::nullopt;
       } else if (const auto* r=cast?refinement_target():nullptr) {
         ++pos_;result=checked_refinement(*result,*r);
         if (!result) return std::nullopt;
@@ -1136,7 +1168,7 @@ class Parser {
         ++pos_;
         if (!take(Kind::equals)) break;
         auto init = expr(depth+1);
-        if (!init || !scalar_cast(*init) || !take(Kind::semicolon)) break;
+        if (!init || !plain_int(*init) || !take(Kind::semicolon)) break;
         bindings_.emplace_back(key,*init);
         prefix.push_back(*init);
         continue;
@@ -1217,9 +1249,8 @@ class Parser {
         fail(ParseError::syntax); return std::nullopt;
       }
       auto operand = unary(depth + 1);
-      if (!operand || !scalar_cast(*operand)) return std::nullopt;
-      ranges_[*operand].width=Width::i64;
-      return operand;
+      if (!operand) return std::nullopt;
+      return int_cast(*operand);
     }
     // Restricted synchronous task expression: the same scalar DAG and
     // caller, no independent task identity, allocation or suspension.
@@ -1275,7 +1306,7 @@ class Parser {
           if (initializers.size()>=64) { fail(ParseError::task_unsupported); return std::nullopt; }
           if (!take(Kind::equals)) { fail(ParseError::syntax); return std::nullopt; }
           auto value = expr(depth + 1);
-          if (!value || !scalar_cast(*value) || !take(Kind::semicolon)) {
+          if (!value || !plain_int(*value) || !take(Kind::semicolon)) {
             fail(ParseError::syntax); return std::nullopt;
           }
           // The RHS sees the previous version. Earlier reads and aliases keep
@@ -1297,7 +1328,7 @@ class Parser {
           fail(ParseError::task_return_type); return std::nullopt;
         }
         auto root = expr(depth + 1);
-        if (!root || !scalar_cast(*root) || !take(Kind::semicolon) ||
+        if (!root || !plain_int(*root) || !take(Kind::semicolon) ||
             !take(Kind::rbrace)) {
           fail(ParseError::syntax); return std::nullopt;
         }
@@ -1680,6 +1711,7 @@ class Parser {
   [[nodiscard]] bool compatible(std::size_t n,const Refinement& want,ParseError category){
     if(dims_[n]!=want.dim){fail(ParseError::unit_dimension);return false;}
     if(scales_[n]!=want.scale){fail(ParseError::unit_scale);return false;}
+    if(want.width==Width::i64&&!not_widened(n))return false;
     if(!ranges_[n].within(want.lo,want.hi)){fail(category);return false;}
     return true;
   }
@@ -2581,7 +2613,7 @@ class Parser {
     }
     if(!seen_arrow){fail(ParseError::syntax);return std::nullopt;}
     auto root=returning(0);
-    if(!root||!scalar_cast(*root)||!take(Kind::rbrace)){fail(ParseError::syntax);return std::nullopt;}
+    if(!root||!plain_int(*root)||!take(Kind::rbrace)){fail(ParseError::syntax);return std::nullopt;}
     for(auto i=effects.rbegin();i!=effects.rend();++i){
       root=append(Node{Op::sequence,*i,*root,0});if(!root)return std::nullopt;
     }
@@ -2591,7 +2623,7 @@ class Parser {
     std::vector<std::size_t> effects;
     for(const auto& binding:bindings_)effects.push_back(binding.second);
     auto root=strict_sequence(result,{},std::move(effects),0);
-    if(!root||(result?!compatible(*root,*result,ParseError::refinement_return):!scalar_cast(*root))||!(end_delimited?name("end"):take(Kind::rbrace))){
+    if(!root||(result?!compatible(*root,*result,ParseError::refinement_return):!plain_int(*root))||!(end_delimited?name("end"):take(Kind::rbrace))){
       fail(ParseError::syntax);return std::nullopt;
     }
     return root;
@@ -2843,7 +2875,7 @@ class Parser {
           }
           if(!pure(start,end,Names{}))return std::nullopt;
           auto value=expr(0);
-          if(!value||pos_!=end||!scalar_cast(*value))return std::nullopt;
+          if(!value||pos_!=end||!plain_int(*value))return std::nullopt;
           auto snapshot=append(Node{Op::copy,*value,0,0});
           if(!snapshot)return std::nullopt;
           effects.push_back(*snapshot);slots[slot]=*snapshot;++count;
@@ -2880,7 +2912,7 @@ class Parser {
     captured->insert(captured->end(),args->begin(),args->end());
     for(std::size_t i=0;i<all.size();++i)bindings_.emplace_back(all[i],(*captured)[i]);
     pos_=body_start;auto root=expr(0);
-    if(!root||pos_!=body_end||!scalar_cast(*root))return std::nullopt;
+    if(!root||pos_!=body_end||!plain_int(*root))return std::nullopt;
     pos_=terminal;bindings_.clear();
     // All snapshots, even unused ones, precede the callee expression.
     for(auto i=effects.rbegin();i!=effects.rend();++i){
@@ -2948,7 +2980,7 @@ class Parser {
     if (name("return") || take(Kind::caret)) {
       const auto previous_size = out_.nodes.size();
       auto value = scalar_return_expression();
-      if (!value || !scalar_cast(*value) || !take(Kind::semicolon)) {
+      if (!value || !plain_int(*value) || !take(Kind::semicolon)) {
         fail(ParseError::syntax);
         return std::nullopt;
       }

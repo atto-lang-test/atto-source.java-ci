@@ -490,7 +490,7 @@ INVALID = (
     ("mixed-equality", "fnc main():int{return true eq 1 ? 2 : 3;}", "comparison operand type mismatch"),
     ("bool-arg", "fnc f(n:int):int{return n;} fnc main():int{return f(true);}", "Boolean is not an int"),
     ("bool-arm", "fnc main():int{return true ? false : 3;}", "Boolean is not an int"),
-    ("negated-missing-fi", "fnc main():int{return unless true then 2 else 3;}", "unexpected token"),
+    ("negated-missing-fi", "fnc main():int{return unless true then 2 else 3;}", "expected callable expression"),
     ("neq-boundary", "fnc main():int{return 1 !equation 2 ? 3 : 4;}", "invalid character"),
     ("unreachable-type-error", "fnc hidden():int{return true;} fnc main():int{return 42;}", "Boolean is not an int"),
     ("wrong-arity", "fnc f(n:int):int{return n;} fnc main():int{return f(1,2);}", "function arity mismatch"),
