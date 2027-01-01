@@ -43,7 +43,7 @@ Every compiler is above the 50% floor. The largest parts that are still local:
 
 | What | Where | What it needs |
 | --- | --- | --- |
-| `slice`, `iter` and `cmp` over integer arrays (329 lines) | all but Java, in `core/` or `core/experimental/` | `core/slice` is shared and covers `slice` and `cmp`. `iter` takes function values, which not every compiler accepts. |
+| `slice`, `iter` and `cmp` over integer arrays (329 lines) | all but Java, in `core/` or `core/experimental/` | `core/slice` is shared and covers `slice` and `cmp`, and `core/iter` is shared since 2027-01-01; each compiler still has to take it. It needs function values. |
 | `perf_policy`, `tcp_policy`, lock rules, `counter_math` | see [#650](https://github.com/atto-lang/atto-common-source/pull/650) | shared since 2027-01-01; each compiler still has to take them |
 | `option`, `result` | all but Java | generic enums with methods on every compiler |
 | `telemetry` | Java, .NET, LLVM, Forge, Wasm | the five versions have different functions; one has to be chosen |
@@ -173,7 +173,7 @@ modules go under `policy/`. Total: 3,494 code lines.
 | Shared source | Backends | Code lines | Already identical in |
 | --- | ---: | ---: | --- |
 | `stdlib/alloc/box.atto` | 9 | 48 | cranelift, forge, hdl, java, js, llvm, net, rs, wasm |
-| `stdlib/alloc/env.atto` | 8 | 58 | cranelift, forge, java, js, llvm, net, rs, wasm |
+| `stdlib/std/env.atto` (first in `alloc`) | 8 | 58 | cranelift, forge, java, js, llvm, net, rs, wasm |
 | `stdlib/alloc/perf_trace_buffer.atto` | 6 | 63 | cranelift, forge, js, net, rs, wasm |
 | `stdlib/alloc/policy/arena_lifecycle.atto` | 8 | 19 | cranelift, forge, java, js, llvm, net, rs, wasm |
 | `stdlib/alloc/policy/vec.atto` | 4 | 63 | cranelift, llvm, rs, wasm |
@@ -238,8 +238,11 @@ Not hoisted in wave 1, and why:
 * The integer-array units `core/{slice,iter,cmp}`, 329 lines, were identical in
   8 backends. `core/slice` is shared since 2026-12-31, when D3 was decided: it has
   the functions of the copies, and the range functions of `cmp` as
-  `slice.compare_int` and `slice.is_sorted_int`. Not shared yet: `iter`, whose
-  functions take a function value, which not every compiler accepts.
+  `slice.compare_int` and `slice.is_sorted_int`. `core/iter` is shared since
+  2027-01-01. It has the functions of the copies, except `valid_range` and `nth_int`,
+  which are `slice.valid_range` and `slice.get_int`, and adds `find_last_if_int` and
+  `map_int`. Its functions take a function value, so a compiler without those keeps
+  its copy.
 * Still local in 7 backends: `alloc/string`. The shared source uses in-class
   methods and explicit `borrow!`; the copies use `pub mtd (Utf8String self)`
   receivers. Adopting it needs a guest run on each compiler.
@@ -261,6 +264,11 @@ A compiler that updates its pin changes its imports from `atto.std/quic` to
 `atto.core/quic`, and likewise for the others. Guest results of the other
 compilers were kept under the new names; `atto-guests table` lists them as out of
 date until they run again.
+
+One unit moved the other way on 2027-01-01: `alloc/env` is now `std/env`. It reads the
+environment of the process, which only a hosted target has, and the layer guard did
+not know the name `env`. It now refuses `env`, `fs`, `stdin`, `stdout` and `stderr`
+outside `std`. The compilers already import this unit as `atto.std/env`.
 
 Still in `std` although they need no operating system: `compute` and the three
 HTTP/3 units, whose contracts name their paths; `crypto` and `crypto_envelope`,

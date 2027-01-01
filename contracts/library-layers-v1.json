@@ -81,11 +81,12 @@
       "execution": "NOT_EXECUTED"
     },
     {
-      "path": "stdlib/alloc/env.atto",
-      "layer": "alloc",
+      "path": "stdlib/std/env.atto",
+      "layer": "std",
       "imports": [],
       "capabilities": [
-        "allocator"
+        "allocator",
+        "os.process"
       ],
       "execution": "NOT_EXECUTED"
     },
@@ -1513,6 +1514,17 @@
     },
     {
       "path": "stdlib/core/slice_edit.atto",
+      "layer": "core",
+      "imports": [
+        "stdlib/core/slice.atto"
+      ],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/core/iter.atto",
       "layer": "core",
       "imports": [
         "stdlib/core/slice.atto"
