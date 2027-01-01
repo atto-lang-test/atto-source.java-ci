@@ -2548,7 +2548,7 @@ public final class OwnershipChecker {
                 }
                 checkBlock(arm.body(), armScope, returnType);
                 armScope.close();
-                if (!definitelyReturns(arm.body())) exits.add(stateSnapshot(scope));
+                if (!leaves(arm.body())) exits.add(stateSnapshot(scope));
                 if (arm.guard() != null) {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
@@ -2604,12 +2604,24 @@ public final class OwnershipChecker {
             if (attempted.hasCatch()) {
                 caught.define(attempted.errorName(), new VarState(Ast.TypeRef.inferred(), false, ValueKind.MOVE_ONLY, Origin.LOCAL));
             }
-            checkBlock(attempted.catchBody(), caught, returnType);
+            // Moves of the catch go to the same set: finally runs after them too.
+            tryMoveObservers.add(movedDuringTry);
+            try {
+                checkBlock(attempted.catchBody(), caught, returnType);
+            } finally {
+                tryMoveObservers.removeLast();
+            }
             caught.close();
             Map<VarState, StateSnapshot> exceptional = stateSnapshot(scope);
-            // Finally sees both the ordinary and exceptional predecessor.
-            mergeBranchState(entry, List.of(normal, exceptional));
-            checkBlock(attempted.finallyBody(), scope, returnType);
+            // Finally sees both the ordinary and exceptional predecessor, also
+            // one that leaves. Without finally, a block that always leaves
+            // does not reach the code after the try.
+            boolean all = !attempted.finallyBody().isEmpty() || !attempted.hasCatch();
+            List<Map<VarState, StateSnapshot>> exits = new ArrayList<>();
+            if (all || !leaves(attempted.body())) exits.add(normal);
+            if (all || !leaves(attempted.catchBody())) exits.add(exceptional);
+            mergeBranchState(entry, exits);
+            if (!attempted.finallyBody().isEmpty()) checkFinally(attempted.finallyBody(), movedDuringTry, entry, scope, returnType);
             return;
         }
         if (stmt instanceof Ast.SelectStmt selected) {
@@ -10307,15 +10319,45 @@ public final class OwnershipChecker {
         return false;
     }
 
-    /** Does every path through the body return, or jump with break or continue? */
+    /** Does every path through the body return, throw, or jump with break or continue? */
     private static boolean leaves(List<Ast.Stmt> body) {
         if (definitelyReturns(body)) return true;
         if (body.isEmpty()) return false;
         Ast.Stmt last = body.get(body.size() - 1);
         if (last instanceof Ast.BreakStmt || last instanceof Ast.ContinueStmt) return true;
+        if (last instanceof Ast.ExprStmt effect && effect.expression() instanceof Ast.RuntimeCallExpr runtime
+                && Set.of("throw", "$caught_rethrow").contains(runtime.operation())) return true;
+        if (last instanceof Ast.TryStmt attempted)
+            return attempted.hasCatch() && leaves(attempted.body()) && leaves(attempted.catchBody());
         return last instanceof Ast.IfStmt conditional
                 && conditional.branches().stream().allMatch(branch -> leaves(branch.body()))
                 && leaves(conditional.elseBody());
+    }
+
+    /**
+     * Checks a finally block. It also runs when the try or the catch leaves with
+     * return, break, continue or an error, so an owner moved anywhere in them may
+     * be gone here. The code after the try runs only on the paths that got there,
+     * so for it those owners are live again, unless finally itself moved them.
+     */
+    private void checkFinally(List<Ast.Stmt> body, Set<VarState> movedBefore,
+                              Map<VarState, StateSnapshot> entry, Scope scope, Ast.TypeRef returnType) {
+        List<VarState> onlyWhenLeaving = new ArrayList<>();
+        for (VarState state : movedBefore) {
+            if (!entry.containsKey(state) || state.moved) continue;
+            state.moved = true;
+            onlyWhenLeaving.add(state);
+        }
+        Set<VarState> movedHere = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        tryMoveObservers.add(movedHere);
+        try {
+            checkBlock(body, scope, returnType);
+        } finally {
+            tryMoveObservers.removeLast();
+        }
+        for (VarState state : onlyWhenLeaving) {
+            if (!movedHere.contains(state)) state.moved = false;
+        }
     }
 
     /**
