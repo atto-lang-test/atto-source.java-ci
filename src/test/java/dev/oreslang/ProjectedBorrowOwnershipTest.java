@@ -180,7 +180,7 @@ final class ProjectedBorrowOwnershipTest {
     @Test
     void actorOwnedProjectionCannotEscapeThroughBorrowReturn() {
         String source = """
-                define actor Worker as
+                define serial actor Worker as
                   let int value = 1;
                   peek(): borrow int { return borrow! self.value; }
                   receive(ActorMail<int> mail): void { return; }
@@ -189,7 +189,7 @@ final class ProjectedBorrowOwnershipTest {
         assertNotNull(Parser.parse(source));
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> TypeChecker.check(Parser.parse(source)));
-        assertTrue(failure.getMessage().contains("E_ACTOR_LOAN_ESCAPE"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("E_SEALED"), failure.getMessage());
     }
 
     @Test

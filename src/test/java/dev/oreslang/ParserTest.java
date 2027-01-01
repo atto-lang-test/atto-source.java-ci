@@ -270,9 +270,9 @@ final class ParserTest {
         assertEquals(Ast.ActorKind.UNTRUSTED, first.actorKind());
         assertEquals(Ast.ActorKind.SHARED, second.actorKind());
         assertEquals(Ast.ActorKind.PRIVATE, third.actorKind());
-        assertTrue(first.async());
-        assertTrue(second.async());
-        assertTrue(third.async());
+        assertTrue(first.suspends());
+        assertTrue(second.suspends());
+        assertTrue(third.suspends());
     }
 
     @Test
@@ -313,7 +313,7 @@ final class ParserTest {
         Ast.FunctionDecl actorFunction = assertInstanceOf(Ast.FunctionDecl.class, module.declarations().get(4));
 
         assertEquals(Ast.Visibility.PUBLIC, moduleWork.visibility());
-        assertTrue(moduleWork.async());
+        assertTrue(moduleWork.suspends());
 
         Ast.MethodDecl helper = box.methods().getFirst();
         assertTrue(helper.isStatic());
@@ -321,7 +321,7 @@ final class ParserTest {
 
         assertEquals(Ast.Visibility.PUBLIC, actor.visibility());
         Ast.MethodDecl handle = actor.methods().getFirst();
-        assertTrue(handle.async());
+        assertTrue(handle.suspends());
         assertEquals(Ast.Visibility.PUBLIC, handle.visibility());
 
         Ast.InterfaceFunctionDecl render =
@@ -330,7 +330,7 @@ final class ParserTest {
 
         assertEquals(Ast.ActorKind.UNTRUSTED, actorFunction.actorKind());
         assertEquals(Ast.Visibility.PUBLIC, actorFunction.visibility());
-        assertTrue(actorFunction.async());
+        assertTrue(actorFunction.suspends());
     }
 
     @Test
@@ -474,14 +474,14 @@ final class ParserTest {
         assertTrue(canonicalClass.isAbstract());
 
         assertEquals(Ast.Visibility.PUBLIC, lateVisibility.visibility());
-        assertTrue(lateVisibility.async());
+        assertTrue(lateVisibility.suspends());
 
         assertEquals(Ast.Visibility.PUBLIC, mixedOrder.visibility());
-        assertTrue(mixedOrder.async());
+        assertTrue(mixedOrder.suspends());
         assertTrue(mixedOrder.nonLexical());
 
         assertEquals(canonicalOrder.visibility(), mixedOrder.visibility());
-        assertEquals(canonicalOrder.async(), mixedOrder.async());
+        assertEquals(canonicalOrder.suspends(), mixedOrder.suspends());
         assertEquals(canonicalOrder.nonLexical(), mixedOrder.nonLexical());
     }
 
@@ -852,9 +852,8 @@ final class ParserTest {
                 pub fnc bad() => void { return; }
                 """));
 
-        assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
-                type Bad = () -> void;
-                """));
+        assertEquals(Parser.parse("type Same = () => void;").modules().getFirst().declarations().toString(),
+                Parser.parse("type Same = () -> void;").modules().getFirst().declarations().toString());
     }
     @Test
     void namedExecutableCallablesAcceptColonOrSlimArrowReturns() {
@@ -903,11 +902,11 @@ final class ParserTest {
     @Test
     void parsesSharedActorAndAllowsMailboxOwnedStateMutation() {
         String source = """
-                shared actor Account {
+                define shared serial actor Account {
                   let balance = 100;
 
                   pub fnc withdraw(int amount): void {
-                    self.balance = self.balance - amount;
+                    self.handle_state(critical-write |s| -> { s.balance = s.balance - amount; });
                     return;
                   }
                 }
@@ -974,11 +973,11 @@ final class ParserTest {
                 """)));
 
         assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
-                shared actor Account {
+                define shared serial actor Account {
                   let int balance = 100;
 
                   pub fnc read(): int {
-                    return self.balance;
+                    return self.handle_state(critical-read |s| -> s.balance);
                   }
                 }
 
@@ -1057,11 +1056,11 @@ final class ParserTest {
 
         assertThrows(IllegalArgumentException.class, () -> {
             Ast.Program typed = TypeChecker.check(Parser.parse("""
-                    shared actor Account {
+                    define shared serial actor Account {
                       let Array<int> items = [1, 2, 3];
 
                       pub fnc leak(): Array<int> {
-                        return self.items;
+                        return self.handle_state(critical-read |s| -> s.items);
                       }
                     }
                     """));
@@ -1073,11 +1072,11 @@ final class ParserTest {
     void actorMayReturnCopyLikeStateButCannotPassSelfBorrowToOrdinaryFunction() {
         assertDoesNotThrow(() -> {
             Ast.Program typed = TypeChecker.check(Parser.parse("""
-                    shared actor Account {
+                    define shared serial actor Account {
                       let balance = 100;
 
                       pub fnc current(): int {
-                        return self.balance;
+                        return self.handle_state(critical-read |s| -> s.balance);
                       }
                     }
                     """));
@@ -1184,9 +1183,9 @@ final class ParserTest {
     }
 
     @Test
-    void stopDoAndDoneAreReservedButMayNameCallables() {
+    void doAndDoneAreReservedButMayNameCallablesLikeStop() {
         var tokens = new Lexer("stop do done").scan();
-        assertEquals(Token.Type.STOP, tokens.get(0).type());
+        assertEquals(Token.Type.IDENT, tokens.get(0).type());
         assertEquals(Token.Type.DO, tokens.get(1).type());
         assertEquals(Token.Type.DONE, tokens.get(2).type());
 
@@ -1226,8 +1225,8 @@ final class ParserTest {
     }
 
     @Test
-    void stopDoAndDoneCannotBeUsedAsOrdinaryIdentifiers() {
-        for (String keyword : List.of("stop", "do", "done")) {
+    void doAndDoneCannotBeUsedAsOrdinaryIdentifiers() {
+        for (String keyword : List.of("do", "done")) {
             assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
                     define module app
                       fnc main(): void {

@@ -52,6 +52,7 @@ public final class BorrowReportV1 {
     /** Result of the check-only production lane. */
     record Checked(List<String> order, String failure, Predicate<Ast.TypeRef> isCopy,
                    UnaryOperator<Ast.Param> effectiveParam,
+                   Predicate<Ast.MethodDecl> writesReceiver,
                    BiPredicate<Ast.BindingStmt, Ast.Stmt> provedLoanExpiry,
                    java.util.function.Function<Ast.BindingStmt, ResultLoan> resultLoan,
                    Map<String, CheckedMethod> methods,
@@ -166,6 +167,7 @@ public final class BorrowReportV1 {
         private final Checked checked;
         private final Predicate<Ast.TypeRef> isCopy;
         private final UnaryOperator<Ast.Param> effectiveParam;
+        private final Predicate<Ast.MethodDecl> writesReceiver;
         private final BiPredicate<Ast.BindingStmt, Ast.Stmt> provedLoanExpiry;
         private final Predicate<Ast.TaskExpr> checkedCaptureFreeTask;
         private final boolean closedDeclarations;
@@ -188,11 +190,28 @@ public final class BorrowReportV1 {
         /** Owners consumed (moved or dropped) on every / on some path to this point. */
         private final Set<Integer> must = new HashSet<>();
         private final Set<Integer> may = new HashSet<>();
+        /** Owners of each open lexical statement list, innermost last. */
+        private final List<List<Integer>> scopes = new ArrayList<>();
+        /** Enclosing loops, innermost last, for break and continue. */
+        private final List<LoopFrame> loops = new ArrayList<>();
+
+        /** A jump to a loop's continue or exit edge, with the consumption state on it. */
+        private record Jump(int block, Set<Integer> must, Set<Integer> may) { }
+
+        private static final class LoopFrame {
+            final int scopeDepth;
+            final Set<String> outerLoans;
+            final List<Jump> breaks = new ArrayList<>();
+            final List<Jump> continues = new ArrayList<>();
+            LoopFrame(int scopeDepth, Set<String> outerLoans) {
+                this.scopeDepth = scopeDepth;
+                this.outerLoans = outerLoans;
+            }
+        }
         private int nextOwner = 1;
         private int nextLoan = 1;
         private boolean returnsCopy;
         private Ast.NamedLifetimeContract namedLifetimes;
-        private ExitCollector loopExit;
         private ExitCollector catchExit;
         private int branchDepth;
 
@@ -206,6 +225,7 @@ public final class BorrowReportV1 {
             this.checked = checked;
             this.isCopy = checked.isCopy();
             this.effectiveParam = checked.effectiveParam();
+            this.writesReceiver = checked.writesReceiver();
             this.provedLoanExpiry = checked.provedLoanExpiry();
             this.checkedCaptureFreeTask = checked.checkedCaptureFreeTask();
             this.closedDeclarations = closedDeclarations;
@@ -290,14 +310,23 @@ public final class BorrowReportV1 {
                     for (String name : referencedNames(stmts.get(i))) lastUse.put(name, i);
                 }
             }
-            Set<Integer> outerOwners = new HashSet<>(owners.values());
             List<Integer> ownOwners = new ArrayList<>();
+            scopes.add(ownOwners);
+            try {
+                return lowerStatements(stmts, ownLoans, scoped, lastUse, ownOwners);
+            } finally {
+                scopes.removeLast();
+            }
+        }
+
+        private boolean lowerStatements(List<Ast.Stmt> stmts, Set<String> ownLoans, boolean scoped,
+                                        Map<String, Integer> lastUse, List<Integer> ownOwners) {
             for (int i = 0; i < stmts.size(); i++) {
                 Ast.Stmt stmt = stmts.get(i);
                 Set<String> before = new HashSet<>(loans.keySet());
                 int ownersBefore = nextOwner;
                 if (suspensionProfile && !(stmt instanceof Ast.BindingStmt || stmt instanceof Ast.ReturnStmt
-                        || stmt instanceof Ast.IfStmt && (loopExit != null || catchExit != null)
+                        || stmt instanceof Ast.IfStmt && closedRegion()
                         || stmt instanceof Ast.LoopStmt || stmt instanceof Ast.TryStmt
                         || stmt instanceof Ast.BreakStmt
                         || stmt instanceof Ast.ExprStmt expression && expression.expression() instanceof Ast.AwaitExpr)) {
@@ -325,15 +354,20 @@ public final class BorrowReportV1 {
                     if (result != null && !result.isBorrow()
                             && !isCopy.test(result)) define("$discarded" + nextOwner, false);
                 } else if (stmt instanceof Ast.ExprStmt expression && expression.expression() instanceof Ast.AssignExpr assignment
-                        && assignment.target() instanceof Ast.MemberExpr member && loopExit == null && catchExit == null) {
+                        && assignment.target() instanceof Ast.MemberExpr member && !closedRegion()) {
                     String base = scalarPlace(member, true);
                     copyOperands(assignment.value(), true);
                     if (loans.containsKey(base)) throughLoan(base, true);
                     else emit("{\"op\":\"Write\",\"owner\":" + owner(base) + "}");
-                } else if (stmt instanceof Ast.BreakStmt && loopExit != null) {
-                    recordExit(loopExit);
-                    if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after break");
+                } else if (stmt instanceof Ast.ExprStmt expression
+                        && expression.expression() instanceof Ast.AssignExpr assign && !closedRegion()) {
+                    assignment(assign);
+                } else if (stmt instanceof Ast.BreakStmt || stmt instanceof Ast.ContinueStmt) {
+                    if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after a jump");
+                    jump(stmt instanceof Ast.BreakStmt);
                     return true;
+                } else if (stmt instanceof Ast.ForStmt loop) {
+                    loop(loop.initializer(), loop.condition(), loop.update(), loop.body());
                 } else if (stmt instanceof Ast.ExprStmt expression
                         && expression.expression() instanceof Ast.RuntimeCallExpr runtime
                         && runtime.operation().equals("throw") && catchExit != null) {
@@ -351,10 +385,7 @@ public final class BorrowReportV1 {
                     recordExit(catchExit);
                     return true;
                 } else if (stmt instanceof Ast.LoopStmt loop) {
-                    if (loopStatement(loop)) {
-                        if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after loop");
-                        return true;
-                    }
+                    loop(null, null, null, loop.body());
                 } else if (stmt instanceof Ast.TryStmt attempt) {
                     if (tryStatement(attempt)) {
                         if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after try");
@@ -369,27 +400,67 @@ public final class BorrowReportV1 {
                     throw new Unsupported(stmt.getClass().getSimpleName() + " outside " + PROFILE);
                 }
                 for (String name : loans.keySet()) if (!before.contains(name)) ownLoans.add(name);
-                for (int o = ownersBefore; o < nextOwner; o++) if (!copy.get(o)) ownOwners.add(o);
+                for (int o = ownersBefore; o < nextOwner; o++) ownOwners.add(o);
                 if (!loanDeclarations.isEmpty()) endProvedLoans(stmt);
                 if (!suspensionProfile) endLoansLastUsedAt(i, lastUse, ownLoans);
             }
             if (!suspensionProfile) endLoansLastUsedAt(Integer.MAX_VALUE, Map.of(), ownLoans);
-            if (scoped && (loopExit != null || catchExit != null)) {
-                dropRegionLocals(outerOwners);
-            } else if (scoped) {
-                for (int k = ownOwners.size() - 1; k >= 0; k--) {
-                    int o = ownOwners.get(k);
-                    if (must.contains(o)) continue;
-                    emit("{\"op\":\"" + (may.contains(o) ? "DropIfOwned" : "Drop") + "\",\"owner\":" + o + "}");
-                    must.add(o);
-                    may.add(o);
-                }
-            }
+            if (scoped) endScope(ownOwners);
             return false;
+        }
+
+        /**
+         * Release a scope's owners, last defined first: Drop, or DropIfOwned when
+         * consumed on only some paths. A Copy local frees nothing, but its scope
+         * still ends: a loop body re-introduces it on the next iteration.
+         */
+        private void endScope(List<Integer> ownOwners) {
+            for (int k = ownOwners.size() - 1; k >= 0; k--) {
+                int o = ownOwners.get(k);
+                if (must.contains(o)) continue;
+                emit("{\"op\":\"" + (may.contains(o) ? "DropIfOwned" : "Drop") + "\",\"owner\":" + o + "}");
+                must.add(o);
+                may.add(o);
+            }
+        }
+
+        /** Owners defined inside a finished nested construct are out of scope after it. */
+        private void outOfScope(int firstOwner) {
+            for (int o = firstOwner; o < nextOwner; o++) {
+                must.add(o);
+                may.add(o);
+            }
+        }
+
+        /**
+         * `break` / `continue`: end the loans and scopes opened inside the loop,
+         * innermost first, then record the edge for the loop to wire up.
+         */
+        private void jump(boolean isBreak) {
+            if (loops.isEmpty()) throw new Unsupported((isBreak ? "break" : "continue") + " outside a loop");
+            LoopFrame frame = loops.getLast();
+            for (Map.Entry<String, int[]> live : new ArrayList<>(loans.entrySet())) {
+                if (frame.outerLoans.contains(live.getKey())) continue;
+                emit("{\"op\":\"EndBorrow\",\"loan\":" + live.getValue()[0] + "}");
+                loans.remove(live.getKey());
+            }
+            for (int s = scopes.size() - 1; s >= frame.scopeDepth; s--) endScope(scopes.get(s));
+            (isBreak ? frame.breaks : frame.continues)
+                    .add(new Jump(current, new HashSet<>(must), new HashSet<>(may)));
+        }
+
+        /**
+         * Statements in a try body, and in a loop that can suspend, need an edge
+         * for every operation that can throw. Only the closed allocation, move and
+         * scalar forms below have one.
+         */
+        private boolean closedRegion() {
+            return catchExit != null || suspensionProfile && !loops.isEmpty();
         }
 
         /** if / else-if / else as a structured CFG. True when every arm exits. */
         private boolean ifStatement(Ast.IfStmt conditional) {
+            int firstArmOwner = nextOwner;
             Map<String, Integer> savedOwners = new HashMap<>(owners);
             Map<String, int[]> savedLoans = new LinkedHashMap<>(loans);
             List<Integer> ends = new ArrayList<>();
@@ -398,7 +469,7 @@ public final class BorrowReportV1 {
             Map<String, Ast.TypeRef> savedTypes = new HashMap<>(types);
             Map<String, Ast.BindingStmt> savedDeclarations = new HashMap<>(loanDeclarations);
             for (Ast.IfBranch branch : conditional.branches()) {
-                if (suspensionProfile || loopExit != null || catchExit != null) {
+                if (suspensionProfile || catchExit != null) {
                     if (!suspensionScalar(branch.condition()).name().equals("bool"))
                         throw new Unsupported("unproved structured condition");
                 } else copyOperands(branch.condition(), true);
@@ -459,6 +530,7 @@ public final class BorrowReportV1 {
                 must.retainAll(endMust.get(k));
                 may.addAll(endMay.get(k));
             }
+            outOfScope(firstArmOwner);
             current = join;
             return false;
         }
@@ -503,31 +575,129 @@ public final class BorrowReportV1 {
             exits.ends().add(flowEnd());
         }
 
-        /** Represent the actual back edge and each break, with per-edge cleanup.
-         * Only the closed scalar/nominal region profile is admitted. */
-        private boolean loopStatement(Ast.LoopStmt loop) {
-            requireClosedControl();
+        /** `x = expr` on a Copy local: read the operands, then write the owner. */
+        private void assignment(Ast.AssignExpr assign) {
+            if (!(assign.target() instanceof Ast.NameExpr target) || loans.containsKey(target.name())) {
+                throw new Unsupported("assignment to a field, element or borrow local");
+            }
+            int owner = owner(target.name());
+            if (!copy.get(owner)) throw new Unsupported("reassignment of a move-only local");
+            copyOperands(assign.value(), true);
+            emit("{\"op\":\"Write\",\"owner\":" + owner + "}");
+        }
+
+        /**
+         * `for (init; cond; update) { body }`, `while cond { body }` (parsed as a
+         * ForStmt without init/update) and `loop { body }` as a loop CFG:
+         * entry -> head(cond) -> body -> [update ->] head, and head -> exit when
+         * there is an exit test. `continue` jumps to the update (or head) and
+         * `break` to the exit; a loop without an exit test must break. The
+         * initializer must bind a Copy value.
+         */
+        private void loop(Ast.Stmt initializer, Ast.Expr condition, Ast.Expr update, List<Ast.Stmt> body) {
+            // An exceptional edge out of a loop, and a suspension inside a loop that is
+            // itself nested, have no proof here.
+            if (catchExit != null) throw new Unsupported("loop inside try");
+            if (suspensionProfile) requireClosedControl();
+            boolean exitTest = condition != null
+                    && !(condition instanceof Ast.LiteralExpr literal && Boolean.TRUE.equals(literal.value()));
+            if (update != null && !(update instanceof Ast.AssignExpr)) {
+                throw new Unsupported("non-assignment loop update");
+            }
             Map<String, Integer> savedOwners = new HashMap<>(owners);
+            Map<String, int[]> savedLoans = new LinkedHashMap<>(loans);
             Map<String, Ast.TypeRef> savedTypes = new HashMap<>(types);
-            ExitCollector exits = newCollector();
+            Map<String, Ast.BindingStmt> savedDeclarations = new HashMap<>(loanDeclarations);
+            if (initializer != null) {
+                if (!(initializer instanceof Ast.BindingStmt init)) {
+                    throw new Unsupported("non-binding loop initializer");
+                }
+                int ownersBefore = nextOwner;
+                binding(init);
+                for (int o = ownersBefore; o < nextOwner; o++) {
+                    if (!copy.get(o)) throw new Unsupported("move-only loop variable");
+                }
+                if (!loans.keySet().equals(savedLoans.keySet())) throw new Unsupported("borrow loop variable");
+            }
             int entry = current;
-            int header = newBlock();
-            successors.get(entry).add(header);
-            loopExit = exits;
-            boolean terminal = lowerList(loop.body(), new HashSet<>(), true);
-            loopExit = null;
-            if (!terminal) {
-                if (suspensionProfile) emit("{\"op\":\"Suspend\"}"); // implicit cooperative backedge
-                successors.get(current).add(header);
+            int head = newBlock();
+            successors.get(entry).add(head);
+            if (exitTest) copyOperands(condition, true);
+            int bodyBlock = newBlock();
+            successors.get(head).add(bodyBlock);
+            int exit = -1;
+            if (exitTest) {
+                exit = newBlock();
+                successors.get(head).add(exit);
+            }
+            Set<Integer> mustAtHead = new HashSet<>(must);
+            Set<Integer> mayAtHead = new HashSet<>(may);
+            int firstBodyOwner = nextOwner;
+            current = bodyBlock;
+            LoopFrame frame = new LoopFrame(scopes.size(), new HashSet<>(loans.keySet()));
+            loops.add(frame);
+            boolean terminated;
+            try {
+                terminated = lowerList(body, new HashSet<>(), true);
+            } finally {
+                loops.removeLast();
+            }
+            List<Jump> backs = new ArrayList<>(frame.continues);
+            if (!terminated) {
+                if (suspensionProfile) emit("{\"op\":\"Suspend\"}"); // implicit cooperative back edge
+                backs.add(new Jump(current, new HashSet<>(must), new HashSet<>(may)));
+            }
+            if (!backs.isEmpty()) {
+                // A later iteration may see the body's effects; zero iterations may not.
+                Set<Integer> backMust = new HashSet<>(backs.getFirst().must());
+                Set<Integer> backMay = new HashSet<>();
+                for (Jump j : backs) {
+                    backMust.retainAll(j.must());
+                    backMay.addAll(j.may());
+                }
+                if (update != null && backs.size() == 1) {
+                    // One way back: the update ends the body block itself.
+                    current = backs.getFirst().block();
+                    assignment((Ast.AssignExpr) update);
+                    successors.get(current).add(head);
+                } else {
+                    int target = head;
+                    if (update != null) {
+                        target = newBlock();
+                        must.clear();
+                        must.addAll(backMust);
+                        may.clear();
+                        may.addAll(backMay);
+                        assignment((Ast.AssignExpr) update);
+                        successors.get(current).add(head);
+                    }
+                    for (Jump j : backs) successors.get(j.block()).add(target);
+                }
+                mustAtHead.retainAll(backMust);
+                mayAtHead.addAll(backMay);
             }
             owners.clear();
             owners.putAll(savedOwners);
+            loans.clear();
+            loans.putAll(savedLoans);
             types.clear();
             types.putAll(savedTypes);
-            if (exits.ends().isEmpty())
-                throw new Unsupported("loop has no bounded break projection");
-            joinEnds(exits.ends());
-            return false;
+            loanDeclarations.clear();
+            loanDeclarations.putAll(savedDeclarations);
+            List<Jump> exits = new ArrayList<>(frame.breaks);
+            if (exitTest) exits.addFirst(new Jump(head, mustAtHead, mayAtHead));
+            if (exits.isEmpty()) throw new Unsupported("loop without an exit test or break");
+            if (exit < 0) exit = newBlock();
+            must.clear();
+            must.addAll(exits.getFirst().must());
+            may.clear();
+            for (Jump j : exits) {
+                if (j.block() != head) successors.get(j.block()).add(exit);
+                must.retainAll(j.must());
+                may.addAll(j.may());
+            }
+            outOfScope(firstBodyOwner);
+            current = exit;
         }
 
         /** Trap an actual exceptional edge at a potentially throwing operation.
@@ -583,7 +753,7 @@ public final class BorrowReportV1 {
         }
 
         private void requireClosedControl() {
-            if (!closedDeclarations || loopExit != null || catchExit != null || branchDepth != 0
+            if (!closedDeclarations || !loops.isEmpty() || catchExit != null || branchDepth != 0
                     || !taskResults.isEmpty())
                 throw new Unsupported("nested or open structured control profile");
         }
@@ -603,7 +773,7 @@ public final class BorrowReportV1 {
             Ast.Expr e = b.initializer();
             if (e == null) throw new Unsupported("binding without initializer");
             if (b.declaredType() != null) types.put(b.name(), b.declaredType());
-            if (loopExit != null || catchExit != null) {
+            if (closedRegion()) {
                 regionBinding(b);
                 return;
             }
@@ -840,7 +1010,7 @@ public final class BorrowReportV1 {
                 var entry = it.next();
                 Ast.BindingStmt declaration = loanDeclarations.get(entry.getKey());
                 if (declaration != null && provedLoanExpiry.test(declaration, statement)) {
-                    if (branchDepth != 0 || loopExit != null || catchExit != null)
+                    if (branchDepth != 0 || !loops.isEmpty() || catchExit != null)
                         throw new Unsupported("branch-local expiry needs a control-edge proof");
                     emit("{\"op\":\"EndBorrow\",\"loan\":" + entry.getValue()[0] + "}");
                     it.remove();
@@ -914,7 +1084,7 @@ public final class BorrowReportV1 {
         private void returned(Ast.ReturnStmt ret) {
             Ast.Expr e = ret.value();
             if (e == null) return;
-            if (suspensionProfile || loopExit != null || catchExit != null) {
+            if (suspensionProfile || catchExit != null) {
                 suspensionScalar(e);
                 return;
             }
@@ -964,7 +1134,7 @@ public final class BorrowReportV1 {
          * class on a named receiver. Returns the result type (null: none).
          */
         private Ast.TypeRef call(Ast.CallExpr call) {
-            if (loopExit != null || catchExit != null)
+            if (closedRegion())
                 throw new Unsupported("call without structured exceptional-effect proof");
             if (call.typeArgumentsPresent()) throw new Unsupported("generic call");
             if (call.callee() instanceof Ast.NameExpr name) {
@@ -1119,14 +1289,13 @@ public final class BorrowReportV1 {
         }
 
         /** The production checker's receiver rule (OwnershipChecker method calls). */
-        private static boolean mutatesReceiver(Ast.MethodDecl m) {
+        private boolean mutatesReceiver(Ast.MethodDecl m) {
             if (m.explicitReceiverType() != null) {
                 if (!m.explicitReceiverType().isBorrow()) throw new Unsupported("by-value method receiver");
                 return m.explicitReceiverType().isBorrow() && m.explicitReceiverType().mutableBorrow();
             }
             return dev.oreslang.ast.AnnotationExpander.isGeneratedFromJsonSetter(m)
-                    || m.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))
-                    && OwnershipChecker.assignsSelfField(m.body());
+                    || writesReceiver.test(m);
         }
 
         /**

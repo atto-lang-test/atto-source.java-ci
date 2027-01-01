@@ -18,6 +18,19 @@ public final class CompiledScalarState implements AutoCloseable {
     }
 
     SealedActorStateRegion region() { return region; }
+
+    /** One consistent copy of every field, in schema order. Used only by the drained upgrade turn. */
+    Map<String, Object> snapshot(java.util.List<CompiledActorUpgradeV1.Field> fields) {
+        return region.read(view -> {
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (var field : fields) values.put(field.name(), switch (field.type()) {
+                case "int" -> view.readInt(field.name());
+                case "bool" -> view.readBool(field.name());
+                default -> view.readString(field.name());
+            });
+            return values;
+        });
+    }
     @Override public void close() { region.close(); }
 
     public <T> T read(Function<Loan, T> block) { return region.read(view -> run(view, false, block)); }

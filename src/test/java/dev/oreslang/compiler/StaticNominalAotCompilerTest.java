@@ -83,10 +83,10 @@ final class StaticNominalAotCompilerTest {
                 }
                 pub fnc main(): int {
                     val left = new Record(84);
-                    val right = new Record(2);
+                    val right = new Record(42);
                     val n = select_value(true, left, right).key;
                     val d = select_value(false, left, right).key;
-                    return n / d;
+                    return n - d;
                 }
                 """);
         Path output = root.resolve("named-classes");
@@ -102,6 +102,23 @@ final class StaticNominalAotCompilerTest {
                 StaticNominalAotCompiler.compileExecutable(invalid, Map.of(), invalidOutput));
         assertTrue(error.getMessage().contains("E_LIFETIME"), error::toString);
         assertFalse(Files.exists(invalidOutput));
+    }
+
+    /** 7 / 2 > 6 / 2 is true. A compiler that truncated would answer false. */
+    @Test
+    void divisionOfTwoIntsIsRefusedInsteadOfTruncated() throws Exception {
+        Path entry = Files.writeString(root.resolve("divide.atto"), """
+                pub fnc main(): int {
+                    val int n = 7;
+                    if n / 2 > 6 / 2 do return 42; fi
+                    return 0;
+                }
+                """);
+        Path output = root.resolve("divide-classes");
+        var error = assertThrows(RuntimeException.class, () ->
+                StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output));
+        assertTrue(error.getMessage().contains("int / int gives a double"), error::toString);
+        assertFalse(Files.exists(output));
     }
 
     @Test

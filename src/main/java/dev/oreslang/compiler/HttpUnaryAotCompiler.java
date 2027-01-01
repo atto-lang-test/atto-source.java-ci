@@ -54,12 +54,14 @@ final class HttpUnaryAotCompiler {
         var checked = graph.build().units().get(unit);
         var digests = new TreeMap<String, String>();
         graph.build().units().forEach((id, checkedUnit) -> digests.put(id, checkedUnit.sourceDigest()));
-        String identity = NamespaceArtifactIdentity.sourceDigest(actor.name() + TEMPLATE
+        String hooks = HttpReceiveAotCompiler.upgradeHooks(actor, "HttpRequest", "HttpResponse");
+        String identity = NamespaceArtifactIdentity.sourceDigest(actor.name() + TEMPLATE + hooks
                 + digests.values().stream().sorted().toList() + compiler.code);
         String name = "HttpUnary_" + identity;
         boolean serial = actor.actorConcurrency().serialReceive();
         String source = TEMPLATE.formatted(name, name, name, name, identity, quote(actor.name()),
-                serial, !serial, actor.actorKind().name(), compiler.fields, compiler.cleanup, compiler.code);
+                serial, !serial, actor.actorKind().name(), compiler.fields, compiler.cleanup, compiler.code,
+                hooks.replace(HttpReceiveAotCompiler.CODE_PLACEHOLDER, identity));
         return new HttpReceiveAotCompiler.Generated(source, "dev.oreslang.generated." + name, actor.name(),
                 checked.sourceDigest(), Map.of(unit, checked.sourceDigest()), compiler.pc, 0, checked.program(), Map.of());
     }
@@ -260,6 +262,7 @@ final class HttpUnaryAotCompiler {
                         }
                     }
                 }
+            %s
             }
             """;
 }
