@@ -78,6 +78,9 @@ void rejected() {
           "E_DUPLICATE", "a(): int { return 2");
   rejects("define module a.b.c.d.e.f.g.h.i { } " + main_returns("1"), "E_SOURCE_LIMIT", "a.b.c");
   rejects("define module foo.end { } " + main_returns("1"), "E_RESERVED", "end {");
+  for (const std::string name : {"abstract", "trait.foo", "foo.unless"})
+    rejects("define module " + name + " { } " + main_returns("1"), "E_RESERVED",
+            name == "trait.foo" ? "trait" : name == "foo.unless" ? "unless" : "abstract");
   // The closer has to match the opener.
   rejects("define module foo { pub fnc a(): int { return 1; } end " + main_returns("1"), "E_SYNTAX", "end ");
   rejects("define module foo as pub fnc a(): int { return 1; } } " + main_returns("1"), "E_SYNTAX", "} pub fnc main");
