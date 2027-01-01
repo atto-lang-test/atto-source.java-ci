@@ -221,7 +221,8 @@ public final class AnnotationExpander {
                 klass.actorConcurrency(),
                 klass.sealedStateFields(),
                 klass.annotations(),
-                klass.actorMessageContract());
+                klass.actorMessageContract(),
+                klass.migrations());
     }
 
     private static void addGeneratedAccessor(

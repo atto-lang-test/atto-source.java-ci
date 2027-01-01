@@ -157,7 +157,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef defaultType = qualifyType(node.defaultType(), scope);
         if (defaultType == node.defaultType()) return node;
         return new Ast.GenericParameter(node.name(),
-                defaultType);
+                defaultType, node.bound());
     }
 
     private Ast.EffectSpec rewriteEffectSpec(Ast.EffectSpec node, Set<String> scope) {
@@ -213,7 +213,9 @@ final class ForeignModuleQualifier {
                 type,
                 node.annotations(),
                 node.initializer(),
-                node.mutableReferent());
+                node.mutableReferent(),
+                node.finalDeclaration(),
+                node.compileTimeRequired());
     }
 
     private Ast.ConstructorDecl rewriteConstructorDecl(Ast.ConstructorDecl node, Set<String> scope) {
@@ -274,7 +276,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef sends = qualifyType(node.sends(), scope);
         if (receives == node.receives() && emits == node.emits()
                 && sends == node.sends()) return node;
-        return new Ast.ActorMessageContract(receives, emits, sends);
+        return new Ast.ActorMessageContract(receives, emits, sends, node.initInts());
     }
 
     private Ast.ClassDecl rewriteClassDecl(Ast.ClassDecl node, Set<String> outer) {
@@ -309,7 +311,8 @@ final class ForeignModuleQualifier {
                 actorConcurrency,
                 sealedStateFields,
                 node.annotations(),
-                actorMessageContract);
+                actorMessageContract,
+                node.migrations());
     }
 
     private Ast.InterfaceDecl rewriteInterfaceDecl(Ast.InterfaceDecl node, Set<String> outer) {
@@ -461,7 +464,8 @@ final class ForeignModuleQualifier {
                 node.genericParameters(),
                 parameters,
                 returnType,
-                effects);
+                effects,
+                node.mutableReceiver());
     }
 
     private Ast.InterfaceFieldDecl rewriteInterfaceFieldDecl(Ast.InterfaceFieldDecl node, Set<String> scope) {

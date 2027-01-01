@@ -202,6 +202,10 @@ final class AttoNioReactorStressGuestTest {
                     throw new RuntimeException(failure);
                 }
             });
+            // Until a client connects, the server can only wait in a poll, so the
+            // sampler is sure to see one here. Under traffic it may miss them all.
+            long seen = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (pollers.isEmpty() && !execution.isDone() && System.nanoTime() < seen) Thread.sleep(5);
             List<Future<byte[][]>> results = new ArrayList<>();
             for (int i = 0; i < connections; i++) {
                 long clientSeed = seed * 1_000 + i;

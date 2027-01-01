@@ -145,10 +145,15 @@ final class ContinuationPayloadOwnershipTest {
 
     @Test void futuresCannotHideNonSendPayloadsOrGrantTaskTransfer() {
         for (String type : new String[]{"Result<Future<int>, Rc<int>>", "Future<Rc<int>>",
-                "Result<Mutex<int>, Future<int>>", "Future<Option<Rc<int>>>", "Channel<Future<int>>"}) {
+                "Result<Mutex<int>, Future<int>>", "Future<Option<Rc<int>>>", "Channel<Rc<int>>"}) {
             reject("susp fnc bad(take! " + type + " value) -> int { return 0; } "
                     + "pub fnc main() -> int { return 42; }", "task-safe data");
         }
-        reject(SOURCE.replace("susp fnc forward", "async fnc forward"), "task-safe data");
+        // A susp call runs in its caller's task, and async fnc means susp fnc.
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(
+                "susp fnc local(take! Channel<Future<int>> value) -> int { return 0; } "
+                        + "pub fnc main() -> int { return 42; }"));
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(
+                SOURCE.replace("susp fnc forward", "async fnc forward")));
     }
 }

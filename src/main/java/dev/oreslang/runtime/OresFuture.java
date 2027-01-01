@@ -206,6 +206,18 @@ public final class OresFuture<T> implements Future<T>, Awaitable<T> {
         sourceTaskReceipt = true;
     }
 
+    /**
+     * {@code share!} on a task's result that was already projected to a plain
+     * {@code Future}: later observers all read the same completion. Task control
+     * is not shared, and a result that was already taken stays taken.
+     */
+    public synchronized void shareSourceTaskReceipt() {
+        if (!sourceTaskReceipt) return;
+        if (!sourceResultRight.compareAndSet(0, 1))
+            throw new IllegalStateException("E_TASK_RESULT_CONSUMED: task result already transferred or observed");
+        sourceTaskReceipt = false;
+    }
+
     /** Called only at a source await or a selected Future's committed winner. */
     public void claimSourceResultObservation() {
         if ((sourcePrincipalTask || sourceTaskReceipt) && !sourceResultRight.compareAndSet(0, 1))
@@ -1117,7 +1129,8 @@ public final class OresFuture<T> implements Future<T>, Awaitable<T> {
     }
 
     private static void requireBlockingAllowed() {
-        if (ActorRuntime.inActorExecution() || OresScheduler.current() != null
+        if (ActorRuntime.inActorExecution() || ActorRuntime.isActorCarrierThread()
+                || OresScheduler.current() != null
                 || OresScheduler.isSchedulerCarrierThread()) {
             throw new IllegalStateException(
                     "await would block an actor dispatcher carrier or scheduler/CONTROL carrier; "

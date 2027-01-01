@@ -1,10 +1,9 @@
 package dev.oreslang.runtime;
 
 /**
- * Checked {@code int} arithmetic for directly compiled programs. Overflow and
- * division by zero are ordinary guest errors, which {@code try/catch} can
- * catch, and never a host {@link ArithmeticException}. The evaluator raises
- * the same errors.
+ * Checked {@code int} arithmetic for directly compiled programs. Overflow is an
+ * ordinary guest error, which {@code try/catch} can catch, and never a host
+ * {@link ArithmeticException}. The evaluator raises the same errors.
  */
 public final class GuestIntegerArithmetic {
     private GuestIntegerArithmetic() { }
@@ -26,12 +25,6 @@ public final class GuestIntegerArithmetic {
     public static long multiply(long left, long right) {
         try { return Math.multiplyExact(left, right); }
         catch (ArithmeticException overflow) { throw overflow(); }
-    }
-
-    public static long divide(long left, long right) {
-        if (right == 0) throw GuestOrdinaryThrow.signal(GuestErrorValue.divisionByZero());
-        if (left == Long.MIN_VALUE && right == -1) throw overflow();
-        return left / right;
     }
 
     public static long negate(long value) {

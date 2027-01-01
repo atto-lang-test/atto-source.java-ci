@@ -1187,13 +1187,10 @@ public final class StaticNominalAotCompiler {
                     if (left.type == TEXT) yield copy(TEXT, "(" + l + " + " + r + ")");
                     require(INT, left.type); yield copy(INT, ARITHMETIC + "add(" + l + ", " + r + ")");
                 }
-                case "-", "*", "/" -> {
+                case "/" -> throw unsupported("int / int gives a double, which this compiler does not lower");
+                case "-", "*" -> {
                     require(INT, left.type);
-                    String operation = switch (b.operator()) {
-                        case "-" -> "subtract";
-                        case "*" -> "multiply";
-                        default -> "divide";
-                    };
+                    String operation = b.operator().equals("-") ? "subtract" : "multiply";
                     yield copy(INT, ARITHMETIC + operation + "(" + l + ", " + r + ")");
                 }
                 case "<", "<=", ">", ">=" -> { require(INT, left.type); yield copy(BOOL, "(" + l + " " + b.operator() + " " + r + ")"); }

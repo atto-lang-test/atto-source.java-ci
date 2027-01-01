@@ -83,10 +83,10 @@ final class StaticNominalAotCompilerTest {
                 }
                 pub fnc main(): int {
                     val left = new Record(84);
-                    val right = new Record(2);
+                    val right = new Record(42);
                     val n = select_value(true, left, right).key;
                     val d = select_value(false, left, right).key;
-                    return n / d;
+                    return n - d;
                 }
                 """);
         Path output = root.resolve("named-classes");
@@ -102,6 +102,23 @@ final class StaticNominalAotCompilerTest {
                 StaticNominalAotCompiler.compileExecutable(invalid, Map.of(), invalidOutput));
         assertTrue(error.getMessage().contains("E_LIFETIME"), error::toString);
         assertFalse(Files.exists(invalidOutput));
+    }
+
+    /** 7 / 2 > 6 / 2 is true. A compiler that truncated would answer false. */
+    @Test
+    void divisionOfTwoIntsIsRefusedInsteadOfTruncated() throws Exception {
+        Path entry = Files.writeString(root.resolve("divide.atto"), """
+                pub fnc main(): int {
+                    val int n = 7;
+                    if n / 2 > 6 / 2 do return 42; fi
+                    return 0;
+                }
+                """);
+        Path output = root.resolve("divide-classes");
+        var error = assertThrows(RuntimeException.class, () ->
+                StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output));
+        assertTrue(error.getMessage().contains("int / int gives a double"), error::toString);
+        assertFalse(Files.exists(output));
     }
 
     @Test
@@ -360,8 +377,6 @@ final class StaticNominalAotCompilerTest {
             {"a - b", "5, 2", min + ", 1", "3"},
             {"a - b", "5, -2", "0, " + min, "7"},
             {"a * b", "5, 2", max + ", 2", "10"},
-            {"a / b", "10, 5", "10, 0", "2"},
-            {"a / b", "6, -2", min + ", -1", "-3"},
             {"-a", "-3, 0", min + ", 0", "3"},
         };
         for (int i = 0; i < cases.length; i++) {
@@ -376,10 +391,10 @@ final class StaticNominalAotCompilerTest {
     @Test
     void uncaughtIntegerFailureLeavesTheProgramAsAGuestError() {
         var failure = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> run("uncaught", """
-                fnc f(int n): int { return 10 / n; }
-                pub fnc main(): int { return f(0); }
+                fnc f(int n): int { return 9223372036854775807 + n; }
+                pub fnc main(): int { return f(1); }
                 """));
         var thrown = assertInstanceOf(dev.oreslang.runtime.GuestOrdinaryThrow.class, failure.getCause());
-        assertEquals(dev.oreslang.runtime.GuestErrorValue.divisionByZero().nominalType(), thrown.error().nominalType());
+        assertEquals(dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow().nominalType(), thrown.error().nominalType());
     }
 }
