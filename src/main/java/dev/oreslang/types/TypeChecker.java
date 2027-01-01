@@ -14582,6 +14582,11 @@ public final class TypeChecker {
 
     private Type iterableElementType(Type iterable) {
         iterable = receiverDispatchType(iterable);
+        // A loan may be walked when that only copies: no element leaves its owner.
+        if (iterable instanceof Borrow loan && loan.target() instanceof ListType lent
+                && Set.of(Primitive.INT, Primitive.BOOL, Primitive.FLOAT, Primitive.STRING).contains(lent.element())) {
+            return lent.element();
+        }
         if (iterable instanceof ListType list) return list.element();
         if (iterable instanceof Tuple tuple) {
             Type result = Unknown.INSTANCE;
