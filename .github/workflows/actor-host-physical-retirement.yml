@@ -47,7 +47,7 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           java -version
           mvn -B -ntp -Dores.runtime.carriers=native -Dtest=AsyncNativeIoTest,AsyncNativePhysicalReceiptTest,ActorPhysicalChannelLeaseTest,ActorPhysicalRetirementDifferentialTest,ActorPhysicalRetirementRegistryTest,ActorCleanRetirementClaimTest,ActorRetirementVectorV1Test,SupervisorStrategyTest,ActorInstanceMailTest,ActorParentEndTearDownTest -DfailIfNoTests=true test
-          for pair in AsyncNativePhysicalReceiptTest:2 ActorPhysicalChannelLeaseTest:3 ActorPhysicalRetirementDifferentialTest:1 ActorPhysicalRetirementRegistryTest:3 ActorCleanRetirementClaimTest:5 ActorRetirementVectorV1Test:18 SupervisorStrategyTest:30 ActorInstanceMailTest:16 ActorParentEndTearDownTest:17; do
+          for pair in AsyncNativePhysicalReceiptTest:2 ActorPhysicalChannelLeaseTest:3 ActorPhysicalRetirementDifferentialTest:1 ActorPhysicalRetirementRegistryTest:3 ActorCleanRetirementClaimTest:5 ActorRetirementVectorV1Test:18 SupervisorStrategyTest:31 ActorInstanceMailTest:16 ActorParentEndTearDownTest:17; do
             name="${pair%:*}"; count="${pair#*:}"
             report="target/surefire-reports/TEST-dev.oreslang.runtime.$name.xml"
             test -s "$report"
