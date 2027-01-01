@@ -191,6 +191,10 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         if (nodes.isEmpty()) throw new IllegalArgumentException("at least one node is required");
         ActorRuntime.SourceUpgradeIdentity code = nodes.get(0).executor().upgradeIdentity(actorType);
         this.schema = "state:" + code.stateSchemaSha256();
+        // Saved state outlives the actors it names, so refuse before the first message is accepted.
+        if (code.stateDescriptor() != null) for (var field : AttoActorStateMigratorV1.Descriptor.parse(code.stateDescriptor()).fields())
+            if (field.type().startsWith("ActorRef<")) throw new IllegalArgumentException(
+                    "actor " + actorType + " cannot be saved: field '" + field.name() + "' holds an ActorRef");
         for (AttoKeyedActorShardsV1.Node node : nodes) {
             if (this.nodes.putIfAbsent(node.name(), node) != null)
                 throw new IllegalArgumentException("duplicate node " + node.name());

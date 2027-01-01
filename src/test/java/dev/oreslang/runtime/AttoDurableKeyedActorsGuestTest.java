@@ -196,6 +196,12 @@ final class AttoDurableKeyedActorsGuestTest {
         assertInstanceOf(IllegalArgumentException.class, reused.getCause());
     }
 
+    @Test void anActorThatHoldsAReferenceCannotBeStored() throws Exception {
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> new Host(AttoActorMigrationBlockTest.LOGS_TO + "\npub routine main(): void { return; }\n", 8));
+        assertEquals("actor Counter cannot be saved: field 'log' holds an ActorRef", refused.getMessage());
+    }
+
     @Test void messagesSentTogetherToANewKeyKeepTheirOrder() throws Exception {
         Host h = new Host();
         List<CompletableFuture<Status>> accepted = new ArrayList<>();

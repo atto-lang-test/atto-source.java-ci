@@ -1095,7 +1095,7 @@ public final class OresEvalRootNode extends RootNode {
         /** The header of a block as a state descriptor spells it. */
         private Map<String, String> described(ActorMigration block) {
             Map<String, String> schema = ActorMigration.schema(block.header());
-            schema.replaceAll((name, type) -> stateType(Ast.TypeRef.simple(type)));
+            schema.replaceAll((name, type) -> stateType(ActorMigration.typeRef(type)));
             return schema;
         }
 
@@ -1107,7 +1107,7 @@ public final class OresEvalRootNode extends RootNode {
         private List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
             return fields.stream().map(field -> {
                 int digest = field.type().indexOf('#');
-                Ast.TypeRef type = Ast.TypeRef.simple(digest < 0 ? field.type() : field.type().substring(0, digest));
+                Ast.TypeRef type = ActorMigration.typeRef(digest < 0 ? field.type() : field.type().substring(0, digest));
                 if (digest >= 0 && !stateType(type).equals(field.type())) {
                     throw new IllegalArgumentException("enum " + type.name() + " of actor field '" + field.name()
                             + "' has another definition in this version");
@@ -1164,7 +1164,8 @@ public final class OresEvalRootNode extends RootNode {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             requireSupportedActorExecutionPolicy(klass);
             LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(
-                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot);
+                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot,
+                    actorContext.upgradeReferences().orElse(null));
             ActorMigration block = migrationBlock(klass, false, fromStateDescriptor);
             if (block != null) {
                 Map<String, Object> values = new LinkedHashMap<>();
@@ -1214,13 +1215,15 @@ public final class OresEvalRootNode extends RootNode {
             ActorMigration block = migrationBlock(klass, true, toStateDescriptor);
             if (block == null) throw new IllegalStateException("actor has no 'downgrade to' block for that state");
             Map<String, Object> current = SourceActorCheckpointCodecV1.decode(
-                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot);
+                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot,
+                    actorContext.upgradeReferences().orElse(null));
             List<ActorMigration.Field> older = migrationFields(toStateDescriptor);
             Map<String, Object> values = new LinkedHashMap<>();
             for (ActorMigration.Field field : older) {
                 values.put(field.name(), migratedField(klass, block, field.name(), current));
             }
-            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values);
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values,
+                    actorContext.upgradeReferences().orElse(null));
         }
 
         @Override
@@ -1242,7 +1245,8 @@ public final class OresEvalRootNode extends RootNode {
             Map<String, Object> values = new LinkedHashMap<>();
             state.object().fields.forEach((name, value) -> values.put(SealedActorState.sourceName(name), value));
             if (state.object().sealed != null) values.putAll(state.object().sealed.values());
-            return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values);
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values,
+                    actorContext.upgradeReferences().orElse(null));
         }
 
         @Override
@@ -1260,7 +1264,8 @@ public final class OresEvalRootNode extends RootNode {
             requireSupportedActorExecutionPolicy(klass);
             // Decode first: a bad checkpoint must not allocate actor state.
             LinkedHashMap<String, Object> decoded =
-                    SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot);
+                    SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot,
+                            actorContext.upgradeReferences().orElse(null));
             return restoredState(actorTypeName, klass, decoded, actorContext);
         }
 
@@ -1350,11 +1355,15 @@ public final class OresEvalRootNode extends RootNode {
             return type;
         }
 
-        /** What a checkpoint writes for a field: a scalar, or an enum of scalars and other enums. */
+        /** What a checkpoint writes for a field: a scalar, an enum of scalars and other enums, or a place for an actor. */
         private SourceActorCheckpointCodecV1.Field checkpointField(String name, Ast.TypeRef type) {
+            String written = ActorMigration.fieldType(type);
+            if (written != null && ActorMigration.referenced(written) != null) {
+                return new SourceActorCheckpointCodecV1.Field(name, written);
+            }
             if (type == null || !type.arguments().isEmpty()) {
                 throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint supports only scalar and enum actor fields");
+                        "v1 hot-upgrade checkpoint supports only scalar, enum and ActorRef actor fields");
             }
             NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(type.name());
             if (enumeration == null) {
