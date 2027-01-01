@@ -1,6 +1,7 @@
 package dev.oreslang.runtime;
 
 import java.util.concurrent.RejectedExecutionException;
+import org.graalvm.nativeimage.ImageInfo;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
@@ -121,6 +122,10 @@ final class MonotonicTimerDriver {
                 }
             }
             if (fired > 0) continue;
+            // An isolate being torn down interrupts its threads and waits for
+            // them to end; no guest is left to arm or observe a timer. On the
+            // JVM the driver outlives any stray interrupt.
+            if (Thread.interrupted() && ImageInfo.inImageRuntimeCode()) return;
             if (wakeAt == OresTimerWheel.NO_DEADLINE) {
                 LockSupport.park(this);
             } else {

@@ -183,4 +183,25 @@ final class ActorTurnWatchdogTest {
             assertTrue(lease.preemptionRequested());
         }
     }
+
+    /** An isolate's teardown interrupts this thread and waits for it to end. */
+    @Test
+    void interruptedMonitorEndsAndALaterTurnStartsAnother() throws Exception {
+        ActorTurnWatchdog.enter(lease -> { }).close();
+        Thread first = monitorThread();
+        first.interrupt();
+        first.join(10_000);
+        assertFalse(first.isAlive(), "the interrupted monitor must end, not spin");
+
+        CountDownLatch overrun = new CountDownLatch(1);
+        try (ActorTurnWatchdog.Lease ignored = ActorTurnWatchdog.enter(lease -> overrun.countDown())) {
+            assertTrue(overrun.await(10, TimeUnit.SECONDS), "a later turn must be watched again");
+        }
+    }
+
+    private static Thread monitorThread() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().equals("ores-turn-watchdog"))
+                .findFirst().orElseThrow();
+    }
 }

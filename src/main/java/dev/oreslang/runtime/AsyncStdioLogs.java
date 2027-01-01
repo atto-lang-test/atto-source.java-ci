@@ -206,8 +206,20 @@ public final class AsyncStdioLogs implements AutoCloseable {
     private boolean accepting = true;
     private Throwable failure;
 
+    private final java.util.function.Function<Runnable, Thread> threads;
+
     public AsyncStdioLogs(PrintWriter writer) {
+        this(writer, body -> Thread.ofPlatform().unstarted(body));
+    }
+
+    /**
+     * {@code threads} makes the unstarted writer thread. A polyglot isolate
+     * reaches the host's streams only from threads it knows about, so a context
+     * passes its language environment's system-thread factory.
+     */
+    AsyncStdioLogs(PrintWriter writer, java.util.function.Function<Runnable, Thread> threads) {
         this.writer = java.util.Objects.requireNonNull(writer, "writer");
+        this.threads = java.util.Objects.requireNonNull(threads, "threads");
         // Lazily start only for contexts that actually emit async logs.
     }
 
@@ -249,8 +261,10 @@ public final class AsyncStdioLogs implements AutoCloseable {
     private void startDrainLocked() {
         if (drain != null) return;
         try {
-            drain = Thread.ofPlatform().name("ores-stdio-async-drain")
-                    .daemon(true).unstarted(this::runDrain);
+            Thread worker = threads.apply(this::runDrain);
+            worker.setName("ores-stdio-async-drain");
+            worker.setDaemon(true);
+            drain = worker;
             drain.start();
         } catch (RuntimeException | Error startFailure) {
             failPending(startFailure);
