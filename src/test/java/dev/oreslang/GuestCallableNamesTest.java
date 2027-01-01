@@ -15,8 +15,8 @@ import static org.junit.jupiter.api.Assertions.*;
 final class GuestCallableNamesTest {
     @ParameterizedTest
     @CsvSource(delimiter = '~', value = {
-            "flat_map ~ flatMap ~ val Future<int> r = one().NAME(|int x| : Future<int> -> one());",
-            "on_success ~ onSuccess ~ val Future<int> r = one().NAME(|int x| : void -> { return; });",
+            "flat_map ~ flatMap ~ val int r = await one().NAME(|int x| : Future<int> -> one());",
+            "on_success ~ onSuccess ~ val int r = await one().NAME(|int x| : void -> { return; });",
             "log_list ~ logList ~ stdio.stdout.NAME([1, 2]);",
             "log_list_async ~ logList_async ~ await stdio.stdout.NAME([1, 2]);",
             "to_float_exact ~ toFloatExact ~ val float r = Integer.NAME(42);",
@@ -43,12 +43,16 @@ final class GuestCallableNamesTest {
     }
 
     private static void run(String statement) throws Exception {
-        try (Context context = Context.newBuilder("ores").out(new ByteArrayOutputStream())
-                .option("engine.WarnInterpreterOnly", "false").build()) {
+        Context context = Context.newBuilder("ores").out(new ByteArrayOutputStream())
+                .option("engine.WarnInterpreterOnly", "false").build();
+        try {
             context.eval(Source.newBuilder("ores", """
                     fnc one(): Future<int> { return task { return 1; }; }
                     pub suspends fnc main(): void { %s return; }
                     """.formatted(statement), "names.atto").build());
+        } finally {
+            // A plain close fails while scheduler threads are still leaving the context.
+            context.close(true);
         }
     }
 }
