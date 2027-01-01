@@ -220,5 +220,11 @@ define module map as
     }
   end
 
+  // Refuses a capacity outside 1..1048576 instead of throwing.
+  pub fnc try_new_map(int capacity): Result<IntMap, String> {
+    if capacity < 1 || capacity > 1048576 do return Err("InvalidCapacity"); fi
+    return Ok(new IntMap(capacity));
+  }
+
   pub fnc new_map(int capacity): IntMap { return new IntMap(capacity); }
 end
