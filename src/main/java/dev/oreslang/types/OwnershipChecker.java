@@ -2264,8 +2264,9 @@ public final class OwnershipChecker {
                 if (trackFixed) joinedFixed.addAll(constructorFixedFieldWrites);
                 branchScope.close();
                 conditionScope.close();
-                // Current main excludes definitely-returning arms from the join.
-                if (!definitelyReturns(branch.body())) exits.add(stateSnapshot(scope));
+                // An arm that leaves does not reach the code after the if. A
+                // break or continue has recorded its own state for the loop.
+                if (!leaves(branch.body())) exits.add(stateSnapshot(scope));
                 falsePath = nextFalsePath;
             }
 
@@ -2273,7 +2274,7 @@ public final class OwnershipChecker {
             if (trackFixed) constructorFixedFieldWrites = new HashSet<>(entryFixed);
             if (!conditional.elseBody().isEmpty()) {
                 checkBlock(conditional.elseBody(), scope, returnType);
-                if (!definitelyReturns(conditional.elseBody())) exits.add(stateSnapshot(scope));
+                if (!leaves(conditional.elseBody())) exits.add(stateSnapshot(scope));
             } else {
                 exits.add(falsePath); // condition may be false with no else
             }
@@ -2320,6 +2321,7 @@ public final class OwnershipChecker {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
             }
+            exits.add(nextArm); // no arm may match
             mergeBranchState(base, exits);
             return;
         }
@@ -2553,7 +2555,7 @@ public final class OwnershipChecker {
                 openLoops.pop();
             }
             loopScope.close();
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             keepMoved(movedBefore(before));
             return;
         }
@@ -2588,7 +2590,7 @@ public final class OwnershipChecker {
                 openLoops.pop();
             }
             loopScope.close();
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             keepMoved(movedBefore(before));
             return;
         }
@@ -2612,7 +2614,7 @@ public final class OwnershipChecker {
                 openLoops.pop();
                 repeatedConstructorExpressionDepth--;
             }
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             // With a condition the body may never run. Without one, only a
             // break leaves the loop.
             if (loop.condition() != null) keepMoved(movedBefore(before));
@@ -2636,7 +2638,7 @@ public final class OwnershipChecker {
             } finally {
                 repeatedConstructorExpressionDepth--;
             }
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             keepMoved(moves.atBreak);
             return;
         }
@@ -2649,7 +2651,7 @@ public final class OwnershipChecker {
             } finally {
                 openLoops.pop();
             }
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             moves.leaveOnlyAtBreak();
         }
     }
@@ -2659,12 +2661,14 @@ public final class OwnershipChecker {
      * but not on every way out: it may never run, or jump before that point.
      */
     private static final class LoopMoves {
+        private final Map<VarState,Boolean> entry;
         private final Set<VarState> before;
         private boolean breaks;
         private final Set<VarState> atBreak = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<VarState> atContinue = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
         LoopMoves(Map<VarState,Boolean> snapshot) {
+            entry = snapshot;
             before = movedBefore(snapshot);
         }
 
@@ -2693,6 +2697,7 @@ public final class OwnershipChecker {
         LoopMoves loop = openLoops.peek();
         if (loop == null) return;
         loop.breaks |= leaves;
+        rejectLoopMoves(loop.entry);
         for (VarState owner : loop.before) {
             if (owner.moved) (leaves ? loop.atBreak : loop.atContinue).add(owner);
         }
@@ -3041,7 +3046,7 @@ public final class OwnershipChecker {
             bodyScope.define(generator.binder(), new VarState(element, false, false,
                     kindOfType(element), Origin.LOCAL));
             ValueInfo result = checkListClause(body, index + 1, bodyScope);
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             return result;
         } finally {
             bodyScope.close();
@@ -3100,6 +3105,7 @@ public final class OwnershipChecker {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
             }
+            exits.add(nextArm); // no arm may match
             mergeBranchState(base, exits);
             return result;
         }
@@ -8880,13 +8886,30 @@ public final class OwnershipChecker {
         return false;
     }
 
+    /** Does every path through the body return, or jump with break or continue? */
+    private static boolean leaves(List<Ast.Stmt> body) {
+        if (definitelyReturns(body)) return true;
+        if (body.isEmpty()) return false;
+        Ast.Stmt last = body.get(body.size() - 1);
+        if (last instanceof Ast.BreakStmt || last instanceof Ast.ContinueStmt) return true;
+        return last instanceof Ast.IfStmt conditional
+                && conditional.branches().stream().allMatch(branch -> leaves(branch.body()))
+                && leaves(conditional.elseBody());
+    }
+
+    /**
+     * Joins the paths that reach the code after a branch. `exits` must hold all
+     * of them, also the one on which no arm ran: an owner that was moved before
+     * the branch is live again if every path gave it a new value. Without exits
+     * the code after the branch cannot run, and the state before it is kept.
+     */
     private void mergeBranchState(Map<VarState, StateSnapshot> base, List<Map<VarState, StateSnapshot>> exits) {
         restoreState(base);
+        if (exits.isEmpty()) return;
         for (VarState state : base.keySet()) {
-            boolean movedOnAnyPath = base.get(state).moved();
+            boolean movedOnAnyPath = false;
             for (Map<VarState, StateSnapshot> exit : exits) {
-                StateSnapshot saved = exit.get(state);
-                if (saved != null) movedOnAnyPath |= saved.moved();
+                movedOnAnyPath |= exit.getOrDefault(state, base.get(state)).moved();
             }
             state.moved = movedOnAnyPath;
         }
@@ -8925,7 +8948,7 @@ public final class OwnershipChecker {
         return result;
     }
 
-    private void rejectLoopMoves(Map<VarState,Boolean> before, Scope after) {
+    private void rejectLoopMoves(Map<VarState,Boolean> before) {
         for (Map.Entry<VarState,Boolean> entry : before.entrySet()) {
             if (!entry.getValue() && entry.getKey().moved && entry.getKey().kind != ValueKind.COPY) {
                 throw error(E_MOVED, "cannot move outer value '" + entry.getKey().debugName + "' from a repeating loop; borrow it or move it before entering the loop");
