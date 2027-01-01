@@ -113,6 +113,11 @@ public final class TaskScope implements AutoCloseable {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
     }
 
+    /** Children run on the scheduler that made the scope, which for an actor is its own. */
+    boolean runsOn(OresScheduler candidate) {
+        return scheduler == candidate;
+    }
+
     /** Atomically reserve a child slot or reject a sealed scope. */
     public <T> TaskHandle<T> startTask(OresScheduler.Task<T> task) {
         return startTask(task, () -> { });
