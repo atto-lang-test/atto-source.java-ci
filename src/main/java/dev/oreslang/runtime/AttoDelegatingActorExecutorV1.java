@@ -1,5 +1,8 @@
 package dev.oreslang.runtime;
 
+import java.util.List;
+import java.util.Map;
+
 /**
  * An executor that behaves exactly like {@code delegate}. Subclasses override
  * only how one incarnation begins, ends or is observed.
@@ -21,15 +24,42 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
         return delegate.crossBackendImageIds(type);
     }
 
-    @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
+    /** Any way of starting the wrapped actor: bare, with positional arguments or with named fields. */
+    @FunctionalInterface
+    interface Start {
+        ActorRuntime.ActorOwnedGuestState on(ActorRuntime.ActorCodeExecutor executor) throws Exception;
+    }
+
+    /** The one start path. A subclass that changes how an actor begins overrides only this. */
+    ActorRuntime.ActorOwnedGuestState begin(
+            String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
+        return start.on(delegate);
+    }
+
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActor(
             String type, ActorRuntime.ActorContext<Object> context) throws Exception {
-        return delegate.initializeActor(type, context);
+        return begin(type, context, executor -> executor.initializeActor(type, context));
+    }
+
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActorWithArgs(
+            String type, ActorRuntime.ActorContext<Object> context, List<Object> arguments) throws Exception {
+        return begin(type, context, executor -> executor.initializeActorWithArgs(type, context, arguments));
+    }
+
+    @Override public final ActorRuntime.ActorOwnedGuestState initializeActor(
+            String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+        return begin(type, context, executor -> executor.initializeActor(type, context, startup));
     }
 
     @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
                                        ActorRuntime.ActorInboxMail<Object> mail,
                                        ActorRuntime.ActorContext<Object> context) throws Exception {
         delegate.receiveActor(type, state, mail, context);
+    }
+
+    @Override public void receiveFinished(String type, ActorRuntime.ActorOwnedGuestState state,
+                                          ActorRuntime.ActorContext<Object> context) throws Exception {
+        delegate.receiveFinished(type, state, context);
     }
 
     @Override public void tearDownActor(String type, ActorRuntime.ActorOwnedGuestState state,
@@ -46,6 +76,14 @@ abstract class AttoDelegatingActorExecutorV1 implements ActorRuntime.ActorCodeEx
     @Override public byte[] snapshotActorState(String type, ActorRuntime.ActorOwnedGuestState state,
                                                ActorRuntime.ActorContext<Object> context) throws Exception {
         return delegate.snapshotActorState(type, state, context);
+    }
+
+    @Override public boolean acceptsMessage(String type, Object message) {
+        return delegate.acceptsMessage(type, message);
+    }
+
+    @Override public String checkpointStateDescriptor(String type, byte[] snapshot) {
+        return delegate.checkpointStateDescriptor(type, snapshot);
     }
 
     @Override public ActorRuntime.ActorOwnedGuestState restoreActorState(

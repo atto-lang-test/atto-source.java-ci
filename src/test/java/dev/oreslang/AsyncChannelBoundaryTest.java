@@ -56,6 +56,16 @@ final class AsyncChannelBoundaryTest {
 
     @Test
     void asyncBoundariesUseCanonicalSmartPointerSendRules() {
+        // Abstract traits alone cannot provide the guest allocator or
+        // atomic reference-counting implementation for Box and Arc.
+        for (String type : new String[] {"Box<int>", "Arc<int>", "Option<Box<int>>", "Result<int, Arc<int>>"}) {
+            var error = assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
+                    async fnc rejects_unlowered(%s value): int {
+                      return 1;
+                    }
+                    """.formatted(type))));
+            org.junit.jupiter.api.Assertions.assertTrue(error.getMessage().contains("task-safe"), error.getMessage());
+        }
         assertDoesNotThrow(() -> TypeChecker.check(Parser.parse("""
                 async fnc accepts_rwlock(RwLock<RefCell<int>> value): int {
                   return 3;
@@ -83,8 +93,9 @@ final class AsyncChannelBoundaryTest {
 
     @Test
     void unrelatedUnsafeAsyncTypesStillFail() {
-        assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
-                async fnc bad(Future<int> pending): int {
+        // An async (susp) call runs in the caller's own task, so a Future may be passed to it.
+        assertDoesNotThrow(() -> TypeChecker.check(Parser.parse("""
+                async fnc allowed(Future<int> pending): int {
                   return 1;
                 }
                 """)));

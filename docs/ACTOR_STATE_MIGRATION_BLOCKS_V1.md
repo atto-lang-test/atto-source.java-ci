@@ -35,7 +35,7 @@ end
   may also start from its literal, unless `on_start` replaces that literal: a
   hot upgrade never runs `on_start`.
 - An expression may use constants, operators, `if`, and `Integer.div_trunc`,
-  `rem`, `mod`, `bitAnd`, `bitOr` and `bitXor`. Nothing else can be called.
+  `rem`, `mod`, `bit_and`, `bit_or` and `bit_xor`. Nothing else can be called.
 
 ## What happens at run time
 
@@ -50,8 +50,20 @@ end
 The build-time check in `AttoActorStateManifestV1` accepts a version whose
 `upgrade from` block names exactly the previous fields.
 
+## Message types
+
+An upgrade needs the same message type in both versions: its name and its full
+definition, down to the classes and enums inside it. Changing a field of a class
+that a message only contains is refused as a changed message ABI. Actor
+addresses (`ActorRef<T>`) are compared by the name in `T` only.
+
 ## Limits
 
+- Interfaces, `Object` and other message types without one fixed shape can only
+  be upgraded to identical code. The build-time check does not load imports, so
+  it treats an imported message type the same way.
+- A new enum variant also refuses the upgrade. The old code keeps its queue; no
+  queued message is converted or returned to its sender.
 - Truffle and the interpreter run these blocks. Direct ahead-of-time Java
   actor upgrades do not yet.
 

@@ -56,10 +56,10 @@ final class SelectValueFormsTest {
         // Capacity 0: nothing is ready when the select registers, so the task
         // suspends until the producer's rendezvous write commits one arm.
         assertEquals("109", run("""
-                async fnc produce(Channel<int> c): void {
+                fnc produce(Channel<int> c): Future<void> { return task {
                   writech c, 9;
                   return;
-                }
+                }; }
 
                 pub async routine main(): void {
                   val Channel<int> a = Channel.new<int>(0);
@@ -142,7 +142,7 @@ final class SelectValueFormsTest {
                     return;
                   }
 
-                  receive(ActorMail<int> mail): void {
+                  susp receive(ActorMail<int> mail): void {
                     val feed = self.handle_state(critical-read |s| -> s.feed);
                     writech feed, mail.value;
                     val int doubled = await select { when readch feed: int v -> v * 11 };

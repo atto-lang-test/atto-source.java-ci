@@ -43,6 +43,25 @@ final class ScalarLoopNodesTest {
         assertEquals("3000|0", run(program, Mode.EVALUATOR).output());
     }
 
+    /** Startup waits for init() while holding the evaluator; translating must not need the same lock. */
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void initMayRunATranslatedLoop() throws Exception {
+        assertEquals("45|1", run("""
+                fnc init(): void {
+                  let int t = 0;
+                  for (let int i = 0; i < 10; i = i + 1) { t = t + i; }
+                  stdio.stdout.write(t);
+                  return;
+                }
+                pub fnc main(): void {
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(process.descriptor.scalar_loop_chunks);
+                  return;
+                }
+                """, Mode.NODES).output());
+    }
+
     @Test
     void theSchedulerStillInterruptsALongLoop() throws Exception {
         String output = run("""
@@ -125,10 +144,34 @@ final class ScalarLoopNodesTest {
         assertTrue(ran.output().contains("xxxxxx"), ran.toString());
     }
 
+    /** A truncating loop would change its answer when it starts to run as nodes, without a type error. */
+    @Test
+    void intByIntIsADoubleInALoop() throws Exception {
+        assertEquals("249750.0|0|1000", same("""
+                fnc half(int x): float { return x / 2; }
+                pub fnc main(): void {
+                  let float sum = 0.0;
+                  let int truncated = 0;
+                  let int infinite = 0;
+                  for (let int i = 0; i < 1000; i = i + 1) {
+                    sum = sum + half(i);
+                    if 4 > 9 / 2; do truncated = truncated + 1; fi
+                    if 1 / (i - i) > 1000000.0; do infinite = infinite + 1; fi
+                  }
+                  stdio.stdout.write(sum);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(truncated);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(infinite);
+                  return;
+                }
+                """).output());
+    }
+
     @Test
     void failuresLeaveTheSameBindingsAndMessage() throws Exception {
         String loop = """
-                fnc risky(int x): int { return 1000 / (200 - x); }
+                fnc risky(int x): int { return Integer.div_trunc(1000, 200 - x); }
                 fnc run(): void {
                   let int reached = 0;
                   try {
@@ -239,7 +282,7 @@ final class ScalarLoopNodesTest {
             }
             // Division by zero and overflow happen here on purpose; both must match.
             if (random.nextInt(4) == 0) {
-                return "Integer." + List.of("rem", "mod", "div_trunc", "bitXor").get(random.nextInt(4)) + "("
+                return "Integer." + List.of("rem", "mod", "div_trunc", "bit_xor").get(random.nextInt(4)) + "("
                         + number(depth - 1, variables) + ", " + number(depth - 1, variables) + ")";
             }
             String operator = List.of("+", "-", "*", "&", "^^").get(random.nextInt(5));
@@ -265,7 +308,10 @@ final class ScalarLoopNodesTest {
 
     private static Outcome run(String program, Mode mode) throws Exception {
         String previous = System.getProperty("ores.scalarLoops");
+        String functions = System.getProperty("ores.compiledFunctions");
         System.setProperty("ores.scalarLoops", mode == Mode.EVALUATOR ? "off" : "on");
+        // Whole functions would otherwise take these loops first: see SourceCodeTest.
+        System.setProperty("ores.compiledFunctions", "off");
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         String failure = "";
         Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output)
@@ -282,6 +328,8 @@ final class ScalarLoopNodesTest {
         } finally {
             if (previous == null) System.clearProperty("ores.scalarLoops");
             else System.setProperty("ores.scalarLoops", previous);
+            if (functions == null) System.clearProperty("ores.compiledFunctions");
+            else System.setProperty("ores.compiledFunctions", functions);
         }
         return new Outcome(output.toString(StandardCharsets.UTF_8), failure);
     }

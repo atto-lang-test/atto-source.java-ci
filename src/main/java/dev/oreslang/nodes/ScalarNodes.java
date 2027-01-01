@@ -198,37 +198,34 @@ final class ScalarNodes {
         private final String operator;
         private final boolean checked;
         final boolean floats;
+        final boolean divides;
 
         Arithmetic(Semantics semantics, String operator, boolean checked) {
             this.semantics = semantics;
             this.operator = operator;
             this.checked = checked;
+            this.divides = operator.equals("/");
             this.floats = switch (operator) {
                 case "+", "-", "*", "/", "%" -> true;
                 default -> false;
             };
         }
 
-        @Specialization(rewriteOn = SlowPath.class)
-        long longs(long left, long right) throws SlowPath { return integer(left, right); }
+        @Specialization(guards = "divides")
+        double quotients(long left, long right) { return quotient(left, right); }
+
+        @Specialization(guards = "!divides", rewriteOn = SlowPath.class)
+        long longs(long left, long right) throws SlowPath { return integer(operator, checked, left, right); }
 
         @Specialization(guards = "floats")
-        double doubles(double left, double right) {
-            return switch (operator) {
-                case "+" -> left + right;
-                case "-" -> left - right;
-                case "*" -> left * right;
-                case "/" -> left / right;
-                case "%" -> left % right;
-                default -> throw CompilerDirectives.shouldNotReachHere();
-            };
-        }
+        double doubles(double left, double right) { return floating(operator, left, right); }
 
-        @Specialization(replaces = {"longs", "doubles"})
+        @Specialization(replaces = {"quotients", "longs", "doubles"})
         Object any(Object left, Object right) {
             if (left instanceof Long a && right instanceof Long b) {
+                if (divides) return quotient(a, b);
                 try {
-                    return integer(a, b);
+                    return integer(operator, checked, a, b);
                 } catch (SlowPath evaluatorRule) {
                     // Overflow, division by zero, a bad shift distance or an
                     // operator whose integer result is not an integer.
@@ -238,52 +235,88 @@ final class ScalarNodes {
             }
             return semantics.binary(operator, left, right);
         }
+    }
 
-        private long integer(long left, long right) throws SlowPath {
-            switch (operator) {
-                case "+": {
-                    long sum = left + right;
-                    if (checked && ((left ^ sum) & (right ^ sum)) < 0) throw SlowPath.INSTANCE;
-                    return sum;
-                }
-                case "-": {
-                    long difference = left - right;
-                    if (checked && ((left ^ right) & (left ^ difference)) < 0) throw SlowPath.INSTANCE;
-                    return difference;
-                }
-                case "*": {
-                    long product = left * right;
-                    if (checked && Math.multiplyHigh(left, right) != product >> 63) throw SlowPath.INSTANCE;
-                    return product;
-                }
-                case "/":
-                    if (!checked || right == 0 || (left == Long.MIN_VALUE && right == -1)) throw SlowPath.INSTANCE;
-                    return left / right;
-                case "%":
-                    if (right == 0) throw SlowPath.INSTANCE;
-                    return left % right;
-                case "rem":
-                    if (right == 0) throw SlowPath.INSTANCE;
-                    return left % right;
-                case "mod": {
-                    if (right == 0) throw SlowPath.INSTANCE;
-                    long remainder = left % right;
-                    return remainder >= 0 ? remainder : right > 0 ? remainder + right : remainder - right;
-                }
-                case "div_trunc":
-                    if (right == 0 || (left == Long.MIN_VALUE && right == -1)) throw SlowPath.INSTANCE;
-                    return left / right;
-                case "bitXor": return left ^ right;
-                case "&": return left & right;
-                case "|": return left | right;
-                case "^^": return left ^ right;
-                case "<<<", ">>>", "ashr":
-                    if (right < 0 || right > 63) throw SlowPath.INSTANCE;
-                    return operator.equals("<<<") ? left << right
-                            : operator.equals(">>>") ? left >>> right : left >> right;
-                default: throw SlowPath.INSTANCE;
+    /** {@code /} on two integers is a double: 1 / 0 is infinity and 0 / 0 is NaN. */
+    static double quotient(long left, long right) { return (double) left / (double) right; }
+
+    /** Integer operators except {@code /}, and two-argument {@code Integer} operations; the evaluator decides the rest. */
+    static long integer(String operator, boolean checked, long left, long right) throws SlowPath {
+        switch (operator) {
+            case "+": {
+                long sum = left + right;
+                if (checked && ((left ^ sum) & (right ^ sum)) < 0) throw SlowPath.INSTANCE;
+                return sum;
             }
+            case "-": {
+                long difference = left - right;
+                if (checked && ((left ^ right) & (left ^ difference)) < 0) throw SlowPath.INSTANCE;
+                return difference;
+            }
+            case "*": {
+                long product = left * right;
+                if (checked && Math.multiplyHigh(left, right) != product >> 63) throw SlowPath.INSTANCE;
+                return product;
+            }
+            case "%":
+                if (right == 0) throw SlowPath.INSTANCE;
+                return left % right;
+            case "rem":
+                if (right == 0) throw SlowPath.INSTANCE;
+                return left % right;
+            case "mod": {
+                if (right == 0) throw SlowPath.INSTANCE;
+                long remainder = left % right;
+                return remainder >= 0 ? remainder : right > 0 ? remainder + right : remainder - right;
+            }
+            case "div_trunc":
+                if (right == 0 || (left == Long.MIN_VALUE && right == -1)) throw SlowPath.INSTANCE;
+                return left / right;
+            case "bit_xor": return left ^ right;
+            case "&": return left & right;
+            case "|": return left | right;
+            case "^^": return left ^ right;
+            case "<<<", ">>>", "ashr":
+                if (right < 0 || right > 63) throw SlowPath.INSTANCE;
+                return operator.equals("<<<") ? left << right
+                        : operator.equals(">>>") ? left >>> right : left >> right;
+            default: throw SlowPath.INSTANCE;
         }
+    }
+
+    static double floating(String operator, double left, double right) {
+        return switch (operator) {
+            case "+" -> left + right;
+            case "-" -> left - right;
+            case "*" -> left * right;
+            case "/" -> left / right;
+            case "%" -> left % right;
+            default -> throw CompilerDirectives.shouldNotReachHere();
+        };
+    }
+
+    static boolean compare(String operator, long left, long right) {
+        return switch (operator) {
+            case "<" -> left < right;
+            case "<=" -> left <= right;
+            case ">" -> left > right;
+            case ">=" -> left >= right;
+            case "eq", "==" -> left == right;
+            case "neq", "!=" -> left != right;
+            default -> throw CompilerDirectives.shouldNotReachHere();
+        };
+    }
+
+    static boolean compare(String operator, double left, double right) {
+        return switch (operator) {
+            case "<" -> left < right;
+            case "<=" -> left <= right;
+            case ">" -> left > right;
+            case ">=" -> left >= right;
+            case "eq", "==" -> left == right;
+            case "neq", "!=" -> left != right;
+            default -> throw CompilerDirectives.shouldNotReachHere();
+        };
     }
 
     /** Equality and ordering. */
@@ -304,30 +337,10 @@ final class ScalarNodes {
         }
 
         @Specialization
-        boolean longs(long left, long right) {
-            return switch (operator) {
-                case "<" -> left < right;
-                case "<=" -> left <= right;
-                case ">" -> left > right;
-                case ">=" -> left >= right;
-                case "eq", "==" -> left == right;
-                case "neq", "!=" -> left != right;
-                default -> throw CompilerDirectives.shouldNotReachHere();
-            };
-        }
+        boolean longs(long left, long right) { return compare(operator, left, right); }
 
         @Specialization
-        boolean doubles(double left, double right) {
-            return switch (operator) {
-                case "<" -> left < right;
-                case "<=" -> left <= right;
-                case ">" -> left > right;
-                case ">=" -> left >= right;
-                case "eq", "==" -> left == right;
-                case "neq", "!=" -> left != right;
-                default -> throw CompilerDirectives.shouldNotReachHere();
-            };
-        }
+        boolean doubles(double left, double right) { return compare(operator, left, right); }
 
         @Specialization(guards = "equality")
         boolean booleans(boolean left, boolean right) {

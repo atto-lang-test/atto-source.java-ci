@@ -17,7 +17,8 @@ final class ReservedKeywordsDynamicStructTest {
     @Test
     void reservedWordsRemainCallableNamesAndMapKeysOnly() {
         var tokens = new Lexer("stop do done tuple").scan();
-        assertEquals(Token.Type.STOP, tokens.get(0).type());
+        // Only `stop!` is reserved.
+        assertEquals(Token.Type.IDENT, tokens.get(0).type());
         assertEquals(Token.Type.DO, tokens.get(1).type());
         assertEquals(Token.Type.DONE, tokens.get(2).type());
         // Modern tuple syntax is contextual, not a reserved lexer token.
@@ -39,9 +40,9 @@ final class ReservedKeywordsDynamicStructTest {
 
         assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
                 define module app
-                  fnc stop(): int { return 1; }
+                  fnc done(): int { return 1; }
                   fnc main(): void {
-                    val callback = stop;
+                    val callback = done;
                     return;
                   }
                 end
@@ -50,7 +51,7 @@ final class ReservedKeywordsDynamicStructTest {
         assertThrows(IllegalArgumentException.class, () -> Parser.parse("""
                 define module app
                   fnc main(): void {
-                    val stop = 1;
+                    val done = 1;
                     return;
                   }
                 end
