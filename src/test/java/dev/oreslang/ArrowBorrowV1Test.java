@@ -23,7 +23,7 @@ final class ArrowBorrowV1Test {
 
     @TestFactory Stream<DynamicTest> java() throws IOException { return programs("java", JAVA_PROGRAMS); }
 
-    private static final int JAVA_PROGRAMS = 173;
+    private static final int JAVA_PROGRAMS = 179;
 
     private static Stream<DynamicTest> programs(String folder, int count) throws IOException {
         String[] lines = read(folder + "/expect").strip().split("\n");

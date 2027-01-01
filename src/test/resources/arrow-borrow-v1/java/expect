@@ -171,3 +171,9 @@ operator-bool runs 42
 operator-string runs 42
 operator-sized runs 42
 ternary-owner rejects E_BORROW
+struct-view-after runs 42
+struct-field-int runs 42
+struct-loan-eat rejects E_BORROW
+struct-loan-eat-twice rejects E_BORROW
+struct-field-then-eat rejects E_UNSUPPORTED
+struct-field-then-take rejects E_UNSUPPORTED
