@@ -4070,6 +4070,12 @@ public final class ActorRuntime implements AutoCloseable {
                     "actor executor declares no hot-upgrade identity");
         }
 
+        /** Whether the message has the type that this version's receive declares. */
+        default boolean acceptsMessage(String actorTypeName, Object message) {
+            throw new UnsupportedOperationException(
+                    "actor executor declares no message type");
+        }
+
         /**
          * LLVM-equal image ids (FNV-1a-64 over the canonical state, DATA
          * protocol and CONTROL contract strings of AttoActorCodeImageV1.hpp),
@@ -4092,6 +4098,17 @@ public final class ActorRuntime implements AutoCloseable {
                 ActorContext<Object> context) throws Exception {
             throw new UnsupportedOperationException(
                     "actor executor does not support state snapshot");
+        }
+
+        /**
+         * The canonical state descriptor of the version that wrote a checkpoint,
+         * read from the checkpoint itself, which names its fields and their
+         * types. It does not say which were {@code val}, so all are given as {@code let};
+         * no migration rule depends on that.
+         */
+        default String checkpointStateDescriptor(String actorTypeName, byte[] snapshot) {
+            throw new UnsupportedOperationException(
+                    "actor executor does not describe checkpoints");
         }
 
         /**
@@ -4241,14 +4258,24 @@ public final class ActorRuntime implements AutoCloseable {
         String incompatibilityWith(SourceUpgradeIdentity candidate) {
             if (!messageAbiSha256.equals(candidate.messageAbiSha256)) return "DATA message ABI";
             if (!controlContractSha256.equals(candidate.controlContractSha256)) return "CONTROL contract";
-            if (!migratesStateTo(candidate)) return null;
-            if (stateDescriptor == null || candidate.stateDescriptor == null) {
+            return migratesStateTo(candidate) ? stateIncompatibility(stateDescriptor, downgradesTo, candidate) : null;
+        }
+
+        /**
+         * Null if state of the schema {@code fromDescriptor} can become the
+         * candidate's, else the reason.
+         *
+         * @param fromDowngradesTo the {@code downgrade to} blocks of the version that has this state
+         */
+        static String stateIncompatibility(String fromDescriptor, Set<Map<String, String>> fromDowngradesTo,
+                                           SourceUpgradeIdentity candidate) {
+            if (fromDescriptor == null || candidate.stateDescriptor == null) {
                 return "state schema (no canonical state descriptor for a derived migration)";
             }
-            var from = AttoActorStateMigratorV1.Descriptor.parse(stateDescriptor);
+            var from = AttoActorStateMigratorV1.Descriptor.parse(fromDescriptor);
             var to = AttoActorStateMigratorV1.Descriptor.parse(candidate.stateDescriptor);
             if (!from.actorType().equals(to.actorType())) return "state schema (actor type changed)";
-            if (upgradesByBlockTo(candidate) || downgradesByBlockTo(candidate)) return null;
+            if (candidate.upgradesFrom.contains(from.types()) || fromDowngradesTo.contains(to.types())) return null;
             List<AttoActorStateMigratorV1.Step> steps = AttoActorStateMigratorV1.plan(from, to).steps();
             // Removal and retype first: a rename is a removal plus a new field,
             // and the removal is the real reason it cannot be derived.
@@ -4280,6 +4307,20 @@ public final class ActorRuntime implements AutoCloseable {
                     SourceUpgradeIdentity.fnv1a64(protocolCanonical),
                     SourceUpgradeIdentity.fnv1a64(controlCanonical));
         }
+    }
+
+    /** The same actor, seen from another version of its code. */
+    static ActorContext<Object> underCodeOf(ActorCodeExecutor version, ActorContext<Object> actor) {
+        SharedCodeImageStore.CodeImage image = version.codeImage();
+        return new ActorContext<>() {
+            @Override public ActorRef<Object> self() { return actor.self(); }
+            @Override public ActorRuntime runtime() { return actor.runtime(); }
+            @Override public IsolatePolicy policy() { return actor.policy(); }
+            @Override public ActorKind kind() { return actor.kind(); }
+            @Override public ActorNativeArena heap() { return actor.heap(); }
+            @Override public Optional<ActorMemorySlice> privateMemory() { return actor.privateMemory(); }
+            @Override public Optional<SharedCodeImageStore.CodeImage> codeImage() { return Optional.of(image); }
+        };
     }
 
     /** Runtime bound on one source actor checkpoint. */
@@ -12698,20 +12739,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 "source actor checkpoint exceeds " + MAX_SOURCE_CHECKPOINT_BYTES + " bytes");
                     }
                 }
-                SharedCodeImageStore.CodeImage candidateImage = candidate.codeImage();
-                ActorContext<Object> restoreContext = new ActorContext<>() {
-                    @Override public ActorRef<Object> self() { return sourceContext.self(); }
-                    @Override public ActorRuntime runtime() { return sourceContext.runtime(); }
-                    @Override public IsolatePolicy policy() { return sourceContext.policy(); }
-                    @Override public ActorKind kind() { return sourceContext.kind(); }
-                    @Override public ActorNativeArena heap() { return sourceContext.heap(); }
-                    @Override public Optional<ActorMemorySlice> privateMemory() {
-                        return sourceContext.privateMemory();
-                    }
-                    @Override public Optional<SharedCodeImageStore.CodeImage> codeImage() {
-                        return Optional.of(candidateImage);
-                    }
-                };
+                ActorContext<Object> restoreContext = underCodeOf(candidate, sourceContext);
                 restored = Objects.requireNonNull(migrates
                                 ? candidate.migrateActorState(codeActorType,
                                         installedIdentity.stateDescriptor(), checkpoint.clone(), restoreContext)
