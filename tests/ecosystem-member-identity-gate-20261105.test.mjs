@@ -6,7 +6,7 @@ import {lstatSync, readFileSync} from "node:fs";
 const expected = {
   "schemaVersion": 1,
   "protocol": "oreslang-ecosystem-integration",
-  "repository": "atto-lang/atto-source.java",
+  "repository": "atto-lang/atto-source.graal",
   "role": "compiler",
   "upstreams": [
     "atto-common-source",
