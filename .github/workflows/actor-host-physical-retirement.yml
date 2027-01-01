@@ -18,6 +18,7 @@ on:
       - 'src/test/java/dev/oreslang/runtime/ActorRetirementVectorV1Test.java'
       - 'src/test/java/dev/oreslang/runtime/SupervisorStrategyTest.java'
       - 'src/test/java/dev/oreslang/runtime/ActorInstanceMailTest.java'
+      - 'src/test/java/dev/oreslang/runtime/ActorParentEndTearDownTest.java'
       - 'src/test/resources/conformance/actor-incarnation-retirement-v1.json'
       - '.github/workflows/actor-host-physical-retirement.yml'
   workflow_dispatch:
@@ -45,8 +46,8 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_25_X64:?JDK 25 required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           java -version
-          mvn -B -ntp -Dores.runtime.carriers=native -Dtest=AsyncNativeIoTest,AsyncNativePhysicalReceiptTest,ActorPhysicalChannelLeaseTest,ActorPhysicalRetirementDifferentialTest,ActorPhysicalRetirementRegistryTest,ActorCleanRetirementClaimTest,ActorRetirementVectorV1Test,SupervisorStrategyTest,ActorInstanceMailTest -DfailIfNoTests=true test
-          for pair in AsyncNativePhysicalReceiptTest:2 ActorPhysicalChannelLeaseTest:3 ActorPhysicalRetirementDifferentialTest:1 ActorPhysicalRetirementRegistryTest:3 ActorCleanRetirementClaimTest:5 ActorRetirementVectorV1Test:19 SupervisorStrategyTest:30 ActorInstanceMailTest:16; do
+          mvn -B -ntp -Dores.runtime.carriers=native -Dtest=AsyncNativeIoTest,AsyncNativePhysicalReceiptTest,ActorPhysicalChannelLeaseTest,ActorPhysicalRetirementDifferentialTest,ActorPhysicalRetirementRegistryTest,ActorCleanRetirementClaimTest,ActorRetirementVectorV1Test,SupervisorStrategyTest,ActorInstanceMailTest,ActorParentEndTearDownTest -DfailIfNoTests=true test
+          for pair in AsyncNativePhysicalReceiptTest:2 ActorPhysicalChannelLeaseTest:3 ActorPhysicalRetirementDifferentialTest:1 ActorPhysicalRetirementRegistryTest:3 ActorCleanRetirementClaimTest:5 ActorRetirementVectorV1Test:18 SupervisorStrategyTest:31 ActorInstanceMailTest:16 ActorParentEndTearDownTest:17; do
             name="${pair%:*}"; count="${pair#*:}"
             report="target/surefire-reports/TEST-dev.oreslang.runtime.$name.xml"
             test -s "$report"

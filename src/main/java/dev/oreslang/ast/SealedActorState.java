@@ -275,7 +275,8 @@ public final class SealedActorState {
         collectGuarded(code(actor), guarded);
         fields = fields.stream().map(field -> !guarded.contains(field.name()) ? field
                 : new Ast.FieldDecl(hiddenField(field.name()), Ast.Visibility.PRIVATE, field.bindingKind(),
-                        field.type(), field.annotations(), field.initializer(), field.mutableReferent())).toList();
+                        field.type(), field.annotations(), field.initializer(), field.mutableReferent(),
+                        field.finalDeclaration(), field.compileTimeRequired())).toList();
         return new Ast.ClassDecl(actor.name(), actor.visibility(), actor.isAbstract(), actor.actorKind(),
                 actor.genericParameters(), actor.parents(), actor.interfaces(), fields, actor.constructor(),
                 actor.methods(), actor.actorConcurrency(), List.of(), actor.annotations(),

@@ -254,22 +254,11 @@ public final class OresFutures {
                             detachAll(waiters);
                             return;
                         }
-                        FutureCombinators.Outcome<T> outcome;
-                        if (failure == null) {
-                            outcome = new FutureCombinators.Outcome<>(
-                                    FutureCombinators.Status.SUCCESS, value, null);
-                        } else {
-                            Throwable cause = OresFuture.unwrap(failure);
-                            if (child.isCancelled()) {
-                                outcome = new FutureCombinators.Outcome<>(
-                                        FutureCombinators.Status.CANCELLED, null, cause);
-                            } else if (escapes.test(cause)) {
-                                if (result.failFromRuntime(cause)) detachAll(waiters);
-                                return;
-                            } else {
-                                outcome = new FutureCombinators.Outcome<>(
-                                        FutureCombinators.Status.FAILURE, null, cause);
-                            }
+                        FutureCombinators.Outcome<T> outcome = settledOutcome(child, value, failure);
+                        if (outcome.status() == FutureCombinators.Status.FAILURE
+                                && escapes.test(outcome.failure())) {
+                            if (result.failFromRuntime(outcome.failure())) detachAll(waiters);
+                            return;
                         }
                         R item;
                         try {
@@ -293,6 +282,54 @@ public final class OresFutures {
             }
         }
         return result;
+    }
+
+    /**
+     * Guest settle: how ONE input ended, under the same rules as {@link #settle}.
+     * This is the primitive the shared library builds its combinators on.
+     */
+    public static <T, R> OresFuture<R> settleOne(
+            OresFuture<T> child,
+            java.util.function.Predicate<Throwable> escapes,
+            java.util.function.Function<FutureCombinators.Outcome<T>, R> view) {
+        Objects.requireNonNull(child, "child");
+        Objects.requireNonNull(escapes, "escapes");
+        Objects.requireNonNull(view, "view");
+        AtomicReferenceArray<OresFuture.RuntimeWaiterRegistration> waiters =
+                new AtomicReferenceArray<>(1);
+        OresFuture<R> result = new OresFuture<>(() -> detachAll(waiters));
+        OresFuture.RuntimeWaiterRegistration registration =
+                child.whenCompleteRuntimeCancellable((value, failure) -> {
+                    if (result.isDone()) return;
+                    FutureCombinators.Outcome<T> outcome = settledOutcome(child, value, failure);
+                    if (outcome.status() == FutureCombinators.Status.FAILURE
+                            && escapes.test(outcome.failure())) {
+                        result.failFromRuntime(outcome.failure());
+                        return;
+                    }
+                    R item;
+                    try {
+                        item = view.apply(outcome);
+                    } catch (RuntimeException | Error viewFailure) {
+                        result.failFromRuntime(viewFailure);
+                        return;
+                    }
+                    result.completeFromRuntime(item);
+                });
+        waiters.set(0, registration);
+        if (result.isDone()) detachAll(waiters);
+        return result;
+    }
+
+    /** Only a runtime-authenticated cancelled input is CANCELLED. */
+    private static <T> FutureCombinators.Outcome<T> settledOutcome(
+            OresFuture<T> child, T value, Throwable failure) {
+        if (failure == null) {
+            return new FutureCombinators.Outcome<>(FutureCombinators.Status.SUCCESS, value, null);
+        }
+        return new FutureCombinators.Outcome<>(
+                child.isCancelled() ? FutureCombinators.Status.CANCELLED : FutureCombinators.Status.FAILURE,
+                null, OresFuture.unwrap(failure));
     }
 
     /**

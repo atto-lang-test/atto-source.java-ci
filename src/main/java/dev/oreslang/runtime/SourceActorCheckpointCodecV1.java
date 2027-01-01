@@ -1,10 +1,7 @@
-package dev.oreslang.nodes;
-
-import dev.oreslang.runtime.ActorRuntime;
-import dev.oreslang.runtime.ActorUpgradeReferences;
-import dev.oreslang.runtime.NominalEnumValue;
+package dev.oreslang.runtime;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +10,8 @@ import java.nio.charset.CodingErrorAction;
 import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,34 +30,34 @@ import java.util.function.Function;
  * An enum value is written by the name of its case, so two versions of a
  * program can exchange it. The caller compares their definitions.
  */
-final class SourceActorCheckpointCodecV1 {
+public final class SourceActorCheckpointCodecV1 {
     private static final byte[] MAGIC = "ATTOAS01".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_BYTES = 1_048_576;
 
     /** @param shape the cases of an {@code enum} field; null for a scalar */
-    record Field(String name, String type, EnumShape shape) {
-        Field {
+    public record Field(String name, String type, EnumShape shape) {
+        public Field {
             if (name == null || name.isBlank()) throw new IllegalArgumentException("blank field name");
             if (shape == null ? !List.of("int", "bool", "string").contains(type) && !type.startsWith("ActorRef<")
                     : !type.equals("enum"))
                 throw new IllegalArgumentException("unsupported actor checkpoint field type: " + type);
         }
-        Field(String name, String type) { this(name, type, null); }
-        Field(String name, EnumShape shape) { this(name, "enum", Objects.requireNonNull(shape, "shape")); }
+        public Field(String name, String type) { this(name, type, null); }
+        public Field(String name, EnumShape shape) { this(name, "enum", Objects.requireNonNull(shape, "shape")); }
 
         String kind() { return type.startsWith("ActorRef<") ? "ref" : type; }
     }
 
     /** An enum as the unit that reads or writes the checkpoint declares it. */
-    record EnumShape(String unitId, String name, Map<String, Case> cases,
+    public record EnumShape(String unitId, String name, Map<String, Case> cases,
                      Function<Map<String, Object>, Object> newRecord) { }
 
     /** One case: no fields, one value, or the fields of a record. */
-    record Case(int tag, boolean record, List<Field> fields) { }
+    public record Case(int tag, boolean record, List<Field> fields) { }
 
     private SourceActorCheckpointCodecV1() { }
 
-    static String digest(String canonical) {
+    public static String digest(String canonical) {
         Objects.requireNonNull(canonical, "canonical");
         try {
             return HexFormat.of().formatHex(
@@ -69,7 +68,7 @@ final class SourceActorCheckpointCodecV1 {
         }
     }
 
-    static String schemaSha256(String actorTypeName, List<Field> fields) {
+    public static String schemaSha256(String actorTypeName, List<Field> fields) {
         if (actorTypeName == null || actorTypeName.isBlank())
             throw new IllegalArgumentException("blank actor type");
         StringBuilder canonical = new StringBuilder("atto-source-actor-state-v1\n")
@@ -80,10 +79,10 @@ final class SourceActorCheckpointCodecV1 {
         return digest(canonical.toString());
     }
 
-    static byte[] encode(List<Field> fields, Map<String, Object> values) { return encode(fields, values, null); }
+    public static byte[] encode(List<Field> fields, Map<String, Object> values) { return encode(fields, values, null); }
 
     /** @param references where a live upgrade keeps actor references; null for a checkpoint that outlives it */
-    static byte[] encode(List<Field> fields, Map<String, Object> values, ActorUpgradeReferences references) {
+    public static byte[] encode(List<Field> fields, Map<String, Object> values, ActorUpgradeReferences references) {
         Objects.requireNonNull(fields, "fields");
         Objects.requireNonNull(values, "values");
         if (values.size() != fields.size())
@@ -108,9 +107,41 @@ final class SourceActorCheckpointCodecV1 {
         return out.toByteArray();
     }
 
-    static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) { return decode(expected, bytes, null); }
+    /**
+     * The fields a checkpoint says it has. Only {@link #decode} checks the whole
+     * checkpoint, so decode it with these before using any of it.
+     */
+    public static List<Field> fields(byte[] bytes) {
+        ByteBuffer in = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        List<Field> fields = new ArrayList<>();
+        try {
+            byte[] magic = new byte[MAGIC.length];
+            in.get(magic);
+            if (!Arrays.equals(magic, MAGIC)) throw new IllegalArgumentException("invalid source actor checkpoint magic");
+            in.getInt(); // the field count, which decode compares
+            while (in.hasRemaining()) {
+                byte[] name = new byte[Short.toUnsignedInt(in.getShort())];
+                in.get(name);
+                int tag = in.get();
+                fields.add(new Field(strictUtf8(name), switch (tag) {
+                    case 1 -> "int";
+                    case 2 -> "bool";
+                    case 3 -> "string";
+                    default -> throw new IllegalArgumentException("unknown actor field type tag " + tag);
+                }));
+                int size = tag == 1 ? 8 : tag == 2 ? 1 : in.getInt();
+                if (size < 0 || size > in.remaining()) throw new BufferUnderflowException();
+                in.position(in.position() + size);
+            }
+        } catch (BufferUnderflowException truncated) {
+            throw new IllegalArgumentException("truncated actor checkpoint", truncated);
+        }
+        return fields;
+    }
 
-    static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes, ActorUpgradeReferences references) {
+    public static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) { return decode(expected, bytes, null); }
+
+    public static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes, ActorUpgradeReferences references) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(bytes, "bytes");
         if (bytes.length > MAX_BYTES || bytes.length < MAGIC.length + 4)
