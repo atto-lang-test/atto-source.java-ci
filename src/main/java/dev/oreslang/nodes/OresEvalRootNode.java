@@ -2609,6 +2609,27 @@ public final class OresEvalRootNode extends RootNode {
             return new TailCallable(this, callable, true, false);
         }
 
+        /**
+         * Each call runs the body as a source task of its caller, in the one
+         * environment that the lambda keeps. What it changes stays for the next call.
+         */
+        private TailInvokable suspendingLambda(Ast.LambdaExpr lambda, Env captured, boolean nonLexical) {
+            List<Ast.Stmt> body = lambda.blockBody() != null
+                    ? lambda.blockBody() : List.of(new Ast.ReturnStmt(lambda.expressionBody()));
+            Ast.FunctionDecl function = new Ast.FunctionDecl("lambda", Ast.CallableKind.FNC,
+                    Ast.Visibility.PRIVATE, false, true, false, false, nonLexical, false, Ast.ActorKind.NONE,
+                    List.of(), lambda.discardsRest() ? List.of() : lambda.parameters(),
+                    lambda.declaredReturnType() != null ? lambda.declaredReturnType() : Ast.TypeRef.inferred(),
+                    List.of(), body, List.of());
+            boolean givesFuture = lambda.declaredReturnType() != null
+                    && lambda.declaredReturnType().name().equals("Future");
+            return new TailCallable(this, given -> {
+                SourceTask task = new SourceTask(function, lambda.discardsRest() ? List.of() : given);
+                task.lambdaEnvironment = captured;
+                return startSourceTask(task, true);
+            }, givesFuture, true, true, null);
+        }
+
         /** A lambda that declares a Future result carries that boundary from birth. */
         private TailInvokable lambdaCallable(Ast.LambdaExpr lambda, Invokable callable) {
             return new TailCallable(this, callable, true, lambda.declaredReturnType() != null
@@ -2622,7 +2643,9 @@ public final class OresEvalRootNode extends RootNode {
          * settles the Future and hands the caller a bare T.
          */
         private static Object futureCallableAt(Ast.TypeRef type, Object value) {
-            if (type != null && type.name().equals("Sendable")) return sendableCallableAt(type, value);
+            if (type != null && (type.name().equals("Sendable") || type.suspendingShape() != null)) {
+                return sendableCallableAt(type, value);
+            }
             if (type != null && value instanceof OresVector functions && type.arguments().size() == 1
                     && type.arguments().getFirst().name().equals("Sendable")) {
                 functions.replaceAll(function -> sendableCallableAt(type.arguments().getFirst(), function));
@@ -3232,6 +3255,8 @@ public final class OresEvalRootNode extends RootNode {
             private final List<?> arguments;
             private final TaskLaunchAuthority taskLaunchAuthority;
             private Env initialBlockEnv;
+            /** What a suspending lambda keeps; its parameters and locals go in a new scope inside it. */
+            private Env lambdaEnvironment;
             private CountedGuestPlan countedGuestPlan;
             /** Independent Task launch authority is one-shot even if a scheduler mis-dispatches it. */
             private boolean taskLaunchConsumed;
@@ -3465,7 +3490,9 @@ public final class OresEvalRootNode extends RootNode {
                                 ? initialBlockEnv
                                 : new Env(null);
                     } else {
-                        params = new Env(
+                        params = lambdaEnvironment != null
+                                ? lambdaBodyEnvironment()
+                                : new Env(
                                 null,
                                 function != null && function.nonLexical(),
                                 function != null
@@ -3558,6 +3585,14 @@ public final class OresEvalRootNode extends RootNode {
                 OresScheduler.Step<Object> result = nextStep;
                 nextStep = null;
                 return result;
+            }
+
+            private Env lambdaBodyEnvironment() {
+                Env body = new Env(lambdaEnvironment, function.nonLexical());
+                if (body.implicitTaskScope != null && !body.implicitTaskScope.ownsCurrentExecution()) {
+                    body.implicitTaskScope = null;
+                }
+                return body;
             }
 
             private SourceCleanupFrame registerSourceCleanup(SourceCleanupAction action) {
@@ -3983,7 +4018,11 @@ public final class OresEvalRootNode extends RootNode {
         private OresFuture<Object> startSourceFunctionTask(
                 Ast.FunctionDecl function,
                 List<?> arguments) {
-            SourceTask task = new SourceTask(function, arguments);
+            return startSourceTask(new SourceTask(function, arguments), false);
+        }
+
+        /** @param principal whether the returned Future is the handle that controls the task */
+        private OresFuture<Object> startSourceTask(SourceTask task, boolean principal) {
             chargeHeapCallFrame(task);
             OresFuture<Object> future;
             java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> owner =
@@ -4001,9 +4040,14 @@ public final class OresEvalRootNode extends RootNode {
                 context.actors().ownCurrentActorFuture(future);
             } else {
                 OresScheduler current = OresScheduler.current();
-                future = (current != null
-                        ? current
-                        : context.vm().rootScheduler()).start(task);
+                OresScheduler scheduler = current != null ? current : context.vm().rootScheduler();
+                if (principal) {
+                    TaskHandle<Object> handle = scheduler.startTracked(task);
+                    future = SourceTaskHandles.registerPrincipal(handle, context);
+                    handle.recordStart();
+                } else {
+                    future = scheduler.start(task);
+                }
             }
             return future;
         }
@@ -5351,7 +5395,7 @@ public final class OresEvalRootNode extends RootNode {
                         // even when this evaluator has no imports of its own.
                         for (Ast.FieldDecl field : klass.fields()) {
                             if (field.name().equals(member.member())
-                                    && field.type().name().equals("Fnc")) return true;
+                                    && (field.type().name().equals("Fnc") || field.type().suspendingShape() != null)) return true;
                         }
                         for (Ast.MethodDecl method : klass.methods()) {
                             if (method.name().equals(member.member())
@@ -14838,6 +14882,7 @@ public final class OresEvalRootNode extends RootNode {
                 // nlex discards captured values and private-member authority,
                 // but MUST preserve declaration-origin lexical isolation.
                 Env captured = nonLexical ? env.lexicalBoundaryOnly() : env.snapshot();
+                if (lambda.suspends()) return suspendingLambda(lambda.suspendingAsWritten(), captured, nonLexical);
                 return lambdaCallable(lambda, given -> {
                     List<Object> args = lambda.discardsRest() ? List.of() : given;
                     List<Ast.Param> formals = lambda.discardsRest() ? List.of() : lambda.parameters();

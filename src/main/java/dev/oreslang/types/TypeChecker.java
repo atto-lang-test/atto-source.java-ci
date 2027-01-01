@@ -4504,7 +4504,10 @@ public final class TypeChecker {
             }
             Type actual;
             try {
-                actual = typeOfAgainstExpected(binding.initializer(), declaredAhead, env, generics, self);
+                Type suspending = declaredAhead == null
+                        ? suspendingValueType(binding.initializer(), env, generics, self) : null;
+                actual = suspending != null ? suspending
+                        : typeOfAgainstExpected(binding.initializer(), declaredAhead, env, generics, self);
             } finally {
                 permittedPartialStructInitializer = previousPartial;
             }
@@ -8538,6 +8541,9 @@ public final class TypeChecker {
                                 Type fieldType = substituteGenerics(
                                         classFieldType(field.owner(), field.field()),
                                         classGenericBindings(field.owner(), field.ownerType()));
+                                if (sendableShape(fieldType) != null) {
+                                    fieldType = waitingCallee(fieldType, member.member());
+                                }
                                 if (!(fieldType instanceof Function fn)) {
                                     throw new IllegalArgumentException(
                                             "field '" + member.member() + "' on " + named.name()
@@ -8736,11 +8742,7 @@ public final class TypeChecker {
             }
             if (sendableShape(callee) != null) {
                 // The function may wait, and so may this call.
-                if (!currentMaySuspend) {
-                    throw new IllegalArgumentException("E_SUSP_REQUIRED: calling the Sendable function "
-                            + calleeLabel(call.callee()) + " may wait; call it from a susp fnc or a task { }");
-                }
-                callee = sendableShape(callee);
+                callee = waitingCallee(callee, calleeLabel(call.callee()));
             }
             if (!(callee instanceof Function fn)) {
                 // No static type decides this call, so it must not pass for an extension
@@ -9681,7 +9683,7 @@ public final class TypeChecker {
                     Type expectedPattern = resolveParam(param, classGenerics, constructorSelf);
                     Type expected = substituteGenerics(expectedPattern, classBindings);
                     Type actualArgument =
-                            typeOf(created.arguments().get(i), env, generics, self);
+                            constructorArgumentType(created.arguments().get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -9720,7 +9722,7 @@ public final class TypeChecker {
                             fieldPattern,
                             classGenericBindings(resolvedField.owner(), resolvedField.ownerType()));
                     Type actualArgument =
-                            typeOf(created.arguments().get(i), env, generics, self);
+                            constructorArgumentType(created.arguments().get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -10516,7 +10518,7 @@ public final class TypeChecker {
             return new DiscardFunction(body instanceof Function fn ? fn.result() : Unknown.INSTANCE);
         }
         if (expr instanceof Ast.LambdaExpr lambda) {
-            requireNonSuspendingLambda(lambda);
+            boolean waits = admitsSuspension(lambda);
             boolean nonLexical = lambda.nonLexical() || env.descendantsNonLexical();
             Env lambdaEnv = new Env(nonLexical ? null : env, nonLexical, !nonLexical);
             List<Type> parameters = new ArrayList<>();
@@ -10572,7 +10574,7 @@ public final class TypeChecker {
             Type declaredLambdaResult = lambda.declaredReturnType() == null
                     ? null : resolve(lambda.declaredReturnType(), generics, self);
             try {
-                currentMaySuspend = false;
+                currentMaySuspend = waits;
                 currentTaskHandoff = mayHandBackTask(lambda, declaredLambdaResult);
                 if (lambda.expressionBody() != null) {
                     if (declaredLambdaResult != null) {
@@ -10901,8 +10903,8 @@ public final class TypeChecker {
             Map<String, Type> genericBindings) {
         type = deref(type);
         if (type instanceof Function) return true;
-        // Proven to hold copied, task-safe captures only, so any reader may call it.
-        if (sendableShape(type) != null) return false;
+        // A Sendable function holds copied, task-safe captures only, so any reader may call it.
+        if (sendableShape(type) != null) return isSuspendingFunction(type);
         if (type instanceof SelfType receiverSelf) {
             return containsChannelCallable(receiverSelf.bound(), seen, genericBindings);
         }
@@ -11532,6 +11534,7 @@ public final class TypeChecker {
             validateLambdaAgainstExpected(lambda, fn, env, generics, self);
             return fn;
         }
+        if (isSuspendingFunction(expected)) return suspendingValueAgainst(expr, expected, env, generics, self);
         if (expr instanceof Ast.MemberExpr member && expected instanceof Function fn) {
             Type contextual = contextualCallableMemberType(member, fn, env, generics, self);
             if (contextual != null) return contextual;
@@ -12159,7 +12162,7 @@ public final class TypeChecker {
     }
 
     private void validateLambdaAgainstExpected(Ast.LambdaExpr lambda, Function expected, Env parent, Set<String> generics, Type self) {
-        requireNonSuspendingLambda(lambda);
+        boolean waits = admitsSuspension(lambda);
         if (lambda.parameters().size() != expected.parameters().size()) {
             throw new IllegalArgumentException("lambda arity " + lambda.parameters().size() + " does not match expected function arity " + expected.parameters().size());
         }
@@ -12198,7 +12201,7 @@ public final class TypeChecker {
         // Callback signatures are synchronous even inside suspends callers.
         // A borrowed state view cannot authorize an indirect suspending call.
         boolean previousMaySuspend = currentMaySuspend;
-        currentMaySuspend = false;
+        currentMaySuspend = waits;
         boolean previousTaskHandoff = currentTaskHandoff;
         currentTaskHandoff = mayHandBackTask(lambda, bodyReturn);
         if (nonLexical) currentClassOwner = null;
@@ -13358,8 +13361,19 @@ public final class TypeChecker {
                 && named.arguments().size() == 1 && findClass("Channel") == null) {
             return new ContinuationProof().admits(named.arguments().getFirst(), 0);
         }
-        return new ContinuationProof().admits(type, 0);
+        if (new ContinuationProof().admits(type, 0)) return true;
+        // A function, and an object that holds one, also stays in the caller's task.
+        boolean previous = functionsStayWithCaller;
+        functionsStayWithCaller = true;
+        try {
+            return isSendSafe(type, new LinkedHashSet<>(), Map.of());
+        } finally {
+            functionsStayWithCaller = previous;
+        }
     }
+
+    /** Set while {@link #fitsContinuationFrame} looks at a type: a frame of the same task may hold functions. */
+    private boolean functionsStayWithCaller;
 
     private final class ContinuationProof {
         private final Set<Ast.ClassDecl> visiting = new LinkedHashSet<>();
@@ -13901,8 +13915,13 @@ public final class TypeChecker {
                     || nativeUdp.name().equals("UdpPacket"))) {
             return new AutoTraitRules.Capabilities(false, false, false);
         }
+        if (functionsStayWithCaller && (type instanceof Function || isSuspendingFunction(type))) {
+            return new AutoTraitRules.Capabilities(true, false, false);
+        }
         // Every argument was proven to hold only copied, task-safe captures.
-        if (sendableShape(type) != null) return new AutoTraitRules.Capabilities(true, false, false);
+        if (sendableShape(type) != null) {
+            return new AutoTraitRules.Capabilities(!isSuspendingFunction(type), false, false);
+        }
         java.util.Optional<AutoTraitRules.Capabilities> builtin =
                 TypeAutoTraits.inferBuiltin(
                         type,
@@ -19062,6 +19081,8 @@ public final class TypeChecker {
             Map<String, Type> bindings, Set<String> fixedBindings,
             Env env, Set<String> generics, Type self, String label) {
         boolean worker = sendableShape(pattern) != null;
+        boolean waits = isSuspendingFunction(pattern);
+        if (waits) lambda = lambda.suspendingAsWritten();
         if (!((worker ? sendableShape(pattern) : pattern) instanceof Function shape)
                 || shape.parameters().size() != lambda.parameters().size()) return false;
         if (!containsGenericNamed(substituteGenerics(pattern, bindings), names)) return false;
@@ -19083,20 +19104,99 @@ public final class TypeChecker {
         if (lambda.declaredReturnType() != null) {
             result = resolve(lambda.declaredReturnType(), generics, self);
         } else if (lambda.expressionBody() != null) {
-            result = lambdaExpressionType(lambda, inputs, env, generics, self);
+            boolean previousMaySuspend = currentMaySuspend;
+            currentMaySuspend |= waits;
+            try {
+                result = lambdaExpressionType(lambda, inputs, env, generics, self);
+            } finally {
+                currentMaySuspend = previousMaySuspend;
+            }
         } else {
             return true;
         }
-        if (worker) result = awaitedResult(result, shape.result());
+        if (worker && !waits) result = awaitedResult(result, shape.result());
         inferGenericBindings(shape.result(), widenLiteralForInference(result),
                 bindings, fixedBindings, label);
         return true;
     }
 
-    /** The function inside `Sendable<fnc(...) -> R>`, or null for any other type. */
+    /** The function inside `Sendable<fnc(...) -> R>` or `susp fnc(...) -> R`, whose call may wait; else null. */
     private static Function sendableShape(Type type) {
-        return type instanceof Named named && named.name().equals("Sendable") && named.arguments().size() == 1
+        return type instanceof Named named && Set.of("Sendable", "susp").contains(named.name())
+                && named.arguments().size() == 1
                 && named.arguments().getFirst() instanceof Function shape ? shape : null;
+    }
+
+    /** The function that a call of this value runs. The call may wait, so its caller must be able to. */
+    private Function waitingCallee(Type callee, String label) {
+        if (!currentMaySuspend) {
+            throw new IllegalArgumentException("E_SUSP_REQUIRED: calling the "
+                    + (isSuspendingFunction(callee) ? "suspending" : "Sendable") + " function "
+                    + label + " may wait; call it from a susp fnc or a task { }");
+        }
+        return sendableShape(callee);
+    }
+
+    /** `susp fnc(...) -> R`: one owner, and it may keep what any other lambda may keep. */
+    private static boolean isSuspendingFunction(Type type) {
+        return type instanceof Named named && named.name().equals("susp");
+    }
+
+    private static Type suspendingFunction(Function shape) {
+        return new Named("susp", List.of(shape));
+    }
+
+    /** The type of a suspending lambda or function that is used as a value, or null for any other expression. */
+    private Type suspendingValueType(Ast.Expr expr, Env env, Set<String> generics, Type self) {
+        if (expr instanceof Ast.LambdaExpr lambda && lambda.suspends()) {
+            Ast.LambdaExpr written = lambda.suspendingAsWritten();
+            suspendingValue = written;
+            return suspendingFunction((Function) typeOf(written, env, generics, self));
+        }
+        Ast.FunctionDecl fn = suspendingDesignator(expr, env);
+        return fn == null ? null : suspendingFunction(trapFunctionType(fn, Set.of(), null));
+    }
+
+    private Type constructorArgumentType(
+            Ast.Expr argument, Type expected, Env env, Set<String> generics, Type self) {
+        return isSuspendingFunction(expected)
+                ? suspendingValueAgainst(argument, expected, env, generics, self)
+                : typeOf(argument, env, generics, self);
+    }
+
+    /** Checks a value for a `susp fnc(...) -> R` slot and returns its type. */
+    private Type suspendingValueAgainst(
+            Ast.Expr expr, Type expected, Env env, Set<String> generics, Type self) {
+        if (expr instanceof Ast.LambdaExpr lambda) {
+            if (!lambda.suspends()) {
+                throw new IllegalArgumentException("E_EFFECT: " + expected
+                        + " needs a suspending lambda here; write susp before its parameters");
+            }
+            Ast.LambdaExpr written = lambda.suspendingAsWritten();
+            suspendingValue = written;
+            validateLambdaAgainstExpected(written, sendableShape(expected), env, generics, self);
+            return expected;
+        }
+        Type named = suspendingValueType(expr, env, generics, self);
+        Type actual = named != null ? named : typeOf(expr, env, generics, self);
+        if (deref(actual) instanceof Function) {
+            throw new IllegalArgumentException("E_EFFECT: " + expected
+                    + " needs a suspending function here; wrap this one, as in susp |x| -> f(x)");
+        }
+        return actual;
+    }
+
+    /** The suspending lambda that {@link #suspendingValueAgainst} or {@link #suspendingValueType} is typing now. */
+    private Ast.LambdaExpr suspendingValue;
+
+    /** Whether the body of this lambda may wait. Every other slot refuses a suspending lambda. */
+    private boolean admitsSuspension(Ast.LambdaExpr lambda) {
+        if (lambda == suspendingValue) {
+            suspendingValue = null;
+            return true;
+        }
+        requireNonSuspendingLambda(lambda);
+        return false;
     }
 
     /** A Sendable function parameter, or a list of them. */
@@ -19139,6 +19239,11 @@ public final class TypeChecker {
             return new ListType(element);
         }
         Function shape = sendableShape(expected);
+        if (isSuspendingFunction(expected)) {
+            return argument instanceof Ast.LambdaExpr && containsGenericNamed(expected, open)
+                    ? suspendingLambdaInference((Ast.LambdaExpr) argument, shape, open, env, generics, self, label)
+                    : suspendingValueAgainst(argument, expected, env, generics, self);
+        }
         Function actual;
         Ast.FunctionDecl suspending = suspendingDesignator(argument, env);
         if (suspending != null) {
@@ -19165,6 +19270,19 @@ public final class TypeChecker {
             return expected;
         }
         return new Named("Sendable", List.of(actual));
+    }
+
+    /** What a suspending lambda says about type parameters that are still open. */
+    private Type suspendingLambdaInference(
+            Ast.LambdaExpr lambda, Function shape, Set<String> open,
+            Env env, Set<String> generics, Type self, String label) {
+        Type result = lambda.suspendingAsWritten().declaredReturnType() != null
+                ? resolve(lambda.suspendingAsWritten().declaredReturnType(), generics, self) : shape.result();
+        if (containsGenericNamed(result, open)) {
+            throw new IllegalArgumentException(
+                    "cannot infer the result of a lambda for " + label + "; declare it, as in susp |int x| : int -> ...");
+        }
+        return suspendingFunction(new Function(shape.parameters(), result));
     }
 
     private Type sendableLambda(
@@ -20365,6 +20483,13 @@ public final class TypeChecker {
                 }
                 yield new Named("SharedMutex", List.of(element));
             }
+            case "susp" -> {
+                // `susp fnc(A) => R`: only the parser makes this name, because susp is a keyword.
+                if (!(resolve(ref.arguments().getFirst(), generics, self) instanceof Function shape)) {
+                    throw new IllegalArgumentException("'susp' in a type belongs to a function type");
+                }
+                yield suspendingFunction(shape);
+            }
             case "Sendable" -> {
                 // A function that several tasks may hold and call at once.
                 Type shape = ref.inferArguments() || ref.arguments().size() != 1
@@ -20976,6 +21101,9 @@ public final class TypeChecker {
             if (stmt instanceof Ast.UsingTelemetrySpanStmt scope
                     && definitelyReturns(scope.body())) return true;
             if (stmt instanceof Ast.LoopStmt loop && !containsBreakForCurrentLoop(loop.body())) return true;
+            // `while true` without a break is the same loop.
+            if (stmt instanceof Ast.ForStmt loop && loop.condition() instanceof Ast.LiteralExpr always
+                    && Boolean.TRUE.equals(always.value()) && !containsBreakForCurrentLoop(loop.body())) return true;
             if (stmt instanceof Ast.IfStmt conditional) {
                 boolean allBranches = !conditional.branches().isEmpty()
                         && conditional.branches().stream().allMatch(branch -> definitelyReturns(branch.body()))

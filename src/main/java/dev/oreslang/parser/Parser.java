@@ -6556,6 +6556,14 @@ public final class Parser {
     }
 
     private Ast.TypeRef parseTypeAtom() {
+        if (match(SUSPENDS)) {
+            Token marker = previous();
+            Ast.TypeRef function = parseTypeAtom();
+            if (!function.name().equals("Fnc")) {
+                throw error(marker, "'susp' in a type belongs to a function type, such as susp fnc(int) => int");
+            }
+            return Ast.TypeRef.suspending(function);
+        }
         if (check(FNC) && checkNext(LPAREN)) {
             // `fnc(A, B) => R` and `fnc(A, B) -> R` are the same type as `(A, B) => R`.
             advance();

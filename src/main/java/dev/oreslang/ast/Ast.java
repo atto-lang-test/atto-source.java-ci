@@ -380,6 +380,12 @@ public final class Ast {
             all.add(result);
             return new TypeRef("Fnc", all, false);
         }
+        /** `susp fnc(A) => R`: a function whose call may wait. */
+        public static TypeRef suspending(TypeRef function) { return new TypeRef("susp", List.of(function), false); }
+        /** The function type inside `susp fnc(A) => R`, or null for any other type. */
+        public TypeRef suspendingShape() {
+            return name.equals("susp") && arguments.size() == 1 ? arguments.getFirst() : null;
+        }
         public static TypeRef stringLiteral(String value) { return new TypeRef("$string$" + value, List.of(), false); }
         public boolean isStringLiteral() { return name.startsWith("$string$"); }
         public String stringLiteralValue() { return name.substring("$string$".length()); }
@@ -3198,6 +3204,17 @@ public final class Ast {
         public boolean discardsRest() {
             return parameters.size() == 1 && parameters.getFirst().name().equals("$rest")
                     && parameters.getFirst().type().name().equals(DISCARD_REST);
+        }
+        /**
+         * The lambda as it was written. In an argument, the parser turns
+         * `susp |x| -> body` into `|x| -> task { return body; }` for worker slots.
+         */
+        public LambdaExpr suspendingAsWritten() {
+            if (!suspends || !(expressionBody instanceof TaskExpr task)) return this;
+            Expr only = task.body().size() == 1 && task.body().getFirst() instanceof ReturnStmt returned
+                    ? returned.value() : null;
+            return new LambdaExpr(parameters, only, only == null ? task.body() : null, nonLexical,
+                    task.payloadType(), true);
         }
         public LambdaExpr {
             parameters = List.copyOf(parameters);
