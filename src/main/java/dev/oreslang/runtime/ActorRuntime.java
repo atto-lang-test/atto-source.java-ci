@@ -740,6 +740,16 @@ public final class ActorRuntime implements AutoCloseable {
         return out.toString();
     }
 
+    /** Why one actor is ending, which decides whether guest tear_down may run. */
+    private enum Ending {
+        /** It stopped, failed or was cancelled itself. */
+        OWN,
+        /** Its parent ended, while this actor's own state is intact. */
+        WITH_PARENT,
+        /** Its parent was force-killed, hit a fatal host error, or the runtime closed. */
+        WITH_REVOKED_PARENT
+    }
+
     private static ActorFailureKind actorFailureKind(Throwable failure) {
         if (failure instanceof ActorCancelledException
                 || failure instanceof CancellationException) {
@@ -4060,6 +4070,12 @@ public final class ActorRuntime implements AutoCloseable {
                     "actor executor declares no hot-upgrade identity");
         }
 
+        /** Whether the message has the type that this version's receive declares. */
+        default boolean acceptsMessage(String actorTypeName, Object message) {
+            throw new UnsupportedOperationException(
+                    "actor executor declares no message type");
+        }
+
         /**
          * LLVM-equal image ids (FNV-1a-64 over the canonical state, DATA
          * protocol and CONTROL contract strings of AttoActorCodeImageV1.hpp),
@@ -4082,6 +4098,17 @@ public final class ActorRuntime implements AutoCloseable {
                 ActorContext<Object> context) throws Exception {
             throw new UnsupportedOperationException(
                     "actor executor does not support state snapshot");
+        }
+
+        /**
+         * The canonical state descriptor of the version that wrote a checkpoint,
+         * read from the checkpoint itself, which names its fields and their
+         * types. It does not say which were {@code val}, so all are given as {@code let};
+         * no migration rule depends on that.
+         */
+        default String checkpointStateDescriptor(String actorTypeName, byte[] snapshot) {
+            throw new UnsupportedOperationException(
+                    "actor executor does not describe checkpoints");
         }
 
         /**
@@ -4231,14 +4258,24 @@ public final class ActorRuntime implements AutoCloseable {
         String incompatibilityWith(SourceUpgradeIdentity candidate) {
             if (!messageAbiSha256.equals(candidate.messageAbiSha256)) return "DATA message ABI";
             if (!controlContractSha256.equals(candidate.controlContractSha256)) return "CONTROL contract";
-            if (!migratesStateTo(candidate)) return null;
-            if (stateDescriptor == null || candidate.stateDescriptor == null) {
+            return migratesStateTo(candidate) ? stateIncompatibility(stateDescriptor, downgradesTo, candidate) : null;
+        }
+
+        /**
+         * Null if state of the schema {@code fromDescriptor} can become the
+         * candidate's, else the reason.
+         *
+         * @param fromDowngradesTo the {@code downgrade to} blocks of the version that has this state
+         */
+        static String stateIncompatibility(String fromDescriptor, Set<Map<String, String>> fromDowngradesTo,
+                                           SourceUpgradeIdentity candidate) {
+            if (fromDescriptor == null || candidate.stateDescriptor == null) {
                 return "state schema (no canonical state descriptor for a derived migration)";
             }
-            var from = AttoActorStateMigratorV1.Descriptor.parse(stateDescriptor);
+            var from = AttoActorStateMigratorV1.Descriptor.parse(fromDescriptor);
             var to = AttoActorStateMigratorV1.Descriptor.parse(candidate.stateDescriptor);
             if (!from.actorType().equals(to.actorType())) return "state schema (actor type changed)";
-            if (upgradesByBlockTo(candidate) || downgradesByBlockTo(candidate)) return null;
+            if (candidate.upgradesFrom.contains(from.types()) || fromDowngradesTo.contains(to.types())) return null;
             List<AttoActorStateMigratorV1.Step> steps = AttoActorStateMigratorV1.plan(from, to).steps();
             // Removal and retype first: a rename is a removal plus a new field,
             // and the removal is the real reason it cannot be derived.
@@ -4270,6 +4307,20 @@ public final class ActorRuntime implements AutoCloseable {
                     SourceUpgradeIdentity.fnv1a64(protocolCanonical),
                     SourceUpgradeIdentity.fnv1a64(controlCanonical));
         }
+    }
+
+    /** The same actor, seen from another version of its code. */
+    static ActorContext<Object> underCodeOf(ActorCodeExecutor version, ActorContext<Object> actor) {
+        SharedCodeImageStore.CodeImage image = version.codeImage();
+        return new ActorContext<>() {
+            @Override public ActorRef<Object> self() { return actor.self(); }
+            @Override public ActorRuntime runtime() { return actor.runtime(); }
+            @Override public IsolatePolicy policy() { return actor.policy(); }
+            @Override public ActorKind kind() { return actor.kind(); }
+            @Override public ActorNativeArena heap() { return actor.heap(); }
+            @Override public Optional<ActorMemorySlice> privateMemory() { return actor.privateMemory(); }
+            @Override public Optional<SharedCodeImageStore.CodeImage> codeImage() { return Optional.of(image); }
+        };
     }
 
     /** Runtime bound on one source actor checkpoint. */
@@ -9726,10 +9777,12 @@ public final class ActorRuntime implements AutoCloseable {
         synchronized (runtimeLifecycleLock) {
             for (ActorCell<?> cell : attempt.cells) {
                 cell.forceKillFenced = false;
+                // A turn that met the fence was dropped, including a pending tear_down.
                 if (resume
-                        && !cell.stopped.get()
                         && !cell.finalized()
-                        && cell.hasQueuedWork()) {
+                        && (cell.stopped.get()
+                                ? cell.gracefulTeardownPending || cell.sourceStopCleanupActive
+                                : cell.hasQueuedWork())) {
                     resumeCells.add(cell);
                 }
             }
@@ -12470,6 +12523,11 @@ public final class ActorRuntime implements AutoCloseable {
         /** Cancellation, fatal failure and runtime close revoke all further
          * guest finalization callbacks, even if teardown already began. */
         private boolean gracefulTeardownRevoked;
+        /** Set when this actor ended only because its parent did. It is a
+         * cancellation to observers, but its state is intact: tear_down runs. */
+        private Throwable parentEnded;
+        /** Permanent: no guest code may start here again, nor in a child that stops later. */
+        private boolean guestRevoked;
         // finalized seals actor authority; the host barrier joins post-monitor notifications.
         private boolean finalized;
         private boolean finalizationReady;
@@ -12681,20 +12739,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 "source actor checkpoint exceeds " + MAX_SOURCE_CHECKPOINT_BYTES + " bytes");
                     }
                 }
-                SharedCodeImageStore.CodeImage candidateImage = candidate.codeImage();
-                ActorContext<Object> restoreContext = new ActorContext<>() {
-                    @Override public ActorRef<Object> self() { return sourceContext.self(); }
-                    @Override public ActorRuntime runtime() { return sourceContext.runtime(); }
-                    @Override public IsolatePolicy policy() { return sourceContext.policy(); }
-                    @Override public ActorKind kind() { return sourceContext.kind(); }
-                    @Override public ActorNativeArena heap() { return sourceContext.heap(); }
-                    @Override public Optional<ActorMemorySlice> privateMemory() {
-                        return sourceContext.privateMemory();
-                    }
-                    @Override public Optional<SharedCodeImageStore.CodeImage> codeImage() {
-                        return Optional.of(candidateImage);
-                    }
-                };
+                ActorContext<Object> restoreContext = underCodeOf(candidate, sourceContext);
                 restored = Objects.requireNonNull(migrates
                                 ? candidate.migrateActorState(codeActorType,
                                         installedIdentity.stateDescriptor(), checkpoint.clone(), restoreContext)
@@ -13383,7 +13428,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (!gracefulTeardownPending || gracefulTeardownStarted
                         || gracefulTeardownRevoked
                         || forceKillFenced || finalized
-                        || ref.terminationCause.get() != null) return;
+                        || ref.terminationCause.get() != parentEnded) return;
                 gracefulTeardownStarted = true;
                 gracefulTeardownActive = true;
                 state = codeActorState;
@@ -14960,15 +15005,22 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         private void fail(Throwable failure) {
-            terminateTree(failure, true);
+            terminateTree(failure, Ending.OWN);
         }
 
         private void stop() {
-            terminateTree(null, false);
+            terminateTree(null, Ending.OWN);
         }
 
         private void cancel(ActorCancelledException cancellation) {
-            terminateTree(cancellation, true);
+            terminateTree(cancellation, Ending.OWN);
+        }
+
+        /** The runtime ends this child because its parent ended; no parent code is needed. */
+        private void endWithParent(ActorCell<?> parent, boolean guestMayRun) {
+            terminateTree(new ActorCancelledException(ref.id(),
+                            "parent actor " + parent.ref.id() + " terminated"),
+                    guestMayRun ? Ending.WITH_PARENT : Ending.WITH_REVOKED_PARENT);
         }
 
         private void presealDescendantAdmissions(List<ActorCell<?>> roots) {
@@ -15021,7 +15073,59 @@ public final class ActorRuntime implements AutoCloseable {
             completeFinalizationOutsideLock();
         }
 
-        private void terminateTree(Throwable cause, boolean recordCause) {
+        /**
+         * Forbids guest code in every actor below this one, whether it is already
+         * ending or its STOP has yet to run. One lifecycle lock is held at a time.
+         */
+        private void revokeGuestCodeBelow() {
+            ArrayDeque<ActorCell<?>> below = new ArrayDeque<>();
+            synchronized (lifecycleLock) { below.addAll(children); }
+            while (!below.isEmpty()) {
+                ActorCell<?> child = below.removeFirst();
+                synchronized (child.lifecycleLock) {
+                    child.guestRevoked = true;
+                    child.gracefulTeardownPending = false;
+                    child.gracefulTeardownRevoked = true;
+                    below.addAll(child.children);
+                    // Nothing else may be left to wake a child that only waited to tear down.
+                    if (child.stopped.get()) child.finalizeStopLocked();
+                    child.lifecycleLock.notifyAll();
+                }
+                child.completeFinalizationOutsideLock();
+            }
+        }
+
+        private void terminateTree(Throwable cause, Ending ending) {
+            boolean revoked;
+            synchronized (lifecycleLock) {
+                if (finalized) return;
+                // Captured here: a force-kill lifts its fence once this returns,
+                // while a child's STOP may still be queued.
+                guestRevoked |= !guestMayRunLocked(cause, ending);
+                revoked = guestRevoked && !closed.get(); // close stops every actor itself
+            }
+            // Also when this actor is already ending: its children may be too.
+            if (revoked) revokeGuestCodeBelow();
+            requestTermination(cause, ending);
+            if (revoked) {
+                synchronized (lifecycleLock) {
+                    if (stopped.get()) finalizeStopLocked();
+                    lifecycleLock.notifyAll();
+                }
+                completeFinalizationOutsideLock();
+            }
+        }
+
+        /** False after a force-kill, a fatal host error or runtime close. */
+        private boolean guestMayRunLocked(Throwable cause, Ending ending) {
+            return !guestRevoked && ending != Ending.WITH_REVOKED_PARENT
+                    && !closed.get() && !forceKillFenced
+                    && !(cause instanceof SupervisorStrategy.FatalChildFailureException)
+                    && (cause == null || actorFailureKind(cause) != ActorFailureKind.HOST_FATAL);
+        }
+
+        private void requestTermination(Throwable cause, Ending ending) {
+            boolean guestMayRun;
             List<ActorCell<?>> descendants;
             List<OresFuture<?>> pending;
             List<DrainWaiter> failedDrainWaiters;
@@ -15032,14 +15136,19 @@ public final class ActorRuntime implements AutoCloseable {
             SealedActorStateRegion sealedRegionToFence;
             synchronized (lifecycleLock) {
                 if (finalized) return;
-                if (recordCause && cause != null) {
-                    ref.terminationCause.compareAndSet(null, cause);
+                guestMayRun = guestMayRunLocked(cause, ending);
+                boolean withParent = ending == Ending.WITH_PARENT && guestMayRun;
+                // Already ending for its own reason: that decides its tear_down.
+                if (withParent && stopped.get()) return;
+                if (cause != null && ref.terminationCause.compareAndSet(null, cause) && withParent) {
+                    parentEnded = cause;
                 }
-                if (cause != null || closed.get() || forceKillFenced) {
+                if ((cause != null && cause != parentEnded) || !guestMayRun) {
                     gracefulTeardownPending = false;
                     gracefulTeardownRevoked = true;
                 } else if (!stopped.get() && codeExecutor != null
-                        && codeActorState != null && !sourceReceiveSuspended) {
+                        && codeActorState != null && !sourceReceiveSuspended
+                        && !gracefulTeardownRevoked) {
                     gracefulTeardownPending = true;
                 }
                 // STOP is single-shot. Reentrant supervisor/host requests must
@@ -15157,9 +15266,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 throw new IllegalStateException(
                                         "physical STOP dispatcher executed teardown on submitting thread");
                             }
-                            child.cancel(new ActorCancelledException(
-                                    child.ref.id(),
-                                    "parent actor " + ref.id() + " terminated"));
+                            child.endWithParent(this, guestMayRun);
                         } catch (RuntimeException | Error stoppedFailure) {
                             failure = stoppedFailure;
                         } finally {
@@ -15208,9 +15315,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // The universal sibling admission pre-fence still applies.
                 for (ActorCell<?> child : descendants) {
                     try {
-                        child.cancel(new ActorCancelledException(
-                                child.ref.id(),
-                                "parent actor " + ref.id() + " terminated"));
+                        child.endWithParent(this, guestMayRun);
                     } catch (RuntimeException | Error failure) {
                         quarantineChildStopFailure(failure);
                     }

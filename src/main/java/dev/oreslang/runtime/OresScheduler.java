@@ -578,6 +578,23 @@ public final class OresScheduler implements AutoCloseable {
         return peek().dispatchId;
     }
 
+    /**
+     * Thrown by a derived Future (map, flat_map) whose awaited Future was itself
+     * cancelled by the runtime: the derived Future then ends cancelled too, as
+     * race and first already do. The Future's own state is the proof. A
+     * CancellationException that was merely thrown does not qualify.
+     */
+    public static RuntimeException awaitedCancellation(OresFuture<?> awaited) {
+        if (!awaited.isCancelled()) {
+            throw new IllegalStateException("the awaited Future was not cancelled");
+        }
+        return new AwaitedCancellation();
+    }
+
+    private static final class AwaitedCancellation extends RuntimeException {
+        private AwaitedCancellation() { super("awaited Future was cancelled", null, false, false); }
+    }
+
     public static <T> Step<T> done(T value) {
         return new Done<>(value);
     }
@@ -1332,7 +1349,9 @@ public final class OresScheduler implements AutoCloseable {
                             task.resume(resume),
                             "OresScheduler task returned null Step");
                 } catch (Throwable failure) {
-                    if (TaskHandle.isAuthenticatedCheckpointCancellation(failure)) {
+                    if (TaskHandle.isAuthenticatedCheckpointCancellation(failure)
+                            || failure instanceof AwaitedCancellation
+                                && !(task instanceof CleanupAwareTask<?>)) {
                         // Only the winning checkpoint may change RUNNING to
                         // TERMINAL. A wall deadline or forced cancellation
                         // that already won keeps its existing terminal cause.

@@ -1044,11 +1044,23 @@ public final class OresEvalRootNode extends RootNode {
                     canonicalSharedControl(actorTypeName));
         }
 
+        @Override
+        public boolean acceptsMessage(String actorTypeName, Object message) {
+            Ast.MethodDecl receive = findMethod(
+                    requireLocalActorClass(actorTypeName), CallableSelector.instance("receive", 1));
+            return receive != null && oresTypeMatches(message, messageType(receive));
+        }
+
+        /** The {@code P} of receive(ActorMail<P>). */
+        private static Ast.TypeRef messageType(Ast.MethodDecl receive) {
+            Ast.TypeRef mail = receive.parameters().getFirst().type();
+            return mail != null && "ActorMail".equals(mail.name())
+                    && mail.arguments().size() == 1 ? mail.arguments().getFirst() : mail;
+        }
+
         /** LLVM-identical {@code protocol_canonical}: receive(ActorMail<P>) is on_message(P). */
         private String canonicalProtocol(String actorTypeName, Ast.MethodDecl receive) {
-            Ast.TypeRef mail = receive.parameters().getFirst().type();
-            Ast.TypeRef payload = mail != null && "ActorMail".equals(mail.name())
-                    && mail.arguments().size() == 1 ? mail.arguments().getFirst() : mail;
+            Ast.TypeRef payload = messageType(receive);
             Ast.TypeRef result = receive.returnType();
             return "atto.actor.protocol.v1|" + actorTypeName + "|on_message("
                     + canonicalUpgradeType(payload) + ")->"
@@ -1081,6 +1093,16 @@ public final class OresEvalRootNode extends RootNode {
         private java.util.Set<String> constantInitializedFields(Ast.ClassDecl klass) {
             return ActorMigration.literals(effectiveFields(klass, classVisitSet()), klass.sealedStateFields(),
                     List.copyOf(callableSlots.get(klass).values()));
+        }
+
+        @Override
+        public String checkpointStateDescriptor(String actorTypeName, byte[] snapshot) {
+            List<dev.oreslang.runtime.AttoActorStateMigratorV1.Field> fields = new ArrayList<>();
+            for (SourceActorCheckpointCodecV1.Field field : SourceActorCheckpointCodecV1.fields(snapshot)) {
+                fields.add(new dev.oreslang.runtime.AttoActorStateMigratorV1.Field(fields.size(), field.name(),
+                        "string".equals(field.type()) ? "String" : field.type(), true));
+            }
+            return new dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor(actorTypeName, fields).canonical();
         }
 
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
@@ -2004,11 +2026,30 @@ public final class OresEvalRootNode extends RootNode {
          * settles the Future and hands the caller a bare T.
          */
         private static Object futureCallableAt(Ast.TypeRef type, Object value) {
+            if (type != null && type.name().equals("Sendable")) return sendableCallableAt(type, value);
+            if (type != null && value instanceof OresVector functions && type.arguments().size() == 1
+                    && type.arguments().getFirst().name().equals("Sendable")) {
+                functions.replaceAll(function -> sendableCallableAt(type.arguments().getFirst(), function));
+                return functions;
+            }
             return type != null && (type.name().equals("Fnc") || type.name().equals("Function"))
                     && !type.arguments().isEmpty()
                     && type.arguments().getLast().name().equals("Future")
                     && value instanceof TailCallable callable && !callable.namedSource()
                     ? new TailCallable(callable.owner(), callable.delegate(), true, true)
+                    : value;
+        }
+
+        /**
+         * The caller of a `Sendable<fnc(...) -> R>` waits for a returned Future,
+         * also when a declared function names that Future as its result.
+         */
+        private static Object sendableCallableAt(Ast.TypeRef type, Object value) {
+            Ast.TypeRef shape = type.arguments().getFirst();
+            boolean wantsFuture = !shape.arguments().isEmpty() && shape.arguments().getLast().name().equals("Future");
+            return value instanceof TailCallable callable
+                    ? new TailCallable(callable.owner(), callable.delegate(),
+                            wantsFuture, wantsFuture || callable.namedSource(), true)
                     : value;
         }
 
@@ -3466,6 +3507,8 @@ public final class OresEvalRootNode extends RootNode {
                             : context.vm().rootScheduler()).startTracked(task);
                 }
                 OresFuture<Object> future = SourceTaskHandles.register(handle);
+                List<TaskHandle<?>> started = STARTED_TASKS.get();
+                if (started != null) started.add(handle);
                 transfer.commit();
                 return future;
             } catch (RuntimeException | Error failure) {
@@ -3882,6 +3925,7 @@ public final class OresEvalRootNode extends RootNode {
             return startFutureChainTask(new OresScheduler.Task<>() {
                 private int pc;
                 private Object sourceValue;
+                private OresFuture<?> awaited = source;
 
                 @Override
                 public OresScheduler.Step<Object> resume(
@@ -3897,7 +3941,7 @@ public final class OresEvalRootNode extends RootNode {
 
                     if (pc == 1) {
                         if (resume.failure() != null) {
-                            throw sourceFailure(resume.failure());
+                            throw awaitedFailure(resume.failure());
                         }
                         Object value = resume.value();
                         // Future<void> resolves with a null payload. List.of(null)
@@ -3918,21 +3962,22 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         if (implicit) {
                             pc = 4;
-                            return OresScheduler.await((OresFuture<?>) mapped);
+                            awaited = (OresFuture<?>) mapped;
+                            return OresScheduler.await(awaited);
                         }
                         return finish(mapped);
                     }
 
                     if (pc == 4) {
                         if (resume.failure() != null) {
-                            throw sourceFailure(resume.failure());
+                            throw awaitedFailure(resume.failure());
                         }
                         return finish(resume.value());
                     }
 
                     if (pc == 2) {
                         if (resume.failure() != null) {
-                            throw sourceFailure(resume.failure());
+                            throw awaitedFailure(resume.failure());
                         }
                         pc = 3;
                         return OresScheduler.done(resume.value());
@@ -3940,6 +3985,11 @@ public final class OresEvalRootNode extends RootNode {
 
                     throw new IllegalStateException(
                             "Future chain resumed after completion");
+                }
+
+                private RuntimeException awaitedFailure(Throwable failure) {
+                    return awaited.isCancelled()
+                            ? OresScheduler.awaitedCancellation(awaited) : sourceFailure(failure);
                 }
 
                 private OresScheduler.Step<Object> finish(Object mapped) {
@@ -3962,6 +4012,7 @@ public final class OresEvalRootNode extends RootNode {
                                 "Future.compose/flatMap callback must return Future<T>");
                     }
                     pc = 2;
+                    awaited = nested;
                     return OresScheduler.await(nested);
                 }
             });
@@ -5172,6 +5223,17 @@ public final class OresEvalRootNode extends RootNode {
                         return;
                     }
                     Env scopedEnv = env.withStructuredTaskScope(runtimeScope);
+                    // Cancelling this task cancels the scope's children, and the
+                    // task retires only after they have.
+                    SourceCleanupFrame scopeCleanup = task.registerSourceCleanup((owner, finished) -> {
+                        if (deadlineTimer != null) deadlineTimer.cancel(false);
+                        runtimeScope.cancel("enclosing task cancelled");
+                        owner.suspend(runtimeScope.getDone(), (t, ignored, failure) ->
+                                finished.accept(t, failure != null
+                                        ? SourceFlow.throwing(OresFuture.unwrap(failure))
+                                        : mergeStructuredChildOutcome(
+                                                SourceFlow.normal(), runtimeScope, true, taskScope.supervise())));
+                    });
                     runBlock(
                             task,
                             taskScope.body(),
@@ -5184,6 +5246,7 @@ public final class OresEvalRootNode extends RootNode {
                                             taskScope.supervise(),
                                             (owner, finished) -> {
                                                 if (deadlineTimer != null) deadlineTimer.cancel(false);
+                                                owner.disarmSourceCleanup(scopeCleanup);
                                                 continuation.accept(owner, finished);
                                             }));
                     return;
@@ -6590,6 +6653,10 @@ public final class OresEvalRootNode extends RootNode {
                         task.pendingOwnedSink = callees::add;
                     }
                     else if (previousSink != null) OWNED_CALLEE_SINK.remove();
+                    List<TaskHandle<?>> previousStarted = STARTED_TASKS.get();
+                    List<TaskHandle<?>> startedHere = callees == null ? null : new ArrayList<>();
+                    if (startedHere != null) STARTED_TASKS.set(startedHere);
+                    else if (previousStarted != null) STARTED_TASKS.remove();
                     try {
                         evalSuspendableExpr(
                                 task,
@@ -6599,6 +6666,8 @@ public final class OresEvalRootNode extends RootNode {
                                     if (OWNED_CALLEE_SINK.get() != null && callees != null) {
                                         OWNED_CALLEE_SINK.remove();
                                     }
+                                    STARTED_TASKS.remove();
+                                    if (startedHere != null) ownReturnedTask(value, startedHere, callees::add);
                                     if (failure != null) {
                                         continuation.accept(
                                                 t,
@@ -6617,6 +6686,8 @@ public final class OresEvalRootNode extends RootNode {
                     } finally {
                         task.pendingOwnedCall = null;
                         task.pendingOwnedSink = null;
+                        if (previousStarted == null) STARTED_TASKS.remove();
+                        else STARTED_TASKS.set(previousStarted);
                         if (previousSink == null) OWNED_CALLEE_SINK.remove();
                         else OWNED_CALLEE_SINK.set(previousSink);
                     }
@@ -8542,6 +8613,11 @@ public final class OresEvalRootNode extends RootNode {
                                     }
                                     Invocation invocation =
                                             invokableInvocation(invokable, values);
+                                    if (invokable instanceof TailCallable shared && shared.sendable()
+                                            && !shared.declaredFuture() && !ActorRuntime.inActorExecution()) {
+                                        completeSendableInvocation(t2, invocation, env, continuation);
+                                        return;
+                                    }
                                     // Reified named source functions carry the
                                     // declared Future boundary; preserve the
                                     // existing behavior for untyped lambdas.
@@ -8567,6 +8643,70 @@ public final class OresEvalRootNode extends RootNode {
             return returned instanceof Ast.ConditionalExpr conditional
                     && (isTailPositionCall(conditional.whenTrue(), call)
                             || isTailPositionCall(conditional.whenFalse(), call));
+        }
+
+        /**
+         * In `await f(args)` the awaiting task also owns a `task { }` handle that
+         * this call started and returned. A Future that f only passed on was not
+         * started here, so it stays observed.
+         */
+        @SuppressWarnings("unchecked")
+        private static void ownReturnedTask(Object result, List<TaskHandle<?>> started,
+                java.util.function.Consumer<TaskHandle<Object>> owner) {
+            if (started.isEmpty() || !(result instanceof OresFuture<?> future)) return;
+            TaskHandle<?> returned = SourceTaskHandles.lookup(future);
+            if (returned != null && started.contains(returned)) owner.accept((TaskHandle<Object>) returned);
+        }
+
+        /** The same, for a call that runs from a queued callback and not inside its `await`. */
+        private Object invokeOwningReturnedTask(Invocation invocation) {
+            java.util.function.Consumer<TaskHandle<Object>> owner = OWNED_CALLEE_SINK.get();
+            if (owner == null) return invoke(invocation);
+            List<TaskHandle<?>> outer = STARTED_TASKS.get();
+            List<TaskHandle<?>> started = new ArrayList<>();
+            STARTED_TASKS.set(started);
+            Object result;
+            try {
+                result = invoke(invocation);
+            } finally {
+                if (outer == null) STARTED_TASKS.remove();
+                else STARTED_TASKS.set(outer);
+            }
+            ownReturnedTask(result, started, owner);
+            return result;
+        }
+
+        /**
+         * Calls a Sendable function and waits for it. The calling task owns the
+         * function's own task and a `task { }` handle that it returns: both are
+         * cancelled with the caller and retire before the call ends. Any other
+         * returned Future is only observed.
+         */
+        @SuppressWarnings("unchecked")
+        private void completeSendableInvocation(
+                SourceTask task, Invocation invocation, Env env, SourceValueCont continuation) {
+            List<dev.oreslang.runtime.TaskHandle<Object>> callees = new ArrayList<>();
+            java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> previous =
+                    OWNED_CALLEE_SINK.get();
+            Object result;
+            OWNED_CALLEE_SINK.set(callees::add);
+            try {
+                result = invoke(invocation);
+            } catch (RuntimeException | Error failure) {
+                task.dispatchImmediateSourceCallback(() -> continuation.accept(task, null, failure));
+                return;
+            } finally {
+                if (previous == null) OWNED_CALLEE_SINK.remove();
+                else OWNED_CALLEE_SINK.set(previous);
+            }
+            if (!(result instanceof OresFuture<?> future)) {
+                task.dispatchImmediateSourceCallback(() -> continuation.accept(task, result, null));
+                return;
+            }
+            TaskHandle<?> returned = SourceTaskHandles.lookup(future);
+            if (returned != null) callees.add((TaskHandle<Object>) returned);
+            if (callees.isEmpty()) suspendOnAwaitable(task, future, env, continuation);
+            else awaitOwnedCallees(task, callees, future, env, continuation);
         }
 
         /** Runs the invocation of an awaited call with its callee ownership in force. */
@@ -8616,7 +8756,7 @@ public final class OresEvalRootNode extends RootNode {
             try {
                 if (tail) dev.oreslang.runtime.LogicalStackQuota.markTailCall();
                 try {
-                    result = invoke(invocation);
+                    result = invokeOwningReturnedTask(invocation);
                 } finally {
                     if (tail) dev.oreslang.runtime.LogicalStackQuota.clearTailCall();
                 }
@@ -14567,6 +14707,17 @@ public final class OresEvalRootNode extends RootNode {
                                 this::escapesSettlement,
                                 this::settledResult);
                     };
+                    // std.async: the same view of ONE input. Library combinators build on it.
+                    case "settle" -> (Invokable) args -> {
+                        requireOne(args, "Future.settle");
+                        if (!(args.getFirst() instanceof OresFuture<?> input)) {
+                            throw new IllegalArgumentException("Future.settle expects one Future value");
+                        }
+                        @SuppressWarnings("unchecked")
+                        OresFuture<Object> observed = (OresFuture<Object>) input;
+                        return OresFutures.<Object, Object>settleOne(
+                                observed, this::escapesSettlement, this::settledResult);
+                    };
                     // std.async: first success wins; ordinary failures are skipped.
                     case "any" -> (Invokable) args -> {
                         requireOne(args, "Future.any");
@@ -17443,7 +17594,12 @@ public final class OresEvalRootNode extends RootNode {
     @FunctionalInterface private interface Invokable { Object call(List<Object> arguments); }
     private interface TailInvokable extends Invokable { }
 
-    private record TailCallable(Evaluator owner, Invokable delegate, boolean declaredFuture, boolean namedSource) implements TailInvokable {
+    /** {@code sendable}: reached through a `Sendable<fnc(...) -> R>` parameter, so its caller owns what the call starts. */
+    private record TailCallable(Evaluator owner, Invokable delegate, boolean declaredFuture, boolean namedSource,
+            boolean sendable) implements TailInvokable {
+        private TailCallable(Evaluator owner, Invokable delegate, boolean declaredFuture, boolean namedSource) {
+            this(owner, delegate, declaredFuture, namedSource, false);
+        }
         @Override public Object call(List<Object> arguments) {
             return delegate.call(arguments);
         }
@@ -18533,6 +18689,8 @@ public final class OresEvalRootNode extends RootNode {
      */
     private static final ThreadLocal<java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>>>
             OWNED_CALLEE_SINK = new ThreadLocal<>();
+    /** The `task { }` handles started by the awaited call that is being invoked now. */
+    private static final ThreadLocal<List<TaskHandle<?>>> STARTED_TASKS = new ThreadLocal<>();
     private enum BooleanOpsNamespace { INSTANCE }
 
     private record MutexFactory(boolean shared, OresContext context) {
