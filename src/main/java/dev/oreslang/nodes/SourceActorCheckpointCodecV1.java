@@ -138,9 +138,10 @@ final class SourceActorCheckpointCodecV1 {
                     default -> throw new IllegalArgumentException("unknown actor field type tag " + tag);
                 }));
                 int size = tag == 1 ? 8 : tag == 2 ? 1 : in.getInt();
-                in.position(Math.addExact(in.position(), size));
+                if (size < 0 || size > in.remaining()) throw new BufferUnderflowException();
+                in.position(in.position() + size);
             }
-        } catch (BufferUnderflowException | ArithmeticException truncated) {
+        } catch (BufferUnderflowException truncated) {
             throw new IllegalArgumentException("truncated actor checkpoint", truncated);
         }
         return fields;
