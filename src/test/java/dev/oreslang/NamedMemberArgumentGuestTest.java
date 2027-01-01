@@ -194,6 +194,16 @@ class NamedMemberArgumentGuestTest {
         refusedProgram(counter + "pub fnc main(): int { const h = new Holder(new Count(1)); return h.go(); }", "E_MUTABILITY");
     }
 
+    @Test
+    void aClosurePassedByLabelCountsInAValueConditional() throws Exception {
+        String run = "fnc run(int n, () => int f): int { return f() + n; }\n";
+        for (String call : new String[] {"run(1, %s)", "run(f: %s, n: 1)"}) {
+            String main = "pub fnc main(): int { return true ? " + call + " : 0; }";
+            assertEquals(5, program(run + main.formatted("|| -> 4")));
+            refusedProgram(run + main.formatted("|| -> { stdio.stdout.write(\"x\"); return 4; }"), "E_IF_EFFECT");
+        }
+    }
+
     private static void refused(String body, String reason) {
         refusedProgram("pub fnc main(): int { " + body + " }", reason);
     }
