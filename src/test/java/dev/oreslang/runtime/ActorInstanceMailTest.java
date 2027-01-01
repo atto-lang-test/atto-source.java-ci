@@ -138,28 +138,24 @@ final class ActorInstanceMailTest {
         }
     }
 
-    /** Held mail has no place for a reply, so the sender is told instead of waiting for ever. */
+    /**
+     * Mail that waits for a reply is never carried to a successor. A supervised
+     * host child cannot receive any: a request needs an actor written in Atto.
+     */
     @Test
     @SuppressWarnings("unchecked")
-    void aQueuedRequestFailsAtOnceAndItsNeighboursAreCarried() throws Exception {
+    void aRequestToASupervisedHostChildIsRefused() throws Exception {
         Children children = new Children();
         try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
             supervise(runtime, Mode.ONE_FOR_ONE, 5, children,
                     spec("a", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT));
             var a = instance(children, "a");
-            a.send("hold-fail");
-            assertTrue(entered.await(5, TimeUnit.SECONDS));
-            a.send("m0");
             ActorRuntime.ActorRef<?> running = a.current().orElseThrow();
-            var reply = runtime.sourceRequest((ActorRuntime.ActorRef<Object>) running, "ask");
-            a.send("m1");
-            assertFalse(reply.isDone());
-            letGo.countDown();
-            assertFalse(reply.get(10, TimeUnit.SECONDS).ok());
-            await(() -> STARTED.size() == 3, "the carried mail");
-            assertEquals(List.of("hold-fail", "m0", "m1"), List.copyOf(STARTED));
-            assertEquals(1, a.abandonedMail());
-            assertEquals(1, children.abandonedMail());
+            assertFalse(runtime.sourceRequest((ActorRuntime.ActorRef<Object>) running, "ask")
+                    .get(5, TimeUnit.SECONDS).ok());
+            a.send("m0");
+            await(() -> STARTED.size() == 1, "ordinary mail");
+            assertEquals(0, a.abandonedMail());
         }
     }
 
