@@ -1281,10 +1281,6 @@ public final class Parser {
                 rootDeclarations.add(parseExternalActorMethod(annotations, modifiers, true));
                 continue;
             }
-            if (isExternalActorMethodHead()) {
-                rootDeclarations.add(parseExternalActorMethod(annotations, modifiers, false));
-                continue;
-            }
             if (match(DEFINE)) {
                 modifiers = mergeModifiers(modifiers, parseModifiers());
                 if (isContextualIdentifier("state") && checkNext(IDENT)
@@ -2265,9 +2261,6 @@ public final class Parser {
         if (isContextualIdentifier("external") && checkNextLexeme("mtd")) {
             advance();
             return parseExternalActorMethod(annotations, modifiers, true);
-        }
-        if (isExternalActorMethodHead()) {
-            return parseExternalActorMethod(annotations, modifiers, false);
         }
         if (match(DEFINE)) {
             modifiers = mergeModifiers(modifiers, parseModifiers());
