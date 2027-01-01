@@ -198,7 +198,7 @@ public final class SqliteDurableActorStore implements DurableActorStore, AutoClo
                 if (r.getLong(6) != turn.expectedStateVersion())
                     throw new IllegalStateException("state version is " + r.getLong(6) + ", not " + turn.expectedStateVersion());
                 if (r.getInt(3) != next.formatVersion() || r.getInt(4) != next.stateSchemaVersion()
-                        || !r.getString(5).equals(next.codeGeneration()))
+                        || !r.getString(5).equals(turn.convertedFrom() == null ? next.codeGeneration() : turn.convertedFrom()))
                     throw new IllegalStateException("snapshot migration required");
             }
             List<Inbound> oldest = pending(a, 1);
@@ -212,11 +212,12 @@ public final class SqliteDurableActorStore implements DurableActorStore, AutoClo
                 u.executeUpdate();
             }
             try (PreparedStatement u = db.prepareStatement(
-                    "UPDATE durable_actors SET state_version=?, state=?, state_sha256=? WHERE " + KEY)) {
+                    "UPDATE durable_actors SET state_version=?, state=?, state_sha256=?, code_generation=? WHERE " + KEY)) {
                 u.setLong(1, next.stateVersion());
                 u.setBytes(2, state);
                 u.setString(3, digest(state));
-                bind(u, 4, a);
+                u.setString(4, next.codeGeneration());
+                bind(u, 5, a);
                 u.executeUpdate();
             }
             for (Outbound outbound : turn.outgoing()) {
