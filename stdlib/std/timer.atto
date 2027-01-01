@@ -188,11 +188,14 @@ define module timer as
     return;
   }
 
-  // wake_at as a value, because a Future<void> cannot be mapped.
+  // wake_at as a value, because a Future<void> cannot be mapped. The result of a
+  // task can be read only once, and debounce waits for one wakeup in several
+  // rounds, so this returns a Future made from it, which has no such limit.
   fnc tick(int due_ns): Future<int> {
-    return task {
+    val Future<int> woken = task {
       await wake_at(due_ns);
       return due_ns;
     };
+    return woken.map(|int fired| : int -> fired);
   }
 end

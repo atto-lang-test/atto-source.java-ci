@@ -194,6 +194,10 @@ fn audit_uses_committed_bytes_and_enforces_trusted_upstream_and_layer_floor() {
         b"local actor policy\n",
     );
     write(
+        &f.compiler.join("stdlib/actor/guest_smoke.atto"),
+        b"ignored test program\n",
+    );
+    write(
         &f.compiler.join("stdlib/tests/fixture.atto"),
         b"ignored fixture\n",
     );
@@ -651,6 +655,18 @@ fn ratio_counts_shared_extension_variant_and_local_lines() {
         b"pub fnc x(): int {\n  return 1;\n}\n",
     );
     write(&f.compiler.join("stdlib/legacy.ores"), b"fn y() {}\n");
+    // Test programs are counted apart from the library.
+    for path in ["stdlib/actor/guest_smoke.atto", "core/tests/smoke.atto"] {
+        write(
+            &f.compiler.join(path),
+            b"pub fnc main(): int { return 42; }\n",
+        );
+    }
+    // Only the file name decides, not a folder or a later part of the name.
+    write(
+        &f.compiler.join("stdlib/guest_api/list_guest_ids.atto"),
+        b"pub fnc z(): int;\n",
+    );
     f.lock(json!([
         {"source": SOURCE, "output": OUTPUT, "extension": EXTENSION},
         {"source": mem, "output": "library/core/mem.atto", "variant_reason": "target adapter"}
@@ -658,6 +674,7 @@ fn ratio_counts_shared_extension_variant_and_local_lines() {
     f.sync().unwrap();
     let r = ratio(&f.compiler).unwrap();
     // shared: cmp canonical 3 lines; local: extension 1 + variant 3 + local_only 3 + legacy 1
+    // + list_guest_ids 1
     assert_eq!(
         (
             r.shared_lines,
@@ -665,9 +682,10 @@ fn ratio_counts_shared_extension_variant_and_local_lines() {
             r.shared_units,
             r.variant_units
         ),
-        (3, 8, 1, 1)
+        (3, 9, 1, 1)
     );
-    assert!((r.ratio() - 3.0 / 11.0).abs() < 1e-9);
+    assert_eq!(r.test_programs, 2);
+    assert!((r.ratio() - 3.0 / 12.0).abs() < 1e-9);
     assert_eq!(r.shared_by_layer.get("core"), Some(&3));
     // A stale checkout has no ratio.
     write(&f.compiler.join(OUTPUT), CANONICAL);

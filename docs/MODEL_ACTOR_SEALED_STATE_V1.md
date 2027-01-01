@@ -81,7 +81,7 @@ The parameter version is not just a counter. A snapshot binds **storage identity
 
 ## Required state structure and boundaries
 
-The single state schema may contain owned parameter handles, an optimizer record, version-to-lease maps, saved context descriptors, gradient fan-in counters and commit receipts. It may **not** expose raw mutable tensor storage to userland outside critical scope. A returned frozen version lease must be an independently checked capability minted/managed by the storage subsystem, not a borrowed `state.weights` object with its wrapper cast to readonly. Merely doing `rt share` does not fix an outstanding mutable alias.
+The single state schema may contain owned parameter handles, an optimizer record, version-to-lease maps, saved context descriptors, gradient fan-in counters and commit receipts. It may **not** expose raw mutable tensor storage to userland outside critical scope. A returned frozen version lease must be an independently checked capability minted/managed by the storage subsystem, not a borrowed `state.weights` object with its wrapper cast to readonly. Merely doing `share!` does not fix an outstanding mutable alias.
 
 Actual large tensor buffers should live in ownership-checked allocator/device storage; the actor state owns their handles and associated lifetimes. This preserves the single-`state` rule without duplicating multi-GB parameter arrays whenever a control field changes.
 
