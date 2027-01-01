@@ -116,7 +116,7 @@ public final class OresContext implements AutoCloseable {
             new SemanticTraceBuffer(autoTrace, 4096);
     private final boolean autoTraceReceipt;
     private final ReentrantLock adversarialActorTurnLock = new ReentrantLock(true);
-    private final Map<String, Object> linkedCodeUnits = new HashMap<>();
+    private final Map<String, Object> linkedCodeUnits = new java.util.concurrent.ConcurrentHashMap<>();
     // Exactly one immutable code image per linked source unit for all actor kinds.
     // Per-actor mutable heaps/closures are never published into this store.
     private final SharedCodeImageStore sharedCodeImages = new SharedCodeImageStore();
@@ -497,7 +497,8 @@ public final class OresContext implements AutoCloseable {
         }
     }
 
-    public synchronized Object linkedCodeUnit(String codeUnitId) {
+    /** Takes no lock, because an actor's mailbox asks for the version that made a message. */
+    public Object linkedCodeUnit(String codeUnitId) {
         return linkedCodeUnits.get(codeUnitId);
     }
 

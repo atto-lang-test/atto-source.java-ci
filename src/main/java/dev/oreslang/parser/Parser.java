@@ -6220,10 +6220,26 @@ public final class Parser {
         Token token = input.get(at);
         if (token.type() != IDENT || !spelling.equals(token.lexeme())) return false;
         Token.Type next = input.get(at + 1).type();
+        // `rebind (fnc(A) => B) f`, `rebind fnc(A) => B f` and `rebind (A) => B f`.
+        if (spelling.equals("rebind") && (next == FNC || next == LPAREN && namesAfterType(input, at + 1))) return true;
         // Preserve nominal types named byval/rebind and name-first parameters.
         if (next != IDENT && next != MUT) return false;
         Token.Type after = input.get(at + 2).type();
         return after != COMMA && after != RPAREN;
+    }
+
+    /** Whether the brackets that open at {@code open} are a parameter's type, so its name or an arrow follows. */
+    private static boolean namesAfterType(List<Token> input, int open) {
+        int depth = 0;
+        for (int i = open; i + 1 < input.size(); i++) {
+            Token.Type type = input.get(i).type();
+            if (type == LPAREN) depth++;
+            else if (type == RPAREN && --depth == 0) {
+                Token.Type next = input.get(i + 1).type();
+                return next == IDENT || next == MUT || next == FAT_ARROW || next == DOT;
+            }
+        }
+        return false;
     }
 
     static LoanFormal readLoanFormal(List<Token> input, int start) {
@@ -6442,12 +6458,13 @@ public final class Parser {
 
     /**
      * `mut T x` is an exclusive loan unless the body gives the value away with
-     * `return x` or `take! x`. Then the parameter owns it, and calls must give it up.
+     * `return x` or `take! x`, or keeps an HTTP exchange through its response. Then
+     * the parameter owns it, and calls must give it up.
      */
     private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
         if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
         return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
-                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p.name())
+                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p)
                 ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
     }
 
@@ -15880,7 +15897,8 @@ public final class Parser {
                 args.add(new Ast.NamedArgExpr(name, new Ast.NameExpr(name), true));
                 continue;
             }
-            if (check(IDENT) && (checkNext(COLON) || (canonicalAttoSource && checkNext(EQUAL)))) {
+            // `label: value` and `label = value` mean the same. A call argument never assigns.
+            if (check(IDENT) && (checkNext(COLON) || checkNext(EQUAL))) {
                 namedStarted = true;
                 String name = advance().lexeme();
                 advance(); // The lookahead proved the named argument separator.
@@ -16124,6 +16142,9 @@ public final class Parser {
         }
         if (expression instanceof Ast.SpreadExpr spread) {
             return containsExpressionBodyLambda(spread.expression());
+        }
+        if (expression instanceof Ast.NamedArgExpr named) {
+            return containsExpressionBodyLambda(named.value());
         }
         if (expression instanceof Ast.CallExpr call) {
             if (containsExpressionBodyLambda(call.callee())) return true;
