@@ -61,6 +61,8 @@ final class MovedOwnerAfterLoopTest {
         "c = new C(); if k > 6 then try { throw new Error(\"s\"); } catch (Error e) { return eat(take! c); } fi return c.x;",
         "c = new C(); try { if k > 6 then k = eat(take! c); throw new Error(\"s\"); fi } catch (Error e) { c = new C(); } return c.x;",
         "c = new C(); try { k = k + 1; } catch (Error e) { return eat(take! c); } return c.x;",
+        "c = new C(); try { match k over on 1 -> { k = 2; } on _ -> { k = eat(take! c); throw new Error(\"s\"); } end k = k + c.x; } catch (Error e) { k = 1; } return k;",
+        "while k < 9 { let mut C d = new C(); k = k + 1; match k over on 3 -> { k = k + eat(take! d); break; } on _ -> { } end k = k + d.x; } return k;",
         "c = new C(); try { if k > 6 then k = eat(take! c); return k; fi } catch (Error e) { c = new C(); } finally { k = k + 1; } return c.x;",
         "c = new C(); try { if k > 6 then k = eat(take! c); return k; fi } catch (Error e) { k = 1; } finally { c = new C(); } return c.x;",
     })
