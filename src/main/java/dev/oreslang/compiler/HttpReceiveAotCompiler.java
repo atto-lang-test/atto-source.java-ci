@@ -785,7 +785,7 @@ public final class HttpReceiveAotCompiler {
                 if (!scalar || lhs.kind != rhs.kind || !lhs.after.isEmpty() || !rhs.after.isEmpty())
                     throw unsupported("unsupported scalar binary operands");
                 String left = lhs.java, right = rhs.java, args = left + ", " + right;
-                String operator = binary.operator();
+                String operator = binary.valueOperator();
                 if (operator.equals("eq") || operator.equals("neq")) {
                     String eq = lhs.kind == Kind.TEXT ? "(" + left + ").equals(" + right + ")"
                             : "(" + left + " == " + right + ")";
