@@ -11330,7 +11330,7 @@ public final class OresEvalRootNode extends RootNode {
                     || hostClasses.containsKey("Integer")
                     || hostFunctions.containsKey("Integer")) return null;
             return switch (member.member()) {
-                case "rem", "mod", "div_trunc", "pow", "bitXor", "to_float_exact", "abs", "neg" -> member.member();
+                case "rem", "mod", "div_trunc", "pow", "bit_xor", "to_float_exact", "abs", "neg" -> member.member();
                 default -> null;
             };
         }
@@ -11465,7 +11465,7 @@ public final class OresEvalRootNode extends RootNode {
                         throw overflow;
                     }
                 }
-                case "bitXor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
+                case "bit_xor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
                 default -> throw new IllegalArgumentException(
                         "unknown " + owner + " intrinsic: " + operation);
             };
