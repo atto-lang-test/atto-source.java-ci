@@ -198,13 +198,10 @@ public final class FilesSuite implements AutoCloseable {
         if (failure.get() != null) throw new AssertionError("one of many tenants", failure.get());
     }
 
-    public static void main(String[] args) throws IOException, InterruptedException {
-        if (args.length != 2) {
-            System.err.println("usage: LIBTENANTVM GUESTS_FOLDER");
-            System.exit(2);
-        }
+    /** Throws if something is wrong. */
+    static void runAll(Path core, Path guests) throws IOException, InterruptedException {
         Path folder;
-        try (FilesSuite suite = new FilesSuite(Path.of(args[0]).toAbsolutePath(), Path.of(args[1]))) {
+        try (FilesSuite suite = new FilesSuite(core.toAbsolutePath(), guests)) {
             folder = suite.folder;
             suite.permissions();
             suite.refusals();
@@ -214,5 +211,13 @@ public final class FilesSuite implements AutoCloseable {
             for (Path path : made.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
         }
         System.out.println("FILES_SUITE_PASS");
+    }
+
+    public static void main(String[] args) throws IOException, InterruptedException {
+        if (args.length != 2) {
+            System.err.println("usage: LIBTENANTVM GUESTS_FOLDER");
+            System.exit(2);
+        }
+        runAll(Path.of(args[0]), Path.of(args[1]));
     }
 }
