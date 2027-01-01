@@ -22,7 +22,7 @@ backends whose concurrency is `actors` (and that have a heap), so `mini` and
 - a layer that disagrees with `contracts/library-layers-v1.json`;
 - a feature that the source uses but the tags omit, or the reverse. This
   covers classes, `mtd (mut self ...)` receivers, `throws`, imports,
-  quantity declarations, refinement aliases, and integer literals above
+  quantity declarations, refinement aliases, function parameters, and integer literals above
   2^53 (`int64_exact`, which matters for double-backed JS numbers);
 - a backend list that is not exactly the 14 compiler repositories;
 - a backend without actors that does not exclude `actor_runtime` and
@@ -33,7 +33,12 @@ backends whose concurrency is `actors` (and that have a heap), so `mini` and
 
 Features: `classes`, `mutable_receivers`, `exceptions`, `module_imports`,
 `quantity_declarations`, `refinement_types`, `int64_exact`,
-`collections_closures`, `hot_code_loading`, `actor_runtime`.
+`collections_closures`, `function_values`, `hot_code_loading`, `actor_runtime`.
+
+`function_values` means that a function takes another function as an argument and
+only calls it. Nothing is stored, so a `core` unit may need it. `collections_closures`
+is for units that use heap collections or keep functions that capture values; a `core`
+unit cannot.
 
 Every `outcome` is `NOT_EXECUTED`. The rows declare intent. They are not
 compile or guest evidence, which comes from each compiler's own gates and
