@@ -131,7 +131,7 @@ std/fs_api_policy	pass		6857ab2cff28e170	2351c672a8cb0788
 std/fs_io_policy	pass		ac1eca00700804e9	62da5d20a368c2df
 std/fs_path_policy	pass		5a1eb3bbeee6916d	422bdbc682fee99f
 std/fs_text_policy	pass		d9cc2fd27eca7485	eae4691675719223
-std/future	rejected	orescranelift: E_NOMINAL_SOURCE: expected do, found { (token 80)	e104a7da8c4d53a4	079250e7368d3690
+std/future	rejected	orescranelift: E_NOMINAL_SOURCE: expected do, found { (token 80)	e104a7da8c4d53a4	9e31a2fda9b5602e
 std/http_response_policy	pass		3f33c2314c9d4ac1	4acb727291d1b849
 std/http_wire	pass		31c6d7945d57103b	0e14565bcbb54ca1
 std/io	pass		85cd97dfdf59342e	691325aec1b6b1df
