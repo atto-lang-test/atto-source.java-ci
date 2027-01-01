@@ -47,9 +47,7 @@ rejects(E_IMPLICIT_WIDENING "fnc f(i32 x): int { return x; } ${m} return f(a); }
 
 # Every cast spelling, and a cast argument: 16 + 16 + 7.
 prints(39 "fnc f(int x): int { return x; } ${m} val int p = (a as int) + c; val int q = (<int>a) + c; return p + q + f(a::<int>); }")
-# i32 stays i32 through literals, arms and bitwise operators. Bitwise and `?:`
-# are separate guests because the emitter refuses both in one function.
-prints(17 "${m} val i32 t = a + (1 + 2); val i32 v = true ? a : 1; return (t + v) as int; }")
-prints(3 "${m} val i32 u = a & 3; return u as int; }")
+# i32 stays i32 through literals, bitwise operators and arms: 10 + 3 + 7 = 20.
+prints(20 "${m} val i32 t = a + (1 + 2); val i32 u = a & 3; val i32 v = true ? a : 1; return (t + u + v) as int; }")
 # The conversion does not retype `x`: its own arithmetic stays 32-bit.
 prints(E_I32_OVERFLOW "pub fnc main(): int { val i32 x = 2147483647; val int w = x as int; val y = x + 1; return w; }")
