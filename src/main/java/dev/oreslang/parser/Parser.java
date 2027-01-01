@@ -2354,9 +2354,10 @@ public final class Parser {
 
     private Ast.Decl parseDeclarationAfterModifiers(List<Ast.Annotation> annotations, Modifiers modifiers) {
         rejectUnsupportedAcceleratorSyntax();
-        // Allow 'pub mtd (Actor self) method(...)' without a redundant
-        // 'define'. Bare 'mtd' stays contextual, not a new global keyword.
-        if (modifiers.visibilitySeen && isExternalActorMethodHead()) {
+        // Allow 'mtd (Actor self) method(...)' without a redundant 'define'.
+        // Receivers this file owns were already taken by the root declaration
+        // loop. 'mtd' stays contextual, not a new global keyword.
+        if (isExternalActorMethodHead()) {
             return parseExternalActorMethod(annotations, modifiers, false);
         }
         if (isLegacyFnSpelling()) {

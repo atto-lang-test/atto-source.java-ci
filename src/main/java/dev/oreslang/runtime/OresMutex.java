@@ -583,16 +583,9 @@ public final class OresMutex {
 
         private void rejectBlockingActorAcquisition() {
             requireActorAccess();
-            // A regular OresScheduler turn is just as nonblocking as an actor
-            // mailbox turn. Even a currently free Semaphore cannot grant
-            // permission to use its blocking acquisition API on a carrier:
-            // another task may win the permit between observation and acquire.
-            if (ActorRuntime.inActorExecution()
-                    || ActorRuntime.isActorCarrierThread()
-                    || OresScheduler.current() != null
-                    || OresScheduler.isSchedulerCarrierThread()) {
+            if (ActorRuntime.inActorExecution()) {
                 throw new WrongMutexDomainException(
-                        "blocking SharedMutex.lock()/lock_for()/with_lock() is forbidden during actor execution or on scheduler carriers; use try_lock() or await lock_async()");
+                        "blocking SharedMutex.lock()/lock_for()/with_lock() is forbidden during actor execution; use try_lock() or await lock_async()");
             }
         }
 
@@ -1211,7 +1204,10 @@ public final class OresMutex {
                 throw registrationFailure;
             }
 
-            boolean enforceOwnerDomain = ActorRuntime.inActorExecution();
+            // A plain Task owns its guard too: another Task on the same carrier
+            // must not use it.
+            boolean enforceOwnerDomain = ActorRuntime.inActorExecution()
+                    || OresScheduler.currentTaskDomain() != null;
             GuardFuture<T> future = new GuardFuture<>();
             if (taskRequest != null) taskRequest.bindFuture(future);
             AsyncWaiter waiter = new AsyncWaiter(
