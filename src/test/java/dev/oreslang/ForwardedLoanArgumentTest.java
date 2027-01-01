@@ -27,7 +27,7 @@ final class ForwardedLoanArgumentTest {
             fnc write_second(Data a, mut Data b): int { set b.y <- 1; return a.x; }
             fnc write_first(mut Data a, Data b): int { set a.y <- 1; return b.x; }
             fnc id(Data a): Data { return a; }
-            fnc eat(take! Data a): int { return a.x; }
+            fnc eat(rebind Data a): int { return a.x; }
             fnc write_undeclared(Data a): void { set a.x <- 1; return; }
 
             """;
@@ -69,7 +69,7 @@ final class ForwardedLoanArgumentTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "val kept = id(data); return kept.x;", "return eat(data);" })
+    @ValueSource(strings = { "val kept = id(data); return kept.x;", "val loan = borrow! data; val kept = id(loan); return kept.x;" })
     void aLoanCannotBecomeTheOwner(String body) {
         String message = refusal("fnc process(mut Data data): int { " + body + " }");
         assertTrue(message.contains("cannot consume a borrowed value as an owned parameter"), message);

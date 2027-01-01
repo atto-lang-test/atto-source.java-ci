@@ -71,7 +71,7 @@ define module slab as
       return Ok(new Handle(share! self.owner_token, self.domain, index, 1));
     }
 
-    pub contains(borrow! Handle handle): bool {
+    pub contains(Handle handle): bool {
       if self.closed || !handle.matches_owner(self.owner_token) ||
          handle.domain != self.domain ||
          handle.slot < 0 || handle.slot >= self.values.size ||
@@ -82,7 +82,7 @@ define module slab as
              self.generations.get(handle.slot) == handle.generation;
     }
 
-    pub read(borrow! Handle handle): Result<int, String> {
+    pub read(Handle handle): Result<int, String> {
       if !self.contains(handle) do return Err("InvalidHandle"); fi
       return Ok(self.values.get(handle.slot));
     }

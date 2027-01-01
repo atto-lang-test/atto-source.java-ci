@@ -18,8 +18,8 @@ class BorrowReportV1Test {
     @Test
     void acceptedStraightLineFunctionsExportCanonicalMir() {
         String report = BorrowReportV1.report(CLASS
-                + "fnc g(take! C c): int { return 1; }\n"
-                + "pub fnc main(): int { val c = new C(); val d = take! c; return g(d); }\n", "s.atto", SHA);
+                + "fnc g(rebind C c): int { return 1; }\n"
+                + "pub fnc main(): int { val c = new C(); val d = take! c; return g(take! d); }\n", "s.atto", SHA);
         String main = line(report, "main");
         assertTrue(main.contains("\"schema\":\"atto-borrow-backend-report-v1\""), main);
         assertTrue(main.contains("\"backend\":\"java\""), main);
@@ -35,7 +35,7 @@ class BorrowReportV1Test {
     @Test
     void theCheckerVerdictIsAttributedToTheFailingFunction() {
         String report = BorrowReportV1.report(CLASS
-                + "fnc g(take! C c): int { return 1; }\n"
+                + "fnc g(rebind C c): int { return 1; }\n"
                 + "pub fnc main(): int { val c = new C(); val n = g(take! c); return g(take! c); }\n", "m.atto", SHA);
         assertTrue(line(report, "g").contains("\"verdict\":\"accept\""), report);
         String main = line(report, "main");

@@ -190,8 +190,8 @@ public final class BorrowReportV1 {
                     continue;
                 }
                 boolean c = isCopy.test(p.type());
-                if (!c && !p.consuming()) {
-                    // A non-take! move-only formal is an implicit shared borrow.
+                if (!c && p.receives() == null) {
+                    // A plain move-only formal is an implicit shared borrow.
                     borrowedParameter(p.name(), false);
                     continue;
                 }
@@ -625,6 +625,11 @@ public final class BorrowReportV1 {
                 if (p.type() == null || p.structural()) {
                     throw new Unsupported("structural or untyped formal");
                 }
+                if (p.receives() != null && a instanceof Ast.RuntimeCallExpr rt && rt.operation().equals("take")
+                        && rt.arguments().size() == 1 && rt.arguments().getFirst() instanceof Ast.NameExpr y) {
+                    consume(owner(y.name()));
+                    continue;
+                }
                 if (p.type().isBorrow()) {
                     // Explicit &C / &mut C formal: a temporary loan for the call,
                     // or a reborrow through an existing borrow local.
@@ -641,15 +646,13 @@ public final class BorrowReportV1 {
                 }
                 if (a instanceof Ast.NameExpr y && loans.containsKey(y.name())) {
                     // Passing a borrow local on to a borrowing formal is a use of the loan.
-                    if (p.consuming() || isCopy.test(p.type())) throw new Unsupported("borrow local consumed");
+                    if (isCopy.test(p.type())) throw new Unsupported("borrow local consumed");
                     throughLoan(y.name(), false);
                     continue;
                 }
                 if (a instanceof Ast.RuntimeCallExpr rt && rt.arguments().size() == 1
                         && rt.arguments().getFirst() instanceof Ast.NameExpr y) {
-                    if (rt.operation().equals("take") && p.consuming()) {
-                        consume(owner(y.name()));
-                    } else if (rt.operation().equals("borrow") && !p.consuming()) {
+                    if (rt.operation().equals("borrow")) {
                         temporary.add(borrow(owner(y.name())));
                     } else {
                         throw new Unsupported("argument marker does not match its formal");
@@ -657,7 +660,6 @@ public final class BorrowReportV1 {
                 } else if (a instanceof Ast.NameExpr y && !loans.containsKey(y.name())) {
                     int owner = owner(y.name());
                     if (copy.get(owner)) read(owner);
-                    else if (p.consuming()) consume(owner);
                     else temporary.add(borrow(owner)); // implicit borrow! of an argument
                 } else {
                     copyOperands(a, isCopy.test(p.type()));

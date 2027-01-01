@@ -17,7 +17,7 @@ final class OwnershipReturningBranchTest {
               pub val int id = 7;
             end
 
-            fnc consume(take! Resource value): int { return value.id; }
+            fnc consume(rebind Resource value): int { return value.id; }
             """;
 
     private static void accepts(String body) {
@@ -36,7 +36,7 @@ final class OwnershipReturningBranchTest {
         accepts("""
                 fnc pick(Resource resource, bool early): int {
                   if early then
-                    return consume(resource);
+                    return consume(take! resource);
                   fi
                   return resource.id;
                 }
@@ -50,7 +50,7 @@ final class OwnershipReturningBranchTest {
                   if keep then
                     stdio.println("keep");
                   else
-                    return consume(resource);
+                    return consume(take! resource);
                   fi
                   return resource.id;
                 }
@@ -63,7 +63,7 @@ final class OwnershipReturningBranchTest {
                 fnc pick(Resource resource, bool early, bool odd): int {
                   if early then
                     if odd then
-                      return consume(resource);
+                      return consume(take! resource);
                     else
                       return 0;
                     fi
@@ -78,7 +78,7 @@ final class OwnershipReturningBranchTest {
         rejectsMoved("""
                 fnc pick(Resource resource, bool early): int {
                   if early then
-                    let int ignored = consume(resource);
+                    let int ignored = consume(take! resource);
                   fi
                   return resource.id;
                 }
@@ -90,7 +90,7 @@ final class OwnershipReturningBranchTest {
         rejectsMoved("""
                 fnc pick(Resource resource, bool early, bool odd): int {
                   if early then
-                    let int ignored = consume(resource);
+                    let int ignored = consume(take! resource);
                     if odd then
                       return 1;
                     fi
@@ -108,7 +108,7 @@ final class OwnershipReturningBranchTest {
                 fnc pick(Resource resource): int {
                   let int count = 0;
                   loop do
-                    let int ignored = consume(resource);
+                    let int ignored = consume(take! resource);
                     break;
                   done
                   return resource.id;
@@ -122,8 +122,8 @@ final class OwnershipReturningBranchTest {
         rejectsMoved("""
                 fnc pick(Resource resource, bool early): int {
                   if early then
-                    let int first = consume(resource);
-                    return consume(resource);
+                    let int first = consume(take! resource);
+                    return consume(take! resource);
                   fi
                   return resource.id;
                 }
