@@ -18,7 +18,7 @@ slot rebindability.
 ## Eager effect admission
 
 Reject direct and nested awaits, selects, channel operations, assignments,
-runtime intrinsics (`rt fail`, `rt take`, `rt borrow`, `rt copy`,
+runtime intrinsics (`rt take`, `rt borrow`, `rt copy`,
 `rt share`, `rt cooperate`, `spawn`), and AST node types not explicitly
 proven effect-free. Indexing is rejected even when its operands are pure,
 because bounds failure could unwind an incompletely constructed object and

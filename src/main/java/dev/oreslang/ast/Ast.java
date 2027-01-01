@@ -538,9 +538,29 @@ public final class Ast {
         }
     }
 
-    /** A source generic name and its optional compile-time default type. */
-    public record GenericParameter(String name, TypeRef defaultType) {
+    /**
+     * A source generic name, its optional compile-time default type and its
+     * optional bound. {@code Sendable} is the only bound: a compiler witness
+     * checked at every call, never a guest interface.
+     */
+    public record GenericParameter(String name, TypeRef defaultType, String bound) {
+        public static final String SENDABLE = "Sendable";
+
+        public GenericParameter(String name, TypeRef defaultType) { this(name, defaultType, null); }
+
+        public boolean sendable() { return SENDABLE.equals(bound); }
+
+        /** The names a body may treat as task-safe. */
+        public static java.util.Set<String> sendableNames(List<GenericParameter> specs) {
+            return specs.stream().filter(GenericParameter::sendable).map(GenericParameter::name)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        }
+
         public GenericParameter {
+            if (bound != null && !bound.equals(SENDABLE)) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: generic bound '" + bound
+                        + "' on '" + name + "' is not supported; the only bound is Sendable");
+            }
             if (name == null || name.isBlank() || name.equals("_") || name.startsWith("$")) {
                 throw new IllegalArgumentException("invalid generic parameter name");
             }
