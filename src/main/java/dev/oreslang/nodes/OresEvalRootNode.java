@@ -1034,11 +1034,23 @@ public final class OresEvalRootNode extends RootNode {
                     canonicalSharedControl(actorTypeName));
         }
 
+        @Override
+        public boolean acceptsMessage(String actorTypeName, Object message) {
+            Ast.MethodDecl receive = findMethod(
+                    requireLocalActorClass(actorTypeName), CallableSelector.instance("receive", 1));
+            return receive != null && oresTypeMatches(message, messageType(receive));
+        }
+
+        /** The {@code P} of receive(ActorMail<P>). */
+        private static Ast.TypeRef messageType(Ast.MethodDecl receive) {
+            Ast.TypeRef mail = receive.parameters().getFirst().type();
+            return mail != null && "ActorMail".equals(mail.name())
+                    && mail.arguments().size() == 1 ? mail.arguments().getFirst() : mail;
+        }
+
         /** LLVM-identical {@code protocol_canonical}: receive(ActorMail<P>) is on_message(P). */
         private String canonicalProtocol(String actorTypeName, Ast.MethodDecl receive) {
-            Ast.TypeRef mail = receive.parameters().getFirst().type();
-            Ast.TypeRef payload = mail != null && "ActorMail".equals(mail.name())
-                    && mail.arguments().size() == 1 ? mail.arguments().getFirst() : mail;
+            Ast.TypeRef payload = messageType(receive);
             Ast.TypeRef result = receive.returnType();
             return "atto.actor.protocol.v1|" + actorTypeName + "|on_message("
                     + canonicalUpgradeType(payload) + ")->"
@@ -1074,6 +1086,16 @@ public final class OresEvalRootNode extends RootNode {
         private java.util.Set<String> constantInitializedFields(Ast.ClassDecl klass) {
             return ActorMigration.literals(effectiveFields(klass, classVisitSet()), klass.sealedStateFields(),
                     List.copyOf(callableSlots.get(klass).values()));
+        }
+
+        @Override
+        public String checkpointStateDescriptor(String actorTypeName, byte[] snapshot) {
+            List<dev.oreslang.runtime.AttoActorStateMigratorV1.Field> fields = new ArrayList<>();
+            for (SourceActorCheckpointCodecV1.Field field : SourceActorCheckpointCodecV1.fields(snapshot)) {
+                fields.add(new dev.oreslang.runtime.AttoActorStateMigratorV1.Field(fields.size(), field.name(),
+                        "string".equals(field.type()) ? "String" : field.type(), true));
+            }
+            return new dev.oreslang.runtime.AttoActorStateMigratorV1.Descriptor(actorTypeName, fields).canonical();
         }
 
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */

@@ -82,10 +82,20 @@ public interface DurableActorStore {
      * A turn is already computed under an actor-wide execution lease.
      * The store must reject old epochs, incompatible expected version,
      * and previously consumed delivery IDs.
+     *
+     * @param convertedFrom the code generation of the stored snapshot if this
+     *     turn replaces it with one of another, else null. A store that does not
+     *     support that must refuse the turn.
      */
     record Turn(Address address, long epoch, long expectedStateVersion,
                 String consumedDeliveryId, Snapshot nextSnapshot,
-                List<Outbound> outgoing) {
+                List<Outbound> outgoing, String convertedFrom) {
+        /** A turn that keeps the stored snapshot's code generation. */
+        public Turn(Address address, long epoch, long expectedStateVersion, String consumedDeliveryId,
+                    Snapshot nextSnapshot, List<Outbound> outgoing) {
+            this(address, epoch, expectedStateVersion, consumedDeliveryId, nextSnapshot, outgoing, null);
+        }
+
         public Turn {
             Objects.requireNonNull(address, "address");
             if (epoch <= 0 || expectedStateVersion < 0 || expectedStateVersion == Long.MAX_VALUE) {
