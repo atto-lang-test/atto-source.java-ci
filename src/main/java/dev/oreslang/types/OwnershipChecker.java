@@ -5568,7 +5568,7 @@ public final class OwnershipChecker {
         }
 
         ValueInfo callee = checkExpr(call.callee(), scope, false);
-        Ast.TypeRef callableType = callee.type;
+        Ast.TypeRef callableType = sendableShape(callee.type) != null ? sendableShape(callee.type) : callee.type;
         if (callableType != null
                 && !callableType.isBorrow()
                 && (callableType.name().equals("Fnc") || callableType.name().equals("Function"))
@@ -6466,12 +6466,48 @@ public final class OwnershipChecker {
                 && (argument instanceof Ast.CallExpr || argument instanceof Ast.NewExpr);
     }
 
+    /** The function type inside `Sendable<fnc(...) -> R>`, or null. */
+    private static Ast.TypeRef sendableShape(Ast.TypeRef type) {
+        return type != null && !type.isBorrow() && type.name().equals("Sendable") && type.arguments().size() == 1
+                ? type.arguments().getFirst() : null;
+    }
+
+    /**
+     * Several tasks may call this lambda at once, so it may only hold copies of
+     * task-safe values, and it may not write to what it captured (owner decision
+     * 2026-12-31: no class objects, even read-only).
+     */
+    private void requireSendableLambdas(
+            Ast.Expr arg, Ast.TypeRef type, Scope scope, String callable, int position) {
+        if (arg instanceof Ast.ListExpr steps && Set.of("Array", "List").contains(type.name())
+                && type.arguments().size() == 1) {
+            for (Ast.Expr step : steps.elements()) {
+                requireSendableLambdas(step, type.arguments().getFirst(), scope, callable, position);
+            }
+            return;
+        }
+        if (sendableShape(type) == null || !(arg instanceof Ast.LambdaExpr lambda)) return;
+        for (Capture capture : collectCaptures(lambda, scope, null).values.values()) {
+            String where = callable + " argument " + position + " is shared between tasks, so it cannot ";
+            if (capture.write) {
+                throw error(E_TASK_CAPTURE, where + "write to '" + capture.name + "'");
+            }
+            if (capture.source.kind != ValueKind.COPY || !isCopyType(capture.source.type)
+                    || forbiddenTaskCapability(capture.source.type, new TaskCaptureProofBudget())) {
+                throw error(E_TASK_CAPTURE, where + "capture '" + capture.name
+                        + "'; only copyable values such as numbers and strings may be captured. "
+                        + "Create it inside the function, or pass a declared function");
+            }
+        }
+    }
+
     private void checkArgument(
             Ast.Expr arg,
             Ast.Param param,
             Scope scope,
             String callable,
             int position) {
+        requireSendableLambdas(arg, param.type(), scope, callable, position);
         if (!param.type().isBorrow() && param.type().name().equals("Map")
                 && param.type().arguments().size() == 2
                 && arg instanceof Ast.NameExpr) {
@@ -8269,6 +8305,11 @@ public final class OwnershipChecker {
         return null;
     }
 
+    private boolean isTextType(Ast.TypeRef type) {
+        return Set.of("string", "String").contains(type.name()) && type.arguments().isEmpty()
+                && !type.isBorrow() && findClass(type.name()) == null && !hasLocalTypeAliasNamed(type.name());
+    }
+
     private Ast.TypeRef syntacticType(Ast.Expr expr, Scope scope) {
         if (expr instanceof Ast.ClosedRecurExpr) return inferLiteralType(0L);
         if (expr instanceof Ast.CaptureExpr capture) return syntacticType(capture.value(), scope);
@@ -8289,6 +8330,7 @@ public final class OwnershipChecker {
                     && Set.of("+", "-", "*", "/").contains(binary.operator())) {
                 return left;
             }
+            if (binary.operator().equals("+") && isTextType(left) && isTextType(right)) return left;
             // Other binary operators and mixed types have no ownership-only
             // scalar type proof; the independent type checker remains
             // authoritative and this pass fails closed when necessary.
@@ -8399,6 +8441,10 @@ public final class OwnershipChecker {
 
     /** The one ordinary function a name or `module.name` selects, or null. */
     private Ast.FunctionDecl selectedPlainFunction(Ast.Expr expression, Scope scope) {
+        return selectedFunction(expression, scope, false);
+    }
+
+    private Ast.FunctionDecl selectedFunction(Ast.Expr expression, Scope scope, boolean maySuspend) {
         String key;
         if (expression instanceof Ast.NameExpr name && scope.lookup(name.name()) == null
                 && !ambiguousFunctions.contains(name.name())) {
@@ -8415,7 +8461,7 @@ public final class OwnershipChecker {
         Ast.FunctionDecl fn = slots.values().iterator().next();
         boolean plain = fn.kind() == Ast.CallableKind.FNC && fn.actorKind() == Ast.ActorKind.NONE
                 && fn.genericParameters().isEmpty()
-                && !fn.async() && !fn.suspends() && !fn.generator() && !fn.trapped();
+                && (maySuspend || !fn.async() && !fn.suspends()) && !fn.generator() && !fn.trapped();
         return plain ? fn : null;
     }
 
@@ -8440,6 +8486,8 @@ public final class OwnershipChecker {
     private void inferLambdaBindings(
             Ast.TypeRef pattern, Ast.LambdaExpr lambda, Set<String> genericNames,
             Map<String, Ast.TypeRef> bindings, Set<String> fixed, Scope scope) {
+        boolean worker = sendableShape(pattern) != null;
+        if (worker) pattern = sendableShape(pattern);
         if (pattern == null || !(pattern.name().equals("Fnc") || pattern.name().equals("Function"))
                 || pattern.arguments().size() != lambda.parameters().size() + 1) return;
         Scope body = new Scope(lambda.nonLexical() ? null : scope, lambda.nonLexical());
@@ -8454,15 +8502,47 @@ public final class OwnershipChecker {
             body.define(parameter.name(), new VarState(type, false, kindOfType(type), Origin.PARAM));
         }
         Ast.TypeRef result = lambda.declaredReturnType();
-        if (result == null && lambda.expressionBody() != null) {
-            result = syntacticType(lambda.expressionBody(), body);
-            if (result.name().equals("$infer$") && lambda.expressionBody() instanceof Ast.CallExpr inner) {
-                result = plainCallResult(inner, body);
+        Ast.Expr returned = lambda.expressionBody();
+        if (worker && result == null && returned instanceof Ast.TaskExpr task) {
+            // The parser lowered `susp |x| -> body` to `|x| -> task { return body; }`.
+            result = task.payloadType();
+            returned = task.body().size() == 1 && task.body().getFirst() instanceof Ast.ReturnStmt only
+                    ? only.value() : null;
+        }
+        if (result == null && returned != null) {
+            result = syntacticType(returned, body);
+            if (result.name().equals("$infer$") && returned instanceof Ast.CallExpr inner) {
+                Ast.FunctionDecl callee = worker ? selectedFunction(inner.callee(), body, true) : null;
+                result = callee != null && callee.returnType() != null
+                        ? callee.returnType() : plainCallResult(inner, body);
             }
         }
         if (result != null) {
+            if (worker) result = awaitedResult(result, pattern.arguments().getLast());
             inferGenericBindings(pattern.arguments().getLast(), result, genericNames, bindings, fixed);
         }
+    }
+
+    /** What a declared function contributes to a `Sendable<...>` parameter, or to a list of them; else null. */
+    private Ast.TypeRef sendableFunctionType(Ast.Expr argument, Ast.TypeRef formal, Scope scope) {
+        if (argument instanceof Ast.ListExpr list && !list.elements().isEmpty()
+                && Set.of("Array", "List").contains(formal.name()) && formal.arguments().size() == 1) {
+            Ast.TypeRef first = sendableFunctionType(
+                    list.elements().getFirst(), formal.arguments().getFirst(), scope);
+            return first == null ? null : new Ast.TypeRef(formal.name(), List.of(first), false);
+        }
+        Ast.TypeRef shape = sendableShape(formal);
+        Ast.FunctionDecl fn = shape == null ? null : selectedFunction(argument, scope, true);
+        if (fn == null || fn.returnType() == null || shape.arguments().isEmpty()) return null;
+        return new Ast.TypeRef("Sendable", List.of(Ast.TypeRef.functionType(
+                fn.parameters().stream().map(Ast.Param::type).toList(),
+                awaitedResult(fn.returnType(), shape.arguments().getLast()))), false);
+    }
+
+    /** As in the type checker: the caller waits for one returned Future unless the slot asks for it. */
+    private static Ast.TypeRef awaitedResult(Ast.TypeRef result, Ast.TypeRef wanted) {
+        return result.name().equals("Future") && result.arguments().size() == 1 && !wanted.name().equals("Future")
+                ? result.arguments().getFirst() : result;
     }
 
     private CallSignature specializeCall(
@@ -8504,7 +8584,11 @@ public final class OwnershipChecker {
             if (positional) {
                 Ast.Expr argument = call.arguments().get(i);
                 Ast.TypeRef formal = parameters.get(i).type();
-                if (argument instanceof Ast.ListExpr list && !list.elements().isEmpty()
+                // Name a refused capture before asking for type arguments.
+                requireSendableLambdas(argument, formal, scope, "call", i + 1);
+                if (sendableFunctionType(argument, formal, scope) instanceof Ast.TypeRef function) {
+                    actual = function;
+                } else if (argument instanceof Ast.ListExpr list && !list.elements().isEmpty()
                         && Set.of("Array", "List").contains(formal.name())) {
                     // A literal is whichever list type its parameter names.
                     Ast.Expr first = list.elements().getFirst();
@@ -8520,6 +8604,15 @@ public final class OwnershipChecker {
         for (int i = 0; positional && i < Math.min(parameters.size(), actualTypes.size()); i++) {
             if (call.arguments().get(i) instanceof Ast.LambdaExpr lambda) {
                 inferLambdaBindings(parameters.get(i).type(), lambda, genericNames, bindings, fixed, scope);
+            } else if (call.arguments().get(i) instanceof Ast.ListExpr steps
+                    && parameters.get(i).type().arguments().size() == 1
+                    && sendableShape(parameters.get(i).type().arguments().getFirst()) != null) {
+                for (Ast.Expr step : steps.elements()) {
+                    if (step instanceof Ast.LambdaExpr lambda) {
+                        inferLambdaBindings(parameters.get(i).type().arguments().getFirst(), lambda,
+                                genericNames, bindings, fixed, scope);
+                    }
+                }
             }
         }
         GenericCallArguments.applyDefaults(
@@ -9246,6 +9339,9 @@ public final class OwnershipChecker {
             }
             return new AutoTraitRules.Capabilities(send, sync, share);
         }
+
+        // checkArgument proved that the function holds only copied, task-safe captures.
+        if (sendableShape(type) != null) return new AutoTraitRules.Capabilities(true, false, false);
 
         // Task-owned authority and actor-turn/foreign capabilities do not
         // become Send merely by being wrapped in an owned binding.
@@ -10366,7 +10462,7 @@ public final class OwnershipChecker {
                     "bool","Bool","string","String","void",
                     "SelectCase","SelectSet","OptionUnwrapError"
                     -> type.arguments().isEmpty();
-            case "SharedMutex", "Channel", "BoundedQueue" -> type.arguments().size() == 1;
+            case "SharedMutex", "Channel", "BoundedQueue", "Sendable" -> type.arguments().size() == 1;
             case "ShardedCounter" -> isShardedCounterType(type);
             case "QueueTicket" -> type.arguments().isEmpty();
             case "QueuePush", "QueuePop" -> type.arguments().size() == 1 && isCopyType(type.arguments().getFirst());
