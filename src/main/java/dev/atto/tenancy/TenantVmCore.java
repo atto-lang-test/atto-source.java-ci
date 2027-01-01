@@ -15,9 +15,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
-/** {@code TenantVmCApi.h}, version 6. */
+/** {@code TenantVmCApi.h}, version 7. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 6;
+    private static final int REQUIRED_API_VERSION = 7;
     private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80; // OresVmCLimits, OresVmCUsage
     private static TenantVmCore current;
 
@@ -28,7 +28,7 @@ final class TenantVmCore {
     private final MethodHandle queueNew, queueFree, queueClose, queueTake, start, turnEndFree;
     private final MethodHandle defaultLimits, usage;
     private final MethodHandle typesRead, typesFree, toFrame, toFrameWith, fromFrame;
-    private final MethodHandle waitIdle, filesNew, filesFree, filesOpen;
+    private final MethodHandle waitIdle, filesNew, filesFree, filesOpen, httpHasTls, httpNew, httpFree, httpOpen;
 
     /** One process has one core, because the core owns the process's fault handlers. */
     static synchronized TenantVmCore use(Path path) {
@@ -81,7 +81,12 @@ final class TenantVmCore {
         waitIdle = bind("wait_idle", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
         filesNew = bind("files_new", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT));
         filesFree = bind("files_free", FunctionDescriptor.ofVoid(ADDRESS));
-        filesOpen = bind("files_open", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
+        FunctionDescriptor open = FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT);
+        filesOpen = bind("files_open", open);
+        httpHasTls = bind("http_has_tls", FunctionDescriptor.of(JAVA_INT));
+        httpNew = bind("http_new", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        httpFree = bind("http_free", FunctionDescriptor.ofVoid(ADDRESS));
+        httpOpen = bind("http_open", open);
     }
 
     private MethodHandle bind(String name, FunctionDescriptor type) {
@@ -341,27 +346,74 @@ final class TenantVmCore {
         }
     }
 
+    boolean httpHasTls() {
+        try {
+            return (int) httpHasTls.invokeExact() != 0;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    /** {@code caFile} is null for the system's certificates. */
+    Handle httpNew(Handle host, int lookups, String caFile) {
+        refuseNul(caFile);
+        host.acquire(); // for the service
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment file = caFile == null ? MemorySegment.NULL : arena.allocateFrom(caFile), why = arena.allocate(WHY_CAPACITY);
+            Handle http = own((MemorySegment) httpNew.invokeExact(host.raw, lookups, file, why, WHY_CAPACITY), host, httpFree);
+            return http == null ? refused(why) : http;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    // C would cut a text at a NUL, and then it would allow something else.
+    private static void refuseNul(String... texts) {
+        for (String text : texts) if (text != null && text.indexOf('\0') >= 0) throw new ValueRefusedException("a text holds a NUL");
+    }
+
+    private static final int WHY_CAPACITY = 512;
+
+    /** Null if the core gave no reason. */
+    private static Handle refused(MemorySegment why) {
+        String reason = why.getString(0);
+        if (!reason.isEmpty()) throw new ValueRefusedException(reason);
+        return null;
+    }
+
     /** {@code texts} are those of {@code OresVmCFileGrant}, in its order, and a null is a NULL. */
     Handle filesOpen(Handle files, Handle vm, int kind, Handle types, String[] texts, long maxWrittenBytes, TenantVmStatus[] status) {
-        final int whyCapacity = 512;
-        files.acquire();
+        return serviceOpen(filesOpen, files, vm, kind, types, texts, new long[] {maxWrittenBytes}, status);
+    }
+
+    /** {@code texts} are those of {@code OresVmCHttpGrant}. */
+    Handle httpOpen(Handle http, Handle vm, int kind, Handle types, String[] texts, int maxOpen, int timeoutMs, long maxBodyBytes,
+            TenantVmStatus[] status) {
+        // max_open and then timeout_ms, as they lie in memory on the machines that the core runs on
+        long[] numbers = {maxOpen | (long) timeoutMs << 32, maxBodyBytes};
+        return serviceOpen(httpOpen, http, vm, kind, types, texts, numbers, status);
+    }
+
+    // The grants of all services are pointers to texts, and then numbers.
+    private Handle serviceOpen(MethodHandle open, Handle service, Handle vm, int kind, Handle types, String[] texts, long[] numbers,
+            TenantVmStatus[] status) {
+        refuseNul(texts);
+        service.acquire();
         types.acquire();
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment code = arena.allocate(JAVA_INT), why = arena.allocate(whyCapacity);
-            MemorySegment grant = arena.allocate(8 * (texts.length + 1), 8);
+            MemorySegment code = arena.allocate(JAVA_INT), why = arena.allocate(WHY_CAPACITY);
+            MemorySegment grant = arena.allocate(8L * (texts.length + numbers.length), 8);
             for (int i = 0; i < texts.length; ++i) if (texts[i] != null) grant.setAtIndex(ADDRESS, i, arena.allocateFrom(texts[i]));
-            grant.setAtIndex(JAVA_LONG, texts.length, maxWrittenBytes);
+            MemorySegment.copy(numbers, 0, grant, JAVA_LONG, 8L * texts.length, numbers.length);
             vm.acquire(); // for the new actor
-            Handle actor = own((MemorySegment) filesOpen.invokeExact(files.raw, vm.raw, kind, types.raw, grant, code, why, whyCapacity), vm, actorFree);
+            Handle actor = own((MemorySegment) open.invokeExact(service.raw, vm.raw, kind, types.raw, grant, code, why, WHY_CAPACITY), vm, actorFree);
             status[0] = TenantVmStatus.of(code.get(JAVA_INT, 0));
-            String reason = why.getString(0);
-            if (actor == null && !reason.isEmpty()) throw new ValueRefusedException(reason);
-            return actor;
+            return actor == null ? refused(why) : actor;
         } catch (Throwable thrown) {
             throw unexpected(thrown);
         } finally {
             types.release();
-            files.release();
+            service.release();
         }
     }
 
