@@ -3,7 +3,7 @@
 // Staged values are separate from published values by construction.
 // Caller must serialize publication and authenticate dataset/epoch.
 define module single_key_transaction as
-  pub fnc lookup(take! Option<int> root): Option<int> {
+  pub fnc lookup(rebind Option<int> root): Option<int> {
     return take! root;
   }
   pub fnc stage_put(int value): Option<int> {
@@ -12,11 +12,11 @@ define module single_key_transaction as
   pub fnc stage_delete(): Option<int> {
     return None;
   }
-  pub fnc abort(take! Option<int> published): Option<int> {
+  pub fnc abort(rebind Option<int> published): Option<int> {
     return take! published;
   }
   // Outer None = rejected transaction; Some(None) = committed deletion.
-  pub fnc publish(take! Option<int> staged, int base_version,
+  pub fnc publish(rebind Option<int> staged, int base_version,
       int current_version, int expected_epoch, int current_epoch,
       bool cancelled, bool read_set_valid): Option<Option<int>> {
     if cancelled || !read_set_valid do return None; fi
