@@ -8363,9 +8363,7 @@ public final class Parser {
                 && tokens.get(current + 1).lexeme().equals("in")) {
             String name = advance().lexeme();
             advance(); // contextual in
-            Ast.Expr iterable = parseExpression();
-            return new Ast.ForOfStmt(Ast.BindingKind.VAL, name, iterable, asyncIteration,
-                    parseLoopBody(), true);
+            return parseIteratorLoopRest(Ast.BindingKind.VAL, name, asyncIteration, true, false);
         }
         if (!match(LPAREN)) {
             if (looksLikeUnparenthesizedForOf()) {
@@ -8386,9 +8384,7 @@ public final class Parser {
                 }
                 String name = consume(IDENT, "iterator for-loop requires a binding name").lexeme();
                 consume(OF, "iterator for-loop shorthand uses 'for x of iterable'");
-                Ast.Expr iterable = parseExpression();
-                return new Ast.ForOfStmt(
-                        kind, name, iterable, asyncIteration, parseLoopBody(), mutableReferent);
+                return parseIteratorLoopRest(kind, name, asyncIteration, mutableReferent, false);
             }
 
             if (asyncIteration) {
@@ -8427,10 +8423,7 @@ public final class Parser {
                 requireForOfBindingKind(kind);
                 String name = advance().lexeme();
                 consume(OF, "expected 'of' in for-of loop");
-                Ast.Expr iterable = parseExpression();
-                consume(RPAREN, "expected ')' after for-of header");
-                return new Ast.ForOfStmt(
-                        kind, name, iterable, asyncIteration, parseLoopBody(), mutableReferent);
+                return parseIteratorLoopRest(kind, name, asyncIteration, mutableReferent, true);
             }
 
             if (asyncIteration) {
@@ -8500,6 +8493,69 @@ public final class Parser {
         Ast.Expr update = check(RPAREN) ? null : parseForUpdate();
         consume(RPAREN, "expected ')' after for header");
         return new Ast.ForStmt(initializer, condition, update, parseLoopBody());
+    }
+
+    /** The rest of an iterator loop, from its iterable on. A range there becomes a counting loop. */
+    private Ast.Stmt parseIteratorLoopRest(Ast.BindingKind kind, String name, boolean asyncIteration,
+            boolean mutableReferent, boolean parenthesized) {
+        int start = current, outerStart = loopIterableStart;
+        RangeBounds outerRange = loopRange;
+        loopIterableStart = start;
+        loopRange = null;
+        Ast.Expr iterable;
+        RangeBounds range;
+        try {
+            iterable = parseExpression();
+            range = loopRange;
+        } finally {
+            loopIterableStart = outerStart;
+            loopRange = outerRange;
+        }
+        if (range != null && iterable != range.first())
+            throw error(tokens.get(start), "a range can only be the whole iterable of a 'for' loop");
+        if (range != null && asyncIteration)
+            throw error(tokens.get(start), "'for await' cannot iterate over a range; use 'for'");
+        if (parenthesized) consume(RPAREN, "expected ')' after for-of header");
+        List<Ast.Stmt> body = parseLoopBody();
+        return range == null
+                ? new Ast.ForOfStmt(kind, name, iterable, asyncIteration, body, mutableReferent)
+                : lowerRangeLoop(kind, name, mutableReferent, range, body, start);
+    }
+
+    private record RangeBounds(Ast.Expr first, Ast.Expr last, boolean inclusive) { }
+
+    /** Token index where the iterable now being parsed begins; a range is accepted only there. */
+    private int loopIterableStart = -1;
+    private RangeBounds loopRange;
+
+    /**
+     * {@code for x in a..b} as an ordinary counting loop, so every later pass
+     * sees only statements it already knows. Each bound is evaluated once, left
+     * to right. The next value is computed only when there is one, so a range
+     * ending at the largest int does not overflow. The user's body is a block of
+     * its own: it gets a fresh binding per pass and may shadow it, and
+     * {@code continue} cannot skip the step because the step comes first.
+     */
+    private Ast.Stmt lowerRangeLoop(Ast.BindingKind kind, String name, boolean mutableReferent,
+            RangeBounds range, List<Ast.Stmt> body, int site) {
+        Ast.TypeRef integer = Ast.TypeRef.simple("int"), bool = Ast.TypeRef.simple("bool");
+        String next = "$range_next_" + site, end = "$range_end_" + site, more = "$range_more_" + site;
+        Ast.Expr nextValue = new Ast.NameExpr(next), endValue = new Ast.NameExpr(end);
+        Ast.Expr successor = new Ast.BinaryExpr("+", nextValue, new Ast.LiteralExpr(1L));
+        // next < end here, so next + 1 cannot overflow in the exclusive form.
+        Ast.Expr isLast = new Ast.BinaryExpr("==", range.inclusive() ? nextValue : successor, endValue);
+        List<Ast.Stmt> pass = List.of(
+                new Ast.BindingStmt(kind, integer, name, nextValue, mutableReferent),
+                new Ast.IfStmt(List.of(new Ast.IfBranch(isLast,
+                        List.of(new Ast.ExprStmt(new Ast.AssignExpr(new Ast.NameExpr(more), new Ast.LiteralExpr(false)))))),
+                        List.of(new Ast.ExprStmt(new Ast.AssignExpr(new Ast.NameExpr(next), successor)))),
+                new Ast.BlockStmt(body));
+        return new Ast.BlockStmt(List.of(
+                new Ast.BindingStmt(Ast.BindingKind.LET, integer, next, range.first()),
+                new Ast.BindingStmt(Ast.BindingKind.CONST, integer, end, range.last()),
+                new Ast.BindingStmt(Ast.BindingKind.LET, bool, more,
+                        new Ast.BinaryExpr(range.inclusive() ? "<=" : "<", nextValue, endValue)),
+                new Ast.ForStmt(null, new Ast.NameExpr(more), null, pass)));
     }
 
     private boolean looksLikeUnparenthesizedForOf() {
@@ -12018,8 +12074,22 @@ public final class Parser {
         }
     }
 
+    /** {@code a..b} or {@code a..=b}: below logical-or, above the ternary, and not chainable. */
+    private Ast.Expr parseLoopRange(Ast.Expr first, int start) {
+        Token dots = advance();
+        if (start != loopIterableStart)
+            throw error(dots, "a range is supported only as the iterable of a 'for' loop, as in 'for x in 1..5'");
+        boolean inclusive = check(EQUAL) && adjacent(dots, peek()) && match(EQUAL);
+        Ast.Expr last = parseLogicalOr();
+        if (check(RANGE_DOTS)) throw error(peek(), "non_associative_range: ranges cannot be chained");
+        loopRange = new RangeBounds(first, last, inclusive);
+        return first;
+    }
+
     private Ast.Expr parseConditional() {
+        int start = current;
         Ast.Expr condition = parseLogicalOr();
+        if (check(RANGE_DOTS)) return parseLoopRange(condition, start);
         if (!match(QUESTION)) return condition;
         Ast.Expr whenTrue = canonicalAttoSource && check(LBRACE)
                 ? parseSingleResultTernaryBlock() : parseAssignment();
