@@ -1225,12 +1225,13 @@ public final class IncrementalCompiler {
         return out.toString();
     }
 
-    /** Generic defaults are public source-ABI, even when execution is erased. */
+    /** Generic defaults and bounds are public source-ABI, even when execution is erased. */
     private static void appendGenericSpecs(
             StringBuilder abi, List<Ast.GenericParameter> specs) {
         abi.append('<');
         for (Ast.GenericParameter spec : specs) {
             abi.append(spec.name());
+            if (spec.bound() != null) abi.append(':').append(spec.bound());
             if (spec.defaultType() != null) {
                 abi.append('=').append(typeRef(spec.defaultType()));
             }
