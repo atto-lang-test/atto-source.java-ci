@@ -384,7 +384,8 @@ public final class SealedActorState {
         for (Object child : children(node)) collectAssigned(child, own, seen, fields);
     }
 
-    private static List<?> children(Object node) {
+    /** The AST nodes and lists directly inside {@code node}. */
+    public static List<?> children(Object node) {
         if (node instanceof List<?> list) return list;
         if (!(node instanceof Record record) || !record.getClass().getName().startsWith("dev.oreslang.ast.")) {
             return List.of();

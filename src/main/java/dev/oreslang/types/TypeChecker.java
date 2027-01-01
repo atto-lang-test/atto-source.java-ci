@@ -102,6 +102,7 @@ public final class TypeChecker {
     private final IdentityHashMap<Ast.FunctionDecl, Set<Ast.FunctionDecl>> staticFunctionCalls =
             new IdentityHashMap<>();
     private Ast.FunctionDecl currentFunction;
+    private final ValueConditionalEffects.Calls conditionalCalls = new ValueConditionalEffects.Calls();
 
     private final Map<String, String> unqualifiedFunctionOwners = new HashMap<>();
     private final Map<String, Ast.ClassDecl> classes = new HashMap<>();
@@ -653,6 +654,7 @@ public final class TypeChecker {
         checker.validateDeclaredEffects(program);
         checker.validateSerializableClasses();
         checker.validate(program);
+        ValueConditionalEffects.check(program, checker.conditionalCalls);
         if (canonicalStdoutCheckOnly) {
             BufferedStdioParkingProof proof = new BufferedStdioParkingProof(
                     program, checker.canonicalStdoutSites, closedExecutable);
@@ -1190,6 +1192,7 @@ public final class TypeChecker {
         checker.validateDeclaredEffects(program);
         checker.validateSerializableClasses();
         checker.validate(program);
+        ValueConditionalEffects.check(program, checker.conditionalCalls);
         CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
         return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames);
     }
@@ -1487,7 +1490,8 @@ public final class TypeChecker {
         rejectRecursiveRoutines(program);
     }
 
-    private void recordStaticFunctionCall(Ast.FunctionDecl target) {
+    private void recordStaticFunctionCall(Ast.CallExpr call, Ast.FunctionDecl target) {
+        conditionalCalls.function(call, target);
         if (currentFunction == null) return;
         staticFunctionCalls.computeIfAbsent(currentFunction,
                 ignored -> java.util.Collections.newSetFromMap(new IdentityHashMap<>())).add(target);
@@ -6009,7 +6013,7 @@ public final class TypeChecker {
                         checkStrictGenericChannelArguments(target, call, env, label);
                     }
                     requireSuspendableCall(target.suspends() && !target.generator(), "function '" + target.name() + "'");
-                    recordStaticFunctionCall(target);
+                    recordStaticFunctionCall(call, target);
                     // This target is a checked local function declaration in the
                     // immutable, macro-expanded program. A runtime lexical value
                     // still wins if the identifier is shadowed.
@@ -6172,7 +6176,7 @@ public final class TypeChecker {
                                     target.genericParameters(), call.typeArguments(), label).inferenceHoles());
                     channelPayloadGenerics.recordCall(currentGenericCaller, target, acceptedCallBindings, label);
                     requireSuspendableCall(target.suspends() && !target.generator(), "function '" + target.name() + "'");
-                    recordStaticFunctionCall(target);
+                    recordStaticFunctionCall(call, target);
                     return trappedCallableResult(target.trapped(), target.async(), target.suspends(), target.generator(), result);
                 }
                 if (pkgRoot) {
@@ -7165,6 +7169,7 @@ public final class TypeChecker {
                                 "ActorRef." + member.member()
                                         + " does not accept call-site type arguments");
                     }
+                    conditionalCalls.effect(call, "an actor operation");
                     return switch (member.member()) {
                         case "send", "try_send", "send_async" -> {
                             if (call.arguments().size() != 1) {
@@ -7565,6 +7570,7 @@ public final class TypeChecker {
                                             + " on " + named.name());
                         }
                         Ast.MethodDecl method = target.method();
+                        conditionalCalls.method(call, target.owner().name(), method);
                         // A lexical self check is insufficient: a receiver may
                         // be an alias, an inherited actor type or a value from
                         // another compilation unit. Guard the resolved symbol.
@@ -7646,6 +7652,7 @@ public final class TypeChecker {
                         }
                         Ast.InterfaceFunctionDecl method = target.function();
                         Ast.InterfaceDecl owner = target.owner();
+                        conditionalCalls.dispatched(call, named.name(), method.name());
                         Named ownerType = target.ownerType();
                         String label = "interface method " + owner.name() + "." + method.name();
                         validateCallTypeArgumentMarker(call, method.genericParameters(), label);
@@ -15322,7 +15329,7 @@ public final class TypeChecker {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
         rejectImplicitClassCallable(name.name());
-        recordStaticFunctionCall(target);
+        recordStaticFunctionCall(call, target);
         var dispatch = new CheckedDispatchPlansV1.Plan(AotDispatchPlannerV1.CallKind.FREE_FUNCTION,
                 AotDispatchPlannerV1.Strategy.DIRECT_SYMBOL, name.name(), target.parameters().size(),
                 target, null, null, binding, checkedPuns);
