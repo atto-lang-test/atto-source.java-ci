@@ -32,9 +32,9 @@ final class JsonTextObjectGuestTest {
             assertThrows(IllegalArgumentException.class,
                     () -> CoreLibrarySources.libraryUnit(layer + "/json_text_object"));
         }
-        // atto-common-source ee3acfd1, stdlib/std/json_text_object.atto
+        // atto-common-source b47883a4, stdlib/std/json_text_object.atto
         byte[] source = CoreLibrarySources.librarySource(unit).getBytes(StandardCharsets.UTF_8);
-        assertEquals("62fe555cdf2e0fcf016bd38c05ebfe6f909ff99447caa542f7cda61a77afb0ab",
+        assertEquals("516179782750b1966d66ec48f2fb07441a6537eb859a6c86dc24a3d060b3a731",
                 HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source)));
     }
 
