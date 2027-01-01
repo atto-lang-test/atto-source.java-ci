@@ -5,6 +5,7 @@
 // host model. Not guest execution: compiled-guest evidence comes from each
 // backend running the .atto module against the same vector file.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
@@ -24,6 +25,18 @@ const vectors = readFileSync(new URL('../contracts/v1/hot-deploy/bucket-vectors-
 test('bucket vectors match an independent BigInt splitmix64', () => {
   assert.ok(vectors.length >= 32);
   for (const v of vectors) assert.equal(bucket(v.salt, v.key), v.bucket, `${v.salt.toString(16)} ${v.key.toString(16)}`);
+});
+
+test('key vectors: an int is its own key, a text is the start of its SHA-256', () => {
+  const rows = readFileSync(new URL('../contracts/v1/hot-deploy/key-vectors-v1.txt', import.meta.url), 'utf8')
+    .split('\n').filter(l => l && !l.startsWith('#')).map(l => l.split(' '));
+  assert.ok(rows.filter(r => r[0] === 'int').length >= 8 && rows.filter(r => r[0] === 'text').length >= 16);
+  for (const [kind, value, key, expected] of rows) {
+    const bytes = kind === 'int' ? Buffer.alloc(8) : createHash('sha256').update(Buffer.from(value === '-' ? '' : value, 'hex')).digest();
+    if (kind === 'int') bytes.writeBigInt64BE(BigInt(value));
+    assert.equal(bytes.subarray(0, 8).toString('hex'), key, `${kind} ${value}`);
+    assert.equal(bucket(0xA770DE9107n, BigInt('0x' + key)), Number(expected), `${kind} ${value}`);
+  }
 });
 
 test('1% of sequential keys routes to the candidate', () => {
@@ -77,7 +90,7 @@ test('canary, restart seam, rollback and promote decisions', () => {
 test('stdlib modules expose the contract entry points', () => {
   const core = readFileSync(new URL('../stdlib/core/deploy_route.atto', import.meta.url), 'utf8');
   for (const f of ['deploy_bucket_v1', 'deploy_bps_valid', 'deploy_routes_to_candidate', 'deploy_generation_next',
-                   'deploy_epoch_accepts', 'deploy_code_abi_compatible'])
+                   'deploy_epoch_accepts', 'deploy_code_abi_compatible', 'deploy_int_key_hi', 'deploy_int_key_lo'])
     assert.match(core, new RegExp(`pub fnc ${f}\\(`));
   for (const [hi, lo, hex] of [[2654435769, 2135587861, '9e3779b97f4a7c15'], [3210233709, 484763065, 'bf58476d1ce4e5b9'],
                                [2496678331, 321982955, '94d049bb133111eb']]) {
