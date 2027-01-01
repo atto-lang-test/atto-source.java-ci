@@ -8422,10 +8422,19 @@ public final class OwnershipChecker {
                 && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance);
         for (int i = 0; i < Math.min(parameters.size(), actualTypes.size()); i++) {
             Ast.TypeRef actual = actualTypes.get(i);
-            if (positional && actual.name().equals("$infer$")) {
-                actual = call.arguments().get(i) instanceof Ast.CallExpr inner
-                        ? plainCallResult(inner, scope)
-                        : namedCallableType(call.arguments().get(i), scope);
+            if (positional) {
+                Ast.Expr argument = call.arguments().get(i);
+                Ast.TypeRef formal = parameters.get(i).type();
+                if (argument instanceof Ast.ListExpr list && !list.elements().isEmpty()
+                        && Set.of("Array", "List").contains(formal.name())) {
+                    // A literal is whichever list type its parameter names.
+                    Ast.Expr first = list.elements().getFirst();
+                    actual = new Ast.TypeRef(formal.name(), List.of(first instanceof Ast.CallExpr inner
+                            ? plainCallResult(inner, scope) : syntacticType(first, scope)), false);
+                } else if (actual.name().equals("$infer$")) {
+                    actual = argument instanceof Ast.CallExpr inner
+                            ? plainCallResult(inner, scope) : namedCallableType(argument, scope);
+                }
             }
             inferGenericBindings(parameters.get(i).type(), actual, genericNames, bindings, fixed);
         }

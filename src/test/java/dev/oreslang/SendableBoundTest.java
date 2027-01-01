@@ -81,7 +81,7 @@ final class SendableBoundTest {
     @Test
     void containersOfABoundedGenericAreSendable() throws Exception {
         assertEquals(3, run("fnc all<T: Sendable>(List<T> xs): Future<List<T>> { return task { return xs; }; }",
-                "const List<int> xs = [1, 2, 3]; const ys = await all(take! xs); return ys.length;"));
+                "const ys = await all([1, 2, 3]); return ys.length;"));
     }
 
     @Test
@@ -128,13 +128,13 @@ final class SendableBoundTest {
     @ParameterizedTest
     @ValueSource(strings = {"Guarded", "Holder<Mutex<int>>", "Pair<int, Mutex<int>>", "Widening<int>"})
     void aClassIsCheckedThroughItsFields(String type) {
-        refused("E_GENERIC_BOUND", "fnc go(take! " + type + " h): void { const f = later(take! h); return; }",
+        refused("E_GENERIC_BOUND", "fnc go(" + type + " h): void { const f = later(take! h); return; }",
                 "return 0;");
     }
 
     @Test
     void anOrdinaryRecursiveClassIsSendable() throws Exception {
-        assertEquals(42, run("fnc go(take! Chain<int> h): void { const f = later(take! h); return; }", "return 42;"));
+        assertEquals(42, run("fnc go(Chain<int> h): void { const f = later(take! h); return; }", "return 42;"));
     }
 
     @Test
@@ -154,7 +154,7 @@ final class SendableBoundTest {
                   make<T>(T value): Future<T> { return task { return value; }; }
                 end""", "return 0;");
         refused("E_TASK_CAPTURE",
-                "fnc hold<T: Sendable>(take! Mutex<T> m): Future<int> { return task { const k = m; return 1; }; }",
+                "fnc hold<T: Sendable>(Mutex<T> m): Future<int> { return task { const k = m; return 1; }; }",
                 "return 0;");
         refused("E_MOVED",
                 "fnc both<T: Sendable>(T value): T { const f = task { return value; }; return value; }", "return 0;");
@@ -192,5 +192,7 @@ final class SendableBoundTest {
     @Test
     void aNestedCallFixesAGenericParameter() throws Exception {
         assertEquals(8, run("fnc pass<T>(Future<T> f): Future<T> { return f; }", "return await pass(eight());"));
+        assertEquals(16, run("fnc every<T>(List<Future<T>> fs): Future<List<T>> { return Future.all(fs); }",
+                "const xs = await every([eight(), eight()]); return xs[0] + xs[1];"));
     }
 }
