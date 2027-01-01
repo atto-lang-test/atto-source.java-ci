@@ -25,7 +25,15 @@
           "void*",
           "void*",
           "void*",
-          "int",
+          "void*",
+          "void*"
+        ]
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "void*",
+          "void*",
           "void*"
         ]
       },

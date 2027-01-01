@@ -46,18 +46,27 @@ public final class TenantVmHost implements AutoCloseable {
         return new TenantGuest(guest);
     }
 
-    /**
-     * @param tenantId up to 128 ASCII letters, digits, and the characters {@code . _ -}
-     * @param turnDeadline CPU time that one turn may use. A turn that takes longer ends its tenant.
-     * @throws TenantVmException if the core refused, for example because the tenant is already open
-     */
+    /** The core's own defaults. */
+    public TenantLimits defaultLimits() {
+        return core.defaultLimits();
+    }
+
+    /** As {@link #open(String, TenantGuest, TenantLimits)}, with the default limits and this CPU time for one turn. */
     public TenantVm open(String tenantId, TenantGuest guest, Duration turnDeadline) {
-        checkOpen();
-        Objects.requireNonNull(guest);
         if (turnDeadline.compareTo(Duration.ofMillis(1)) < 0 || turnDeadline.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0)
             throw new IllegalArgumentException("bad turn deadline " + turnDeadline);
+        return open(tenantId, guest, defaultLimits().withTurnDeadlineMs((int) turnDeadline.toMillis()));
+    }
+
+    /**
+     * @param tenantId up to 128 ASCII letters, digits, and the characters {@code . _ -}
+     * @throws TenantVmException if the core refused, for example because the tenant is already open
+     */
+    public TenantVm open(String tenantId, TenantGuest guest, TenantLimits limits) {
+        checkOpen();
+        Objects.requireNonNull(guest);
         TenantVmStatus[] status = new TenantVmStatus[1];
-        TenantVmCore.Handle vm = core.openGuest(handle, checkText(tenantId), guest.handle, (int) turnDeadline.toMillis(), status);
+        TenantVmCore.Handle vm = core.openGuest(handle, checkText(tenantId), guest.handle, limits, status);
         if (vm == null) throw new TenantVmException("cannot open tenant " + tenantId, status[0]);
         return new TenantVm(core, vm);
     }

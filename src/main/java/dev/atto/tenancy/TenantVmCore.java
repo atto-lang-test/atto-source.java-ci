@@ -14,9 +14,10 @@ import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
-/** {@code TenantVmCApi.h}, version 2. */
+/** {@code TenantVmCApi.h}, version 3. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 2;
+    private static final int REQUIRED_API_VERSION = 3;
+    private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80; // OresVmCLimits, OresVmCUsage
     private static TenantVmCore current;
 
     private final Path path;
@@ -24,6 +25,7 @@ final class TenantVmCore {
     private final MethodHandle version, hostNew, guestLoad, openGuest, spawn, call, stopActor, beginShutdown, kill, waitClosed;
     private final MethodHandle hostFree, guestFree, vmFree, actorFree;
     private final MethodHandle queueNew, queueFree, queueClose, queueTake, start, turnEndFree;
+    private final MethodHandle defaultLimits, usage;
 
     /** One process has one core, because the core owns the process's fault handlers. */
     static synchronized TenantVmCore use(Path path) {
@@ -48,7 +50,9 @@ final class TenantVmCore {
             throw new UnsupportedOperationException("libtenantvm has API version " + found + ", and " + REQUIRED_API_VERSION + " is needed");
         hostNew = bind("host_new", FunctionDescriptor.of(ADDRESS, JAVA_INT, JAVA_INT));
         guestLoad = bind("guest_load", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
-        openGuest = bind("open_guest", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS));
+        openGuest = bind("open_guest_limited", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS));
+        defaultLimits = bind("default_limits", FunctionDescriptor.ofVoid(ADDRESS));
+        usage = bind("usage", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
         spawn = bind("spawn", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS));
         call = bind("call", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
         stopActor = bind("stop_actor", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
@@ -153,12 +157,49 @@ final class TenantVmCore {
         }
     }
 
-    Handle openGuest(Handle host, String tenant, Handle guest, int deadlineMs, TenantVmStatus[] status) {
+    TenantLimits defaultLimits() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment l = arena.allocate(LIMITS_BYTES, 8);
+            defaultLimits.invokeExact(l);
+            return new TenantLimits(l.get(JAVA_LONG, 0), l.get(JAVA_LONG, 8), l.get(JAVA_LONG, 16), l.get(JAVA_INT, 24), l.get(JAVA_INT, 28),
+                    l.get(JAVA_INT, 32), l.get(JAVA_INT, 36), l.get(JAVA_INT, 40), l.get(JAVA_INT, 44), l.get(JAVA_INT, 48),
+                    l.get(JAVA_INT, 52), l.get(JAVA_INT, 56), l.get(JAVA_INT, 60));
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    private static MemorySegment copy(TenantLimits l, Arena arena) {
+        MemorySegment to = arena.allocate(LIMITS_BYTES, 8);
+        long[] longs = {l.heapBytes(), l.maxQueuedBytes(), l.cpuBudgetMs()};
+        int[] ints = {l.maxActors(), l.mailboxCapacity(), l.maxInflight(), l.maxParallelTurns(), l.maxPayloadBytes(), l.maxReplyBytes(),
+                l.turnDeadlineMs(), l.restartBudget(), l.restartWindowMs(), l.restartBackoffMs()};
+        MemorySegment.copy(longs, 0, to, JAVA_LONG, 0, longs.length);
+        MemorySegment.copy(ints, 0, to, JAVA_INT, 24, ints.length);
+        return to;
+    }
+
+    TenantUsage usage(Handle vm) {
+        vm.acquire();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment to = arena.allocate(USAGE_BYTES, 8);
+            TenantVmStatus status = TenantVmStatus.of((int) usage.invokeExact(vm.host(), vm.raw, to));
+            if (status != TenantVmStatus.OK) throw new TenantVmException("cannot read the usage", status);
+            long[] u = to.toArray(JAVA_LONG);
+            return new TenantUsage(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            vm.release();
+        }
+    }
+
+    Handle openGuest(Handle host, String tenant, Handle guest, TenantLimits limits, TenantVmStatus[] status) {
         guest.acquire();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment code = arena.allocate(JAVA_INT), name = arena.allocateFrom(tenant);
             host.acquire(); // for the new tenant
-            MemorySegment vm = (MemorySegment) openGuest.invokeExact(host.raw, name, guest.raw, deadlineMs, code);
+            MemorySegment vm = (MemorySegment) openGuest.invokeExact(host.raw, name, guest.raw, copy(limits, arena), code);
             status[0] = TenantVmStatus.of(code.get(JAVA_INT, 0));
             return own(vm, host, vmFree);
         } catch (Throwable thrown) {
