@@ -29,28 +29,31 @@ left out of the count.
 
 | Compiler | Shared | Files pinned |
 | --- | ---: | ---: |
-| cranelift | 85% | 48 |
-| js | 82% | 41 |
-| forge | 82% | 45 |
-| hdl | 77% | 33 |
-| rs | 76% | 59 |
-| wasm | 74% | 44 |
-| llvm | 71% | 79 |
-| java | 67% | 80 |
-| net | 65% | 56 |
+| wasm | 95% | 56 |
+| cranelift | 95% | 53 |
+| js | 93% | 42 |
+| forge | 93% | 50 |
+| hdl | 91% | 36 |
+| rs | 86% | 63 |
+| llvm | 76% | 82 |
+| net | 72% | 59 |
+| java | 71% | 88 |
+| graal | 71% | 88 |
 
-Every compiler is above the 50% floor. The largest parts that are still local:
+Every compiler is well above the 50% floor, and CI refuses a change that lowers
+a compiler's share (`compare_base`). The largest parts that are still local:
 
 | What | Where | What it needs |
 | --- | --- | --- |
-| `slice`, `iter` and `cmp` over integer arrays (329 lines) | all but Java, in `core/` or `core/experimental/` | `core/slice` is shared and covers `slice` and `cmp`, and `core/iter` is shared since 2027-01-01; each compiler still has to take it. It needs function values. |
-| `perf_policy`, `tcp_policy`, lock rules, `counter_math` | see [#650](https://github.com/atto-lang/atto-common-source/pull/650) | shared since 2027-01-01; each compiler still has to take them |
-| `option`, `result` | all but Java | generic enums with methods on every compiler |
 | `telemetry` | Java, .NET, LLVM, Forge, Wasm | the five versions have different functions; one has to be chosen |
-| `db_pool`, `actor_event_sourcing`, `actor_persistence`, `testing`, `tensor`, `data_pool` | Java | review, then move the portable part |
+| `db_pool`, `actor_event_sourcing`, `actor_persistence`, `testing`, `tensor`, `data_pool` | Java, Graal | review, then move the portable part |
 | `bigint`, `decimal`, `path` | .NET | review, then move the portable part |
-| `map`, `region`, `cell`, `heap` | LLVM | its copies have other function names, and tests use them |
-| `arena`, `slice` | .NET | its older module lane does not read plain `match` or array parameters |
+| `map`, `string`, `num`, `cell` | LLVM | its copies have other function names, and tests use them |
+| `option`, `result` | all but Java and Graal | generic enums with methods on every compiler |
+| `iter` | Rust, .NET, LLVM | functions as parameters in imported modules |
+| `slice` | LLVM | its sealed profile refuses a module in which any function uses arrays or `Option`, even when nothing calls that function |
+| `slice`, `arena` | .NET | its module lane does not read plain `match` or array parameters |
+| `net/tcp_policy` | Java, Graal | its header says that it is maintained locally; the owner has to decide |
 
 ## 2. Layers, as in Rust
 
