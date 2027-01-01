@@ -4,7 +4,8 @@ A tenant's container here is a Graal isolate, with the tenant's guest on the ten
 share (`libtenantvm`). This test shows that the two fit together in one process. Each isolate starts its own host on the
 one core, runs all 31 attacks at the same time as the others, and is then torn down. At the end the first isolate runs
 the suite again. With the last two arguments, each isolate also runs the compiled `.atto` actors of `AttoSuite`, which take
-typed messages, and of `FilesSuite`, which read and write files. Those files are in a new folder in the current one.
+typed messages, of `FilesSuite`, which read and write files in a new folder in the current one, and of `HttpSuite`, which call servers on
+127.0.0.1.
 
 It needs `dev.atto.tenancy` and `verification/tenant-vm-hostile-suite`, which come from atto-source.java, and the
 `nativeimage` and `word` jars of the Graal SDK, in the version of the JDK.

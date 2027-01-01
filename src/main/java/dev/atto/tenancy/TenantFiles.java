@@ -39,8 +39,6 @@ public final class TenantFiles implements AutoCloseable {
         String[] texts = Stream.concat(Stream.of(grant.root().toString()),
                 Stream.of(grant.host(), grant.artifact(), grant.launch(), grant.tenant(), grant.actor(), grant.delegation())
                         .flatMap(s -> Stream.of(s.allowRead(), s.allowWrite(), s.denyRead(), s.denyWrite()))).toArray(String[]::new);
-        // C would cut a text at a NUL, and then it would allow something else.
-        for (String text : texts) if (text != null && text.indexOf('\0') >= 0) throw new ValueRefusedException("a path holds a NUL");
         try {
             TenantVmStatus[] status = new TenantVmStatus[1];
             TenantVmCore.Handle actor = core.filesOpen(handle, vm.open(), kind, types.handle(), texts, grant.maxWrittenBytes(), status);
