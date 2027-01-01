@@ -77,7 +77,7 @@ public final class UpgradeSuite {
             Built built = load(host, guests, "atto_typed_shop");
             TenantGuest shop = built.guest(), next = load(host, guests, "atto_typed_shop_next").guest();
             TenantGuest otherState = load(host, guests, "atto_typed_shop_state").guest();
-            TenantGuest otherMessage = load(host, guests, "atto_typed_shop_message").guest();
+            Built otherMessage = load(host, guests, "atto_typed_shop_message");
             ActorTypes types = built.types();
             try (TenantVm vm = host.open("shop", shop, Duration.ofSeconds(5));
                     TenantVm neighbour = host.open("neighbour", shop, Duration.ofSeconds(5))) {
@@ -85,7 +85,6 @@ public final class UpgradeSuite {
                 same(ask(types, cart, "tea", 2), "{\"kinds\":2,\"count\":102,\"last\":\"tea\"}");
 
                 refused(vm, otherState, TenantVmStatus.STATE_CHANGED, CART);
-                refused(vm, otherMessage, TenantVmStatus.INTERFACE_CHANGED, CART);
                 same(ask(types, cart, "", 0), "{\"kinds\":3,\"count\":102,\"last\":\"tea\"}");
 
                 same(vm.upgrade(next, PATIENCE), new TenantUpgrade(2, 1, 0));
@@ -101,6 +100,16 @@ public final class UpgradeSuite {
                 for (CompletableFuture<TenantActor.Turn> turn : sent) same(turn.join().status(), TenantVmStatus.OK);
                 String end = ask(types, cart, "", 0);
                 if (!end.startsWith("{\"kinds\":56,")) throw new AssertionError(end);
+
+                // A version with another Add. The old code finishes the old ones, and then only new ones are taken.
+                sent.clear();
+                for (int i = 0; i < 50; ++i) sent.add(cart.callAsync(add(types, "", 1)));
+                same(vm.upgrade(otherMessage.guest(), PATIENCE), new TenantUpgrade(4, 1, 0));
+                for (CompletableFuture<TenantActor.Turn> turn : sent) same(turn.join().status(), TenantVmStatus.OK);
+                same(ask(types, cart, "", 0), "INTERFACE_CHANGED");
+                byte[] gift = otherMessage.types().message(CART, "{\"gift\": true, \"item\": \"\", \"count\": 0}");
+                end = otherMessage.types().reply(CART, cart.callAsync(gift).join().reply());
+                if (!end.startsWith("{\"kinds\":107,")) throw new AssertionError(end);
 
                 // Another tenant still has the code it was opened with.
                 same(ask(types, otherCart, "tea", 2), "{\"kinds\":2,\"count\":102,\"last\":\"tea\"}");
