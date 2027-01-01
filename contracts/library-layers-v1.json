@@ -1521,6 +1521,17 @@
         "pure"
       ],
       "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/core/iter.atto",
+      "layer": "core",
+      "imports": [
+        "stdlib/core/slice.atto"
+      ],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
     }
   ],
   "proof": {

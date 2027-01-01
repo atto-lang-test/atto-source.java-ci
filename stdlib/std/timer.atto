@@ -82,7 +82,7 @@ define module timer as
   // wakeup that finds a later due time sleeps again for the rest.
   pub fnc debounce<T>(stream.Stream<T> source, time.Duration quiet): stream.Stream<T> {
     val int quiet_ns = positive(quiet.nanos);
-    let mut Future<List<Result<stream.Step<T>, Error>>> incoming = Future.all_settled([stream.ready<stream.Step<T>>(stream.ended<T>())]);
+    let mut Future<Result<stream.Step<T>, Error>> incoming = Future.settle(stream.ready<stream.Step<T>>(stream.ended<T>()));
     let mut Future<int> wakeup = stream.ready<int>(0);
     let mut Option<T> held = None;
     let mut bool holding = false;
@@ -97,14 +97,14 @@ define module timer as
         return stream.ready<Turn<T>>(new Turn<T>(1, held.map(|T v| -> v)));
       fi
       if !pulling; do
-        set incoming = Future.all_settled([source.next()]);
+        set incoming = Future.settle(source.next());
         set pulling <- true;
       fi
       if holding && !sleeping; do
         set wakeup = tick(due_ns);
         set sleeping <- true;
       fi
-      val Future<Arrival<T>> next = if holding then Future.race([incoming.map(|List<Result<stream.Step<T>, Error>> r| : Arrival<T> -> arrival<T>(r.get(0))), wakeup.map(|int fired| : Arrival<T> -> new Arrival<T>(true, None, None))]) else incoming.map(|List<Result<stream.Step<T>, Error>> r| : Arrival<T> -> arrival<T>(r.get(0))) fi;
+      val Future<Arrival<T>> next = if holding then Future.race([incoming.map(|Result<stream.Step<T>, Error> r| : Arrival<T> -> arrival<T>(r)), wakeup.map(|int fired| : Arrival<T> -> new Arrival<T>(true, None, None))]) else incoming.map(|Result<stream.Step<T>, Error> r| : Arrival<T> -> arrival<T>(r)) fi;
       return next.map(|Arrival<T> a| : Turn<T> -> {
         if a.woke; do
           set sleeping <- false;

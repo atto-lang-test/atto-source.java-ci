@@ -1,7 +1,7 @@
 // std/stream: lazy, demand-driven streams.
 //
-// Written in Atto over Channel, Future.all_settled and Future.map/flat_map. A
-// backend that has those needs no other runtime code for this unit.
+// Written in Atto over Channel, Future.all, race, settle and Future.map/flat_map.
+// A backend that has those needs no other runtime code for this unit.
 //
 // Nothing is read and no callback runs until next(). A Stream has one consumer:
 // await each next() before calling it again. Several readers of one channel
@@ -85,8 +85,8 @@ define module stream as
 
   // Read a borrowed channel until it is closed and drained. Never closes it.
   pub fnc from_ch<T>(Channel<T> ch): Stream<T> {
-    return new Stream<T>(|| -> Future.all_settled([nb readch ch])
-        .map(|List<Result<T, Error>> read| -> channel_step<T>(read.get(0))));
+    return new Stream<T>(|| -> Future.settle(nb readch ch)
+        .map(|Result<T, Error> read| -> channel_step<T>(read)));
   }
 
   fnc channel_step<T>(Result<T, Error> read): Step<T> {
