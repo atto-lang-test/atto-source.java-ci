@@ -329,7 +329,8 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
 
     /**
      * Offer a target under a name. Any thread may call this. With {@link #keepPromoted}
-     * call it before the target has members; it then waits for the disk.
+     * call it before the target has members. It then waits for the disk and for
+     * {@link AttoDeployTargetV1#load}, which must not need the calling thread to finish.
      *
      * @param name 1 to 63 letters, digits, dots, dashes or underscores
      * @return false if the name is taken or cannot be used, or there are too many

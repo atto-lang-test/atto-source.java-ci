@@ -66,7 +66,12 @@ final class AttoDeployRestartV1Test {
                     yield status;
                 }
                 case Change.SetTraffic traffic -> routing.setTraffic(traffic.bps(), epoch);
-                case Change.Promote ignored -> promote(epoch);
+                case Change.Promote ignored -> candidate.equals("unpromotable") ? AttoDeployRouteV1.BUSY : promote(epoch);
+                case Change.Abort ignored -> {
+                    int status = routing.abort(epoch);
+                    if (status == AttoDeployRouteV1.OK) candidate = null;
+                    yield status;
+                }
                 case Change.StartCanary ignored -> {
                     canary = true;
                     yield AttoDeployRouteV1.OK;
@@ -305,13 +310,15 @@ final class AttoDeployRestartV1Test {
 
     @Test void aVersionThatDoesNotFitStartsTheBuiltInOne() throws Exception {
         promoted("v2");
-        for (String version : new String[]{"misfit", "unloadable"}) {
+        for (String version : new String[]{"misfit", "unloadable", "unpromotable"}) {
             image(version);
             Files.copy(root.resolve(version), store.resolve(sha(version) + ".image"));
             Files.writeString(store.resolve("shop.record"), record(version, 0));
             reports.clear();
             try (Program next = program()) {
                 assertNull(next.target.stable);
+                assertNull(next.target.candidate);
+                assertEquals(0, next.target.routing.trafficBps());
                 assertEquals(1, reports.size());
                 until(() -> next.operator.field("images").equals("0"));
             }
