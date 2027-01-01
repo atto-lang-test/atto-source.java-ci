@@ -157,7 +157,7 @@ public final class FilesSuite implements AutoCloseable {
         Path root = root("refusals");
         FileGrant all = new FileGrant(root, FileScopes.allow("*", "*"));
         try (TenantVm vm = host.open("refusals", guest, Duration.ofSeconds(5)); TenantActor copier = vm.spawn(COPIER)) {
-            same(refused(() -> service.open(vm, FILES, types, new FileGrant(root, FileScopes.allow("in\0", "*")))), "a path holds a NUL", "NUL");
+            same(refused(() -> service.open(vm, FILES, types, new FileGrant(root, FileScopes.allow("in\0", "*")))), "a text holds a NUL", "NUL");
             String wrong = refused(() -> service.open(vm, FILES, types, new FileGrant(root, FileScopes.allow("..", "*"))));
             same(wrong.endsWith("is not valid: Invalid argument"), true, wrong);
             String missing = refused(() -> service.open(vm, FILES, types, new FileGrant(root.resolve("none"), FileScopes.NOTHING)));

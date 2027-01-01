@@ -63,5 +63,22 @@ TenantRun --core core/libtenantvm.so --kind 1 --files 0 --allow-read=in --allow-
 java --enable-native-access=ALL-UNNAMED -cp classes FilesSuite core/libtenantvm.so GUESTS
 ```
 
+## Web servers
+
+`TenantHttp` is the same for web servers, and `TenantRun` has `--http` and `--allow-net`. This gets a page and posts it
+elsewhere, with the guest `relay.atto`:
+
+```sh
+TenantRun --core core/libtenantvm.so --kind 1 --http 0 --allow-net=example.com,localhost relay.atto \
+  'init:[{"ActorRef": 0}]' '{"from":"https://example.com/","to":"http://localhost:8000/"}' \
+  -- --typed-compiler atto-nominal-wasm --scratch-bytes 131072
+```
+
+`HttpSuite.java` checks it with the same guest, and with servers of its own on 127.0.0.1:
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp classes HttpSuite core/libtenantvm.so GUESTS
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
