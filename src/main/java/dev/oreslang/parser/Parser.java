@@ -14926,6 +14926,17 @@ public final class Parser {
     }
 
     private Ast.Expr parsePrimary() {
+        if (isContextualIdentifier("InvertedArray") && checkNext(LT)) {
+            // InvertedArray<T>.with_capacity(n): a new array with room for n rows.
+            Ast.TypeRef type = parseTypeRef();
+            consume(DOT, "expected '.with_capacity(n)' after InvertedArray<T>");
+            consumeContextualIdentifier("with_capacity", "expected 'with_capacity(n)' after InvertedArray<T>");
+            consume(LPAREN, "expected '(' after with_capacity");
+            Ast.Expr capacity = parseExpression();
+            consume(RPAREN, "expected ')' after the capacity");
+            return new Ast.CallExpr(new Ast.MemberExpr(new Ast.NewExpr(type, List.of()),
+                    dev.oreslang.types.TypeChecker.WITH_CAPACITY), List.of(capacity));
+        }
         if (startsStdComp(LPAREN)) return parseComprehensionExpr();
         Ast.TypeRef leadingResult = tryLeadingLambdaResult();
         if (leadingResult != null) return parsePipeLambda(false, false, leadingResult);

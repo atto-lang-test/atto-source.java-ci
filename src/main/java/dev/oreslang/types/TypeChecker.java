@@ -5336,12 +5336,11 @@ public final class TypeChecker {
                 } else {
                     element = item;
                 }
+            } else if (deref(iterable) instanceof ListType sequence && isInverted(sequence.element())) {
+                // A row has no object of its own: the loop lends it, also from an array this code owns.
+                element = new Borrow(sequence.element(), loop.mutableReferent());
             } else {
                 element = iterableElementType(iterable);
-                // A row has no object of its own: the loop lends it, also from an array this code owns.
-                if (deref(iterable) instanceof ListType && isInverted(element)) {
-                    element = new Borrow(element, loop.mutableReferent());
-                }
             }
             Env loopEnv = new Env(env);
             requireMutableReferentCompatible(
@@ -16094,6 +16093,7 @@ public final class TypeChecker {
                 case "pop" -> new Function(List.of(), new Named("Option", List.of(list.element())));
                 case "reserve", "erase_swap" -> new Function(List.of(Primitive.INT), Primitive.VOID);
                 case "snapshot" -> new Function(List.of(Primitive.INT), list.element());
+                case WITH_CAPACITY -> new Function(List.of(Primitive.INT), list);
                 case "get" -> throw new IllegalArgumentException("E_INVERTED_ESCAPE: a stored row has no object of"
                         + " its own to get; use it in place as rows[i], or copy it with rows.snapshot(i)");
                 default -> null;
@@ -18062,6 +18062,9 @@ public final class TypeChecker {
     public static final String INVERTED = "$Inverted";
     /** On a file's root module: an imported class it uses with InvertedArray. */
     public static final String INVERTED_ELEMENT = "$InvertedElement";
+
+    /** InvertedArray<T>.with_capacity(n) calls this on the new array. Source cannot write the name. */
+    public static final String WITH_CAPACITY = "$with_capacity";
 
     public static boolean isInverted(Ast.ClassDecl klass) {
         return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);

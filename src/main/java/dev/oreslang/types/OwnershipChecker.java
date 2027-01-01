@@ -1428,7 +1428,7 @@ public final class OwnershipChecker {
                 || param.mutable()) return;
         // An Array formal whose body only reads Copy elements is a shared loan.
         // Every other Array formal keeps its declared ownership.
-        if (isReadOnlyArrayFormal(param, body)) {
+        if (isReadOnlyArrayFormal(param, body) || isLentInvertedFormal(param, body)) {
             implicitBorrowParams.put(param, readLoan(param));
             return;
         }
@@ -1467,6 +1467,16 @@ public final class OwnershipChecker {
     private static Ast.Param readLoan(Ast.Param param) {
         return new Ast.Param(Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false)
                 .withReceives(param.receives());
+    }
+
+    /**
+     * An InvertedArray formal is lent like an object formal, unless the body gives
+     * the array away. A write through it is refused later (E_MUTABILITY): the
+     * formal must be marked mut.
+     */
+    private boolean isLentInvertedFormal(Ast.Param param, List<Ast.Stmt> body) {
+        return param.receives() == null && invertedElement(param.type()) != null && !containsSuspension(body)
+                && !consumesName(body, param.name()) && !keptByLambda(body, param.name());
     }
 
     private boolean isReadOnlyArrayFormal(Ast.Param param, List<Ast.Stmt> body) {
@@ -6220,6 +6230,10 @@ public final class OwnershipChecker {
                     ensureMutableReceiver(member.receiver(), scope, "bounded collection sort");
                     return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
                 }
+            }
+            if (member.member().equals(TypeChecker.WITH_CAPACITY)) {
+                checkExpr(call.arguments().getFirst(), scope, false);
+                return checkExpr(member.receiver(), scope, true);
             }
             if (member.member().equals("snapshot") && call.arguments().size() == 1
                     && invertedElement(memberReceiverType) != null) {

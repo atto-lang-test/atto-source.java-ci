@@ -301,6 +301,7 @@ public final class OresEvalRootNode extends RootNode {
         private dev.oreslang.runtime.InvertedRows rows;
         /** Says which class the rows have, and which evaluator and actor own them. */
         private OresObject rowOwner;
+        private int reserved;
         // Positive values are active read-loan counts; -1 is an active writer.
         // This is nonparking metadata admission, not a host-language lock.
         private final AtomicInteger accessState = new AtomicInteger();
@@ -399,8 +400,10 @@ public final class OresEvalRootNode extends RootNode {
         private boolean inverted() { return rows != null; }
 
         private void reserve(int capacity) {
+            // An empty array does not know yet whether it will hold objects or rows.
+            reserved = Math.max(reserved, capacity);
             if (rows != null) rows.reserve(capacity);
-            else items.ensureCapacity(capacity);
+            else if (!items.isEmpty()) items.ensureCapacity(capacity);
         }
 
         /** The fields to store for an element of an inverted class, or null for any other value. */
@@ -414,6 +417,7 @@ public final class OresEvalRootNode extends RootNode {
                 rowOwner = (OresObject) item;
                 rows = new dev.oreslang.runtime.InvertedRows(
                         rowOwner.klass.fields().stream().map(Ast.FieldDecl::name).toList());
+                rows.reserve(reserved);
                 rowOwner = new OresObject(rowOwner.owner, rowOwner.klass, Map.of());
             }
             if (!inverted || ((OresObject) item).klass != rowOwner.klass) throw new IllegalStateException(
@@ -17045,6 +17049,14 @@ public final class OresEvalRootNode extends RootNode {
                         requireOne(args, "InvertedArray.snapshot");
                         int index = checkedSequenceIndex(args.getFirst(), rawList.size());
                         return ((NativeAttoSequence) rawList).snapshot(index);
+                    };
+                    case dev.oreslang.types.TypeChecker.WITH_CAPACITY -> (Invokable) args -> {
+                        requireOne(args, "InvertedArray.with_capacity");
+                        int capacity = sequenceIndex(args.getFirst());
+                        if (capacity < 0 || capacity > OresVector.MAX_CAPACITY) throw new IllegalArgumentException(
+                                "InvertedArray capacity is outside the supported range");
+                        ((NativeAttoSequence) rawList).reserve(capacity);
+                        return rawList;
                     };
                     case "push" -> (Invokable) args -> {
                         requireOne(args, "Vector.push");
