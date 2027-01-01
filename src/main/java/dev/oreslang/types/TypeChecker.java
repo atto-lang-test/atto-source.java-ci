@@ -854,6 +854,7 @@ public final class TypeChecker {
         checker.validateImports(program);
         checker.collect(program);
         checker.validateSealedHierarchies();
+        checker.validateInvertedClasses();
         checker.validateDeclaredEffects(program);
         checker.validateSerializableClasses();
         checker.activateExtensions(program, Map.of());
@@ -1476,6 +1477,7 @@ public final class TypeChecker {
             throw new IllegalArgumentException("orphaned linked class field alias metadata");
         }
         checker.validateSealedHierarchies();
+        checker.validateInvertedClasses();
         checker.validateDeclaredEffects(program);
         checker.validateSerializableClasses();
         checker.linkedModuleDeclarations.putAll(linkedModules);
@@ -5336,6 +5338,10 @@ public final class TypeChecker {
                 }
             } else {
                 element = iterableElementType(iterable);
+                // A row has no object of its own: the loop lends it, also from an array this code owns.
+                if (deref(iterable) instanceof ListType && isInverted(element)) {
+                    element = new Borrow(element, loop.mutableReferent());
+                }
             }
             Env loopEnv = new Env(env);
             requireMutableReferentCompatible(
@@ -16080,6 +16086,19 @@ public final class TypeChecker {
                 default -> null;
             };
         }
+        if (receiver instanceof ListType list && isInverted(list.element())) {
+            return switch (member) {
+                case "size" -> Primitive.INT;
+                case "add", "push" -> new Function(List.of(list.element()), Primitive.VOID);
+                case "set" -> new Function(List.of(Primitive.INT, list.element()), Primitive.VOID);
+                case "pop" -> new Function(List.of(), new Named("Option", List.of(list.element())));
+                case "reserve", "erase_swap" -> new Function(List.of(Primitive.INT), Primitive.VOID);
+                case "snapshot" -> new Function(List.of(Primitive.INT), list.element());
+                case "get" -> throw new IllegalArgumentException("E_INVERTED_ESCAPE: a stored row has no object of"
+                        + " its own to get; use it in place as rows[i], or copy it with rows.snapshot(i)");
+                default -> null;
+            };
+        }
         if (receiver instanceof ListType list) {
             return switch (member) {
                 case "size" -> Primitive.INT;
@@ -18037,6 +18056,67 @@ public final class TypeChecker {
         effective.putAll(local);
         stack.remove(klass);
         return effective;
+    }
+
+    /** Marks a class whose arrays keep one column per field (atto-spec chapter 27). */
+    public static final String INVERTED = "$Inverted";
+    /** On a file's root module: an imported class it uses with InvertedArray. */
+    public static final String INVERTED_ELEMENT = "$InvertedElement";
+
+    public static boolean isInverted(Ast.ClassDecl klass) {
+        return !klass.annotations().isEmpty() && hasClassMarker(klass, INVERTED);
+    }
+
+    private boolean isInverted(Type type) {
+        return deref(type) instanceof Named named && findClass(named.name()) instanceof Ast.ClassDecl klass
+                && isInverted(klass);
+    }
+
+    private void validateInvertedClasses() {
+        for (Ast.ModuleDecl module : modules.values()) {
+            for (Ast.Annotation annotation : module.annotations()) {
+                if (!annotation.name().equals(INVERTED_ELEMENT)) continue;
+                String name = annotation.arguments().getFirst().name();
+                Ast.ClassDecl klass = findClass(name);
+                if (klass == null || !isInverted(klass)) {
+                    throw new IllegalArgumentException("E_INVERTED_ELEMENT: InvertedArray<" + name
+                            + "> needs 'define inverted class " + name + "' in the file that declares it");
+                }
+            }
+        }
+        for (Ast.ClassDecl klass : classOwners.keySet()) {
+            for (Ast.TypeRef parentRef : klass.parents()) {
+                Ast.ClassDecl parent = resolveClassParent(parentRef, klass);
+                if (parent != null && (isInverted(klass) || isInverted(parent))) {
+                    throw new IllegalArgumentException("E_INVERTED_PARENT: class '" + klass.name() + "' extends '"
+                            + parent.name() + "', but every row of an inverted class has the same fields; "
+                            + "use an interface");
+                }
+            }
+            if (!isInverted(klass)) continue;
+            if (klass.isAbstract()) {
+                throw new IllegalArgumentException("E_INVERTED_SYNTAX: an inverted class cannot be abstract");
+            }
+            if (klass.fields().isEmpty()) {
+                throw new IllegalArgumentException("E_INVERTED_FIELD: inverted class '" + klass.name()
+                        + "' has no field to store");
+            }
+            for (Ast.FieldDecl field : klass.fields()) {
+                if (!invertedColumn(field.type(), klass)) {
+                    throw new IllegalArgumentException("E_INVERTED_FIELD: field '" + klass.name() + "." + field.name()
+                            + "' cannot be a column; use int, float, bool, string or an enum without payloads");
+                }
+            }
+        }
+    }
+
+    private boolean invertedColumn(Ast.TypeRef type, Ast.ClassDecl klass) {
+        if (type == null || type.isBorrow() || !type.arguments().isEmpty()) return false;
+        if (Set.of("int", "float", "bool", "string", "String").contains(type.name())
+                || klass.genericParameters().contains(type.name())) return true;
+        NominalEnumRegistry.EnumType nominal = nominalEnums == null ? null : nominalEnums.enums().get(type.name());
+        return nominal != null && nominal.cases().stream().allMatch(each ->
+                each.payload() == null || each.payload().name().equals("void"));
     }
 
     /** Compiler-reserved class markers recorded by the parser as annotations. */

@@ -1873,7 +1873,7 @@ public final class OwnershipChecker {
     }
 
     private static final Set<String> COLLECTION_WRITES =
-            Set.of("add", "set", "push", "pop", "reserve", "sort", "sort_desc");
+            Set.of("add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap");
 
     /** True when {@code call} writes what {@code name} holds; otherwise adds the method it calls on it. */
     private boolean callMutates(
@@ -2954,7 +2954,14 @@ public final class OwnershipChecker {
             }
             Ast.TypeRef elementType = iterableElementType(iterable.type, loop.asyncIteration());
             VarState elementLender = null;
-            if (!loop.asyncIteration() && iterable.type.isBorrow() && !iterable.type.mutableBorrow()
+            if (!loop.asyncIteration() && invertedElement(iterable.type) != null) {
+                // A stored row has no object of its own: the loop can only lend it.
+                BorrowPlace place = loop.mutableReferent()
+                        ? mutableBorrowPlace(loop.iterable(), scope) : borrowPlace(loop.iterable(), scope);
+                validateBorrow(place.owner(), loop.mutableReferent());
+                elementLender = ownershipRoot(place.owner());
+                elementType = loanType(elementType, loop.mutableReferent());
+            } else if (!loop.asyncIteration() && iterable.type.isBorrow() && !iterable.type.mutableBorrow()
                     && Set.of("Array", "List").contains(concreteIterable.name())
                     && kindOfType(elementType) != ValueKind.COPY) {
                 if (loop.mutableReferent() || loop.bindingKind() != Ast.BindingKind.CONST)
@@ -6188,7 +6195,8 @@ public final class OwnershipChecker {
             // add/set or Vector's push/pop/reserve entry points. Reserve is
             // also a write effect because it can relocate backing storage.
             boolean mutatingCollectionMember = java.util.Set.of(
-                    "add", "set", "push", "pop", "reserve", "sort", "sort_desc").contains(member.member());
+                    "add", "set", "push", "pop", "reserve", "sort", "sort_desc", "erase_swap")
+                    .contains(member.member());
             Ast.TypeRef memberReceiverType = receiverType(member.receiver(), scope);
             if (Set.of("sort", "sort_desc").contains(member.member())
                     && memberReceiverType != null) {
@@ -6212,6 +6220,13 @@ public final class OwnershipChecker {
                     ensureMutableReceiver(member.receiver(), scope, "bounded collection sort");
                     return new ValueInfo(Ast.TypeRef.simple("void"), ValueKind.COPY, null);
                 }
+            }
+            if (member.member().equals("snapshot") && call.arguments().size() == 1
+                    && invertedElement(memberReceiverType) != null) {
+                // Reads one row into an object of its own, so nothing stays borrowed.
+                checkExpr(member.receiver(), scope, false);
+                checkExpr(call.arguments().getFirst(), scope, false);
+                return new ValueInfo(invertedElement(memberReceiverType), ValueKind.MOVE_ONLY, null);
             }
             // Legacy Array/List.get returns the scalar itself. Retain the
             // receiver through index evaluation even when the result is Copy.
@@ -11846,6 +11861,15 @@ public final class OwnershipChecker {
             }
         }
         return result;
+    }
+
+    /** The element type of an array whose objects are stored in columns, or null. */
+    private Ast.TypeRef invertedElement(Ast.TypeRef array) {
+        if (array != null && array.isBorrow()) array = array.borrowedTarget();
+        if (array == null || array.arguments().size() != 1
+                || !Set.of("Array", "List", "Vector").contains(array.name())) return null;
+        Ast.ClassDecl klass = findClass(array.arguments().getFirst().name());
+        return klass != null && TypeChecker.isInverted(klass) ? array.arguments().getFirst() : null;
     }
 
     private Ast.TypeRef iterableElementType(Ast.TypeRef iterableType, boolean asyncIteration) {
