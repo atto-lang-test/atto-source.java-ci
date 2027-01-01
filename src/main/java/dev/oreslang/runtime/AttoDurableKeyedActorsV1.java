@@ -318,7 +318,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             String descriptor = "";
             String problem = null;
             try {
-                descriptor = version.checkpointStateDescriptor(actorType, saved.sample());
+                ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
+                descriptor = saved.codeGeneration().equals(schema(code)) ? code.stateDescriptor()
+                        : version.checkpointStateDescriptor(actorType, saved.sample());
                 conversion(actorType, saved.codeGeneration(), saved.sample(), version, newer == null ? List.of() : List.of(newer));
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();

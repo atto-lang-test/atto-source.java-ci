@@ -448,6 +448,58 @@ final class AttoDurableKeyedActorsGuestTest {
         open.clear();
     }
 
+    /** Adds up in an enum's payload. */
+    private static final String LEVEL = """
+            define enum Level { Low, High { by: int } }
+            define actor Counter as
+              let Level level = Level.Low;
+
+              receive(ActorMail<int> mail): void {
+                val int add = mail.value;
+                val before = self.handle_state(critical-read |s| -> s.level);
+                val sum = add + (match before over on Level.Low -> 0, on Level.High { by } -> by end);
+                val next = Level.High { by: sum };
+                self.handle_state(critical-write |s| -> { s.level = next; });
+                self.send(sum);
+                return;
+              }
+            end
+
+            pub routine main(): void {
+              return;
+            }
+            """;
+
+    @Test void anEnumInTheStateIsSavedButNotYetConverted() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        var same = check(LEVEL, null);
+        assertTrue(same.ok(), same.toString());
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=11");
+        }
+        open.clear();
+        String more = LEVEL.replace("= Level.Low;", "= Level.Low; let int extra = 1;");
+        var states = check(more, null).states();
+        assertEquals(1, states.size());
+        assertTrue(states.getFirst().problem().contains("field level is an enum"), states.toString());
+        try (Host h = new Host(more, 8)) {
+            h.tell("x", "m3", 1L);
+            assertTrue(h.awaitStopped("x").reason().contains("field level is an enum"), h.status("x").toString());
+        }
+        open.clear();
+        try (Host h = new Host(LEVEL, 8)) {
+            h.awaitOut("x");
+            assertEquals(Status.OK, h.tell("x", "m4", 2L));
+            h.awaitOut("x", "m3/0=12", "m4/0=14");
+        }
+        open.clear();
+    }
+
     @Test void newFieldsStartFromTheirLiteralsWithoutABlock() throws Exception {
         String more = COUNTER.replace("let int count = 0; }", "let String label = \"b\"; let int count = 0; let bool armed = true; }")
                 .replace("s.count) +", "if s.armed then (if s.label eq \"b\" then s.count else 0 - 1 fi) else 0 - 1 fi) +");

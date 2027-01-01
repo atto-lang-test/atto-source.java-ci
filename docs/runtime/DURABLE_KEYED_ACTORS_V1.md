@@ -165,8 +165,10 @@ been tested with it.
 
 - Messages and outputs are `int`, `double`, `bool` or `String`.
 - State is what a hot-upgrade checkpoint supports: `int`, `bool` and `String`
-  fields, whether or not the actor's methods declare `using state.read` or
-  `using state.write`.
+  fields, and enums of them. Saved state with an enum field cannot be converted
+  to another schema yet, because it does not hold the enum's definition: the
+  check reports it, and such a key stops with its state unchanged. Methods may
+  declare `using state.read` or `using state.write`.
 - Output from `on_start` is refused.
 - Mail an actor sends straight to another actor is neither held back nor saved.
 - A key's actor stays in memory once started.
