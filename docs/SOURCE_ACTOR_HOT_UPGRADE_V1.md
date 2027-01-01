@@ -102,21 +102,28 @@ A Native Image cannot load class files, so this needs a JVM.
 
 ### From the command line
 
-`atto-deploy` can do this for a worker pool while it serves requests. The host
-program offers the pool on a control socket and polls it from a thread that runs
+`atto-deploy` can do this for a worker pool while it serves requests. Start the
+compiled program with a control socket:
+
+```sh
+java ... Main --allow-net-listen=127.0.0.1:8080 --actor-control-service=shop
+
+atto-deploy stage   --service shop --cohort Counter --image counter.image --sha256 HEX
+atto-deploy traffic --service shop --cohort Counter --percent 25
+atto-deploy canary  --service shop --cohort Counter --steps 25,50,100 --samples 500 --step-timeout 60
+```
+
+Each worker pool is a cohort with the name of its actor; further pools of the
+same actor are `Counter-2` and so on. `--actor-control-socket=PATH` uses one
+socket path instead. The thread that prints the program's output serves the
+socket, so there is no extra thread. Without either option nothing listens.
+
+A host program in Java offers a pool itself, and polls from a thread that runs
 no actors:
 
 ```java
-var pool = http.handler(code, "Counter", ActorRuntime.ActorKind.SHARED).pooled(8);
-var endpoint = AttoDeployEndpointV1.openService("shop");
 endpoint.add("counters", "Counter", new AttoPoolDeployTargetV1(http, pool, store, Duration.ofSeconds(5)));
 while (running) endpoint.poll(100);
-```
-
-```sh
-atto-deploy stage   --service shop --cohort counters --image counter.image --sha256 HEX
-atto-deploy traffic --service shop --cohort counters --percent 25
-atto-deploy canary  --service shop --cohort counters --steps 25,50,100 --samples 500 --step-timeout 60
 ```
 
 - **Share:** each listener gives the new version that share of its workers, at
