@@ -140,7 +140,8 @@ changed; the frame layout and the scheduler protocol are the same.
 - The heap page is charged once, as heap. The frame arena still enforces its
   own limits on frame count and frame bytes.
 - The heap never issues an offset twice, so a freed block goes back to a free
-  list by size and is used again. Pages start at 256 bytes and grow to 4 KiB.
+  list by size and is used again. Pages start at 256 bytes and double up to
+  64 KiB; a larger free block is split when a small frame needs room.
   They stay with the actor until it stops or a hot upgrade replaces its heap.
 - Cancellation and STOP can retire frames outside the actor's turn, where the
   heap refuses access. Freeing therefore does not touch the bytes. A block is

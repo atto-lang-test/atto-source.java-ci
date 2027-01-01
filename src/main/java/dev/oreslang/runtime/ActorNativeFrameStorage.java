@@ -22,7 +22,7 @@ import java.util.function.Supplier;
 final class ActorNativeFrameStorage implements ActorFrameArena.Storage {
     private static final int MIN_BLOCK_BYTES = 64;
     private static final int FIRST_PAGE_BYTES = 256;
-    private static final int MAX_PAGE_BYTES = 4096;
+    private static final int MAX_PAGE_BYTES = 64 * 1024;
     private static final int SIZE_CLASSES = 32;
 
     private final Supplier<ActorNativeArena> currentHeap;
@@ -60,33 +60,34 @@ final class ActorNativeFrameStorage implements ActorFrameArena.Storage {
         return block;
     }
 
+    /** The smallest free block that fits. A larger one is split, and the rest stays free. */
     private HeapBlock takeFree(int wanted) {
         for (int i = wanted; i < SIZE_CLASSES; i++) {
             HeapBlock block = free.get(i).pollFirst();
-            if (block != null) return block;
+            if (block == null) continue;
+            if (i == wanted) return block;
+            for (int part = i - 1; part >= wanted; part--) {
+                free.get(part).addFirst(new HeapBlock(heap, block.region, block.offset + (1 << part), part));
+            }
+            return new HeapBlock(heap, block.region, block.offset, wanted);
         }
         return null;
     }
 
+    /** Pages double in size. A heap with little room left gets the largest page that still fits. */
     private void addPage(int needed) {
         int bytes = Math.max(needed, nextPageBytes);
-        ActorNativeArena.Region page;
-        try {
-            page = region(bytes);
-        } catch (IllegalStateException full) {
-            if (bytes == needed) throw full;
-            bytes = needed;
-            page = region(bytes);
-        }
         nextPageBytes = Math.min(MAX_PAGE_BYTES, nextPageBytes * 2);
-        // The requested block comes first; the rest becomes the largest blocks that fit.
-        int offset = 0;
-        int part = needed;
-        while (offset < bytes) {
-            int sizeClass = Integer.numberOfTrailingZeros(part);
-            free.get(sizeClass).addLast(new HeapBlock(heap, page, offset, sizeClass));
-            offset += part;
-            part = Integer.highestOneBit(bytes - offset);
+        while (true) {
+            try {
+                ActorNativeArena.Region page = region(bytes);
+                int sizeClass = Integer.numberOfTrailingZeros(bytes);
+                free.get(sizeClass).addFirst(new HeapBlock(heap, page, 0, sizeClass));
+                return;
+            } catch (IllegalStateException full) {
+                if (bytes == needed) throw full;
+                bytes /= 2;
+            }
         }
     }
 

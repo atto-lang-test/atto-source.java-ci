@@ -93,6 +93,30 @@ final class ActorNativeFrameStorageTest {
     }
 
     @Test
+    void manyPausedFramesFillTheirPages() {
+        try (ActorNativeArena heap = heap(1 << 20)) {
+            ActorFrameArena arena = new ActorFrameArena(ACTOR.allocationDomain(), 1024, 1 << 20,
+                    new ActorNativeFrameStorage(() -> heap), 8);
+            for (int round = 0; round < 3; round++) {
+                List<ExecutionContext> paused = new ArrayList<>();
+                List<ActorFrameArena.FrameRef> refs = new ArrayList<>();
+                for (int i = 0; i < 1000; i++) {
+                    paused.add(arena.newSynchronousExecution());
+                    refs.add(arena.push(paused.get(i), 64));
+                    arena.write(paused.get(i), refs.get(i), 0, filled(64, i));
+                }
+                for (int i = 0; i < 1000; i++) {
+                    assertArrayEquals(filled(64, i), arena.read(paused.get(i), refs.get(i), 0, 64));
+                    arena.pop(paused.get(i), refs.get(i));
+                }
+                // Pages of 256 bytes up to 32 KiB hold 1,020 blocks of 64 bytes.
+                assertEquals(65_280, heap.allocatedBytes());
+            }
+        }
+        assertEquals(0, charged.get());
+    }
+
+    @Test
     void aCancelledFrameIsFreedOutsideTheTurnAndItsBlockIsUsedAgain() {
         try (ActorNativeArena heap = heap(1 << 20)) {
             ActorFrameArena arena = frames(new ActorNativeFrameStorage(() -> heap), 4, 4096);
