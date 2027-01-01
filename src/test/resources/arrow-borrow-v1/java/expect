@@ -177,3 +177,5 @@ struct-loan-eat rejects E_BORROW
 struct-loan-eat-twice rejects E_BORROW
 struct-field-then-eat rejects E_UNSUPPORTED
 struct-field-then-take rejects E_UNSUPPORTED
+await-obj-read runs 42
+await-set-two rejects E_MOVED
