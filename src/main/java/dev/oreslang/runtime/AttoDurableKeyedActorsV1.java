@@ -7,7 +7,6 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +14,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -68,7 +69,8 @@ import java.util.function.Supplier;
  * <p><b>Two versions at once.</b> Nodes may run different versions, so
  * {@link #move moving} one shard to a node with the new one tries it on that
  * shard's keys, and moving it back undoes that. The versions must be able to
- * convert each other's state and receive the same messages.</p>
+ * convert each other's state and receive the same messages. {@link #addNode}
+ * and {@link #removeNode} change the versions of a running table.</p>
  *
  * <p>Not provided: output from {@code on_start}, mail sent straight to another
  * actor (it is not held back or saved), and choosing owners. Host use only.</p>
@@ -81,7 +83,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         DUPLICATE,
         /** The caller's placement epoch is not the shard's current one. */
         STALE_EPOCH,
-        /** A move of this shard is in progress. */
+        /** A move of this shard is in progress, or the node is in use or being removed. */
         BUSY,
         /** The move was replaced by a takeover. */
         SUPERSEDED,
@@ -159,6 +161,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
      */
     public record NodeStats(long saved, long stopped, long converted) { }
 
+    /** A key's first state is being made on this node. @param waiting its messages, in order */
+    private record Provisioning(AttoKeyedActorShardsV1.Node node, List<Consumer<RuntimeException>> waiting) { }
+
     private enum Outcome { CONVERTED, STOPPED, NOTHING_TO_DO }
 
     /** Everything about a shard happens on its lane, one step at a time, so it needs no lock. */
@@ -167,8 +172,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         volatile AttoKeyedActorShardsV1.Placement placement;
         final Map<String, Active> active = new HashMap<>();
         final Map<String, Stop> stopped = new HashMap<>();
-        /** Messages, in order, that wait for their key's first state. */
-        final Map<String, List<Consumer<RuntimeException>>> provisioning = new HashMap<>();
+        final Map<String, Provisioning> provisioning = new HashMap<>();
         CompletableFuture<Moved> move;
         /** Keys without an actor that got a message during the move. */
         final Set<String> afterMove = new LinkedHashSet<>();
@@ -212,13 +216,17 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private final ActorRuntime.ActorKind kind;
     private final IsolatePolicy policy;
     private final OutputSink sink;
-    private final Map<String, AttoKeyedActorShardsV1.Node> nodes = new HashMap<>();
+    /** Changed only under {@link #membership}, and last, so a node found here has its schema, counts and version. */
+    private final Map<String, AttoKeyedActorShardsV1.Node> nodes = new ConcurrentHashMap<>();
     private final Shard[] shards;
     /** One of each version that may have saved a key: those of the nodes, and {@code newer}. */
-    private final List<ActorRuntime.ActorCodeExecutor> versions = new ArrayList<>();
+    private final List<ActorRuntime.ActorCodeExecutor> versions = new CopyOnWriteArrayList<>();
     /** By node: what its version calls its state schema. Any version with the same one can read the state. */
-    private final Map<String, String> schemas = new HashMap<>();
-    private final Map<String, Counts> counts = new HashMap<>();
+    private final Map<String, String> schemas = new ConcurrentHashMap<>();
+    private final Map<String, Counts> counts = new ConcurrentHashMap<>();
+    private final Object membership = new Object();
+    /** Nodes being removed. They get no more shards. */
+    private final Set<String> leaving = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
     /**
@@ -254,25 +262,105 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         if (shardCount < 1 || shardCount > AttoKeyedActorShardsV1.MAX_SHARDS)
             throw new IllegalArgumentException("shard count " + shardCount);
         if (nodes.isEmpty()) throw new IllegalArgumentException("at least one node is required");
-        Map<ActorRuntime.SourceUpgradeIdentity, String> distinct = new LinkedHashMap<>();
         List<String> initial = new ArrayList<>();
         for (AttoKeyedActorShardsV1.Node node : nodes) {
-            if (this.nodes.putIfAbsent(node.name(), node) != null)
-                throw new IllegalArgumentException("duplicate node " + node.name());
-            ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
-            schemas.put(node.name(), schema(code));
-            counts.put(node.name(), new Counts());
-            distinct.forEach((other, name) -> {
-                requireSwitch(other, name, code, node.name());
-                requireSwitch(code, node.name(), other, name);
-            });
-            if (distinct.putIfAbsent(code, node.name()) == null) versions.add(node.executor());
+            addNode(node);
             if (versions.size() == 1) initial.add(node.name());
         }
         if (newer != null) versions.add(newer);
         this.shards = new Shard[shardCount];
         for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, initial.get(i % initial.size()));
     }
+
+    /**
+     * Let another node own shards, for instance one with a new version. It gets
+     * them by {@link #move}.
+     *
+     * @throws IllegalArgumentException if the name is taken, or if a shard could
+     *     not go from each present version to this one and back
+     */
+    public void addNode(AttoKeyedActorShardsV1.Node node) {
+        synchronized (membership) {
+            if (nodes.containsKey(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
+            ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
+            boolean known = false;
+            for (AttoKeyedActorShardsV1.Node other : nodes.values()) {
+                ActorRuntime.SourceUpgradeIdentity present = other.executor().upgradeIdentity(actorType);
+                known |= present.equals(code);
+                requireSwitch(present, other.name(), code, node.name());
+                requireSwitch(code, node.name(), present, other.name());
+            }
+            schemas.put(node.name(), schema(code));
+            counts.put(node.name(), new Counts());
+            if (!known) versions.add(node.executor());
+            nodes.put(node.name(), node);
+        }
+    }
+
+    /** @param reason why the node is still there, or empty */
+    public record Removed(Status status, String reason) { }
+
+    /**
+     * Forget a node that owns no shard. Afterwards the host may end its runtime
+     * and unload its code.
+     *
+     * <p>BUSY if it owns a shard, is getting one or still starts an actor, or if there are actors whose
+     * saved state the remaining versions can only read through this version's
+     * {@code downgrade to} block. {@link #convertIdle} converts those.</p>
+     */
+    public CompletableFuture<Removed> removeNode(String name) {
+        AttoKeyedActorShardsV1.Node node = node(name);
+        if (!leaving.add(name)) return CompletableFuture.completedFuture(new Removed(Status.BUSY, "it is being removed"));
+        List<CompletableFuture<Status>> lanes = new ArrayList<>();
+        // A move either ran before this step and is seen here, or sees that the node is leaving.
+        for (Shard s : shards) lanes.add(onLane(s, Status.CLOSED, () -> CompletableFuture.completedFuture(
+                s.placement.owner().equals(name) || s.move != null && s.moveTarget == node
+                        || s.provisioning.values().stream().anyMatch(p -> p.node() == node) ? Status.BUSY : Status.OK)));
+        return CompletableFuture.allOf(lanes.toArray(CompletableFuture[]::new)).thenApplyAsync(all -> {
+            for (CompletableFuture<Status> lane : lanes) {
+                if (lane.join() == Status.CLOSED) return new Removed(Status.CLOSED, "");
+                if (lane.join() == Status.BUSY) return new Removed(Status.BUSY, "it owns shards or is starting an actor");
+            }
+            return forget(node);
+        }, storage).whenComplete((removed, failure) -> leaving.remove(name));
+    }
+
+    private Removed forget(AttoKeyedActorShardsV1.Node node) {
+        synchronized (membership) {
+            ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
+            List<ActorRuntime.ActorCodeExecutor> rest = new ArrayList<>();
+            for (AttoKeyedActorShardsV1.Node other : nodes.values()) if (other != node) rest.add(other.executor());
+            if (rest.isEmpty()) return new Removed(Status.BUSY, "it is the only node");
+            // Several nodes may share one executor. Then it stays.
+            ActorRuntime.ActorCodeExecutor same = rest.contains(node.executor()) ? node.executor() : rest.stream()
+                    .filter(other -> other.upgradeIdentity(actorType).equals(code)).findFirst().orElse(null);
+            if (same == null) {
+                List<ActorRuntime.ActorCodeExecutor> others = new ArrayList<>(versions);
+                others.remove(node.executor());
+                for (DurableActorStore.SavedStates saved : store.savedStates(tenant, domain, actorType)) {
+                    if (!saved.codeGeneration().equals(schema(code))) continue;
+                    for (ActorRuntime.ActorCodeExecutor other : rest) {
+                        try {
+                            conversion(actorType, saved.codeGeneration(), saved.sample(), other, others);
+                        } catch (RuntimeException needed) {
+                            return new Removed(Status.BUSY, saved.actors() + " saved actors still need its downgrade block");
+                        }
+                    }
+                }
+            }
+            // The list is read without a lock, so the replacement goes in first.
+            if (same != node.executor() && versions.contains(node.executor())) {
+                if (same != null) versions.add(same);
+                versions.remove(node.executor());
+            }
+            nodes.remove(node.name());
+            schemas.remove(node.name());
+            counts.remove(node.name());
+            return new Removed(Status.OK, "");
+        }
+    }
+
+    public Set<String> nodes() { return Set.copyOf(nodes.keySet()); }
 
     /** A shard must be able to go to another version and back. */
     private static void requireSwitch(ActorRuntime.SourceUpgradeIdentity from, String fromNode,
@@ -392,7 +480,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 return CompletableFuture.completedFuture(accept(s, key, mail));
             CompletableFuture<Status> done = new CompletableFuture<>();
             boolean first = !s.provisioning.containsKey(key);
-            s.provisioning.computeIfAbsent(key, k -> new ArrayList<>()).add(failure -> complete(done, () -> {
+            s.provisioning.computeIfAbsent(key, k -> new Provisioning(owner(s), new ArrayList<>())).waiting().add(failure -> complete(done, () -> {
                 if (failure != null) throw failure;
                 return accept(s, key, mail);
             }));
@@ -446,7 +534,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     private void provisioned(Shard s, String key, RuntimeException failure) {
-        for (Consumer<RuntimeException> waiting : s.provisioning.remove(key)) waiting.accept(failure);
+        for (Consumer<RuntimeException> waiting : s.provisioning.remove(key).waiting()) waiting.accept(failure);
     }
 
     private void activate(Shard s, String key) { activate(s, key, null); }
@@ -761,7 +849,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         AttoKeyedActorShardsV1.Node to = node(target);
         Shard s = shards[shard];
         return onLane(s, new Moved(Status.CLOSED, 0), () -> {
-            Moved refused = refusal(s, expectedEpoch);
+            Moved refused = refusal(s, to, expectedEpoch);
             if (refused != null) return CompletableFuture.completedFuture(refused);
             if (s.placement.owner().equals(target))
                 return CompletableFuture.completedFuture(new Moved(Status.OK, s.placement.epoch()));
@@ -773,10 +861,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         });
     }
 
-    private Moved refusal(Shard s, long expectedEpoch) {
+    private Moved refusal(Shard s, AttoKeyedActorShardsV1.Node to, long expectedEpoch) {
         long epoch = s.placement.epoch();
+        node(to.name()); // it may have been removed since
         return expectedEpoch != epoch ? new Moved(Status.STALE_EPOCH, epoch)
-                : s.move != null ? new Moved(Status.BUSY, epoch) : null;
+                : s.move != null || leaving.contains(to.name()) ? new Moved(Status.BUSY, epoch) : null;
     }
 
     private void finishMoveIfQuiet(Shard s) {
@@ -795,8 +884,10 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         AttoKeyedActorShardsV1.Node to = node(target);
         Shard s = shards[shard];
         return onLane(s, new Moved(Status.CLOSED, 0), () -> {
+            node(target);
             if (expectedEpoch != s.placement.epoch())
                 return CompletableFuture.completedFuture(new Moved(Status.STALE_EPOCH, s.placement.epoch()));
+            if (leaving.contains(target)) return CompletableFuture.completedFuture(new Moved(Status.BUSY, s.placement.epoch()));
             CompletableFuture<Moved> move = s.move;
             s.move = null;
             long epoch = changeOwner(s, to);

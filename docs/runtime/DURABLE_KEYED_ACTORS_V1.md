@@ -127,6 +127,23 @@ canary.tick(seconds());
 A rollout is not stored. After a restart of the host, the new table starts on the
 first node's version again.
 
+### Changing the versions of a running table
+
+`addNode` gives a running table another node, with the same requirements as the
+constructor. `removeNode` forgets one, and then the host may unload its code:
+
+```java
+table.addNode(newNode);
+// Roll it out, for example with AttoDurableCanaryV1. Then, once per old node:
+var removed = table.removeNode("old").join();
+if (removed.status() != Status.OK) report(removed.reason());
+```
+
+A node stays, with status `BUSY`, while it owns a shard, is about to get one, or
+still starts an actor. It also stays while there are saved actors that the other
+versions can read only through its `downgrade to` block, which happens after a
+rollout was taken back. Call `convertIdle` and try again.
+
 ### Keys that get no messages
 
 They keep their old state, and the code must keep the migration block for it.
@@ -146,7 +163,7 @@ afterwards, every key needs the `downgrade to` block. When `check` reports only 
 current version's state, older blocks can be deleted.
 
 `PostgresDurableActorStore` refuses to save a converted state and does not support
-`check` or `convertIdle`.
+`check`, `convertIdle` or `removeNode`.
 
 ## Storage
 
