@@ -12058,8 +12058,10 @@ public final class ActorRuntime implements AutoCloseable {
         }
         // Lane carriers start lazily: the first admitted actor starts one,
         // and further lanes start only for runnable work (see dispatcher doc).
+        // Turns are bounded by capacity permits. The extra place is for the one
+        // steal probe a lane can hold, which has no permit.
         return new ActorAffinityDispatcher(parallelism, capacity, cpus,
-                lane -> newDispatcher(1, capacity, prefix + "lane-" + lane + "-"),
+                lane -> newDispatcher(1, capacity + 1, prefix + "lane-" + lane + "-"),
                 true);
     }
 
