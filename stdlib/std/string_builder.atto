@@ -1,38 +1,18 @@
-// Optional hosted adapter. The alloc unit has no dependency on std.
+// Names for moving text between a StringBuilder and a ByteBuffer.
+// Both sides use the byte interfaces of atto.core/io, so these only forward:
+// the builder's own write_to and append_utf8 take any other storage as well.
+import module io from "atto.core/io";
 import module buffer from "atto.std/buffer";
-import module byte_region from "atto.alloc/byte_region";
-import module byte_bounds from "atto.core/byte_bounds";
 import module string_builder from "atto.alloc/string_builder";
 
-pub fnc write_buffer(string_builder.StringBuilder src, mut buffer.ByteBuffer dest, int offset) -> int throws Error {
-  val int count = src.byte_len();
-  if byte_bounds.byte_range_valid(dest.length(), offset, count) == false do
-    throw BufferBoundsError("short output buffer");
-  fi
-  let mut int i = 0;
-  while i < count do
-    dest.write_u8(offset + i, src.read_u8(i));
-    set i <- i + 1;
-  done
-  return count;
-}
+define pub module text_buffer as
+  // Copies all text to dest at offset and returns its length in bytes.
+  pub fnc write_buffer(string_builder.StringBuilder source, mut buffer.ByteBuffer dest, int offset): int {
+    return source.write_to(borrow! dest, offset);
+  }
 
-// ByteBuffer keeps its region private. Stage only the requested slice until
-// the public buffer ABI offers a checked, scoped read loan.
-pub fnc append_buffer(mut string_builder.StringBuilder dest, buffer.ByteBuffer src, int offset, int count) -> void throws Error {
-  if byte_bounds.byte_range_valid(src.length(), offset, count) == false do
-    throw BufferBoundsError("invalid buffer slice");
-  fi
-  if count > dest.remaining() do
-    throw BufferAllocationError("builder limit exceeded");
-  fi
-  if count > 0 do
-    let mut byte_region.ByteRegion part = byte_region.ByteRegion.allocate_zeroed(count);
-    let mut int i = 0;
-    while i < count do
-      part.write_byte(i, src.read_u8(offset + i));
-      set i <- i + 1;
-    done
-    dest.append_utf8(borrow! part, 0, count);
-  fi
-}
+  // The slice must be whole UTF-8 characters.
+  pub fnc append_buffer(mut string_builder.StringBuilder dest, buffer.ByteBuffer source, int offset, int count): void {
+    dest.append_utf8(source, offset, count);
+  }
+end
