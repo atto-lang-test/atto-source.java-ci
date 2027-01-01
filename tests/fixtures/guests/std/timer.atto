@@ -89,7 +89,7 @@ pub susp fnc main(): int {
   writech flaky, 3;
   flaky.close();
   val risky = timer.debounce<int>(stream.from_ch<int>(flaky).map<int>(refuse_two), span(300));
-  val failed = await Future.all_settled([risky.next()]);
-  if failed.get(0).is_ok() || await risky.fold<int>(0, digits) != 3; do return 11; fi
+  val failed = await Future.settle(risky.next());
+  if failed.is_ok() || await risky.fold<int>(0, digits) != 3; do return 11; fi
   return 42;
 }
