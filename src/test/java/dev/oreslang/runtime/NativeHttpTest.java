@@ -191,17 +191,16 @@ class NativeHttpTest {
             });
     }
 
-    @Test void suspendingDispatcherDoesNotAuthorizeOrdinaryReceiverLoan() {
-        String actor = """
+    @Test void suspendingDispatcherDoesNotAuthorizeWritingItsReceiver() {
+        String program = """
                 define class Dispatcher as
+                  let int seen = 0;
                   pub susp dispatch(take! HttpExchange mut request): void {
+                    %s
                     await request.respond(200, "text/plain", "ok");
                     return;
                   }
                 end
-                """;
-        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(actor));
-        var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(actor + """
                 pub susp fnc main(): void {
                   val server = http.listen("127.0.0.1", 0, 1, 1024, 1000);
                   val request = await server.accept();
@@ -209,7 +208,10 @@ class NativeHttpTest {
                   dispatcher.dispatch(take! request);
                   return;
                 }
-                """));
+                """;
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(program.formatted("")));
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(program.formatted("self.seen = self.seen + 1;")));
         assertTrue(failure.getMessage().contains("E_LOAN_SUSPEND"), failure::getMessage);
     }
 
@@ -915,6 +917,23 @@ class NativeHttpTest {
         // persistent actor dies. Do not assert on an async stdout epilogue:
         // Context.eval may return before its final print is captured.
         assertFalse(output.isBlank(), "the listener must have published its port");
+    }
+
+    /** A guest shuts its listener down on a scheduler thread, which may never wait, not even for 0 ns. */
+    @Test
+    void aSchedulerThreadCanAskWhetherAWorkerIsGone() throws Exception {
+        try (var vm = OresVM.create(Runnable::run);
+             var actors = new ActorRuntime(IsolatePolicy.developer());
+             var http = new NativeHttp(actors)) {
+            ActorRuntime.ActorRef<Integer> worker = actors.spawnShared(() -> (message, context) -> { });
+            worker.ready().get(5, TimeUnit.SECONDS);
+            assertFalse(vm.rootScheduler().startSync(() -> http.physicallyRetired(worker)).get(5, TimeUnit.SECONDS));
+            worker.stop();
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!actors.httpCarrierQuiescent(worker) && System.nanoTime() - end < 0) Thread.onSpinWait();
+            assertTrue(vm.rootScheduler().startSync(() -> http.physicallyRetired(worker)).get(5, TimeUnit.SECONDS));
+        }
     }
 
     @org.junit.jupiter.api.RepeatedTest(4)

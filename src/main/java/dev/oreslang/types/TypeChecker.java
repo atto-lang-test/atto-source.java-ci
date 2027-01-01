@@ -2,6 +2,7 @@ package dev.oreslang.types;
 
 import dev.oreslang.ast.AnnotationExpander;
 import dev.oreslang.ast.Ast;
+import dev.oreslang.ast.ExtensionMethods;
 import dev.oreslang.imports.ImportRules;
 import dev.oreslang.compiler.LinkedFunctionContract;
 import dev.oreslang.ast.CallableSelector;
@@ -804,6 +805,45 @@ public final class TypeChecker {
         rejectUnloweredCheckedEffects(program);
         if (strictAttoEquality) rejectUnprovedStrictNamedReturns(program);
         ReturnCleanupChecker.check(program);
+        ThreadUseChecker.check(program);
+        return withExtensionCalls(program, lowered -> checkOnce(lowered, strictAttoEquality, preludeProfile,
+                checkedI64Arithmetic, canonicalStdoutCheckOnly, proofSink, closedExecutable,
+                checkedI32LiteralOperands));
+    }
+
+    /** One check, and the extension calls it resolved. */
+    private record Attempt(TypeCheckResult result, IdentityHashMap<Ast.CallExpr, Ast.CallExpr> extensionCalls) { }
+
+    /**
+     * Checks a program and, when it calls extensions, replaces those calls by
+     * direct calls and checks the result again. Whatever follows sees no extension call.
+     */
+    private static TypeCheckResult withExtensionCalls(
+            Ast.Program program, java.util.function.Function<Ast.Program, Attempt> check) {
+        try {
+            Attempt first = check.apply(program);
+            if (first.extensionCalls().isEmpty()) return first.result();
+            Attempt second = check.apply(ExtensionMethods.replaceCalls(program, first.extensionCalls()));
+            if (!second.extensionCalls().isEmpty()) {
+                throw new IllegalArgumentException(
+                        "E_UNSUPPORTED: this compiler cannot lower every extension call in this file");
+            }
+            return second.result();
+        } catch (IllegalArgumentException refused) {
+            // Messages use the names that source spells.
+            if (refused.getClass() != IllegalArgumentException.class || refused.getMessage() == null) throw refused;
+            String readable = ExtensionMethods.readable(refused.getMessage());
+            if (readable.equals(refused.getMessage())) throw refused;
+            throw new IllegalArgumentException(readable, refused);
+        }
+    }
+
+    private static Attempt checkOnce(
+            Ast.Program program, boolean strictAttoEquality,
+            AutomaticPrelude.Profile preludeProfile, boolean checkedI64Arithmetic,
+            boolean canonicalStdoutCheckOnly,
+            java.util.function.Consumer<BufferedStdioParkingProof> proofSink, boolean closedExecutable,
+            boolean checkedI32LiteralOperands) {
         TypeChecker checker = new TypeChecker();
         checker.canonicalStdoutCheckOnly = canonicalStdoutCheckOnly;
         checker.strictAttoEquality = strictAttoEquality;
@@ -816,7 +856,10 @@ public final class TypeChecker {
         checker.validateSealedHierarchies();
         checker.validateDeclaredEffects(program);
         checker.validateSerializableClasses();
+        checker.activateExtensions(program, Map.of());
         checker.validate(program);
+        checker.requireResolvedExtensionCalls();
+        if (!checker.extensionCalls.isEmpty()) return new Attempt(null, checker.extensionCalls);
         if (canonicalStdoutCheckOnly) {
             BufferedStdioParkingProof proof = new BufferedStdioParkingProof(
                     program, checker.canonicalStdoutSites, closedExecutable);
@@ -828,7 +871,8 @@ public final class TypeChecker {
         } else {
             CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
         }
-        return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames);
+        return new Attempt(new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames),
+                checker.extensionCalls);
     }
 
     /**
@@ -875,12 +919,14 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     "local nominal snapshot requires a fully linked import environment");
         }
+        rejectExtensions(program);
         rejectUnloweredCheckedEffects(program);
         NamedLifetimeSelectorProfile.check(program);
         program = AnnotationExpander.expand(program);
         NamedLifetimeSelectorProfile.check(program);
         rejectUnloweredCheckedEffects(program);
         ReturnCleanupChecker.check(program);
+        ThreadUseChecker.check(program);
         TypeChecker checker = new TypeChecker();
         checker.validateImports(program);
         checker.collect(program);
@@ -932,10 +978,12 @@ public final class TypeChecker {
             Ast.Program source, Map<String, Ast.FunctionDecl> linkedFunctions) {
         java.util.Objects.requireNonNull(source, "source");
         java.util.Objects.requireNonNull(linkedFunctions, "linkedFunctions");
+        rejectExtensions(source);
         rejectUnloweredCheckedEffects(source);
         source = AnnotationExpander.expand(source);
         rejectUnloweredCheckedEffects(source);
         ReturnCleanupChecker.check(source);
+        ThreadUseChecker.check(source);
         TypeChecker checker = new TypeChecker();
         checker.validateImports(source);
         checker.collect(source);
@@ -1142,6 +1190,20 @@ public final class TypeChecker {
         rejectUnloweredCheckedEffects(program);
         if (strictAttoEquality) rejectUnprovedStrictNamedReturns(program);
         ReturnCleanupChecker.check(program);
+        ThreadUseChecker.check(program);
+        return withExtensionCalls(program, lowered -> checkLinkedOnce(lowered, linkedClasses, linkedAliases,
+                linkedContracts, linkedModules, linkedImportFunctions, strictAttoEquality, checkedI64Arithmetic,
+                linkedSuspendingStdio, linkedRequestEffects, closedAotNominals));
+    }
+
+    private static Attempt checkLinkedOnce(
+            Ast.Program program, Map<String, Ast.ClassDecl> linkedClasses,
+            Map<String, Map<String, Ast.TypeAliasDecl>> linkedAliases,
+            Map<String, Ast.InterfaceDecl> linkedContracts,
+            Map<String, Ast.ModuleDecl> linkedModules,
+            Map<String, Ast.FunctionDecl> linkedImportFunctions,
+            boolean strictAttoEquality, boolean checkedI64Arithmetic,
+            boolean linkedSuspendingStdio, boolean linkedRequestEffects, boolean closedAotNominals) {
         TypeChecker checker = new TypeChecker();
         checker.strictAttoEquality = strictAttoEquality;
         checker.nominalEnums = NominalEnumRegistry.forProgram(program);
@@ -1208,8 +1270,8 @@ public final class TypeChecker {
                 // Mixed modules (classes, generic or Any signatures) keep the
                 // opaque import binding, but their concrete public functions
                 // still type `alias.f(...)` calls.
-                // Overloaded names stay opaque: a partial view could not
-                // select among slots it does not fully know.
+                // An overloaded name is linked only if every public overload
+                // is known and arity alone selects it; otherwise it stays opaque.
                 Map<String, Integer> publicArity = new HashMap<>();
                 for (Ast.Decl declaration : module.declarations()) {
                     if (declaration instanceof Ast.FunctionDecl fn
@@ -1236,13 +1298,23 @@ public final class TypeChecker {
                         }
                     }
                 }
+                Map<String, Set<Integer>> linkedArities = new HashMap<>();
                 for (Ast.Decl declaration : module.declarations()) {
                     if (declaration instanceof Ast.FunctionDecl fn
                             && fn.visibility() == Ast.Visibility.PUBLIC
-                            && publicArity.get(fn.name()) == 1
                             && linkableSignature(fn, linkedNominals)) {
+                        linkedArities.computeIfAbsent(fn.name(), ignored -> new HashSet<>())
+                                .add(fn.parameters().size());
+                    }
+                }
+                for (Ast.Decl declaration : module.declarations()) {
+                    if (declaration instanceof Ast.FunctionDecl fn
+                            && fn.visibility() == Ast.Visibility.PUBLIC
+                            && linkedArities.getOrDefault(fn.name(), Set.of()).size()
+                                    == publicArity.get(fn.name())) {
                         checker.putFunctionSlot(alias + "." + fn.name(), fn);
                         checker.partiallyLinkedModules.add(alias);
+                        checker.linkedModuleAliases.add(alias);
                     }
                 }
                 continue;
@@ -1406,14 +1478,146 @@ public final class TypeChecker {
         checker.validateSealedHierarchies();
         checker.validateDeclaredEffects(program);
         checker.validateSerializableClasses();
+        checker.linkedModuleDeclarations.putAll(linkedModules);
+        checker.activateExtensions(program, linkedImportFunctions);
         checker.validate(program);
+        checker.requireResolvedExtensionCalls();
+        if (!checker.extensionCalls.isEmpty()) return new Attempt(null, checker.extensionCalls);
         CheckedDispatchPlansV1.publish(program, checker.checkedDispatchPlans);
         BufferedStdioParkingProof typedSites = linkedSuspendingStdio && !checker.canonicalStdoutSites.isEmpty()
                 ? new BufferedStdioParkingProof(program, checker.canonicalStdoutSites, false, true)
                 : null;
         RequestEffectFacts effects = linkedRequestEffects ? new RequestEffectFacts(program, checker.requestCallFacts,
                 checker.requestEffectActors) : null;
-        return new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames, typedSites, effects);
+        return new Attempt(new TypeCheckResult(program, checker.warnings, checker.shortInferredTypeNames,
+                typedSites, effects), checker.extensionCalls);
+    }
+
+    /** Active extensions: receiver, then local method name, to the function that each call becomes. */
+    private final Map<String, Map<String, Ast.Expr>> activeExtensions = new HashMap<>();
+    private final Map<String, Ast.ModuleDecl> linkedModuleDeclarations = new HashMap<>();
+    private final IdentityHashMap<Ast.CallExpr, Ast.CallExpr> extensionCalls = new IdentityHashMap<>();
+    /** Calls that may name an active extension, on receivers whose type was unknown when they were checked. */
+    private final Map<Ast.CallExpr, String> undecidedExtensionCalls = new IdentityHashMap<>();
+
+    /** Rules I1, I3 and I4. Nothing but this file's declarations and named imports activates an extension. */
+    private void activateExtensions(Ast.Program program, Map<String, Ast.FunctionDecl> linkedFunctions) {
+        for (Ast.ModuleDecl module : program.modules()) {
+            if (!module.name().equals(Parser.ROOT_MODULE)) continue;
+            for (Ast.Decl declaration : module.declarations()) {
+                if (declaration instanceof Ast.FunctionDecl fn && ExtensionMethods.isExtension(fn.name())) {
+                    activateExtension(ExtensionMethods.receiverOf(fn), fn.name(), new Ast.NameExpr(fn.name()));
+                }
+            }
+        }
+        for (Ast.ImportDecl imported : program.imports()) {
+            if (imported.wildcard() || !ExtensionMethods.isExtension(imported.names().getFirst())) continue;
+            String local = imported.namespace();
+            String name = ExtensionMethods.methodName(local);
+            Ast.FunctionDecl fn = linkedFunctions.get(local);
+            if (fn == null || !linkedImportCallables.contains(local)) {
+                throw new IllegalArgumentException("E_UNSUPPORTED: extension '" + name + "' from '" + imported.path()
+                        + (fn == null ? "' needs its source file" : "' has a signature that this compiler cannot import"));
+            }
+            activateExtension(ExtensionMethods.receiverOf(fn), local,
+                    new Ast.MemberExpr(new Ast.NameExpr(Parser.IMPORTS_NAMESPACE), local));
+        }
+    }
+
+    private void activateExtension(String receiver, String function, Ast.Expr target) {
+        String name = ExtensionMethods.methodName(function);
+        ExtensionMethods.requireFreeName(receiver, name);
+        if (activeExtensions.computeIfAbsent(receiver, ignored -> new HashMap<>()).putIfAbsent(name, target) != null) {
+            throw new IllegalArgumentException("E_DUPLICATE: two extensions named '" + name + "' on '" + receiver
+                    + "' are active in this file; import one of them under another name");
+        }
+    }
+
+    /** For checks that return the program as given and so cannot lower an extension call. */
+    private static void rejectExtensions(Ast.Program program) {
+        boolean declared = program.modules().stream().flatMap(module -> module.declarations().stream())
+                .anyMatch(each -> each instanceof Ast.FunctionDecl fn && ExtensionMethods.isExtension(fn.name()));
+        if (declared || program.imports().stream().anyMatch(use ->
+                use.names().stream().anyMatch(ExtensionMethods::isExtension))) {
+            throw new IllegalArgumentException("E_UNSUPPORTED: this compilation path does not support extension methods");
+        }
+    }
+
+    private boolean namesExtension(String name) {
+        return activeExtensions.values().stream().anyMatch(names -> names.containsKey(name));
+    }
+
+    private void requireResolvedExtensionCalls() {
+        undecidedExtensionCalls.forEach((call, name) -> {
+            if (!extensionCalls.containsKey(call)) {
+                throw new IllegalArgumentException("E_UNSUPPORTED: '" + name + "' is an extension here, but the type "
+                        + "of this receiver is not known; give the receiver a declared type");
+            }
+        });
+    }
+
+    /** The receiver name of a type that this compiler can extend, or null. The match is exact (rule C4). */
+    private String extensionReceiver(Ast.Expr receiver, Type type, Env env) {
+        if (type == Primitive.BOOL) return "bool";
+        if (isStringLike(type)) return "string";
+        if (type != Primitive.INT) return null;
+        // Sized integers share the int type here, but are other types to an extension.
+        String written = strictNumericSource(receiver, env);
+        return written == null || written.equals("int") || written.equals("i64") ? "int" : null;
+    }
+
+    /**
+     * Rules C1 to C4: the direct call that {@code receiver.name(args)} means, or
+     * null when the ordinary member rules decide.
+     */
+    private Ast.CallExpr extensionCall(Ast.CallExpr call, Ast.MemberExpr member, Type type, Env env) {
+        String name = member.member();
+        if (type == Unknown.INSTANCE && namesExtension(name)) undecidedExtensionCalls.put(call, name);
+        String receiver = extensionReceiver(member.receiver(), type, env);
+        if (receiver == null || ExtensionMethods.isMember(receiver, name)) return null;
+        Ast.Expr target = activeExtensions.getOrDefault(receiver, Map.of()).get(name);
+        return target == null ? null : lowerExtensionCall(call, name, target, member.receiver());
+    }
+
+    /** Rule C5: {@code ints.add_twice(20, 11)}, where ints names an imported file. Null for any other call. */
+    private Ast.CallExpr qualifiedExtensionCall(Ast.CallExpr call, Ast.MemberExpr member, Env env) {
+        Ast.FunctionDecl fn = linkedExtension(member, env);
+        if (fn == null) return null;
+        String alias = ((Ast.NameExpr) member.receiver()).name();
+        if (findSingleQualifiedFunction(alias + "." + fn.name()) == null) {
+            throw new IllegalArgumentException("E_UNSUPPORTED: extension '" + alias + "." + member.member()
+                    + "' has a signature that this compiler cannot import");
+        }
+        return lowerExtensionCall(call, member.member(), new Ast.MemberExpr(member.receiver(), fn.name()), null);
+    }
+
+    /** The extension that {@code alias.name} names in an imported file, or null. */
+    private Ast.FunctionDecl linkedExtension(Ast.MemberExpr member, Env env) {
+        if (!(member.receiver() instanceof Ast.NameExpr alias) || env.lookup(alias.name()) != null) return null;
+        Ast.ModuleDecl module = linkedModuleDeclarations.get(alias.name());
+        Ast.FunctionDecl fn = module == null ? null : ExtensionMethods.find(module, member.member());
+        if (fn != null && fn.visibility() != Ast.Visibility.PUBLIC) {
+            throw new IllegalArgumentException("E_PRIVATE: extension '" + alias.name() + "." + member.member()
+                    + "' is not public");
+        }
+        return fn;
+    }
+
+    private Ast.CallExpr lowerExtensionCall(Ast.CallExpr call, String name, Ast.Expr target, Ast.Expr receiver) {
+        if (call.origin() != Ast.CallOrigin.DIRECT || call.typeArgumentsPresent()) {
+            throw new IllegalArgumentException("E_UNSUPPORTED: extension '" + name
+                    + "' supports only a plain call, without type arguments");
+        }
+        List<Ast.Expr> arguments = new ArrayList<>();
+        if (receiver != null) arguments.add(receiver);
+        arguments.addAll(call.arguments());
+        Ast.CallExpr lowered = new Ast.CallExpr(target, call.typeArguments(), false, arguments, call.origin());
+        Ast.CallExpr previous = extensionCalls.put(call, lowered);
+        if (previous != null && !previous.callee().equals(target)) {
+            throw new IllegalArgumentException("E_UNSUPPORTED: this call of extension '" + name
+                    + "' has more than one receiver type");
+        }
+        return lowered;
     }
 
     private final Set<String> opaqueJsonBindings = new HashSet<>();
@@ -2193,6 +2397,34 @@ public final class TypeChecker {
      * whether the operand is ready: an immediate value and an unreachable
      * branch need {@code susp} as well.
      */
+    /**
+     * Whether every value of this type is an ordinary value, so that `await` is
+     * the identity on it. A type that may stand for a Future is not: a type
+     * parameter, Any, a complement, or a union with such an alternative.
+     */
+    private boolean isReadyValue(Type type) {
+        return switch (type) {
+            case Primitive primitive -> primitive != Primitive.VOID;
+            case Named named -> {
+                if (isAnyTop(named) || Set.of("Future", "TaskFuture", "ActorRef", "PipeHandle")
+                        .contains(named.name())) yield false;
+                Ast.ClassDecl klass = findClass(named.name());
+                yield (klass == null || klass.actorKind() == Ast.ActorKind.NONE)
+                        && hasFutureResult(named, new LinkedHashSet<>()) == null;
+            }
+            case SelfType receiver -> isReadyValue(receiver.bound());
+            case Borrow loan -> isReadyValue(loan.target());
+            case Union union -> union.options().stream().allMatch(this::isReadyValue);
+            case Record ignored -> true;
+            case Function ignored -> true;
+            case ListType ignored -> true;
+            case Tuple ignored -> true;
+            case Types.StringLiteral ignored -> true;
+            case Types.BoolLiteral ignored -> true;
+            default -> false;
+        };
+    }
+
     private void requireAwaitContext() {
         if (!currentMaySuspend)
             throw new IllegalArgumentException(insideMutexCallback
@@ -2705,10 +2937,18 @@ public final class TypeChecker {
                 dev.oreslang.ast.ActorMigration.fields(klass.fields(), klass.sealedStateFields()));
         for (var block : klass.migrations()) fields.addAll(block.header());
         for (var field : fields) {
+            String actor = dev.oreslang.ast.ActorMigration.referenced(field.type());
+            if (actor != null) {
+                Ast.ClassDecl target = findClass(actor);
+                if (target == null || target.actorKind() == Ast.ActorKind.NONE) {
+                    throw new IllegalArgumentException("actor field '" + field.name() + "': '" + actor + "' is not an actor");
+                }
+                continue;
+            }
             if (!Set.of("int", "bool", "String").contains(field.type())
                     && (nominalEnums == null || !nominalEnums.enums().containsKey(field.type()))) {
                 throw new IllegalArgumentException("actor field '" + field.name()
-                        + "': a migration block moves only int, bool, String and enum fields");
+                        + "': a migration block moves only int, bool, String, enum and ActorRef fields");
             }
         }
     }
@@ -2850,6 +3090,12 @@ public final class TypeChecker {
             case "Future", "TaskFuture" -> args.size() == 1 && linkableType(args.get(0), generics, linkedNominals, true);
             case "Option", "Array", "List", "Set" -> arity.test(1);
             case "Result", "Map" -> arity.test(2);
+            case "Sendable" -> args.size() == 1 && args.get(0).name().equals("Fnc")
+                    && linkableType(args.get(0), generics, linkedNominals, false);
+            case "Fnc" -> !args.isEmpty()
+                    && args.subList(0, args.size() - 1).stream()
+                            .allMatch(arg -> linkableType(arg, generics, linkedNominals, false))
+                    && linkableType(args.get(args.size() - 1), generics, linkedNominals, true);
             default -> args.stream().allMatch(arg -> linkableType(arg, generics, linkedNominals, false))
                     && (linkedNominals.contains(ref.name()) || builtinNominal(ref));
         };
@@ -3070,6 +3316,7 @@ public final class TypeChecker {
             return true;
         }
         if (expr instanceof Ast.SpreadExpr spread) return fieldInitializerMaySuspend(spread.expression(), scalarInitializerArgs);
+        if (expr instanceof Ast.NamedArgExpr named) return fieldInitializerMaySuspend(named.value(), scalarInitializerArgs);
         if (expr instanceof Ast.ListExpr list)
             return list.elements().stream().anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
         if (expr instanceof Ast.TupleExpr tuple)
@@ -3490,7 +3737,7 @@ public final class TypeChecker {
                     && !method.isStatic()
                     && (method.name().equals("send")
                             || method.name().equals("end")
-                            || method.name().equals("endWithCleanup")
+                            || method.name().equals("end_with_cleanup")
                             || PIPELINE_ACTOR_INTRINSICS.contains(method.name()))) {
                 throw new IllegalArgumentException(
                         "actor method name '" + method.name()
@@ -3682,6 +3929,11 @@ public final class TypeChecker {
                             + ".receive' must return " + (concurrency.unaryHttp() ? "HttpResponse" : "void"));
                 }
             }
+            Set<String> previousSendable = sendableGenerics;
+            if (method.suspends()) {
+                // Each call proves them: see requireSendableBindings.
+                sendableGenerics = generics;
+            }
             if (method.async()) {
                 validateAsyncBoundaryType(
                         returns,
@@ -3738,6 +3990,7 @@ public final class TypeChecker {
                 lexicalClassOrigin = previousLexicalClass;
                 currentMaySuspend = previousMaySuspend;
                 currentTaskHandoff = previousTaskHandoff;
+                sendableGenerics = previousSendable;
             }
             if (!method.isAbstract() && returns != Primitive.VOID && !definitelyReturns(method.body())) {
                 String label = method.isStatic() ? "static function" : "method";
@@ -4305,7 +4558,10 @@ public final class TypeChecker {
             }
             Type actual;
             try {
-                actual = typeOfAgainstExpected(binding.initializer(), declaredAhead, env, generics, self);
+                Type suspending = declaredAhead == null
+                        ? suspendingValueType(binding.initializer(), env, generics, self) : null;
+                actual = suspending != null ? suspending
+                        : typeOfAgainstExpected(binding.initializer(), declaredAhead, env, generics, self);
             } finally {
                 permittedPartialStructInitializer = previousPartial;
             }
@@ -4648,10 +4904,10 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.TaskScopeStmt taskScope) {
-            if (currentActorKind != Ast.ActorKind.NONE) {
+            if (currentActorKind == Ast.ActorKind.UNTRUSTED) {
                 throw new IllegalArgumentException(
-                        "task scope is not enabled inside actor execution until "
-                                + "actor quota/hot-reload structured lifetime authority is proven");
+                        "task scope is not enabled inside untrusted actors until "
+                                + "their tasks are admitted against the actor quota");
             }
             if (!currentMaySuspend) {
                 throw new IllegalArgumentException(
@@ -5187,6 +5443,12 @@ public final class TypeChecker {
         return true;
     }
 
+    /** Rule C6. */
+    private static IllegalArgumentException uncalledExtension(String name) {
+        return new IllegalArgumentException("E_UNSUPPORTED: extension '" + name
+                + "' must be called; use a lambda to pass it as a value");
+    }
+
     private static String calleeLabel(Ast.Expr callee) {
         if (callee instanceof Ast.NameExpr name) return "'" + name.name() + "'";
         if (callee instanceof Ast.MemberExpr member) return "'" + calleeLabel(member.receiver()).replace("'", "")
@@ -5414,7 +5676,7 @@ public final class TypeChecker {
                 if (fn.suspends()) {
                     throw new IllegalArgumentException(
                             "suspends function '" + fn.name()
-                            + "' cannot be used as a first-class callable until Fnc types encode suspension; "
+                            + "' may wait, so its type is susp fnc(...), which does not fit here; "
                             + "invoke it directly from an async or suspends callable");
                 }
                 if (!fn.genericParameters().isEmpty()) {
@@ -5434,6 +5696,10 @@ public final class TypeChecker {
                     && !linkedImportCallables.contains(name.name())) return Unknown.INSTANCE;
             if (name.name().equals("sleep")) return new Function(List.of(Primitive.INT),
                     new Named("Future", List.of(Primitive.VOID)));
+            if (namesExtension(name.name())) {
+                throw new IllegalArgumentException("E_UNBOUND: '" + name.name()
+                        + "' is an extension method, not a function; call it on a value");
+            }
             throw new UnresolvedValueDiagnostic(name.name());
         }
         if (expr instanceof Ast.AssignExpr assignment) {
@@ -6243,18 +6509,14 @@ public final class TypeChecker {
                     yield operand;
                 }
                 case "$binding_transfer" -> {
-                    if (operand != Primitive.INT && operand != Primitive.BOOL
-                            && operand != Primitive.STRING && !(operand instanceof Types.BoolLiteral)) {
-                        throw new IllegalArgumentException(
-                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
-                    }
-                    yield operand;
+                    // OwnershipChecker decides between a value and a loan.
+                    yield operand instanceof Borrow loan ? loan.target() : operand;
                 }
                 case "copy", "share" -> {
                     // A readonly structural view may still alias a writable owner.
                     if (runtime.operation().equals("share")
                             && operand instanceof Record record && record.readOnly()) {
-                        throw new IllegalArgumentException("rt share cannot publish a readonly record view");
+                        throw new IllegalArgumentException("share! cannot publish a readonly record view");
                     }
                     if (containsUnprovenAtomicCell(operand, 0)) {
                         throw new IllegalArgumentException(
@@ -6326,6 +6588,10 @@ public final class TypeChecker {
                             "E_TYPE_NOT_VALUE: call argument cannot use type declaration '"
                                     + name.name() + "' as a runtime value");
                 }
+            }
+            if (call.callee() instanceof Ast.MemberExpr member) {
+                Ast.CallExpr lowered = qualifiedExtensionCall(call, member, env);
+                if (lowered != null) return typeOf(lowered, env, generics, self);
             }
             if (call.callee() instanceof Ast.MemberExpr shadowMember
                     && shadowMember.receiver() instanceof Ast.NameExpr shadowOwner
@@ -6458,6 +6724,20 @@ public final class TypeChecker {
                             env, generics, self);
                 }
             }
+            if (call.callee() instanceof Ast.MemberExpr threaded) {
+                if (ThreadUseChecker.isNamespace(threaded.receiver()) && canonicalStdoutRoot("thread", env))
+                    return checkThreadCreate(call, threaded.member(), env, generics, self);
+                if ((threaded.member().equals("run") || threaded.member().equals("join")) && call.arguments().isEmpty()
+                        && !isLinkNamespace(threaded.receiver())
+                        && typeOf(threaded.receiver(), env, generics, self) instanceof Named receiver
+                        && (receiver.name().equals(CREATED_THREAD) || receiver.name().equals(STARTED_THREAD))) {
+                    boolean created = receiver.name().equals(CREATED_THREAD);
+                    if (created != threaded.member().equals("run"))
+                        throw new IllegalArgumentException(created ? "E_THREAD: a created thread only has run"
+                                : "E_THREAD: a thread handle only has join");
+                    return new Named(created ? STARTED_THREAD : "Future", receiver.arguments());
+                }
+            }
             if (call.callee() instanceof Ast.MemberExpr access
                     && access.receiver() instanceof Ast.NameExpr root && root.name().equals("process")
                     && canonicalStdoutRoot(root.name(), env)
@@ -6538,16 +6818,16 @@ public final class TypeChecker {
                 return isBuiltinStdoutCall(call, "log_async", env)
                         ? new Named("Future", List.of(Primitive.VOID)) : Primitive.VOID;
             }
-            if (isBuiltinStdoutCall(call, "logList", env)
-                    || isBuiltinStdoutCall(call, "logList_async", env)) {
+            if (isBuiltinStdoutCall(call, "log_list", env)
+                    || isBuiltinStdoutCall(call, "log_list_async", env)) {
                 if (call.typeArgumentsPresent()) {
-                    throw new IllegalArgumentException("stdio.stdout.logList does not accept call-site type arguments");
+                    throw new IllegalArgumentException("stdio.stdout.log_list does not accept call-site type arguments");
                 }
                 if (call.arguments().size() != 1 || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
-                    throw new IllegalArgumentException("stdio.stdout.logList expects exactly one array/list/tuple argument");
+                    throw new IllegalArgumentException("stdio.stdout.log_list expects exactly one array/list/tuple argument");
                 }
-                requireSpreadable(typeOf(call.arguments().getFirst(), env, generics, self), "stdio.stdout.logList");
-                return isBuiltinStdoutCall(call, "logList_async", env)
+                requireSpreadable(typeOf(call.arguments().getFirst(), env, generics, self), "stdio.stdout.log_list");
+                return isBuiltinStdoutCall(call, "log_list_async", env)
                         ? new Named("Future", List.of(Primitive.VOID)) : Primitive.VOID;
             }
             // An actor's receive method is scheduler-owned ingress, not an
@@ -6801,8 +7081,9 @@ public final class TypeChecker {
                     && qualifiedCall.receiver() instanceof Ast.NameExpr namespace
                     && (namespace.name().equals(Parser.PKG_ROOT_NAMESPACE)
                             || env.lookup(namespace.name()) == null)
-                    && modules.containsKey(namespace.name().equals(Parser.PKG_ROOT_NAMESPACE)
-                            ? Parser.ROOT_MODULE : namespace.name())) {
+                    && (modules.containsKey(namespace.name().equals(Parser.PKG_ROOT_NAMESPACE)
+                            ? Parser.ROOT_MODULE : namespace.name())
+                            || partiallyLinkedModules.contains(namespace.name()))) {
                 boolean pkgRoot = namespace.name().equals(Parser.PKG_ROOT_NAMESPACE);
                 String moduleName = pkgRoot ? Parser.ROOT_MODULE : namespace.name();
                 if (pkgRoot && qualifiedCall.member().equals("init")) {
@@ -7217,137 +7498,33 @@ public final class TypeChecker {
                         ? new Named("Future", List.of(new ListType(value)))
                         : new Named("Future", List.of(value));
             }
-            // std.async (atto-spec language/std-async-composition-v1). Reject
-            // ill-typed inputs here, before any guest code runs: a direct-style
-            // `susp fnc` call evaluates to its value, never to a Future.
             if (call.callee() instanceof Ast.MemberExpr asyncCall
                     && asyncCall.receiver() instanceof Ast.NameExpr asyncFactory
                     && asyncFactory.name().equals("Future")
-                    && env.lookup("Future") == null
-                    && switch (asyncCall.member()) {
-                        case "settle", "all_settled", "any", "map_limit", "parallel_limit" -> true;
-                        default -> false;
-                    }) {
-                String op = "Future." + asyncCall.member();
-                if (call.typeArgumentsPresent()) {
-                    throw new IllegalArgumentException(op + " does not accept call-site type arguments");
-                }
-                List<Type> args = new ArrayList<>(call.arguments().size());
-                boolean mapLimit = asyncCall.member().equals("map_limit");
-                boolean stepList = asyncCall.member().equals("parallel_limit")
-                        && !call.arguments().isEmpty()
-                        && call.arguments().getFirst() instanceof Ast.ListExpr;
-                for (int index = 0; index < call.arguments().size(); index++) {
-                    // Workers and literal steps fill declared SUSPENDING slots
-                    // (EFFECT-010); checkAsyncWorker types them below.
-                    args.add(mapLimit && index == 2 || stepList && index == 0
-                            ? Unknown.INSTANCE
-                            : deref(typeOf(call.arguments().get(index), env, generics, self)));
-                }
+                    && env.lookup("Future") == null) {
                 switch (asyncCall.member()) {
                     case "settle" -> {
-                        if (args.size() != 1) {
-                            throw new IllegalArgumentException(op + " expects exactly one Future value");
+                        if (call.typeArgumentsPresent()) {
+                            throw new IllegalArgumentException("Future.settle does not accept call-site type arguments");
                         }
-                        Type input = args.getFirst();
-                        Type value;
-                        if (input == Unknown.INSTANCE) {
-                            value = Unknown.INSTANCE;
-                        } else if (futurePayload(input) != null) {
-                            value = futurePayload(input);
-                        } else {
-                            throw new IllegalArgumentException(op + " expects Future<T>; got " + input
+                        if (call.arguments().size() != 1) {
+                            throw new IllegalArgumentException("Future.settle expects exactly one Future value");
+                        }
+                        // A direct-style `susp fnc` call evaluates to its value, never to a Future.
+                        Type input = deref(typeOf(call.arguments().getFirst(), env, generics, self));
+                        Type value = input == Unknown.INSTANCE ? input : futurePayload(input);
+                        if (value == null) {
+                            throw new IllegalArgumentException("Future.settle expects Future<T>; got " + input
                                     + ". A susp fnc call is direct-style; create Futures with task { }");
                         }
                         return new Named("Future", List.of(
                                 new Named("Result", List.of(value, Unknown.INSTANCE))));
                     }
-                    case "all_settled", "any" -> {
-                        if (args.size() != 1) {
-                            throw new IllegalArgumentException(op + " expects exactly one list of Future values");
-                        }
-                        if (!(args.getFirst() instanceof ListType list)) {
-                            throw new IllegalArgumentException(op + " expects List<Future<T>>; got " + args.getFirst());
-                        }
-                        Type child = list.element();
-                        Type value;
-                        if (child == Unknown.INSTANCE) {
-                            value = Unknown.INSTANCE;
-                        } else if (futurePayload(child) != null) {
-                            value = futurePayload(child);
-                        } else {
-                            throw new IllegalArgumentException(op + " expects List<Future<T>>; got List<" + child
-                                    + ">. A susp fnc call is direct-style; create Futures with task { }");
-                        }
-                        // The Err side carries an Error or the #cancelled marker.
-                        return asyncCall.member().equals("any")
-                                ? new Named("Future", List.of(value))
-                                : new Named("Future", List.of(new ListType(
-                                        new Named("Result", List.of(value, Unknown.INSTANCE)))));
-                    }
-                    case "map_limit" -> {
-                        if (args.size() == 4) {
-                            // Channel stage: (input: Channel<T>, limit, worker, output: Channel<U>) -> Future<int>
-                            for (int at : new int[] {0, 3}) {
-                                Type channel = args.get(at);
-                                if (channel != Unknown.INSTANCE
-                                        && !(channel instanceof Named named && named.name().equals("Channel"))) {
-                                    throw new IllegalArgumentException(op + (at == 0 ? " input" : " output")
-                                            + " must be a Channel; got " + channel);
-                                }
-                            }
-                            requireAsyncLimit(op, args.get(1));
-                            if (call.arguments().get(0) instanceof Ast.NameExpr input
-                                    && call.arguments().get(3) instanceof Ast.NameExpr output
-                                    && input.name().equals(output.name())) {
-                                throw new IllegalArgumentException(op + ": input and output must be distinct channels");
-                            }
-                            Type produced = checkAsyncWorker(op + " worker", call.arguments().get(2),
-                                    List.of(channelElement(args.get(0))), env, generics, self);
-                            if (produced == Primitive.VOID) {
-                                throw new IllegalArgumentException(op
-                                        + " worker must return a value; a channel stage forwards one per item");
-                            }
-                            requireAssignable(produced, channelElement(args.get(3)), op + " worker result");
-                            return new Named("Future", List.of(Primitive.INT));
-                        }
-                        if (args.size() != 3) {
-                            throw new IllegalArgumentException(
-                                    op + " expects (items, limit, worker) or (input, limit, worker, output)");
-                        }
-                        if (!(args.get(0) instanceof ListType) && args.get(0) != Unknown.INSTANCE) {
-                            throw new IllegalArgumentException(op + " items must be a List; got " + args.get(0));
-                        }
-                        requireAsyncLimit(op, args.get(1));
-                        Type item = args.get(0) instanceof ListType items ? items.element() : Unknown.INSTANCE;
-                        return asyncResults(checkAsyncWorker(op + " worker", call.arguments().get(2),
-                                List.of(item), env, generics, self));
-                    }
-                    default -> {
-                        if (args.size() != 2) {
-                            throw new IllegalArgumentException(op + " expects (steps, limit)");
-                        }
-                        Type stepResult = null;
-                        if (stepList) {
-                            for (Ast.Expr step : ((Ast.ListExpr) call.arguments().getFirst()).elements()) {
-                                Type produced = checkAsyncWorker(op + " step", step, List.of(), env, generics, self);
-                                if (stepResult == null) stepResult = produced;
-                                else if (!stepResult.equals(produced)) stepResult = Unknown.INSTANCE;
-                            }
-                        } else if (!(args.get(0) instanceof ListType list)) {
-                            if (args.get(0) != Unknown.INSTANCE) {
-                                throw new IllegalArgumentException(op + " steps must be a List; got " + args.get(0));
-                            }
-                        } else if (list.element() != Unknown.INSTANCE
-                                && !(list.element() instanceof Types.Function)) {
-                            throw new IllegalArgumentException(op + " steps must be zero-argument callables; got List<"
-                                    + list.element() + ">. A started Future is already running (use Future.all)");
-                        } else if (list.element() instanceof Function step) {
-                            stepResult = asyncWorkerResult(op + " step", step, List.of());
-                        }
-                        requireAsyncLimit(op, args.get(1));
-                        return asyncResults(stepResult == null ? Unknown.INSTANCE : stepResult);
-                    }
+                    case "all_settled", "any", "map_limit", "parallel_limit" -> throw new IllegalArgumentException(
+                            "Future." + asyncCall.member() + " is a library function; write "
+                                    + "`import module future from \"atto.std/future\";` and call future."
+                                    + asyncCall.member());
+                    default -> { }
                 }
             }
             if (call.callee() instanceof Ast.MemberExpr streamCall
@@ -7467,7 +7644,10 @@ public final class TypeChecker {
                 };
             }
             if (call.callee() instanceof Ast.MemberExpr member) {
-                Type receiver = deref(typeOf(member.receiver(), env, generics, self));
+                Type receiver = typeOf(member.receiver(), env, generics, self);
+                Ast.CallExpr extension = extensionCall(call, member, receiver, env);
+                if (extension != null) return typeOf(extension, env, generics, self);
+                receiver = deref(receiver);
                 Type receiverValueType = receiver;
                 receiver = receiverDispatchType(receiver);
                 if (member.member().equals("serve") && receiver instanceof Named server
@@ -7553,13 +7733,13 @@ public final class TypeChecker {
                 }
                 // P0: Future callback combinators are direct-call typed operations.
                 // Returning Future<U> from map produces Future<Future<U>>; only
-                // explicitly invoked compose/flatMap removes that inner layer.
+                // explicitly invoked compose/flat_map removes that inner layer.
                 // The old synthetic Future<Unknown> member signature allowed an
                 // incompatible callback result to masquerade as any Future<T>.
                 if (receiver instanceof Named typedFuture
                         && typedFuture.name().equals("Future")
                         && typedFuture.arguments().size() == 1
-                        && Set.of("map", "compose", "flatMap", "flat_map", "onSuccess")
+                        && Set.of("map", "compose", "flat_map", "on_success")
                                 .contains(member.member())) {
                     String operation = "Future." + member.member();
                     if (call.typeArgumentsPresent()) {
@@ -7574,7 +7754,7 @@ public final class TypeChecker {
                     Type element = typedFuture.arguments().getFirst();
                     Ast.Expr callbackArgument = call.arguments().getFirst();
                     Type callbackType;
-                    if (member.member().equals("onSuccess")
+                    if (member.member().equals("on_success")
                             && callbackArgument instanceof Ast.LambdaExpr lambda) {
                         // Multi-statement observer callbacks are valid, but
                         // they must statically return void, never a payload.
@@ -7596,10 +7776,10 @@ public final class TypeChecker {
                     requireAssignable(callback.parameters().getFirst(), element,
                             operation + " callback input");
                     Type mapped = callback.result();
-                    if (member.member().equals("onSuccess")) {
+                    if (member.member().equals("on_success")) {
                         if (mapped != Primitive.VOID) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess callback must return void");
+                                    "Future.on_success callback must return void");
                         }
                         return typedFuture;
                     }
@@ -7643,7 +7823,7 @@ public final class TypeChecker {
                 if (actorSelf
                         && (member.member().equals("send")
                             || member.member().equals("end")
-                            || member.member().equals("endWithCleanup"))) {
+                            || member.member().equals("end_with_cleanup"))) {
                     if (call.typeArgumentsPresent()) {
                         throw new IllegalArgumentException(
                                 "self." + member.member()
@@ -7682,14 +7862,14 @@ public final class TypeChecker {
                     if (member.member().equals("end")) {
                         if (!call.arguments().isEmpty()) {
                             throw new IllegalArgumentException(
-                                    "self.end expects no arguments; use self.endWithCleanup(...) for final cleanup");
+                                    "self.end expects no arguments; use self.end_with_cleanup(...) for final cleanup");
                         }
                         return Primitive.VOID;
                     }
 
                     if (call.arguments().size() != 1) {
                         throw new IllegalArgumentException(
-                                "self.endWithCleanup expects exactly one final cleanup function");
+                                "self.end_with_cleanup expects exactly one final cleanup function");
                     }
                     Ast.Expr cleanup = call.arguments().getFirst();
                     Function expectedCleanup =
@@ -7709,7 +7889,7 @@ public final class TypeChecker {
                                 || !function.parameters().isEmpty()
                                 || function.result() != Primitive.VOID) {
                             throw new IllegalArgumentException(
-                                    "self.endWithCleanup cleanup must be a synchronous zero-argument function returning void");
+                                    "self.end_with_cleanup cleanup must be a synchronous zero-argument function returning void");
                         }
                     }
                     return Primitive.VOID;
@@ -8266,6 +8446,7 @@ public final class TypeChecker {
                             explicitGenericBindings(fn.genericParameters(), call.typeArguments(), generics, self, label),
                             label);
                     channelPayloadGenerics.recordCall(currentGenericCaller, fn, acceptedCallBindings, label);
+                    requireSendableBindings(fn.suspends(), label);
                     requireSuspendableCall(fn.suspends(), "static function '" + fn.name() + "'");
                     // Only the exact class identity can consume this direct
                     // target: a new code generation has different AST owners.
@@ -8322,6 +8503,9 @@ public final class TypeChecker {
                                 Type fieldType = substituteGenerics(
                                         classFieldType(field.owner(), field.field()),
                                         classGenericBindings(field.owner(), field.ownerType()));
+                                if (sendableShape(fieldType) != null) {
+                                    fieldType = waitingCallee(fieldType, member.member(), generics);
+                                }
                                 if (!(fieldType instanceof Function fn)) {
                                     throw new IllegalArgumentException(
                                             "field '" + member.member() + "' on " + named.name()
@@ -8399,6 +8583,7 @@ public final class TypeChecker {
                                 bindings,
                                 label);
                         channelPayloadGenerics.recordCall(currentGenericCaller, method, acceptedCallBindings, label);
+                        requireSendableBindings(method.suspends(), label);
                         // No sealed/final proof exists here. Record an open
                         // method slot, not a direct-call assertion. Runtime may
                         // skip the slot lookup only if the receiver's *actual*
@@ -8520,13 +8705,18 @@ public final class TypeChecker {
             }
             if (sendableShape(callee) != null) {
                 // The function may wait, and so may this call.
-                if (!currentMaySuspend) {
-                    throw new IllegalArgumentException("E_SUSP_REQUIRED: calling the Sendable function "
-                            + calleeLabel(call.callee()) + " may wait; call it from a susp fnc or a task { }");
-                }
-                callee = sendableShape(callee);
+                callee = waitingCallee(callee, calleeLabel(call.callee()), generics);
             }
-            if (!(callee instanceof Function fn)) return Unknown.INSTANCE;
+            if (!(callee instanceof Function fn)) {
+                // No static type decides this call, so it must not pass for an extension
+                // call: a generic or dynamic receiver never gains one (rule C4).
+                if (call.callee() instanceof Ast.MemberExpr member && namesExtension(member.member())
+                        && !(member.receiver() instanceof Ast.NameExpr namespace
+                                && env.lookup(namespace.name()) == null)) {
+                    undecidedExtensionCalls.put(call, member.member());
+                }
+                return Unknown.INSTANCE;
+            }
             List<ExpandedCallArgument> expanded =
                     expandFixedCallArguments(
                             call.arguments(), env, generics, self,
@@ -8638,7 +8828,7 @@ public final class TypeChecker {
                     if (moduleFunction.suspends()) {
                         throw new IllegalArgumentException(
                                 "suspends function '" + namespace.name() + "." + member.member()
-                                        + "' cannot be used as a first-class callable until Fnc types encode suspension; "
+                                        + "' may wait, so its type is susp fnc(...), which does not fit here; "
                                         + "invoke it directly from an async or suspends callable");
                     }
                     if (!moduleFunction.genericParameters().isEmpty()) {
@@ -8724,6 +8914,7 @@ public final class TypeChecker {
                 if (member.member().equals("stdin") || member.member().equals("in")) return new Named("stdio.stdin", List.of());
                 if (member.member().equals("stderr") || member.member().equals("err")) return new Named("stdio.stderr", List.of());
             }
+            if (linkedExtension(member, env) != null) throw uncalledExtension(member.member());
             Type receiver = typeOf(member.receiver(), env, generics, self);
             if (receiver instanceof Named typeInfo && typeInfo.name().equals("TypeInfo")
                     && typeInfo.arguments().isEmpty() && findClass("TypeInfo") == null) {
@@ -9002,6 +9193,15 @@ public final class TypeChecker {
                     && (sumReceiver == Primitive.INT || sumReceiver == Primitive.BOOL)) {
                 return new Function(List.of(), Primitive.STRING);
             }
+            String extended = extensionReceiver(member.receiver(), receiver, env);
+            if (extended != null && !ExtensionMethods.isMember(extended, member.member())
+                    && activeExtensions.getOrDefault(extended, Map.of()).containsKey(member.member())) {
+                throw uncalledExtension(member.member());
+            }
+            if (sumReceiver == Primitive.INT || sumReceiver == Primitive.BOOL) {
+                throw new IllegalArgumentException("unknown " + (sumReceiver == Primitive.INT ? "int" : "bool")
+                        + " member '" + member.member() + "'");
+            }
             Type collectionMember = builtinCollectionMember(sumReceiver, member.member());
             if (collectionMember != null
                     && sumReceiver instanceof Named map && map.name().equals("Map")
@@ -9090,10 +9290,10 @@ public final class TypeChecker {
             if (receiver instanceof Named named && named.name().equals("stdio.stdout")) {
                 if (member.member().equals("write") || member.member().equals("write_blocking")
                         || member.member().equals("println") || member.member().equals("println_blocking")
-                        || member.member().equals("logList")) {
+                        || member.member().equals("log_list")) {
                     return new Function(List.of(Unknown.INSTANCE), Primitive.VOID);
                 }
-                if (member.member().equals("println_async") || member.member().equals("logList_async")) {
+                if (member.member().equals("println_async") || member.member().equals("log_list_async")) {
                     return new Function(List.of(Unknown.INSTANCE), new Named("Future", List.of(Primitive.VOID)));
                 }
                 if (member.member().equals("log") || member.member().equals("log_blocking")
@@ -9446,7 +9646,7 @@ public final class TypeChecker {
                     Type expectedPattern = resolveParam(param, classGenerics, constructorSelf);
                     Type expected = substituteGenerics(expectedPattern, classBindings);
                     Type actualArgument =
-                            typeOf(created.arguments().get(i), env, generics, self);
+                            constructorArgumentType(created.arguments().get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -9485,7 +9685,7 @@ public final class TypeChecker {
                             fieldPattern,
                             classGenericBindings(resolvedField.owner(), resolvedField.ownerType()));
                     Type actualArgument =
-                            typeOf(created.arguments().get(i), env, generics, self);
+                            constructorArgumentType(created.arguments().get(i), expected, env, generics, self);
                     requireReadonlyCapabilityPreserved(
                             actualArgument,
                             expected,
@@ -9614,18 +9814,23 @@ public final class TypeChecker {
                 actorClassForRef(actorRef);
                 return actorRef;
             }
-            // Immediate int values already use the non-suspending identity
-            // path in both guest evaluators. Canonical explicit `await f()` of a
-            // suspends callable already completes in this suspendable scope, so
-            // await is identity too. Anything else must be a Future.
-            if (!awaited.coreAdapter() && (awaitedType == Primitive.INT
-                    || (currentMaySuspend && awaited.expression() instanceof Ast.CallExpr call
-                        && !(call.callee() instanceof Ast.MemberExpr member
-                            && Set.of("cancel_task", "cooperate").contains(member.member()))))) {
-                return awaitedType;
+            // An ordinary value is already ready: await evaluates it once and
+            // gives it back (ready-or-future-v1). That includes the result of a
+            // direct call to a suspending callable, which the call completed.
+            boolean call = awaited.expression() instanceof Ast.CallExpr;
+            boolean control = awaited.expression() instanceof Ast.CallExpr target
+                    && target.callee() instanceof Ast.MemberExpr member
+                    && Set.of("cancel_task", "cooperate").contains(member.member());
+            if (!awaited.coreAdapter() && !control) {
+                if (isReadyValue(awaitedType)) {
+                    Ast.CheckedReadyAwait.record(awaited);
+                    return awaitedType;
+                }
+                if (call) return awaitedType;
             }
             throw new IllegalArgumentException(
-                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, or ActorRef<T>; got " + awaitedType);
+                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, ActorRef<T>, "
+                            + "or an ordinary non-void value; got " + awaitedType);
         }
         if (expr instanceof Ast.ChannelOpExpr channelOp) {
             // A direct `writech stdio.out, v` / `readch stdio.in` names the endpoint without
@@ -10281,7 +10486,7 @@ public final class TypeChecker {
             return new DiscardFunction(body instanceof Function fn ? fn.result() : Unknown.INSTANCE);
         }
         if (expr instanceof Ast.LambdaExpr lambda) {
-            requireNonSuspendingLambda(lambda);
+            boolean waits = admitsSuspension(lambda);
             boolean nonLexical = lambda.nonLexical() || env.descendantsNonLexical();
             Env lambdaEnv = new Env(nonLexical ? null : env, nonLexical, !nonLexical);
             List<Type> parameters = new ArrayList<>();
@@ -10337,7 +10542,7 @@ public final class TypeChecker {
             Type declaredLambdaResult = lambda.declaredReturnType() == null
                     ? null : resolve(lambda.declaredReturnType(), generics, self);
             try {
-                currentMaySuspend = false;
+                currentMaySuspend = waits;
                 currentTaskHandoff = mayHandBackTask(lambda, declaredLambdaResult);
                 if (lambda.expressionBody() != null) {
                     if (declaredLambdaResult != null) {
@@ -10666,8 +10871,8 @@ public final class TypeChecker {
             Map<String, Type> genericBindings) {
         type = deref(type);
         if (type instanceof Function) return true;
-        // Proven to hold copied, task-safe captures only, so any reader may call it.
-        if (sendableShape(type) != null) return false;
+        // A Sendable function holds copied, task-safe captures only, so any reader may call it.
+        if (sendableShape(type) != null) return isSuspendingFunction(type);
         if (type instanceof SelfType receiverSelf) {
             return containsChannelCallable(receiverSelf.bound(), seen, genericBindings);
         }
@@ -10839,6 +11044,77 @@ public final class TypeChecker {
         return !endpoint.member().equals("meta") && !endpoint.member().equals("stdmeta");
     }
 
+    // Native threads, atto-spec chapter 30. No source text can spell these types.
+    private static final String CREATED_THREAD = "$Thread", STARTED_THREAD = "$ThreadHandle";
+
+    private Type checkThreadCreate(Ast.CallExpr call, String operation, Env env, Set<String> generics, Type self) {
+        boolean options = operation.equals(ThreadUseChecker.CREATE_WITH);
+        if (!options && !operation.equals("create"))
+            throw new IllegalArgumentException("E_THREAD: unknown operation thread." + operation
+                    + "; a thread is made with thread.create and started with run");
+        if (currentActorKind == Ast.ActorKind.UNTRUSTED)
+            throw new IllegalArgumentException("E_THREAD: untrusted code cannot start threads");
+        if (call.typeArgumentsPresent() || call.arguments().size() != (options ? 4 : 2)
+                || call.arguments().stream().anyMatch(argument ->
+                        argument instanceof Ast.SpreadExpr || argument instanceof Ast.NamedArgExpr))
+            throw new IllegalArgumentException("E_THREAD: thread.create takes a function and its one argument");
+        Ast.Expr entry = call.arguments().getFirst();
+        Ast.FunctionDecl function = null;
+        if (entry instanceof Ast.NameExpr name && env.lookup(name.name()) == null) {
+            function = findFunction(name.name(), 1);
+            if (function == null && linkedImportCallables.contains(name.name())) {
+                function = findQualifiedFunction(Parser.IMPORTS_NAMESPACE + "." + name.name(), 1);
+                entry = new Ast.MemberExpr(new Ast.NameExpr(Parser.IMPORTS_NAMESPACE), name.name());
+            }
+        } else if (entry instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr module
+                && env.lookup(module.name()) == null) {
+            function = findFunction(module.name() + "." + member.member(), 1);
+        }
+        if (function == null || function.parameters().size() != 1)
+            throw new IllegalArgumentException("E_THREAD: a thread starts a named function that takes one argument; an imported one needs its types imported too");
+        if (function.suspends() || function.async())
+            throw new IllegalArgumentException("E_THREAD: " + function.name()
+                    + " suspends, and a thread has no scheduler to resume it");
+        Ast.Param parameter = function.parameters().getFirst();
+        if (function.generator() || function.trapped() || function.actorKind() != Ast.ActorKind.NONE
+                || function.kind() == Ast.CallableKind.ROUTINE || !function.genericParameters().isEmpty()
+                || function.namedLifetimes() != null || parameter.structural())
+            throw new IllegalArgumentException(
+                    "E_THREAD: a thread starts a free function that owns its argument and returns an owned value");
+        if (!crossesThreads(parameter.type(), new HashSet<>()) || !crossesThreads(function.returnType(), new HashSet<>()))
+            throw new IllegalArgumentException(
+                    "E_THREAD: only int, bool, string and owned values built from them can move into or out of a thread");
+        Type result = typeOf(new Ast.CallExpr(entry, List.of(call.arguments().get(1))), env, generics, self);
+        if (options) {
+            for (int i = 2; i < 4; i++) {
+                if (call.arguments().get(i) instanceof Ast.LiteralExpr absent && Boolean.FALSE.equals(absent.value())) continue;
+                Type given = typeOf(call.arguments().get(i), env, generics, self);
+                if (i == 2 ? !isStringLike(given) : given != Primitive.INT)
+                    throw new IllegalArgumentException("E_THREAD: thread option " + (i == 2 ? "name is a string" : "stack_size is an int"));
+            }
+        }
+        return new Named(CREATED_THREAD, List.of(result));
+    }
+
+    /** Scalars, strings, and what is built only from them. */
+    private boolean crossesThreads(Ast.TypeRef type, Set<String> visited) {
+        if (type.isBorrow() || type.inferArguments()) return false;
+        if (type.arguments().isEmpty() && Set.of("int", "bool", "String", "string", "void").contains(type.name())) return true;
+        if (type.isRecordType()) return type.recordMembers().values().stream().allMatch(part -> crossesThreads(part, visited));
+        if (type.isTupleType() || Set.of("Option", "Result", "Array", "List").contains(type.name()))
+            return !type.arguments().isEmpty() && type.arguments().stream().allMatch(part -> crossesThreads(part, visited));
+        if (!type.arguments().isEmpty()) return false;
+        if (nominalEnums != null && nominalEnums.enums().containsKey(type.name()))
+            return !visited.add(type.name()) || nominalEnums.requireEnum(type.name()).cases().stream()
+                    .allMatch(one -> one.payload() == null || crossesThreads(one.payload(), visited));
+        Ast.ClassDecl klass = classes.get(type.name());
+        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract()
+                || !klass.genericParameters().isEmpty() || ambiguousClasses.contains(type.name())) return false;
+        return !visited.add(type.name())
+                || klass.fields().stream().allMatch(field -> crossesThreads(field.type(), visited))
+                && klass.parents().stream().allMatch(parent -> crossesThreads(parent, visited));
+    }
+
     private boolean canonicalStdoutRoot(String name, Env env) {
         return env.lookup(name) == null && !canonicalStdoutWildcardImport
                 && !importedNames.contains(name) && !modules.containsKey(name)
@@ -10903,7 +11179,7 @@ public final class TypeChecker {
                 || modules.containsKey("Integer")
                 || findClass("Integer") != null) return null;
         return switch (member.member()) {
-            case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
+            case "rem", "mod", "div_trunc", "pow", "bit_xor", "to_float_exact", "abs", "neg" -> member.member();
             default -> null;
         };
     }
@@ -10988,7 +11264,7 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     owner + "." + name + " does not accept type arguments");
         }
-        if (name.equals("toFloatExact") || name.equals("abs") || name.equals("neg")) {
+        if (name.equals("to_float_exact") || name.equals("abs") || name.equals("neg")) {
             if (call.arguments().size() != 1
                     || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
                 throw new IllegalArgumentException(
@@ -10997,7 +11273,7 @@ public final class TypeChecker {
             requireInteger(
                     deref(typeOf(call.arguments().getFirst(), env, generics, self)),
                     owner + "." + name + " argument");
-            return name.equals("toFloatExact") ? Primitive.FLOAT : Primitive.INT;
+            return name.equals("to_float_exact") ? Primitive.FLOAT : Primitive.INT;
         }
         if (call.arguments().size() != 2) {
             throw new IllegalArgumentException(
@@ -11297,6 +11573,7 @@ public final class TypeChecker {
             validateLambdaAgainstExpected(lambda, fn, env, generics, self);
             return fn;
         }
+        if (isSuspendingFunction(expected)) return suspendingValueAgainst(expr, expected, env, generics, self);
         if (expr instanceof Ast.MemberExpr member && expected instanceof Function fn) {
             Type contextual = contextualCallableMemberType(member, fn, env, generics, self);
             if (contextual != null) return contextual;
@@ -11924,7 +12201,7 @@ public final class TypeChecker {
     }
 
     private void validateLambdaAgainstExpected(Ast.LambdaExpr lambda, Function expected, Env parent, Set<String> generics, Type self) {
-        requireNonSuspendingLambda(lambda);
+        boolean waits = admitsSuspension(lambda);
         if (lambda.parameters().size() != expected.parameters().size()) {
             throw new IllegalArgumentException("lambda arity " + lambda.parameters().size() + " does not match expected function arity " + expected.parameters().size());
         }
@@ -11963,7 +12240,7 @@ public final class TypeChecker {
         // Callback signatures are synchronous even inside suspends callers.
         // A borrowed state view cannot authorize an indirect suspending call.
         boolean previousMaySuspend = currentMaySuspend;
-        currentMaySuspend = false;
+        currentMaySuspend = waits;
         boolean previousTaskHandoff = currentTaskHandoff;
         currentTaskHandoff = mayHandBackTask(lambda, bodyReturn);
         if (nonLexical) currentClassOwner = null;
@@ -11993,40 +12270,6 @@ public final class TypeChecker {
         }
     }
 
-    /**
-     * Types one std.async worker or step and returns the value it yields per
-     * call. The slot admits suspension, so a suspending function or lambda
-     * composes here directly. Everything else about it is checked as usual.
-     */
-    private Type checkAsyncWorker(
-            String slot, Ast.Expr worker, List<Type> inputs,
-            Env env, Set<String> generics, Type self) {
-        Ast.FunctionDecl named = suspendingDesignator(worker, env);
-        if (named != null) {
-            return asyncWorkerResult(slot, trapFunctionType(named, Set.of(), null), inputs);
-        }
-        Type type;
-        if (worker instanceof Ast.LambdaExpr lambda && lambda.suspends()) {
-            Ast.LambdaExpr previous = admittedSuspendingLambda;
-            admittedSuspendingLambda = lambda;
-            try {
-                type = typeOf(lambda, env, generics, self);
-            } finally {
-                admittedSuspendingLambda = previous;
-            }
-        } else {
-            type = deref(typeOf(worker, env, generics, self));
-        }
-        if (type == Unknown.INSTANCE) return Unknown.INSTANCE;
-        if (!(type instanceof Function callable)) {
-            throw new IllegalArgumentException(inputs.isEmpty()
-                    ? slot + "s must be zero-argument callables; got List<" + type
-                            + ">. A started Future is already running (use Future.all)"
-                    : slot + " must be callable; got " + type);
-        }
-        return asyncWorkerResult(slot, callable, inputs);
-    }
-
     /** A bare or module-qualified `susp fnc`; it has no effect-preserving Function value yet. */
     private Ast.FunctionDecl suspendingDesignator(Ast.Expr worker, Env env) {
         Ast.FunctionDecl fn = null;
@@ -12040,34 +12283,6 @@ public final class TypeChecker {
         }
         return fn != null && fn.suspends() && fn.actorKind() == Ast.ActorKind.NONE
                 && fn.kind() != Ast.CallableKind.ROUTINE && fn.genericParameters().isEmpty() ? fn : null;
-    }
-
-    private Type asyncWorkerResult(String slot, Function callable, List<Type> inputs) {
-        if (callable.parameters().size() != inputs.size()) {
-            throw new IllegalArgumentException(slot + " must take "
-                    + (inputs.isEmpty() ? "no parameters" : "exactly one parameter")
-                    + "; got " + callable.parameters().size());
-        }
-        for (int index = 0; index < inputs.size(); index++) {
-            // "argument" keeps the ordinary implicit borrow of a call argument.
-            requireAssignable(inputs.get(index), callable.parameters().get(index),
-                    "argument " + (index + 1) + " of " + slot);
-        }
-        // The child awaits one returned Future layer.
-        Type result = deref(callable.result());
-        return streamValueType(result instanceof Named future && handsBackTasks(future)
-                && future.arguments().size() == 1 ? deref(future.arguments().getFirst()) : result);
-    }
-
-    private static Type channelElement(Type channel) {
-        return channel instanceof Named named && named.arguments().size() == 1
-                ? named.arguments().getFirst() : Unknown.INSTANCE;
-    }
-
-    /** A void worker leaves null slots, which have no element type. */
-    private static Type asyncResults(Type element) {
-        return new Named("Future", List.of(new ListType(
-                element == Primitive.VOID ? Unknown.INSTANCE : element)));
     }
 
     /** An unknown result stays allowed: the scope that made the lambda still retires the task. */
@@ -12091,14 +12306,7 @@ public final class TypeChecker {
         if (lambda.suspends() && lambda != admittedSuspendingLambda) {
             throw new IllegalArgumentException("E_EFFECT: a suspending lambda cannot fill a "
                     + "callable slot that excludes suspension; pass it to a suspending worker slot "
-                    + "such as Future.map_limit, or remove the susp marker");
-        }
-    }
-
-    /** std.async limits are ints; a non-positive literal is rejected at runtime. */
-    private static void requireAsyncLimit(String op, Type limit) {
-        if (limit != Primitive.INT && limit != Unknown.INSTANCE) {
-            throw new IllegalArgumentException(op + " limit must be an int; got " + limit);
+                    + "such as future.map_limit from atto.std/future, or remove the susp marker");
         }
     }
 
@@ -12904,7 +13112,8 @@ public final class TypeChecker {
                 && (method.explicitReceiverType() == null || !method.explicitReceiverType().mutableBorrow())
                 && OwnershipChecker.readonlyDispatcherReceiver(method)
                 && method.parameters().size() == 1
-                && method.parameters().getFirst().consuming() && !method.parameters().getFirst().structural()
+                && (method.parameters().getFirst().consuming() || method.parameters().getFirst().receives() != null)
+                && !method.parameters().getFirst().structural()
                 && method.parameters().getFirst().type().equals(Ast.TypeRef.simple("HttpExchange"))
                 && method.returnType().equals(Ast.TypeRef.simple("void"));
     }
@@ -13122,8 +13331,19 @@ public final class TypeChecker {
                 && named.arguments().size() == 1 && findClass("Channel") == null) {
             return new ContinuationProof().admits(named.arguments().getFirst(), 0);
         }
-        return new ContinuationProof().admits(type, 0);
+        if (new ContinuationProof().admits(type, 0)) return true;
+        // A function, and an object that holds one, stay in the caller's task.
+        boolean previous = staysWithCaller;
+        staysWithCaller = true;
+        try {
+            return isSendSafe(type, new LinkedHashSet<>(), Map.of());
+        } finally {
+            staysWithCaller = previous;
+        }
     }
+
+    /** Set while {@link #fitsContinuationFrame} looks at a type: the value stays in the frames of one task. */
+    private boolean staysWithCaller;
 
     private final class ContinuationProof {
         private final Set<Ast.ClassDecl> visiting = new LinkedHashSet<>();
@@ -13665,8 +13885,13 @@ public final class TypeChecker {
                     || nativeUdp.name().equals("UdpPacket"))) {
             return new AutoTraitRules.Capabilities(false, false, false);
         }
+        if (staysWithCaller && (type instanceof Function || isSuspendingFunction(type))) {
+            return new AutoTraitRules.Capabilities(true, false, false);
+        }
         // Every argument was proven to hold only copied, task-safe captures.
-        if (sendableShape(type) != null) return new AutoTraitRules.Capabilities(true, false, false);
+        if (sendableShape(type) != null) {
+            return new AutoTraitRules.Capabilities(!isSuspendingFunction(type), false, false);
+        }
         java.util.Optional<AutoTraitRules.Capabilities> builtin =
                 TypeAutoTraits.inferBuiltin(
                         type,
@@ -14977,10 +15202,10 @@ public final class TypeChecker {
             case "map" -> new Function(
                     List.of(new Function(List.of(element), Unknown.INSTANCE)),
                     unknownFuture);
-            case "compose", "flatMap", "flat_map" -> new Function(
+            case "compose", "flat_map" -> new Function(
                     List.of(new Function(List.of(element), unknownFuture)),
                     unknownFuture);
-            case "onSuccess" -> new Function(
+            case "on_success" -> new Function(
                     List.of(new Function(List.of(element), Primitive.VOID)),
                     named);
             // Task-handle members. Valid only on a Future produced by a
@@ -15710,7 +15935,7 @@ public final class TypeChecker {
         }
         if (result instanceof Named future && future.name().equals("Future")) {
             throw new IllegalArgumentException("E_STREAM_CALLBACK_EFFECT: " + op
-                    + " callback must not return a Future; use Future.map_limit for asynchronous work");
+                    + " callback must not return a Future; use future.map_limit from atto.std/future for asynchronous work");
         }
         return new Named("Stream", List.of(result));
     }
@@ -16726,6 +16951,7 @@ public final class TypeChecker {
 
     /** One proven sized operand is enough: both sides have the same type. */
     private String strictNumericSource(Ast.Expr expr, Env env) {
+        if (expr instanceof Ast.CallExpr call && extensionCalls.containsKey(call)) expr = extensionCalls.get(call);
         if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
                 && transfer.operation().equals("$binding_transfer") && transfer.arguments().size() == 1) {
             // The parser-owned assignment transfer preserves scalar width.
@@ -16977,12 +17203,13 @@ public final class TypeChecker {
         }
     }
 
-    // Restricted first executable slice: strict source, resolved local root fnc,
-    // Copy products and local nominal inputs, no generic/actor/virtual/async target.
+    // Ordinary, non-generic, synchronous file-root functions. Actors keep their own
+    // dependency rules, and a name that a class method owns is a method call; neither
+    // is bound here. Methods, constructors and module functions are not supported yet.
     private Type checkDirectNamedCallV1(Ast.CallExpr call, Env env, Set<String> generics, Type self) {
-        if (!strictAttoEquality || currentFunction == null || currentClassOwner != null
-                || currentActorKind != Ast.ActorKind.NONE
+        if (currentActorKind != Ast.ActorKind.NONE
                 || !(call.callee() instanceof Ast.NameExpr name)
+                || lexicalMethodOwnsCallName(call, env, name.name())
                 || env.lookup(name.name()) != null || importedFunctions.containsKey(name.name())
                 || !Parser.ROOT_MODULE.equals(unqualifiedFunctionOwners.get(name.name()))) {
             throw DirectNamedCallV1.unsupported();
@@ -16996,19 +17223,12 @@ public final class TypeChecker {
             if (!DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env))) return false;
             checkedPuns.add(named);
             return true;
-        }, formal -> {
-            Ast.TypeRef ref = formal.type();
-            if (ref == null || ref.isBorrow() || !ref.arguments().isEmpty() || ref.inferArguments()
-                    || typeAliases.containsKey(ref.name()) || ambiguousTypeAliases.contains(ref.name())) return false;
-            Ast.ClassDecl cls = findClass(ref.name());
-            return NamedLifetimeSelectorProfile.plainClass(cls)
-                    && Parser.ROOT_MODULE.equals(classOwners.get(cls));
         });
         List<Ast.Expr> values = DirectNamedCallV1.sourceArguments(call);
         List<Ast.Param> params = DirectNamedCallV1.sourceParameters(target, binding);
         Type result = checkGenericCallable(List.of(), params, target.returnType(), values,
                 env, generics, self, null, Map.of(), "function " + name.name());
-        for (int i = 0; i < values.size(); i++) {
+        for (int i = 0; strictAttoEquality && i < values.size(); i++) {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
         rejectImplicitClassCallable(name.name());
@@ -18316,6 +18536,8 @@ public final class TypeChecker {
             rejectStaticClassGenericReferences(conditional.whenFalse(), classGenerics, klass, method);
         } else if (expression instanceof Ast.SpreadExpr spread) {
             rejectStaticClassGenericReferences(spread.expression(), classGenerics, klass, method);
+        } else if (expression instanceof Ast.NamedArgExpr named) {
+            rejectStaticClassGenericReferences(named.value(), classGenerics, klass, method);
         } else if (expression instanceof Ast.RuntimeCallExpr runtime) {
             for (Ast.Expr argument : runtime.arguments()) {
                 rejectStaticClassGenericReferences(argument, classGenerics, klass, method);
@@ -18829,6 +19051,8 @@ public final class TypeChecker {
             Map<String, Type> bindings, Set<String> fixedBindings,
             Env env, Set<String> generics, Type self, String label) {
         boolean worker = sendableShape(pattern) != null;
+        boolean waits = isSuspendingFunction(pattern);
+        if (waits) lambda = lambda.suspendingAsWritten();
         if (!((worker ? sendableShape(pattern) : pattern) instanceof Function shape)
                 || shape.parameters().size() != lambda.parameters().size()) return false;
         if (!containsGenericNamed(substituteGenerics(pattern, bindings), names)) return false;
@@ -18850,20 +19074,126 @@ public final class TypeChecker {
         if (lambda.declaredReturnType() != null) {
             result = resolve(lambda.declaredReturnType(), generics, self);
         } else if (lambda.expressionBody() != null) {
-            result = lambdaExpressionType(lambda, inputs, env, generics, self);
+            boolean previousMaySuspend = currentMaySuspend;
+            currentMaySuspend |= waits;
+            try {
+                result = lambdaExpressionType(lambda, inputs, env, generics, self);
+            } finally {
+                currentMaySuspend = previousMaySuspend;
+            }
         } else {
             return true;
         }
-        if (worker) result = awaitedResult(result, shape.result());
+        if (worker && !waits) result = awaitedResult(result, shape.result());
         inferGenericBindings(shape.result(), widenLiteralForInference(result),
                 bindings, fixedBindings, label);
         return true;
     }
 
-    /** The function inside `Sendable<fnc(...) -> R>`, or null for any other type. */
+    /** The function inside `Sendable<fnc(...) -> R>` or `susp fnc(...) -> R`, whose call may wait; else null. */
     private static Function sendableShape(Type type) {
-        return type instanceof Named named && named.name().equals("Sendable") && named.arguments().size() == 1
+        return type instanceof Named named && Set.of("Sendable", "susp").contains(named.name())
+                && named.arguments().size() == 1
                 && named.arguments().getFirst() instanceof Function shape ? shape : null;
+    }
+
+    /** The function that a call of this value runs. The call may wait, so its caller must be able to. */
+    private Function waitingCallee(Type callee, String label, Set<String> generics) {
+        if (!currentMaySuspend) {
+            throw new IllegalArgumentException("E_SUSP_REQUIRED: calling the "
+                    + (isSuspendingFunction(callee) ? "suspending" : "Sendable") + " function "
+                    + label + " may wait; call it from a susp fnc or a task { }");
+        }
+        if (isSuspendingFunction(callee)) requireSendableGenerics(callee, generics, "suspending function " + label);
+        return sendableShape(callee);
+    }
+
+    /** `susp fnc(...) -> R`: one owner, and it may keep what any other lambda may keep. */
+    private static boolean isSuspendingFunction(Type type) {
+        return type instanceof Named named && named.name().equals("susp");
+    }
+
+    /**
+     * What waits may go on in another thread, so a value of a type parameter that it takes or returns
+     * needs the Sendable bound. Classes and methods cannot state it: see requireSendableBindings.
+     */
+    private void requireSendableGenerics(Type type, Set<String> generics, String what) {
+        for (String name : generics) {
+            if (!sendableGenerics.contains(name) && containsGenericNamed(type, Set.of(name))) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: a " + what + " takes or returns a value of type "
+                        + name + ", and may go on in another thread; declare <" + name + ": Sendable>");
+            }
+        }
+    }
+
+    /** Proves the type arguments of the class and the method that are called, because neither can state a bound. */
+    private void requireSendableBindings(boolean waits, String label) {
+        if (!waits) return;
+        for (Map.Entry<String, Type> binding : acceptedCallBindings.entrySet()) {
+            if (isSendSafe(binding.getValue(), new LinkedHashSet<>(), Map.of())) continue;
+            throw new IllegalArgumentException("E_GENERIC_BOUND: " + label + " may wait, so '" + binding.getKey()
+                    + "' must be Sendable; '" + binding.getValue() + "' cannot be handed to a task");
+        }
+    }
+
+    private static Type suspendingFunction(Function shape) {
+        return new Named("susp", List.of(shape));
+    }
+
+    /** The type of a suspending lambda or function that is used as a value, or null for any other expression. */
+    private Type suspendingValueType(Ast.Expr expr, Env env, Set<String> generics, Type self) {
+        if (expr instanceof Ast.LambdaExpr lambda && lambda.suspends()) {
+            Ast.LambdaExpr written = lambda.suspendingAsWritten();
+            suspendingValue = written;
+            Type waiting = suspendingFunction((Function) typeOf(written, env, generics, self));
+            requireSendableGenerics(waiting, generics, "suspending lambda");
+            return waiting;
+        }
+        Ast.FunctionDecl fn = suspendingDesignator(expr, env);
+        return fn == null ? null : suspendingFunction(trapFunctionType(fn, Set.of(), null));
+    }
+
+    private Type constructorArgumentType(
+            Ast.Expr argument, Type expected, Env env, Set<String> generics, Type self) {
+        return isSuspendingFunction(expected)
+                ? suspendingValueAgainst(argument, expected, env, generics, self)
+                : typeOf(argument, env, generics, self);
+    }
+
+    /** Checks a value for a `susp fnc(...) -> R` slot and returns its type. */
+    private Type suspendingValueAgainst(
+            Ast.Expr expr, Type expected, Env env, Set<String> generics, Type self) {
+        if (expr instanceof Ast.LambdaExpr lambda) {
+            if (!lambda.suspends()) {
+                throw new IllegalArgumentException("E_EFFECT: " + expected
+                        + " needs a suspending lambda here; write susp before its parameters");
+            }
+            Ast.LambdaExpr written = lambda.suspendingAsWritten();
+            suspendingValue = written;
+            validateLambdaAgainstExpected(written, sendableShape(expected), env, generics, self);
+            requireSendableGenerics(expected, generics, "suspending lambda");
+            return expected;
+        }
+        Type named = suspendingValueType(expr, env, generics, self);
+        Type actual = named != null ? named : typeOf(expr, env, generics, self);
+        if (deref(actual) instanceof Function) {
+            throw new IllegalArgumentException("E_EFFECT: " + expected
+                    + " needs a suspending function here; wrap this one, as in susp |x| -> f(x)");
+        }
+        return actual;
+    }
+
+    /** The suspending lambda that {@link #suspendingValueAgainst} or {@link #suspendingValueType} is typing now. */
+    private Ast.LambdaExpr suspendingValue;
+
+    /** Whether the body of this lambda may wait. Every other slot refuses a suspending lambda. */
+    private boolean admitsSuspension(Ast.LambdaExpr lambda) {
+        if (lambda == suspendingValue) {
+            suspendingValue = null;
+            return true;
+        }
+        requireNonSuspendingLambda(lambda);
+        return false;
     }
 
     /** A Sendable function parameter, or a list of them. */
@@ -18906,6 +19236,11 @@ public final class TypeChecker {
             return new ListType(element);
         }
         Function shape = sendableShape(expected);
+        if (isSuspendingFunction(expected)) {
+            return argument instanceof Ast.LambdaExpr && containsGenericNamed(expected, open)
+                    ? suspendingLambdaInference((Ast.LambdaExpr) argument, shape, open, env, generics, self, label)
+                    : suspendingValueAgainst(argument, expected, env, generics, self);
+        }
         Function actual;
         Ast.FunctionDecl suspending = suspendingDesignator(argument, env);
         if (suspending != null) {
@@ -18932,6 +19267,19 @@ public final class TypeChecker {
             return expected;
         }
         return new Named("Sendable", List.of(actual));
+    }
+
+    /** What a suspending lambda says about type parameters that are still open. */
+    private Type suspendingLambdaInference(
+            Ast.LambdaExpr lambda, Function shape, Set<String> open,
+            Env env, Set<String> generics, Type self, String label) {
+        Type result = lambda.suspendingAsWritten().declaredReturnType() != null
+                ? resolve(lambda.suspendingAsWritten().declaredReturnType(), generics, self) : shape.result();
+        if (containsGenericNamed(result, open)) {
+            throw new IllegalArgumentException(
+                    "cannot infer the result of a lambda for " + label + "; declare it, as in susp |int x| : int -> ...");
+        }
+        return suspendingFunction(new Function(shape.parameters(), result));
     }
 
     private Type sendableLambda(
@@ -20132,6 +20480,13 @@ public final class TypeChecker {
                 }
                 yield new Named("SharedMutex", List.of(element));
             }
+            case "susp" -> {
+                // `susp fnc(A) => R`: only the parser makes this name, because susp is a keyword.
+                if (!(resolve(ref.arguments().getFirst(), generics, self) instanceof Function shape)) {
+                    throw new IllegalArgumentException("'susp' in a type belongs to a function type");
+                }
+                yield suspendingFunction(shape);
+            }
             case "Sendable" -> {
                 // A function that several tasks may hold and call at once.
                 Type shape = ref.inferArguments() || ref.arguments().size() != 1
@@ -20743,6 +21098,9 @@ public final class TypeChecker {
             if (stmt instanceof Ast.UsingTelemetrySpanStmt scope
                     && definitelyReturns(scope.body())) return true;
             if (stmt instanceof Ast.LoopStmt loop && !containsBreakForCurrentLoop(loop.body())) return true;
+            // `while true` without a break is the same loop.
+            if (stmt instanceof Ast.ForStmt loop && loop.condition() instanceof Ast.LiteralExpr always
+                    && Boolean.TRUE.equals(always.value()) && !containsBreakForCurrentLoop(loop.body())) return true;
             if (stmt instanceof Ast.IfStmt conditional) {
                 boolean allBranches = !conditional.branches().isEmpty()
                         && conditional.branches().stream().allMatch(branch -> definitelyReturns(branch.body()))
