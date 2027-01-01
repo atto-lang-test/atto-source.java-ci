@@ -145,13 +145,8 @@ public final class NativeHttp implements AutoCloseable {
     }
 
     /** The actor has finished, its teardown has returned, and no carrier still runs its code. */
-    private boolean physicallyRetired(ActorRuntime.ActorRef<?> actor) {
-        if (!actor.done().isDone() || !actors().httpCarrierQuiescent(actor)) return false;
-        try { return actor.awaitTermination(0, TimeUnit.NANOSECONDS); }
-        catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("interrupted while checking an HTTP actor", interrupted);
-        }
+    boolean physicallyRetired(ActorRuntime.ActorRef<?> actor) {
+        return actor.done().isDone() && actors().httpCarrierQuiescent(actor) && actor.retired();
     }
 
     /** Compiler-only sleep step, revoked by the originating task runner on cancellation/STOP. */

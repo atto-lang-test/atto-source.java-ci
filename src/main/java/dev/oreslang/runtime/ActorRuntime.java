@@ -5804,6 +5804,9 @@ public final class ActorRuntime implements AutoCloseable {
             return stream;
         }
 
+        /** Whether {@link #awaitTermination} would return true now. Never waits, so any thread may ask. */
+        boolean retired() { return retirementBarrier.getCount() == 0; }
+
         public boolean awaitTermination(long timeout, TimeUnit unit)
                 throws InterruptedException {
             requireBlockingHostContext(
