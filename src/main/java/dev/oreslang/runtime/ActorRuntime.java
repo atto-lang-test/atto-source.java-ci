@@ -740,6 +740,16 @@ public final class ActorRuntime implements AutoCloseable {
         return out.toString();
     }
 
+    /** Why one actor is ending, which decides whether guest tear_down may run. */
+    private enum Ending {
+        /** It stopped, failed or was cancelled itself. */
+        OWN,
+        /** Its parent ended, while this actor's own state is intact. */
+        WITH_PARENT,
+        /** Its parent was force-killed, hit a fatal host error, or the runtime closed. */
+        WITH_REVOKED_PARENT
+    }
+
     private static ActorFailureKind actorFailureKind(Throwable failure) {
         if (failure instanceof ActorCancelledException
                 || failure instanceof CancellationException) {
@@ -12433,6 +12443,9 @@ public final class ActorRuntime implements AutoCloseable {
         /** Cancellation, fatal failure and runtime close revoke all further
          * guest finalization callbacks, even if teardown already began. */
         private boolean gracefulTeardownRevoked;
+        /** Set when this actor ended only because its parent did. It is a
+         * cancellation to observers, but its state is intact: tear_down runs. */
+        private Throwable parentEnded;
         // finalized seals actor authority; the host barrier joins post-monitor notifications.
         private boolean finalized;
         private boolean finalizationReady;
@@ -13344,7 +13357,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (!gracefulTeardownPending || gracefulTeardownStarted
                         || gracefulTeardownRevoked
                         || forceKillFenced || finalized
-                        || ref.terminationCause.get() != null) return;
+                        || ref.terminationCause.get() != parentEnded) return;
                 gracefulTeardownStarted = true;
                 gracefulTeardownActive = true;
                 state = codeActorState;
@@ -14908,15 +14921,22 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         private void fail(Throwable failure) {
-            terminateTree(failure, true);
+            terminateTree(failure, Ending.OWN);
         }
 
         private void stop() {
-            terminateTree(null, false);
+            terminateTree(null, Ending.OWN);
         }
 
         private void cancel(ActorCancelledException cancellation) {
-            terminateTree(cancellation, true);
+            terminateTree(cancellation, Ending.OWN);
+        }
+
+        /** The runtime ends this child because its parent ended; no parent code is needed. */
+        private void endWithParent(ActorCell<?> parent, boolean guestMayRun) {
+            terminateTree(new ActorCancelledException(ref.id(),
+                            "parent actor " + parent.ref.id() + " terminated"),
+                    guestMayRun ? Ending.WITH_PARENT : Ending.WITH_REVOKED_PARENT);
         }
 
         private void presealDescendantAdmissions(List<ActorCell<?>> roots) {
@@ -14969,7 +14989,8 @@ public final class ActorRuntime implements AutoCloseable {
             completeFinalizationOutsideLock();
         }
 
-        private void terminateTree(Throwable cause, boolean recordCause) {
+        private void terminateTree(Throwable cause, Ending ending) {
+            boolean guestMayRun;
             List<ActorCell<?>> descendants;
             List<OresFuture<?>> pending;
             List<DrainWaiter> failedDrainWaiters;
@@ -14980,10 +15001,20 @@ public final class ActorRuntime implements AutoCloseable {
             SealedActorStateRegion sealedRegionToFence;
             synchronized (lifecycleLock) {
                 if (finalized) return;
-                if (recordCause && cause != null) {
-                    ref.terminationCause.compareAndSet(null, cause);
+                // No guest code may run in this subtree after a force-kill, a
+                // fatal host error or runtime close. Captured here because the
+                // force-kill fence can be lifted before a child's STOP runs.
+                guestMayRun = ending != Ending.WITH_REVOKED_PARENT
+                        && !closed.get() && !forceKillFenced
+                        && !(cause instanceof SupervisorStrategy.FatalChildFailureException)
+                        && (cause == null || actorFailureKind(cause) != ActorFailureKind.HOST_FATAL);
+                boolean withParent = ending == Ending.WITH_PARENT && guestMayRun;
+                // Already ending for its own reason: that decides its tear_down.
+                if (withParent && stopped.get()) return;
+                if (cause != null && ref.terminationCause.compareAndSet(null, cause) && withParent) {
+                    parentEnded = cause;
                 }
-                if (cause != null || closed.get() || forceKillFenced) {
+                if ((cause != null && cause != parentEnded) || !guestMayRun) {
                     gracefulTeardownPending = false;
                     gracefulTeardownRevoked = true;
                 } else if (!stopped.get() && codeExecutor != null
@@ -15105,9 +15136,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 throw new IllegalStateException(
                                         "physical STOP dispatcher executed teardown on submitting thread");
                             }
-                            child.cancel(new ActorCancelledException(
-                                    child.ref.id(),
-                                    "parent actor " + ref.id() + " terminated"));
+                            child.endWithParent(this, guestMayRun);
                         } catch (RuntimeException | Error stoppedFailure) {
                             failure = stoppedFailure;
                         } finally {
@@ -15156,9 +15185,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // The universal sibling admission pre-fence still applies.
                 for (ActorCell<?> child : descendants) {
                     try {
-                        child.cancel(new ActorCancelledException(
-                                child.ref.id(),
-                                "parent actor " + ref.id() + " terminated"));
+                        child.endWithParent(this, guestMayRun);
                     } catch (RuntimeException | Error failure) {
                         quarantineChildStopFailure(failure);
                     }
