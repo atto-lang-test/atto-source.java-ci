@@ -31,6 +31,22 @@ fnc vectors(): int {
   return sum;
 }
 
+// The same for the 48 rows of canary-held-vectors-v1.txt.
+fnc held_vectors(): int {
+  let int sum = 0;
+  for (let int action = 0; action < 3; set action <- action + 1) do
+    for (let int released = 0; released < 2; set released <- released + 1) do
+      for (let int elapsed = 0; elapsed < 4; set elapsed <- elapsed + 1) do
+        for (let int max_elapsed = 1; max_elapsed <= 5; set max_elapsed <- max_elapsed + 4) do
+          val int result = canary_held_decide(action, released == 1, pick(elapsed, 0, 4, 5, 6), max_elapsed);
+          set sum <- Integer.rem(sum * 31 + result + 1, 1000003);
+        done
+      done
+    done
+  done
+  return sum;
+}
+
 pub fnc main(): int {
   // 923370 is the same checksum over the action column of the published file.
   if vectors() != 923370 do return 2; fi
@@ -44,5 +60,8 @@ pub fnc main(): int {
   // The old image admits unless stopped; the candidate also needs no fence and no failure.
   if !canary_admits(false, false, false, false) || !canary_admits(false, true, false, true) || canary_admits(false, false, true, false) do return 7; fi
   if !canary_admits(true, false, false, false) || canary_admits(true, true, false, false) || canary_admits(true, false, false, true) || canary_admits(true, false, true, false) do return 8; fi
+  // A held canary waits for its release, until the deadline of the step.
+  if held_vectors() != 453263 do return 10; fi
+  if canary_held_decide(1, false, 4, 5) != 0 || canary_held_decide(1, false, 5, 5) != 2 || canary_held_decide(1, true, 5, 5) != 1 || canary_held_decide(2, true, 0, 5) != 2 || canary_held_decide(0, true, 0, 5) != 0 do return 11; fi
   return 42;
 }

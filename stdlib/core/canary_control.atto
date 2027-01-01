@@ -46,6 +46,19 @@ pub fnc canary_decide(int members, int failures, int max_failures, int samples,
   return healthy_decision(members, samples, min_samples, elapsed, max_elapsed);
 }
 
+// A held canary is one of several that a controller moves together, one in
+// each process. Where canary_decide says ADVANCE, the step has passed, but the
+// canary waits until the controller releases it. Failures still roll it back
+// meanwhile. So does the deadline of the step: a controller that is gone never
+// leaves a candidate half rolled out. A release that came first wins over the
+// deadline.
+pub fnc canary_held_decide(int action, bool released, int elapsed, int max_elapsed) -> int {
+  if action != 1 || released do
+    return action;
+  fi
+  return elapsed >= max_elapsed ? 2 : 0;
+}
+
 // Traffic steps strictly increase within (0, 10000]. Start with previous 0;
 // the caller also requires the last step to be 10000.
 pub fnc canary_step_valid(int previous_bps, int next_bps) -> bool {
