@@ -18,6 +18,7 @@ on:
       - 'src/test/java/dev/oreslang/runtime/ActorRetirementVectorV1Test.java'
       - 'src/test/java/dev/oreslang/runtime/SupervisorStrategyTest.java'
       - 'src/test/java/dev/oreslang/runtime/ActorInstanceMailTest.java'
+      - 'src/test/java/dev/oreslang/runtime/ActorParentEndTearDownTest.java'
       - 'src/test/resources/conformance/actor-incarnation-retirement-v1.json'
       - '.github/workflows/actor-host-physical-retirement.yml'
   workflow_dispatch:
