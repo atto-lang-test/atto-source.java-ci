@@ -106,3 +106,19 @@ java --enable-native-access=ALL-UNNAMED -cp classes DeploySuite core/libtenantvm
 
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
+
+## What runs beside a guest
+
+Two hardware threads of one core share its caches, so what runs on one can measure the other. On Linux 5.14 and later the system
+can keep the second one idle while a guest runs. The last argument of `TenantVmHost` asks for that, and `besideGuests` says what it got. It costs throughput, so it is off by default. In a virtual machine the
+hypervisor has to do the same, or other machines can still run there.
+
+## AttoAssembly, experimental
+
+`AttoSuite` also runs `tests/tenant-vm/assembly/cases.tsv`, with a guest that `atto-lower-assembly` of `atto-source.llvm` made from
+AttoAssembly programs. That tool writes the same folder as `atto-lower-guest`, so this library needs nothing else to load it.
+AttoAssembly is not an approved format for untrusted code. Load such guests only as reviewed ones:
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp classes AttoSuite core/libtenantvm.so GUESTS ASSEMBLY_CASES_TSV
+```

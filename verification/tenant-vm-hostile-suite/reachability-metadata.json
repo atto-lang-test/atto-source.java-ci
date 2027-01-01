@@ -8,8 +8,7 @@
       {
         "returnType": "void*",
         "parameterTypes": [
-          "int",
-          "int"
+          "void*"
         ]
       },
       {
