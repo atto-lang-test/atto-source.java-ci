@@ -2,9 +2,9 @@ package dev.oreslang.runtime.accel;
 
 import dev.oreslang.runtime.DataOrientedLayout;
 import dev.oreslang.runtime.DopRegionSchedule;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.lang.ref.WeakReference;
 import java.util.Objects;
 
 /**
