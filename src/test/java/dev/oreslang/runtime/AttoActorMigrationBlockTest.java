@@ -178,8 +178,8 @@ final class AttoActorMigrationBlockTest {
         }
     }
 
-    /** On Java an actor may hold the same-file enum that it declares as its mail. */
-    private static final String LEVEL = "define enum Level as\n  Low = 1\n  High: int = 2\nend\n";
+    /** The enum an actor receives may also be its state. */
+    private static final String MAIL_LEVEL = "define enum Level as\n  Low = 1\n  High: int = 2\nend\n";
     private static final String LEVEL_MAIL = """
               receive(ActorMail<Level> mail): void {
                 val Level next = mail.value;
@@ -191,14 +191,14 @@ final class AttoActorMigrationBlockTest {
               }
             end
             """;
-    private static final String SIZE_ACTOR = LEVEL + """
+    private static final String SIZE_ACTOR = MAIL_LEVEL + """
             define serial actor Counter receives Level as
               let int size = 0;
               let int count = 0;
 
             """ + LEVEL_MAIL.replace("WRITE", "s.size = s.size + size;")
                     .replace("READ", "val shown = self.handle_state(critical-read |s| -> s.count * 1000 + s.size);");
-    private static final String LEVEL_ACTOR = LEVEL + """
+    private static final String MAIL_LEVEL_ACTOR = MAIL_LEVEL + """
             define serial actor Counter receives Level as
               let Level level = Level.Low;
               let int count = 0;
@@ -224,10 +224,10 @@ final class AttoActorMigrationBlockTest {
     }
 
     @Test
-    void blocksBuildAndReadAnEnum() throws Exception {
+    void blocksBuildAndReadTheEnumAnActorReceives() throws Exception {
         try (var host = new AttoActorCohortGuestTest.Host()) {
             var v1 = host.link("v1.atto", SIZE_ACTOR + MAIN);
-            var v2 = host.link("v2.atto", LEVEL_ACTOR + MAIN);
+            var v2 = host.link("v2.atto", MAIL_LEVEL_ACTOR + MAIN);
             for (long size : new long[]{0, 1, 21, 1_000_003}) {
                 var ref = spawn(host, v1);
                 assertEquals(1000 + size, tellLevel(ref, "v1.atto", size));
@@ -241,58 +241,172 @@ final class AttoActorMigrationBlockTest {
         }
     }
 
+    private static final String LEVELS = """
+            define enum Unit { Meter, Foot }
+            define enum Level { Low, High { by: int, why: String, unit: Unit } }
+            """;
+    private static final String LEVEL_ACTOR = LEVELS + """
+            define serial actor Counter as
+              let int count = 0;
+              let Level level = Level.Low;
+
+              receive(ActorMail<int> mail): void {
+                val next = Level.High { by: mail.value, why: "up", unit: Unit.Foot };
+                self.handle_state(critical-write |s| -> {
+                  s.count = s.count + 1;
+                  if mail.value > 0 do s.level = next; fi
+                });
+                val count = self.handle_state(critical-read |s| -> s.count * 1000);
+                val level = self.handle_state(critical-read |s| -> s.level);
+                val shown = match level over
+                  on Level.Low -> 0,
+                  on Level.High { by, why, unit } ->
+                    by + (match unit over on Unit.Meter -> 100, on Unit.Foot -> 200 end) + (if why eq "up" then 400 else 0 fi)
+                end;
+                self.send(count + shown);
+                return;
+              }
+            end
+            """;
+    /** The enum whose cases changed has a new name, and the old one is still declared. */
+    private static final String MOOD_ACTOR = LEVELS + """
+            define enum Mood { Calm, Loud { by: int }, Odd { level: Level } }
+            define serial actor Counter as
+              let Mood mood = Mood.Calm;
+              let int count = 0;
+
+              upgrade from (Level level, int count) as |old, s| -> {
+                s.mood = match old.level over
+                  on Level.Low -> Mood.Calm,
+                  on Level.High { by, why, unit } ->
+                    if by eq 7 then Mood.Odd { level: Level.High { by: by, why: why, unit: unit } }
+                    else Mood.Loud { by: by * 2 } fi
+                end;
+              }
+
+              downgrade to (Level level, int count) as |cur, s| -> {
+                s.level = match cur.mood over
+                  on Mood.Calm -> Level.Low,
+                  on Mood.Loud { by } -> Level.High { by: Integer.div_trunc(by, 2), why: "back", unit: Unit.Meter },
+                  on Mood.Odd { level } -> level
+                end;
+              }
+
+              receive(ActorMail<int> mail): void {
+                self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
+                val count = self.handle_state(critical-read |s| -> s.count * 1000);
+                val mood = self.handle_state(critical-read |s| -> s.mood);
+                val shown = match mood over
+                  on Mood.Calm -> 0,
+                  on Mood.Loud { by } -> by,
+                  on Mood.Odd { level } -> 900
+                end;
+                self.send(count + shown);
+                return;
+              }
+            end
+            """;
+
+    @Test
+    void aBlockConvertsAnEnumWhoseCasesChanged() throws Exception {
+        try (var host = new AttoActorCohortGuestTest.Host()) {
+            var v1 = host.link("v1.atto", LEVEL_ACTOR + MAIN);
+            var v2 = host.link("v2.atto", MOOD_ACTOR + MAIN);
+            for (long[] model : new long[][]{{0, 0, 0, 0}, {21, 621, 42, 121}, {7, 607, 900, 607}}) {
+                var ref = spawn(host, v1);
+                assertEquals(1000 + model[1], tell(ref, model[0]));
+                assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
+                assertEquals(2000 + model[2], tell(ref, 0));
+                assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v1));
+                assertEquals(3000 + model[3], tell(ref, 0));
+            }
+        }
+    }
+
     /** An enum field is carried to another program while its definition is the same. */
     @Test
     void anUnchangedEnumIsCarriedAndAChangedOneIsNot() throws Exception {
-        String more = LEVEL_ACTOR.replaceFirst("(?s)  upgrade from.*?\n  }\n\n  downgrade to.*?\n  }\n", "")
-                .replace("  let Level level", "  let int extra = 50_000;\n  let Level level")
+        String more = LEVEL_ACTOR.replace("  let Level level", "  let int extra = 50_000;\n  let Level level")
                 .replace("s.count * 1000", "s.extra + s.count * 1000");
-        String inPlace = LEVEL_ACTOR.replace("  High: int = 2\n", "  High: int = 2\n  Top = 3\n")
-                .replace("on Level.Low -> 0", "on Level.Low -> 0, on Level.Top -> 9");
-        assertNotEquals(LEVEL_ACTOR, inPlace);
+        String inPlace = LEVEL_ACTOR.replace("{ Meter, Foot }", "{ Meter, Yard, Foot }")
+                .replace("on Unit.Meter -> 100,", "on Unit.Meter -> 100, on Unit.Yard -> 300,");
         try (var host = new AttoActorCohortGuestTest.Host()) {
             var v1 = host.link("v1.atto", LEVEL_ACTOR + MAIN);
             var v2 = host.link("v2.atto", more + MAIN);
             var changed = host.link("v3.atto", inPlace + MAIN);
-            for (long size : new long[]{0, 3}) {
-                var ref = spawn(host, v1);
-                assertEquals(1000 + size, tellLevel(ref, "v1.atto", size));
-                assertThrows(IllegalArgumentException.class, () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(changed)));
-                assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
-                assertEquals(52_000 + size, tellLevel(ref, "v2.atto", 0));
-            }
+            var ref = spawn(host, v1);
+            assertEquals(1603, tell(ref, 3));
+            assertThrows(IllegalArgumentException.class, () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(changed)));
+            assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
+            assertEquals(52_603, tell(ref, 0));
         }
         assertEquals(List.of(), AttoActorStateManifestV1.refusals(manifest(LEVEL_ACTOR), identitiesOf(more)));
+        assertEquals(List.of(), AttoActorStateManifestV1.refusals(manifest(LEVEL_ACTOR), identitiesOf(MOOD_ACTOR)));
         List<String> refusals = AttoActorStateManifestV1.refusals(manifest(LEVEL_ACTOR), identitiesOf(inPlace));
-        assertTrue(refusals.stream().anyMatch(line -> line.startsWith(
-                "E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'level' changed type")), refusals::toString);
+        assertEquals(1, refusals.size(), refusals::toString);
+        assertTrue(refusals.getFirst().startsWith("E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'level' changed type"),
+                refusals::toString);
     }
 
     @Test
     void blocksRefuseWhatIsNotAnEnumValue() {
-        String value = "if old.size eq 0 then Level.Low else Level.High(old.size * 2) fi";
-        String back = "match cur.level over on Level.Low -> 0, on Level.High(by) -> Integer.div_trunc(by, 2) end";
-        assertTrue(LEVEL_ACTOR.contains(value) && LEVEL_ACTOR.contains(back));
-        String helper = "define class Box as\n  pub static fnc make(int by): int { return by; }\nend\n";
+        String block = "upgrade from (Level level, int count) as |old, s| -> {";
+        assertTrue(MOOD_ACTOR.contains(block));
+        String helper = "define class Box as\n  pub static fnc make(int by): Mood { return Mood.Calm; }\nend\n";
         for (String[] bad : new String[][]{
-                {value, "Level.High(Box.make(old.size))", "E_UPGRADE_MIGRATE_IMPURE"},
-                {value, "Level.High(s.count)", "E_UPGRADE_MIGRATE_IMPURE"},
-                {value, "old.size", "migration of actor field 'level'"},
-                {value, "Level.High(true)", ""},
-                {value, "Level.Top", ""},
-                {back, "match cur.level over on Level.Low -> 0 end", "Level"},
-                {back, "match cur.level over on _ -> Box.make(1) end", "E_UPGRADE_MIGRATE_IMPURE"},
-                {back, "cur.level", "migration of actor field 'size'"},
-        }) refused(helper + LEVEL_ACTOR.replace(bad[0], bad[1]), bad[2]);
-        refused(LEVEL_ACTOR.replace("|old, s|", "|Level, s|").replace("old.size", "Level.size"), "names of their own");
-        refused(LEVEL_ACTOR.replace("from (int size", "from (List<int> size"), "int, bool, String or an enum");
+                {"s.mood = Box.make(old.count); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"s.mood = match old.level over on Level.Low -> Mood.Calm end; }", "Level"},
+                {"s.mood = match old.level over on _ -> Box.make(1) end; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"s.mood = match old.level over on _ -> s.mood end; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"s.mood = old.level; }", "migration of actor field 'mood'"},
+                {"drop! old.level; }", "E_UPGRADE_FIELD_UNSOURCED"},
+        }) {
+            String source = helper + MOOD_ACTOR.replaceFirst("(?s)\\Q" + block + "\\E.*?\n  }\n",
+                    java.util.regex.Matcher.quoteReplacement(block + bad[0] + "\n"));
+            refused(source, bad[1]);
+        }
+        refused(MOOD_ACTOR.replace("|old, s|", "|Level, s|").replace("old.level", "Level.level"), "names of their own");
+        refused(MOOD_ACTOR.replace(block, block.replace("Level level", "Box level")) + "define class Box as\nend\n", "");
+        refused(MOOD_ACTOR.replace(block, block.replace("Level level", "List<int> level")), "int, bool, String or an enum");
     }
 
-    /** Java admits only the mail enum. The other compilers also accept an enum that is state alone. */
+    /** Only plain data is a type without authority; everything else stays isolated. */
     @Test
-    void anEnumThatIsNotTheMailTypeIsStillRefused() {
-        refused(SIZE_ACTOR.replace("let int size = 0;", "let int size = 0;\n  let Mood mood = Mood.Calm;")
-                + "define enum Mood { Calm }\n", "cannot use same-file nominal enum 'Mood'");
+    void anActorUsesOnlyPlainDataFromItsFile() {
+        String actor = "define %s Keeper as\n  let %s held = %s;\n  receive(ActorMail<int> mail): void { return; }\nend\n";
+        String isolated = "cannot use same-file";
+        refused("define enum Kept as\n  None = 1\n  Some: List<int> = 2\nend\n"
+                + actor.formatted("actor", "Kept", "Kept.None"), isolated);
+        refused("define class Box as\nend\ndefine enum Kept as\n  None = 1\n  Some: Box = 2\nend\n"
+                + actor.formatted("actor", "Kept", "Kept.None"), isolated);
+        refused("define class Box as\nend\n" + actor.formatted("actor", "Box", "new Box()"), isolated);
+        refused("define enum Kept { None }\n" + actor.formatted("untrusted actor", "Kept", "Kept.None"), isolated);
+        OresCompiler.parseAndTypeCheck("define enum Kept { None }\n" + actor.formatted("actor", "Kept", "Kept.None") + MAIN);
+    }
+
+    /** Each layer names the one below twice, so expanding them would take 2^60 steps. */
+    @Test
+    @Timeout(20)
+    void layersOfEnumsAreReadOnce() {
+        StringBuilder layers = new StringBuilder("define enum E0 { Leaf }\n");
+        for (int i = 1; i <= 60; i++) {
+            layers.append("define enum E%d { Leaf, Two { a: E%d, b: E%d } }\n".formatted(i, i - 1, i - 1));
+        }
+        String actor = """
+                define actor Keeper as
+                  let E60 held = E60.Leaf;
+                  receive(ActorMail<int> mail): void {
+                    val held = self.handle_state(critical-read |s| -> s.held);
+                    val shown = match held over on E60.Leaf -> 0, on E60.Two { a, b } -> 1 end;
+                    self.send(shown);
+                    return;
+                  }
+                end
+                """;
+        String changed = layers.toString().replace("define enum E0 { Leaf }", "define enum E0 { Leaf, More }");
+        assertEquals(List.of(), AttoActorStateManifestV1.refusals(manifest(layers + actor), identitiesOf(layers + actor)));
+        assertEquals(1, AttoActorStateManifestV1.refusals(manifest(layers + actor), identitiesOf(changed + actor)).size(),
+                "a change in the lowest layer is seen at the top");
     }
 
     private static void refused(String source, String expected) {

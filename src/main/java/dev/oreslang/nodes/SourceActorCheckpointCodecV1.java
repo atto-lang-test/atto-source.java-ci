@@ -174,6 +174,9 @@ final class SourceActorCheckpointCodecV1 {
                     Object held = !written.record() ? nominal.payload()
                             : nominal.payload() instanceof Map<?, ?> parts ? parts.get(part.name()) : null;
                     writeValue(out, part, held);
+                    // One value may hold another many times, so stop inside the field.
+                    if (out.size() > MAX_BYTES)
+                        throw new IllegalArgumentException("actor checkpoint state exceeds 1 MiB");
                 }
             }
             default -> throw new AssertionError(field.type());

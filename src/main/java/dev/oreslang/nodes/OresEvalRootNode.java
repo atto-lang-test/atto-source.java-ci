@@ -62,6 +62,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -459,6 +460,9 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private final NominalEnumRegistry.Registry nominalEnums;
+        /** One checkpoint shape and one descriptor spelling per enum, however often others name it. */
+        private final Map<String, SourceActorCheckpointCodecV1.EnumShape> enumShapes = new ConcurrentHashMap<>();
+        private final Map<String, String> enumStateTypes = new ConcurrentHashMap<>();
         /** Exact immutable image published by link(); shared by all source actors. */
         private volatile SharedCodeImageStore.CodeImage linkedCodeImage;
         private final Map<String, LinkedHashMap<Integer, Ast.FunctionDecl>> functions = new HashMap<>();
@@ -1312,13 +1316,32 @@ public final class OresEvalRootNode extends RootNode {
 
         /** How a state descriptor spells a field's type. An enum changes with its definition. */
         private String stateType(Ast.TypeRef type) {
-            SourceActorCheckpointCodecV1.Field field = checkpointField("type", type);
+            return stateType(checkpointField("type", type));
+        }
+
+        private String stateType(SourceActorCheckpointCodecV1.Field field) {
             return switch (field.type()) {
                 case "string" -> "String";
-                case "enum" -> type.name() + "#"
-                        + SourceActorCheckpointCodecV1.digest(canonicalUpgradeType(type)).substring(0, 32);
+                case "enum" -> enumStateType(field.shape());
                 default -> field.type();
             };
+        }
+
+        /** The digest covers the cases, their tags and payloads, and the digests of the enums inside them. */
+        private String enumStateType(SourceActorCheckpointCodecV1.EnumShape shape) {
+            String known = enumStateTypes.get(shape.name());
+            if (known != null) return known;
+            StringBuilder definition = new StringBuilder("atto-state-enum-v1\n").append(shape.name()).append('\n');
+            shape.cases().forEach((name, each) -> {
+                definition.append(name).append('=').append(each.tag()).append(each.record() ? '{' : '(');
+                each.fields().forEach(part ->
+                        definition.append(part.name()).append(':').append(stateType(part)).append(','));
+                definition.append('\n');
+            });
+            String type = shape.name() + "#"
+                    + SourceActorCheckpointCodecV1.digest(definition.toString()).substring(0, 32);
+            enumStateTypes.put(shape.name(), type);
+            return type;
         }
 
         /** What a checkpoint writes for a field: a scalar, or an enum of scalars and other enums. */
@@ -1337,6 +1360,8 @@ public final class OresEvalRootNode extends RootNode {
                             "v1 hot-upgrade checkpoint does not support actor field type " + type.name());
                 });
             }
+            SourceActorCheckpointCodecV1.EnumShape known = enumShapes.get(enumeration.name());
+            if (known != null) return new SourceActorCheckpointCodecV1.Field(name, known);
             Map<String, SourceActorCheckpointCodecV1.Case> cases = new LinkedHashMap<>();
             for (NominalEnumRegistry.Case each : enumeration.cases()) {
                 Ast.TypeRef payload = each.payload();
@@ -1347,8 +1372,10 @@ public final class OresEvalRootNode extends RootNode {
                                 .map(part -> checkpointField(part.getKey(), part.getValue())).toList();
                 cases.put(each.name(), new SourceActorCheckpointCodecV1.Case(each.tag(), record, fields));
             }
-            return new SourceActorCheckpointCodecV1.Field(name, new SourceActorCheckpointCodecV1.EnumShape(
-                    codeUnitId, enumeration.name(), cases, ReadonlyRecordValue::new));
+            var shape = new SourceActorCheckpointCodecV1.EnumShape(
+                    codeUnitId, enumeration.name(), cases, ReadonlyRecordValue::new);
+            enumShapes.put(enumeration.name(), shape);
+            return new SourceActorCheckpointCodecV1.Field(name, shape);
         }
 
         /** Types with one meaning in every version of a program, so their name and arguments are enough. */
