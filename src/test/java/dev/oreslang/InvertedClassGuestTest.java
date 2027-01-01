@@ -79,7 +79,7 @@ final class InvertedClassGuestTest {
 
     @Test void rowsAndArraysAreLentToFunctions() throws Exception {
         gives(18_512, """
-                fnc push(borrow! mut Particle p, int by): void { p.x = p.x + by; p.step(1); return; }
+                fnc push(mut Particle p, int by): void { p.x = p.x + by; p.step(1); return; }
                 fnc speed(borrow Particle p): int { return p.v; }
                 fnc total(InvertedArray<Particle> ps): int {
                   let int sum = 0; for (const p of ps) { sum = sum + p.x; } return sum;
@@ -88,11 +88,11 @@ final class InvertedClassGuestTest {
                   if (i < 0) { return 0; } fi
                   return ps[i].x + down(ps, i - 1);
                 }
-                fnc age(borrow! mut InvertedArray<Particle> ps): void {
+                fnc age(mut InvertedArray<Particle> ps): void {
                   for (borrow! mut p of ps) { p.x = p.x + 1; }
                   return;
                 }
-                fnc grow(borrow! mut InvertedArray<Particle> ps): void { ps.push(new Particle(492, 0, 0)); return; }
+                fnc grow(mut InvertedArray<Particle> ps): void { ps.push(new Particle(492, 0, 0)); return; }
                 """, """
                 push(borrow! mut ps[1], 5); grow(borrow! mut ps);
                 if (down(ps, 2) != total(ps)) { return 0; } fi
