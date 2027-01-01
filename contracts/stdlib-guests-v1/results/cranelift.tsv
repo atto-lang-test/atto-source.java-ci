@@ -1,4 +1,4 @@
-# compiler revision: 8e530adb9e102cdd8170e67dae77db28df25882b
+# compiler revision: b1cbaef8d01900281dbb336eccfa02ffa4b3895c
 unit	status	detail	source	guest
 actor/actor_heap	pass		f84a49dc0116d1d8	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -121,7 +121,7 @@ core/utf8_width_v1	pass		f4f054c5d63628c7	4332cfed900702c6
 core/websocket	pass		41ffd2af62befdfe	3ff66bb5627594cd
 core/zorde	pass		b5321401a10fdb19	de6f0187a2717cd8
 core/zset_weights	pass		cf977fbbe7f25413	c178fa1afc6a1ddc
-std/assert	rejected	orescranelift: E_NOMINAL_SOURCE: expected as, found extends (token 8)	897f38ce6d7c10ed	7ae871b15a5e3c33
+std/assert	pass		897f38ce6d7c10ed	7ae871b15a5e3c33
 std/buffer	pass		eedf0feb47f98443	3feb8fadae9d8e82
 std/collections	pass		4095952cd5b8d22f	9c972be9a4d5c477
 std/compute	pass		f1f4c6f4701f8d42	305cc7e1292d9655
