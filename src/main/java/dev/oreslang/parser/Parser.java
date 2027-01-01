@@ -6463,7 +6463,7 @@ public final class Parser {
     private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
         if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
         return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
-                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p.name())
+                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p)
                 ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
     }
 
@@ -6555,6 +6555,14 @@ public final class Parser {
     }
 
     private Ast.TypeRef parseTypeAtom() {
+        if (match(SUSPENDS)) {
+            Token marker = previous();
+            Ast.TypeRef function = parseTypeAtom();
+            if (!function.name().equals("Fnc")) {
+                throw error(marker, "'susp' in a type belongs to a function type, such as susp fnc(int) => int");
+            }
+            return Ast.TypeRef.suspending(function);
+        }
         if (check(FNC) && checkNext(LPAREN)) {
             // `fnc(A, B) => R` and `fnc(A, B) -> R` are the same type as `(A, B) => R`.
             advance();
