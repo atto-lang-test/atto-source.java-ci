@@ -3,6 +3,8 @@ package dev.oreslang.compiler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -293,34 +295,32 @@ final class HttpRootAotCompilerTest {
         assertFalse(Files.exists(output));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "return exchange.respond(200, \"text/plain\", \"ok\");",
+            "val Future<void> pending = exchange.respond(200, \"text/plain\", \"ok\"); return pending;",
+            "return exchange.respond_bytes(200, \"application/octet-stream\", Array.of(42));",
+            "val response = http.response(200, \"text/plain\", \"ok\"); return exchange.respond_response(response);",
+            "if exchange.target eq \"/\" do return exchange.respond(201, \"text/plain\", \"yes\"); fi"
+                    + " return exchange.respond(403, \"text/plain\", \"no\");",
+    })
+    void usingTheResponseKeepsTheExchange(String body) {
+        for (String parameter : List.of("mut HttpExchange exchange", "rebind mut HttpExchange exchange")) {
+            String source = "fnc reply(" + parameter + "): Future<void> { " + body + " }\n"
+                    + "fnc pass(rebind mut HttpExchange request): Future<void> { return reply(take! request); }\n";
+            assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(source));
+            var lent = assertThrows(IllegalArgumentException.class,
+                    () -> OresCompiler.parseAndTypeCheck(source.replace("take! request", "borrow! request")));
+            assertTrue(lent.getMessage().contains("E_OWNERSHIP"), lent::toString);
+        }
+    }
+
     @Test
     void borrowedResponseReceiptCannotEscapeOrBeRetained() {
         String[] rejected = {
                 """
-                fnc reply(mut HttpExchange exchange): Future<void> {
+                fnc reply(borrow mut HttpExchange exchange): Future<void> {
                   return exchange.respond(200, "text/plain", "ok");
-                }
-                """,
-                """
-                fnc reply(mut HttpExchange exchange): void {
-                  val Future<void> pending = exchange.respond(200, "text/plain", "ok");
-                  return;
-                }
-                """,
-                """
-                fnc reply(mut HttpExchange exchange): Future<void> {
-                  return exchange.respond_bytes(200, "application/octet-stream", Array.of(42));
-                }
-                """,
-                """
-                fnc reply(mut HttpExchange exchange, bool enabled): Future<void> {
-                  if enabled do return exchange.respond(201, "text/plain", "yes"); fi
-                  return exchange.respond(403, "text/plain", "no");
-                }
-                """,
-                """
-                fnc reply(mut HttpExchange exchange, take! HttpResponse response): Future<void> {
-                  return exchange.respond_response(take! response);
                 }
                 """,
                 """
@@ -361,6 +361,7 @@ final class HttpRootAotCompilerTest {
                   set count.value <- 42;
                   return exchange.respond(200, "text/plain", "ok");
                 }
+                fnc run(mut HttpExchange request): bool { return middleware(borrow! request); }
                 """));
     }
 
@@ -379,9 +380,22 @@ final class HttpRootAotCompilerTest {
                         "await reply.send(borrow! request);"));
         Path output = root.resolve("borrowed-classes");
         var failure = assertThrows(RuntimeException.class, () -> HttpRootAotCompiler.compile(entry, Map.of(), output));
-        assertTrue(failure.getMessage().contains("E_BORROW"), failure::toString);
-        assertTrue(failure.getMessage().contains("borrowed exchange"), failure::toString);
+        assertTrue(failure.getMessage().contains("E_OWNERSHIP"), failure::toString);
         assertFalse(Files.exists(output));
+    }
+
+    @Test
+    void callersAreCheckedAgainWhenABodyStartsToKeepTheExchange() {
+        String writes = "pub fnc reply(mut HttpExchange exchange): void { exchange.set_header(\"X-A\", \"b\"); return; }";
+        String caller = "import fnc reply from \"./reply.atto\";\n"
+                + "pub fnc run(rebind mut HttpExchange request): void { reply(take! request); return; }";
+        var compiler = new IncrementalCompiler();
+        compiler.compile(Map.of("reply.atto", writes, "main.atto", caller));
+        var sameLoan = compiler.compile(Map.of("reply.atto", writes.replace("X-A", "X-C"), "main.atto", caller));
+        assertTrue(sameLoan.rebuilt("reply.atto") && sameLoan.reused("main.atto"));
+        var kept = compiler.compile(Map.of("reply.atto", writes.replace("exchange.set_header(\"X-A\", \"b\")",
+                "val pending = exchange.respond(200, \"text/plain\", \"ok\")"), "main.atto", caller));
+        assertTrue(kept.rebuilt("main.atto"));
     }
 
     private static HttpRequest request(int port, String path, String body) {

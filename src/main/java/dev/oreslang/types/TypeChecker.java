@@ -2383,6 +2383,34 @@ public final class TypeChecker {
      * whether the operand is ready: an immediate value and an unreachable
      * branch need {@code susp} as well.
      */
+    /**
+     * Whether every value of this type is an ordinary value, so that `await` is
+     * the identity on it. A type that may stand for a Future is not: a type
+     * parameter, Any, a complement, or a union with such an alternative.
+     */
+    private boolean isReadyValue(Type type) {
+        return switch (type) {
+            case Primitive primitive -> primitive != Primitive.VOID;
+            case Named named -> {
+                if (isAnyTop(named) || Set.of("Future", "TaskFuture", "ActorRef", "PipeHandle")
+                        .contains(named.name())) yield false;
+                Ast.ClassDecl klass = findClass(named.name());
+                yield (klass == null || klass.actorKind() == Ast.ActorKind.NONE)
+                        && hasFutureResult(named, new LinkedHashSet<>()) == null;
+            }
+            case SelfType receiver -> isReadyValue(receiver.bound());
+            case Borrow loan -> isReadyValue(loan.target());
+            case Union union -> union.options().stream().allMatch(this::isReadyValue);
+            case Record ignored -> true;
+            case Function ignored -> true;
+            case ListType ignored -> true;
+            case Tuple ignored -> true;
+            case Types.StringLiteral ignored -> true;
+            case Types.BoolLiteral ignored -> true;
+            default -> false;
+        };
+    }
+
     private void requireAwaitContext() {
         if (!currentMaySuspend)
             throw new IllegalArgumentException(insideMutexCallback
@@ -3268,6 +3296,7 @@ public final class TypeChecker {
             return true;
         }
         if (expr instanceof Ast.SpreadExpr spread) return fieldInitializerMaySuspend(spread.expression(), scalarInitializerArgs);
+        if (expr instanceof Ast.NamedArgExpr named) return fieldInitializerMaySuspend(named.value(), scalarInitializerArgs);
         if (expr instanceof Ast.ListExpr list)
             return list.elements().stream().anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
         if (expr instanceof Ast.TupleExpr tuple)
@@ -6451,12 +6480,8 @@ public final class TypeChecker {
                     yield operand;
                 }
                 case "$binding_transfer" -> {
-                    if (operand != Primitive.INT && operand != Primitive.BOOL
-                            && operand != Primitive.STRING && !(operand instanceof Types.BoolLiteral)) {
-                        throw new IllegalArgumentException(
-                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
-                    }
-                    yield operand;
+                    // OwnershipChecker decides between a value and a loan.
+                    yield operand instanceof Borrow loan ? loan.target() : operand;
                 }
                 case "copy", "share" -> {
                     // A readonly structural view may still alias a writable owner.
@@ -9848,18 +9873,23 @@ public final class TypeChecker {
                 actorClassForRef(actorRef);
                 return actorRef;
             }
-            // Immediate int values already use the non-suspending identity
-            // path in both guest evaluators. Canonical explicit `await f()` of a
-            // suspends callable already completes in this suspendable scope, so
-            // await is identity too. Anything else must be a Future.
-            if (!awaited.coreAdapter() && (awaitedType == Primitive.INT
-                    || (currentMaySuspend && awaited.expression() instanceof Ast.CallExpr call
-                        && !(call.callee() instanceof Ast.MemberExpr member
-                            && Set.of("cancel_task", "cooperate").contains(member.member()))))) {
-                return awaitedType;
+            // An ordinary value is already ready: await evaluates it once and
+            // gives it back (ready-or-future-v1). That includes the result of a
+            // direct call to a suspending callable, which the call completed.
+            boolean call = awaited.expression() instanceof Ast.CallExpr;
+            boolean control = awaited.expression() instanceof Ast.CallExpr target
+                    && target.callee() instanceof Ast.MemberExpr member
+                    && Set.of("cancel_task", "cooperate").contains(member.member());
+            if (!awaited.coreAdapter() && !control) {
+                if (isReadyValue(awaitedType)) {
+                    Ast.CheckedReadyAwait.record(awaited);
+                    return awaitedType;
+                }
+                if (call) return awaitedType;
             }
             throw new IllegalArgumentException(
-                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, or ActorRef<T>; got " + awaitedType);
+                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, ActorRef<T>, "
+                            + "or an ordinary non-void value; got " + awaitedType);
         }
         if (expr instanceof Ast.ChannelOpExpr channelOp) {
             // A direct `writech stdio.out, v` / `readch stdio.in` names the endpoint without
@@ -17213,12 +17243,13 @@ public final class TypeChecker {
         }
     }
 
-    // Restricted first executable slice: strict source, resolved local root fnc,
-    // Copy products and local nominal inputs, no generic/actor/virtual/async target.
+    // Ordinary, non-generic, synchronous file-root functions. Actors keep their own
+    // dependency rules, and a name that a class method owns is a method call; neither
+    // is bound here. Methods, constructors and module functions are not supported yet.
     private Type checkDirectNamedCallV1(Ast.CallExpr call, Env env, Set<String> generics, Type self) {
-        if (!strictAttoEquality || currentFunction == null || currentClassOwner != null
-                || currentActorKind != Ast.ActorKind.NONE
+        if (currentActorKind != Ast.ActorKind.NONE
                 || !(call.callee() instanceof Ast.NameExpr name)
+                || lexicalMethodOwnsCallName(call, env, name.name())
                 || env.lookup(name.name()) != null || importedFunctions.containsKey(name.name())
                 || !Parser.ROOT_MODULE.equals(unqualifiedFunctionOwners.get(name.name()))) {
             throw DirectNamedCallV1.unsupported();
@@ -17232,19 +17263,12 @@ public final class TypeChecker {
             if (!DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env))) return false;
             checkedPuns.add(named);
             return true;
-        }, formal -> {
-            Ast.TypeRef ref = formal.type();
-            if (ref == null || ref.isBorrow() || !ref.arguments().isEmpty() || ref.inferArguments()
-                    || typeAliases.containsKey(ref.name()) || ambiguousTypeAliases.contains(ref.name())) return false;
-            Ast.ClassDecl cls = findClass(ref.name());
-            return NamedLifetimeSelectorProfile.plainClass(cls)
-                    && Parser.ROOT_MODULE.equals(classOwners.get(cls));
         });
         List<Ast.Expr> values = DirectNamedCallV1.sourceArguments(call);
         List<Ast.Param> params = DirectNamedCallV1.sourceParameters(target, binding);
         Type result = checkGenericCallable(List.of(), params, target.returnType(), values,
                 env, generics, self, null, Map.of(), "function " + name.name());
-        for (int i = 0; i < values.size(); i++) {
+        for (int i = 0; strictAttoEquality && i < values.size(); i++) {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
         rejectImplicitClassCallable(name.name());
@@ -18552,6 +18576,8 @@ public final class TypeChecker {
             rejectStaticClassGenericReferences(conditional.whenFalse(), classGenerics, klass, method);
         } else if (expression instanceof Ast.SpreadExpr spread) {
             rejectStaticClassGenericReferences(spread.expression(), classGenerics, klass, method);
+        } else if (expression instanceof Ast.NamedArgExpr named) {
+            rejectStaticClassGenericReferences(named.value(), classGenerics, klass, method);
         } else if (expression instanceof Ast.RuntimeCallExpr runtime) {
             for (Ast.Expr argument : runtime.arguments()) {
                 rejectStaticClassGenericReferences(argument, classGenerics, klass, method);
