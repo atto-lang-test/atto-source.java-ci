@@ -102,6 +102,7 @@ final class AttoDurableKeyedActorsGuestTest {
         volatile Throwable lateCommit;
 
         Faults(DurableActorStore real) { this.real = real; }
+        @Override public List<SavedStates> savedStates(String t, String w, String r) { return real.savedStates(t, w, r); }
         @Override public boolean exists(Address a) { return real.exists(a); }
         @Override public boolean bootstrap(Address a, Snapshot s) { return real.bootstrap(a, s); }
         @Override public Activation activate(Address a) { return real.activate(a); }
@@ -645,6 +646,123 @@ final class AttoDurableKeyedActorsGuestTest {
         String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
         String mail = assertThrows(IllegalArgumentException.class, () -> new Host(COUNTER, text, 8, null)).getMessage();
         assertTrue(mail.contains("message ABI"), mail);
+    }
+
+    private static AttoDurableKeyedActorsV1.Removed remove(Host h, String node) throws Exception {
+        return h.table.removeNode(node).get(60, TimeUnit.SECONDS);
+    }
+    private static final AttoDurableKeyedActorsV1.Removed REMOVED = new AttoDurableKeyedActorsV1.Removed(Status.OK, "");
+
+    @Test void aRunningTableGetsANewVersionAndForgetsTheOldOne() throws Exception {
+        try (Host h = new Host(version("v1"), 8)) {
+            h.tell("k", "m1", 4L);
+            h.awaitOut("k", "m1/0=4017");
+            h.table.addNode(link(h.contexts, "c", version("v2")));
+            assertThrows(IllegalArgumentException.class, () -> h.table.addNode(link(h.contexts, "c", version("v2"))));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> h.table.addNode(link(h.contexts, "d", version("v3-one-way"))))
+                    .getMessage().contains("state schema"));
+            assertEquals(java.util.Set.of("a", "b", "c"), h.table.nodes());
+            assertEquals("it owns shards or is starting an actor", remove(h, "a").reason());
+            for (int shard = 0; shard < 8; shard++) assertEquals(Status.OK, move(h, shard, "c").status());
+            assertEquals(REMOVED, remove(h, "a"));
+            assertEquals(REMOVED, remove(h, "b"));
+            assertEquals(new AttoDurableKeyedActorsV1.Removed(Status.BUSY, "it owns shards or is starting an actor"), remove(h, "c"));
+            assertThrows(IllegalArgumentException.class, () -> h.table.move(0, "a", 2));
+            assertThrows(IllegalArgumentException.class, () -> h.table.removeNode("a"));
+            h.contexts.getFirst().close(true);      // its code is gone
+            h.tell("k", "m2", 2L);
+            h.awaitOut("k", "m1/0=4017", "m2/0=6024");
+            h.tell("new", "m1", 1L);
+            await(() -> h.out("new").size() == 1);
+        }
+        open.clear();
+    }
+
+    @Test void aNodeThatWillGetAShardStays() throws Exception {
+        Host h = new Host(COUNTER, 8);
+        h.table.addNode(link(h.contexts, "c", RENAMED));
+        int shard = h.table.shardOf("k");
+        h.tell("k", "slow", -20_000_000_000L);
+        await(() -> assertDoesNotThrow(() -> h.status("k")).state() == KeyState.ACTIVE);
+        var waiting = h.table.move(shard, "c", 1);
+        await(() -> h.table.placement(shard).moving());
+        assertEquals("it owns shards or is starting an actor", remove(h, "c").reason());
+        assertFalse(waiting.isDone());
+        assertEquals(new Moved(Status.OK, 2), h.table.takeOver(shard, h.table.placement(shard).owner(), 1).get(60, TimeUnit.SECONDS));
+        assertEquals(REMOVED, remove(h, "c"));
+    }
+
+    @Test void aVersionStaysWhileSavedActorsNeedItsDowngradeBlock() throws Exception {
+        try (Host h = new Host(version("v1"), 8)) {
+            h.tell("k", "m1", 4L);
+            h.awaitOut("k", "m1/0=4017");
+            Node c = link(h.contexts, "c", version("v2"));
+            h.table.addNode(c);
+            h.table.addNode(new Node("d", c.actors(), c.executor()));
+            h.table.addNode(link(h.contexts, "e", version("v2")));
+            int shard = h.table.shardOf("k");
+            move(h, shard, "c");
+            h.tell("k", "m2", 2L);
+            h.awaitOut("k", "m1/0=4017", "m2/0=6024");
+            move(h, shard, "a");
+            assertEquals(REMOVED, remove(h, "c"));  // d and e have the same version
+            assertEquals(REMOVED, remove(h, "d"));
+            h.contexts.get(2).close(true);
+            assertEquals("1 saved actors still need its downgrade block", remove(h, "e").reason());
+            assertEquals(java.util.Set.of("a", "b", "e"), h.table.nodes());
+            assertEquals(1, h.table.convertIdle(null, 10).get(60, TimeUnit.SECONDS).converted());
+            assertEquals(REMOVED, remove(h, "e"));
+            h.tell("k", "m3", 1L);
+            h.awaitOut("k", "m1/0=4017", "m2/0=6024", "m3/0=7035");
+        }
+        open.clear();
+    }
+
+    /** Moves, first starts and removals at the same moment: no shard belongs to a node that is gone, and no message is lost. */
+    @Test void removingANodeWhileItIsInUseIsSafe() throws Exception {
+        try (Host h = new Host(COUNTER, 8)) {
+            Node c = link(h.contexts, "c", RENAMED);
+            int[] removed = new int[3];
+            int rounds = 300;
+            for (int round = 0; round < rounds; round++) {
+                int order = round % 3;
+                String key = "n" + round;
+                int shard = h.table.shardOf(key);
+                h.table.addNode(c);
+                if (order == 0) assertEquals(Status.OK, move(h, shard, "c").status());
+                CompletableFuture<Status> told = h.table.tell(key, "m1", 1L);
+                CompletableFuture<Moved> moved;
+                CompletableFuture<AttoDurableKeyedActorsV1.Removed> gone;
+                if (order == 2) {
+                    gone = h.table.removeNode("c");
+                    moved = moveOrRefuse(h, shard, "c");
+                } else {    // 0: the key's first start may still run on c. 1: the move to c is under way.
+                    moved = moveOrRefuse(h, shard, order == 0 ? "a" : "c");
+                    gone = h.table.removeNode("c");
+                }
+                boolean left = gone.get(60, TimeUnit.SECONDS).status() == Status.OK;
+                if (left) removed[order]++;
+                boolean adopted = moved.handle((m, refused) -> refused == null && m.status() == Status.OK).get(60, TimeUnit.SECONDS);
+                if (order != 0) assertFalse(left && adopted);
+                assertEquals(!left, h.table.nodes().contains("c"));
+                assertTrue(h.table.nodes().contains(h.table.placement(shard).owner()));
+                assertEquals(Status.OK, told.get(60, TimeUnit.SECONDS));
+                await(() -> h.out(key).size() == 1);
+                if (left) continue;
+                assertEquals(Status.OK, move(h, shard, "a").status());
+                while (remove(h, "c").status() == Status.BUSY) h.table.convertIdle(null, 10).get(60, TimeUnit.SECONDS);
+            }
+            System.out.println("ATTO_DURABLE_REMOVALS " + java.util.Arrays.toString(removed) + " at once of " + rounds / 3);
+        }
+        open.clear();
+    }
+
+    private static CompletableFuture<Moved> moveOrRefuse(Host h, int shard, String to) {
+        try {
+            return h.table.move(shard, to, h.table.placement(shard).epoch());
+        } catch (IllegalArgumentException alreadyGone) {
+            return CompletableFuture.failedFuture(alreadyGone);
+        }
     }
 
     private static AttoDurableCanaryV1.Policy policy(long minSaved, java.util.function.BooleanSupplier healthy) {
