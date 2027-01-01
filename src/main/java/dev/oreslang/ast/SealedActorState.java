@@ -149,6 +149,13 @@ public final class SealedActorState {
                         && method.receiver() instanceof Ast.MemberExpr field
                         && field.receiver() instanceof Ast.NameExpr owner && owner.name().equals(binder) ->
                         collectionCall(state(field), method.member(), call.arguments(), locals);
+                // Whole-number division: an operator with a name.
+                case Ast.CallExpr call when call.origin() == Ast.CallOrigin.DIRECT && !call.typeArgumentsPresent()
+                        && call.arguments().size() == 2 && call.callee() instanceof Ast.MemberExpr method
+                        && method.member().equals("div_trunc") && method.receiver() instanceof Ast.NameExpr owner
+                        && owner.name().equals("Integer") && !binder.equals("Integer") && !locals.contains("Integer") ->
+                        new Ast.CallExpr(call.callee(),
+                                call.arguments().stream().map(argument -> expression(argument, locals)).toList());
                 default -> throw unsupported(expr);
             };
         }
@@ -268,7 +275,8 @@ public final class SealedActorState {
         collectGuarded(code(actor), guarded);
         fields = fields.stream().map(field -> !guarded.contains(field.name()) ? field
                 : new Ast.FieldDecl(hiddenField(field.name()), Ast.Visibility.PRIVATE, field.bindingKind(),
-                        field.type(), field.annotations(), field.initializer(), field.mutableReferent())).toList();
+                        field.type(), field.annotations(), field.initializer(), field.mutableReferent(),
+                        field.finalDeclaration(), field.compileTimeRequired())).toList();
         return new Ast.ClassDecl(actor.name(), actor.visibility(), actor.isAbstract(), actor.actorKind(),
                 actor.genericParameters(), actor.parents(), actor.interfaces(), fields, actor.constructor(),
                 actor.methods(), actor.actorConcurrency(), List.of(), actor.annotations(),
@@ -372,6 +380,11 @@ public final class SealedActorState {
                 && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals("self")) {
             fields.add(sourceName(member.member()));
         }
+        if (node instanceof Ast.RuntimeCallExpr guard
+                && guard.operation().equals(dev.oreslang.runtime.SealedScalarState.WRITE)
+                && guard.arguments().getFirst() instanceof Ast.LambdaExpr body) {
+            collectGuardWrites(body, body.parameters().getFirst().name(), fields);
+        }
         if (node instanceof Ast.CallExpr call) {
             String name = call.callee() instanceof Ast.MemberExpr member ? member.member()
                     : call.callee() instanceof Ast.NameExpr direct ? direct.name() : null;
@@ -384,7 +397,16 @@ public final class SealedActorState {
         for (Object child : children(node)) collectAssigned(child, own, seen, fields);
     }
 
-    private static List<?> children(Object node) {
+    /** Fields a guard over the leased state region assigns, as {@code s.field}. */
+    private static void collectGuardWrites(Object node, String binder, Set<String> fields) {
+        if (node instanceof Ast.AssignExpr assign && assign.target() instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals(binder)) {
+            fields.add(member.member());
+        }
+        for (Object child : children(node)) collectGuardWrites(child, binder, fields);
+    }
+
+    static List<?> children(Object node) {
         if (node instanceof List<?> list) return list;
         if (!(node instanceof Record record) || !record.getClass().getName().startsWith("dev.oreslang.ast.")) {
             return List.of();

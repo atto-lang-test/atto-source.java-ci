@@ -678,8 +678,8 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             this.checkpoint = checkpoint.clone();
         }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
             byte[] once = checkpoint;
             checkpoint = null;
             return delegate.restoreActorState(type, Objects.requireNonNull(once, "checkpoint already used"), context);
@@ -709,6 +709,9 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
 
         @Override public ActorRuntime.ActorOwnedGuestState restoreActorState(
                 String type, byte[] snapshot, ActorRuntime.ActorContext<Object> context) throws Exception {
+            // The target could not read them, and the source must not stop for nothing.
+            if (context.upgradeReferences().map(references -> !references.isEmpty()).orElse(false))
+                throw new IllegalArgumentException("an actor that holds an ActorRef cannot move to another shard owner");
             var state = super.restoreActorState(type, snapshot.clone(), context);
             Moved moved;
             try {
@@ -719,8 +722,8 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             handoff.checkpoint = snapshot;
             return moved;
         }
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) {
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) {
             throw new IllegalStateException("a handed-off actor is never started");
         }
         @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,

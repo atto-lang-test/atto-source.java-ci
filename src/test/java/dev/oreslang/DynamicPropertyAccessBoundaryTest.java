@@ -375,7 +375,7 @@ final class DynamicPropertyAccessBoundaryTest {
                     pub val Payload payload = new Payload();
                 end
 
-                fnc read(Holder holder): int {
+                fnc read(rebind Holder holder): int {
                     const {id} = holder;
                     const key = "id";
                     val int indexed = holder[key];

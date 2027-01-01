@@ -136,7 +136,7 @@ final class ArgumentsTupleSpreadTest {
                           return 1;
                         }
 
-                        fnc bad(Box box): int {
+                        fnc bad(rebind Box box): int {
                           const args = arguments;
                           const first = consume(...args);
                           return consume(take! box);

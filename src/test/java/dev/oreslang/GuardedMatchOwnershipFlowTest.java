@@ -41,7 +41,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void falseGuardMoveMustPoisonFallbackArm() {
         rejectsMoved("""
-                fnc bad(Resource resource, int number): int {
+                fnc bad(rebind Resource resource, int number): int {
                   match number over
                     on int x when consuming_predicate(take! resource) -> {
                       return 1;
@@ -57,7 +57,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void falseGuardMoveMustPoisonNextGuard() {
         rejectsMoved("""
-                fnc bad(Resource resource, int number): int {
+                fnc bad(rebind Resource resource, int number): int {
                   match number over
                     on int x when consuming_predicate(take! resource) -> {
                       return 1;
@@ -76,7 +76,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void valueMatchFalseGuardMoveCannotLaunderOwner() {
         rejectsMoved("""
-                fnc bad(Resource resource, int number): int {
+                fnc bad(rebind Resource resource, int number): int {
                   return match number over {
                     on int x when consuming_predicate(take! resource) { return 1; }
                     on _ { return resource.id; }
@@ -88,7 +88,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void immutableGuardBorrowKeepsFallbackOwnerUsable() {
         assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(TYPES + """
-                fnc good(Resource resource, int number): int {
+                fnc good(rebind Resource resource, int number): int {
                   match number over
                     on int x when borrowed_predicate(rt borrow resource) -> {
                       return 1;
@@ -104,7 +104,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void moveInReturningArmBodyDoesNotAffectOtherPattern() {
         assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(TYPES + """
-                fnc good(Resource resource, int number): int {
+                fnc good(rebind Resource resource, int number): int {
                   match number over
                     on 0 -> {
                       let Resource moved = rt take resource;
@@ -120,7 +120,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void falseGuardMovePoisonsPostMatchFallthrough() {
         rejectsMoved("""
-                fnc bad(Resource resource, int number): int {
+                fnc bad(rebind Resource resource, int number): int {
                   match number over
                     on int x when consuming_predicate(take! resource) -> {
                       stdio.stdout.write(1);
@@ -137,7 +137,7 @@ final class GuardedMatchOwnershipFlowTest {
     @Test
     void borrowedValueMatchGuardKeepsFallbackOwnerUsable() {
         assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(TYPES + """
-                fnc good(Resource resource, int number): int {
+                fnc good(rebind Resource resource, int number): int {
                   return match number over {
                     on int x when borrowed_predicate(rt borrow resource) { return 1; }
                     on _ { return resource.id; }

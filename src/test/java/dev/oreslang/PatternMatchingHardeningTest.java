@@ -540,11 +540,11 @@ final class PatternMatchingHardeningTest {
                 define class Dog extends Animal as
                 end
 
-                fnc checked(Animal animal): Dog {
+                fnc checked(rebind Animal animal): Dog {
                   return animal as Dog;
                 }
 
-                fnc optional(Animal animal): Option<Dog> {
+                fnc optional(rebind Animal animal): Option<Dog> {
                   return animal as? Dog;
                 }
                 """)));

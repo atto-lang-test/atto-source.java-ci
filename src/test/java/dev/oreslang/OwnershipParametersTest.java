@@ -106,6 +106,9 @@ final class OwnershipParametersTest {
             "E_MOVED               | fnc f(mut P p): int { return p.v; }             | val a = new P(); val n = f(take! a); return a.v;",
             "E_MOVED               | H                                               | val a = new P(); val h = new H(take! a); return a.v;",
             "E_BORROW              | fnc f(rebind P p, rebind P q): int { return 1; } | val a = new P(); return f(a, take! a);",
+            // An unmarked parameter only borrows, so nothing can be handed over through it.
+            "E_BORROW              | fnc f(P p): int { return p.v; }                 | val a = new P(); return f(take! a);",
+            "E_BORROW              | fnc k(rebind P p): P { return p; } fnc f(P p): P { return k(take! p); } | val a = new P(); return f(a).v;",
             // Only `mut` allows writes.
             "E_MUTABILITY          | fnc f(rebind P p): void { set p.v <- 1; }       | val a = new P(); f(a); return a.v;",
             "E_MUTABILITY          | fnc f(rebind P p): P { set p.v <- 1; return p; } | val a = new P(); val q = f(take! a); return q.v;",
