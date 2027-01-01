@@ -1,4 +1,4 @@
-# compiler revision: 8b5d42626c5b8828848531426465d42fec862f4f
+# compiler revision: 398988ac3c8d9c53cf83e5cc70b3df1339df64ed
 unit	status	detail	source	guest
 actor/actor_heap	pass		8902724ee75be758	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -150,7 +150,7 @@ std/metrics	pass		91bafbc51405372a	1856f5595643aba3
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
 std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
-std/observable	pass		710e74ae767ad752	15b0f4186d96a7fe
+std/observable	pass		6e6ecbc4a579f3a9	15b0f4186d96a7fe
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	pass		8d3179b9ece46b4b	c4f528d47c45d760
