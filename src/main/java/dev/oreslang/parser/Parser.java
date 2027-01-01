@@ -552,7 +552,7 @@ public final class Parser {
                         forwarded.add(new Ast.NameExpr(formal.name()));
                     } else if (i < provided) {
                         params.add(new Ast.Param(formal.type().arguments().getFirst(), formal.name(),
-                                false, formal.mutable(), formal.consuming()));
+                                false, formal.mutable(), formal.consuming(), formal.receives()));
                         forwarded.add(new Ast.CallExpr(new Ast.NameExpr("Some"),
                                 List.of(new Ast.NameExpr(formal.name()))));
                     } else {
@@ -2755,7 +2755,7 @@ public final class Parser {
             Ast.EffectSpec effects = parseCheckedEffects();
             List<Ast.Stmt> body = parseBlock();
             return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind,
-                    generics, params, returnType, annotations, body, specs, effects), modifiers);
+                    generics, settleMutParameters(params, body), returnType, annotations, body, specs, effects), modifiers);
         }
 
         consume(LPAREN, "expected '(' after callable name or '=' for lambda-style declaration");
@@ -2840,7 +2840,7 @@ public final class Parser {
                 && returned.value() instanceof Ast.MemberExpr field
                 && field.receiver() instanceof Ast.NameExpr root) {
             Ast.Param input = params.getFirst();
-            if (!input.mutable() && !input.consuming() && !input.structural()
+            if (!input.mutable() && !input.consuming() && !input.structural() && input.receives() == null
                     && input.type() != null && !input.type().inferArguments()
                     && !input.type().mutableBorrow() && input.name().equals(root.name())) {
                 Ast.TypeRef type = input.type().isBorrow()
@@ -2850,7 +2850,7 @@ public final class Parser {
                 body = List.of(new Ast.ReturnStmt(new Ast.RuntimeCallExpr("borrow", List.of(field))));
             }
         }
-        return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, params,
+        return recordVisibility(new Ast.FunctionDecl(name, kind, modifiers.visibility, modifiers.async, modifiers.suspends, modifiers.generator, structural.enabled(), modifiers.nonLexical, modifiers.trapped, actorKind, generics, settleMutParameters(params, body),
                 returnType, annotations, body, specs, effects, lifetimeContract), modifiers);
     }
 
@@ -3416,7 +3416,7 @@ public final class Parser {
             throw error(peek(), "constructors do not declare a return type");
         }
         List<Ast.Stmt> body = parseBlock();
-        return new Ast.ConstructorDecl(mods.visibility, params, annotations, body);
+        return new Ast.ConstructorDecl(mods.visibility, settleMutParameters(params, body), annotations, body);
     }
 
     private boolean defineFollowsAfterVisibilityModifiers() {
@@ -4508,7 +4508,7 @@ public final class Parser {
                 throw error(peek(), "actor contracts accept only mtd signatures");
             advance();
             String method = consumeCallableName("expected actor contract method name");
-            if (java.util.Set.of("init", "receive", "send", "end", "endWithCleanup",
+            if (java.util.Set.of("init", "receive", "send", "end", "end_with_cleanup",
                     "tear_down", "handle_state", "on_panic", "on_throw", "on_throws",
                     "on_raise", "on_recover", "on_start", "on_stop", "on_restart").contains(method))
                 throw error(previous(), "actor contract cannot expose runtime-owned hook: " + method);
@@ -5217,7 +5217,7 @@ public final class Parser {
             body = List.of(new Ast.ReturnStmt(new Ast.RuntimeCallExpr("borrow", List.of(field))));
         }
         return new Ast.MethodDecl(name, mods.visibility, mods.isStatic, mods.isAbstract || implicitAbstract, mods.async, mods.suspends, structural.enabled(),
-                receiverType, generics, params, returnType, annotations, body, effects);
+                receiverType, generics, settleMutParameters(params, body), returnType, annotations, body, effects);
     }
 
     private String parseMethodName() {
@@ -6073,6 +6073,15 @@ public final class Parser {
         if (check(PIPE)) return List.of();
         List<Ast.Param> params = new ArrayList<>();
         do {
+            boolean rebind = loanModifier(tokens, current, "rebind") && tokens.get(current + 2).type() != PIPE;
+            if (rebind || check(MUT)) {
+                if (rebind) advance();
+                boolean writes = match(MUT);
+                Ast.TypeRef type = parsePipeParameterType();
+                String name = consume(IDENT, "expected parameter name after type").lexeme();
+                params.add(writes ? writableParameter(type, name, rebind) : rebindParameter(type, name));
+                continue;
+            }
             boolean structural = matchContextualKeyword("structural") || match(TILDE);
 
             // Explicit consuming formal `take! Foo f` (implicit-argument-borrow-v1).
@@ -6281,7 +6290,21 @@ public final class Parser {
                     throw error(peek(), "removed collection alias; '~' denotes structural typing");
                 }
             }
+            Ast.Param.Receives receives = null;
+            if (loanModifier(tokens, current, "rebind")) {
+                advance();
+                receives = Ast.Param.Receives.REBIND;
+            }
+            boolean operator = check(IDENT) && java.util.Set.of("take", "move", "borrow", "share", "copy").contains(peek().lexeme())
+                    && checkNext(BANG);
+            if (receives != null && operator) {
+                throw error(peek(), "E_SIGNATURE: ownership operators belong to call sites; "
+                        + "mark the parameter `mut` or `rebind`");
+            }
             boolean structural = matchContextualKeyword("structural") || match(TILDE);
+            if (structural && receives != null) {
+                throw error(previous(), "E_SIGNATURE: a structural parameter is a read-only view and cannot be `rebind`");
+            }
 
             // `mut Foo f`: an exclusive (writable) loan formal, the same as `borrow mut Foo f`.
             if (!structural && check(MUT) && current + 2 < tokens.size()
@@ -6291,7 +6314,7 @@ public final class Parser {
                 advance();
                 Ast.TypeRef type = parseTypeRef();
                 String name = consume(IDENT, "expected parameter name after mut type").lexeme();
-                params.add(new Ast.Param(Ast.TypeRef.borrowed(type, true), name, false, false));
+                params.add(writableParameter(type, name, receives != null));
                 continue;
             }
 
@@ -6354,6 +6377,12 @@ public final class Parser {
             if (!structural && check(IDENT) && checkNext(COLON)) {
                 String name = advance().lexeme();
                 consume(COLON, "expected ':' after compatibility parameter name");
+                if (check(MUT) || receives != null) {
+                    boolean writes = match(MUT);
+                    Ast.TypeRef type = parseTypeRef();
+                    params.add(writes ? writableParameter(type, name, receives != null) : rebindParameter(type, name));
+                    continue;
+                }
                 boolean consumingFormal = matchTakeBang(); // `f: take! Foo`
                 Ast.TypeRef type = consumingFormal ? parseEnclosedTypeRef() : enclosedType(this::parseFormalTypeRef);
                 boolean mutable = match(MUT);
@@ -6367,7 +6396,8 @@ public final class Parser {
             if (structural && mutable) {
                 throw error(previous(), "structural parameters are read-only borrowed views and cannot be 'mut'");
             }
-            Ast.Param param = new Ast.Param(type, name, structural, mutable);
+            Ast.Param param = receives != null ? rebindParameter(type, name)
+                    : new Ast.Param(type, name, structural, mutable);
             if (check(QUESTION) && adjacent(previous(), peek())) {
                 // `T? name?`: an omittable formal (callers may leave it out).
                 Token marker = advance();
@@ -6398,6 +6428,29 @@ public final class Parser {
         return java.util.Set.copyOf(allowed);
     }
 
+    /** A `mut` or `rebind mut` parameter; see settleMutParameters. */
+    private static Ast.Param writableParameter(Ast.TypeRef type, String name, boolean rebind) {
+        return new Ast.Param(Ast.TypeRef.borrowed(type, true), name, false, false)
+                .withReceives(rebind ? Ast.Param.Receives.REBIND_MUT : Ast.Param.Receives.MUT);
+    }
+
+    /** A `rebind` parameter. A built-in value such as `int` can also be assigned in the body. */
+    private static Ast.Param rebindParameter(Ast.TypeRef type, String name) {
+        boolean builtIn = type.arguments().isEmpty() && type.name().matches("[a-z][a-z0-9]*");
+        return new Ast.Param(type, name, false, builtIn).withReceives(Ast.Param.Receives.REBIND);
+    }
+
+    /**
+     * `mut T x` is an exclusive loan unless the body gives the value away with
+     * `return x` or `take! x`. Then the parameter owns it, and calls must give it up.
+     */
+    private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
+        if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
+        return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
+                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p.name())
+                ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
+    }
+
     private List<Ast.Param> applyStructuralAnnotations(List<Ast.Param> params, List<Ast.Annotation> annotations) {
         java.util.Set<String> allowed = new java.util.HashSet<>(structuralAnnotationNames(annotations));
         if (allowed.isEmpty()) return params;
@@ -6409,7 +6462,7 @@ public final class Parser {
                 throw error(previous(), "structural parameters are read-only borrowed views and cannot be 'mut'");
             }
             if (allowed.contains(param.name())) found.add(param.name());
-            result.add(new Ast.Param(param.type(), param.name(), structural, param.mutable()));
+            result.add(new Ast.Param(param.type(), param.name(), structural, param.mutable(), param.consuming(), param.receives()));
         }
         if (!found.equals(allowed)) {
             java.util.Set<String> missing = new java.util.HashSet<>(allowed);
@@ -8310,9 +8363,7 @@ public final class Parser {
                 && tokens.get(current + 1).lexeme().equals("in")) {
             String name = advance().lexeme();
             advance(); // contextual in
-            Ast.Expr iterable = parseExpression();
-            return new Ast.ForOfStmt(Ast.BindingKind.VAL, name, iterable, asyncIteration,
-                    parseLoopBody(), true);
+            return parseIteratorLoopRest(Ast.BindingKind.VAL, name, asyncIteration, true, false);
         }
         if (!match(LPAREN)) {
             if (looksLikeUnparenthesizedForOf()) {
@@ -8333,9 +8384,7 @@ public final class Parser {
                 }
                 String name = consume(IDENT, "iterator for-loop requires a binding name").lexeme();
                 consume(OF, "iterator for-loop shorthand uses 'for x of iterable'");
-                Ast.Expr iterable = parseExpression();
-                return new Ast.ForOfStmt(
-                        kind, name, iterable, asyncIteration, parseLoopBody(), mutableReferent);
+                return parseIteratorLoopRest(kind, name, asyncIteration, mutableReferent, false);
             }
 
             if (asyncIteration) {
@@ -8374,10 +8423,7 @@ public final class Parser {
                 requireForOfBindingKind(kind);
                 String name = advance().lexeme();
                 consume(OF, "expected 'of' in for-of loop");
-                Ast.Expr iterable = parseExpression();
-                consume(RPAREN, "expected ')' after for-of header");
-                return new Ast.ForOfStmt(
-                        kind, name, iterable, asyncIteration, parseLoopBody(), mutableReferent);
+                return parseIteratorLoopRest(kind, name, asyncIteration, mutableReferent, true);
             }
 
             if (asyncIteration) {
@@ -8447,6 +8493,69 @@ public final class Parser {
         Ast.Expr update = check(RPAREN) ? null : parseForUpdate();
         consume(RPAREN, "expected ')' after for header");
         return new Ast.ForStmt(initializer, condition, update, parseLoopBody());
+    }
+
+    /** The rest of an iterator loop, from its iterable on. A range there becomes a counting loop. */
+    private Ast.Stmt parseIteratorLoopRest(Ast.BindingKind kind, String name, boolean asyncIteration,
+            boolean mutableReferent, boolean parenthesized) {
+        int start = current, outerStart = loopIterableStart;
+        RangeBounds outerRange = loopRange;
+        loopIterableStart = start;
+        loopRange = null;
+        Ast.Expr iterable;
+        RangeBounds range;
+        try {
+            iterable = parseExpression();
+            range = loopRange;
+        } finally {
+            loopIterableStart = outerStart;
+            loopRange = outerRange;
+        }
+        if (range != null && iterable != range.first())
+            throw error(tokens.get(start), "a range can only be the whole iterable of a 'for' loop");
+        if (range != null && asyncIteration)
+            throw error(tokens.get(start), "'for await' cannot iterate over a range; use 'for'");
+        if (parenthesized) consume(RPAREN, "expected ')' after for-of header");
+        List<Ast.Stmt> body = parseLoopBody();
+        return range == null
+                ? new Ast.ForOfStmt(kind, name, iterable, asyncIteration, body, mutableReferent)
+                : lowerRangeLoop(kind, name, mutableReferent, range, body, start);
+    }
+
+    private record RangeBounds(Ast.Expr first, Ast.Expr last, boolean inclusive) { }
+
+    /** Token index where the iterable now being parsed begins; a range is accepted only there. */
+    private int loopIterableStart = -1;
+    private RangeBounds loopRange;
+
+    /**
+     * {@code for x in a..b} as an ordinary counting loop, so every later pass
+     * sees only statements it already knows. Each bound is evaluated once, left
+     * to right. The next value is computed only when there is one, so a range
+     * ending at the largest int does not overflow. The user's body is a block of
+     * its own: it gets a fresh binding per pass and may shadow it, and
+     * {@code continue} cannot skip the step because the step comes first.
+     */
+    private Ast.Stmt lowerRangeLoop(Ast.BindingKind kind, String name, boolean mutableReferent,
+            RangeBounds range, List<Ast.Stmt> body, int site) {
+        Ast.TypeRef integer = Ast.TypeRef.simple("int"), bool = Ast.TypeRef.simple("bool");
+        String next = "$range_next_" + site, end = "$range_end_" + site, more = "$range_more_" + site;
+        Ast.Expr nextValue = new Ast.NameExpr(next), endValue = new Ast.NameExpr(end);
+        Ast.Expr successor = new Ast.BinaryExpr("+", nextValue, new Ast.LiteralExpr(1L));
+        // next < end here, so next + 1 cannot overflow in the exclusive form.
+        Ast.Expr isLast = new Ast.BinaryExpr("==", range.inclusive() ? nextValue : successor, endValue);
+        List<Ast.Stmt> pass = List.of(
+                new Ast.BindingStmt(kind, integer, name, nextValue, mutableReferent),
+                new Ast.IfStmt(List.of(new Ast.IfBranch(isLast,
+                        List.of(new Ast.ExprStmt(new Ast.AssignExpr(new Ast.NameExpr(more), new Ast.LiteralExpr(false)))))),
+                        List.of(new Ast.ExprStmt(new Ast.AssignExpr(new Ast.NameExpr(next), successor)))),
+                new Ast.BlockStmt(body));
+        return new Ast.BlockStmt(List.of(
+                new Ast.BindingStmt(Ast.BindingKind.LET, integer, next, range.first()),
+                new Ast.BindingStmt(Ast.BindingKind.CONST, integer, end, range.last()),
+                new Ast.BindingStmt(Ast.BindingKind.LET, bool, more,
+                        new Ast.BinaryExpr(range.inclusive() ? "<=" : "<", nextValue, endValue)),
+                new Ast.ForStmt(null, new Ast.NameExpr(more), null, pass)));
     }
 
     private boolean looksLikeUnparenthesizedForOf() {
@@ -11972,8 +12081,22 @@ public final class Parser {
         }
     }
 
+    /** {@code a..b} or {@code a..=b}: below logical-or, above the ternary, and not chainable. */
+    private Ast.Expr parseLoopRange(Ast.Expr first, int start) {
+        Token dots = advance();
+        if (start != loopIterableStart)
+            throw error(dots, "a range is supported only as the iterable of a 'for' loop, as in 'for x in 1..5'");
+        boolean inclusive = check(EQUAL) && adjacent(dots, peek()) && match(EQUAL);
+        Ast.Expr last = parseLogicalOr();
+        if (check(RANGE_DOTS)) throw error(peek(), "non_associative_range: ranges cannot be chained");
+        loopRange = new RangeBounds(first, last, inclusive);
+        return first;
+    }
+
     private Ast.Expr parseConditional() {
+        int start = current;
         Ast.Expr condition = parseLogicalOr();
+        if (check(RANGE_DOTS)) return parseLoopRange(condition, start);
         if (!match(QUESTION)) return condition;
         Ast.Expr whenTrue = canonicalAttoSource && check(LBRACE)
                 ? parseSingleResultTernaryBlock() : parseAssignment();
@@ -12060,7 +12183,7 @@ public final class Parser {
             expr = new Ast.BinaryExpr("^^", expr, parseBitwiseAnd());
         }
         if (matchSingleOperator(CARET)) throw error(previous(),
-                "'^' is reserved and is not AttoLang source syntax; use a ^^ b or Integer.bitXor(a, b)");
+                "'^' is reserved and is not AttoLang source syntax; use a ^^ b or Integer.bit_xor(a, b)");
         return expr;
     }
 
