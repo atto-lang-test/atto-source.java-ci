@@ -19,6 +19,7 @@ public final class TenantVmHost implements AutoCloseable {
     private final TenantVmCore.Handle handle;
     private final AtomicBoolean closed = new AtomicBoolean(); // the handle itself stays open while a tenant uses it
     private final Cleaner.Cleanable cleanable;
+    private final BesideGuests besideGuests;
 
     /**
      * @param corePath absolute path of libtenantvm. A process can use only one.
@@ -26,11 +27,25 @@ public final class TenantVmHost implements AutoCloseable {
      * @param maxTenants tenants that can be open at once
      */
     public TenantVmHost(Path corePath, int carriers, int maxTenants) {
+        this(corePath, carriers, maxTenants, CoreScheduling.OFF);
+    }
+
+    /** As {@link #TenantVmHost(Path, int, int)}, and says what may run beside a guest. */
+    public TenantVmHost(Path corePath, int carriers, int maxTenants, CoreScheduling coreScheduling) {
+        Objects.requireNonNull(coreScheduling);
         if (carriers <= 0 || maxTenants <= 0) throw new IllegalArgumentException("carriers and maxTenants must be positive");
         core = TenantVmCore.use(corePath);
-        handle = core.hostNew(carriers, maxTenants);
-        if (handle == null) throw new IllegalStateException("the tenant-VM core could not start");
+        handle = core.hostNew(carriers, maxTenants, coreScheduling);
+        if (handle == null)
+            throw new IllegalStateException("the tenant-VM core could not start"
+                    + (coreScheduling == CoreScheduling.REQUIRED ? ", or this system cannot schedule cores" : ""));
         cleanable = CLEANER.register(this, handle::release);
+        besideGuests = core.besideGuests(handle);
+    }
+
+    /** As it was when the host started. */
+    public BesideGuests besideGuests() {
+        return besideGuests;
     }
 
     /**
