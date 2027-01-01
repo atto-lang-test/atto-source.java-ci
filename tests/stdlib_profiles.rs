@@ -24,7 +24,7 @@ const BACKENDS: [&str; 14] = [
     "atto", "cranelift", "forge", "hdl", "java", "js", "llvm", "mini", "net", "realtime", "rs",
     "rust", "wasm", "wasmtime",
 ];
-const FEATURES: [&str; 10] = [
+const FEATURES: [&str; 12] = [
     "classes",
     "mutable_receivers",
     "exceptions",
@@ -33,6 +33,8 @@ const FEATURES: [&str; 10] = [
     "refinement_types",
     "int64_exact",
     "collections_closures",
+    "extension_methods",
+    "function_values",
     "hot_code_loading",
     "actor_runtime",
 ];
@@ -211,8 +213,16 @@ fn detected(src: &str) -> BTreeSet<&'static str> {
     if code.contains("define dimension") || code.contains("define unit") {
         d.insert("quantity_declarations");
     }
+    // A parameter that takes a function. It can be called, but a unit that only
+    // does that keeps nothing, so `core` may have it.
+    if code.contains("(fnc(") || code.contains("Fnc<") {
+        d.insert("function_values");
+    }
     if code.contains("where self") {
         d.insert("refinement_types");
+    }
+    if code.contains("extension mtd (") {
+        d.insert("extension_methods");
     }
     // Above 2^53 a double-backed integer is no longer exact.
     // Literal scanning cannot infer the range of arithmetic expressions.
@@ -222,7 +232,8 @@ fn detected(src: &str) -> BTreeSet<&'static str> {
     d
 }
 
-const DETECTABLE: [&str; 7] = [
+const DETECTABLE: [&str; 9] = [
+    "extension_methods",
     "classes",
     "mutable_receivers",
     "exceptions",
@@ -230,6 +241,7 @@ const DETECTABLE: [&str; 7] = [
     "quantity_declarations",
     "refinement_types",
     "int64_exact",
+    "function_values",
 ];
 
 fn stdlib_files(dir: &Path, base: &Path, out: &mut BTreeSet<String>) {
@@ -344,8 +356,9 @@ fn detectable_feature_tags_match_the_source() {
     for (p, m) in &c.modules {
         let found = detected(&read(&root().join(p)));
         for f in DETECTABLE {
-            if f == "int64_exact" && m.requires.contains(f) && !found.contains(f) {
-                // A semantic requirement may exceed the lexical lower bound.
+            if ["int64_exact", "classes"].contains(&f) && m.requires.contains(f) && !found.contains(f) {
+                // A semantic requirement may exceed the lexical lower bound: a unit
+                // whose parameters are interfaces needs classes but declares none.
                 // This is conservative admission, not a claim of guest support.
                 continue;
             }
@@ -529,11 +542,18 @@ fn mini_excludes_specialized_domains() {
         "stdlib/actor/deployment.atto",
         "stdlib/actor/perf_ids.atto",
         "stdlib/actor/policy.atto",
+        "stdlib/alloc/incremental/zset_int.atto",
+        "stdlib/alloc/string_methods.atto",
         "stdlib/core/canary_control.atto",
         "stdlib/core/deploy_receipt.atto",
         "stdlib/core/deploy_route.atto",
+        "stdlib/core/deploy_upgrade.atto",
         "stdlib/core/fp64_storage.atto",
+        "stdlib/core/incremental/count_delta.atto",
+        "stdlib/core/incremental/preflight.atto",
+        "stdlib/core/incremental/single_key_transaction.atto",
         "stdlib/core/incremental_scalar.atto",
+        "stdlib/core/int_methods.atto",
         "stdlib/core/measure-derived-linear.atto",
         "stdlib/core/measure.atto",
         "stdlib/core/shard_route.atto",
@@ -549,14 +569,10 @@ fn mini_excludes_specialized_domains() {
         "stdlib/core/time_index_strided_storage.atto",
         "stdlib/core/time_index_tree_coordinates.atto",
         "stdlib/core/timeseries_bounds.atto",
+        "stdlib/core/zset_weights.atto",
         "stdlib/std/compute.atto",
-        "stdlib/std/incremental/count_delta.atto",
-        "stdlib/std/incremental/preflight.atto",
-        "stdlib/std/incremental/single_key_transaction.atto",
-        "stdlib/std/incremental/zset_int.atto",
-        "stdlib/std/zset_weights.atto",
     ]);
-    for p in ["stdlib/core/num.atto", "stdlib/alloc/stats.atto", "stdlib/std/io.atto", "stdlib/std/net/udp.atto"] {
+    for p in ["stdlib/core/num.atto", "stdlib/alloc/stats.atto", "stdlib/std/io.atto", "stdlib/core/net/udp.atto"] {
         assert!(mini.contains(p), "mini must retain general-purpose module {p}");
     }
     for p in missing {
@@ -607,6 +623,14 @@ fn detector_ignores_comments_and_strings() {
     assert!(!d.contains("int64_exact"), "2^53 itself is still exact");
     let d = detected("fnc u32_x() -> int { return 1; }\n");
     assert!(d.is_empty(), "digits inside identifiers are not literals");
+}
+
+#[test]
+fn detector_recognizes_extension_methods() {
+    let d = detected("pub extension mtd (int self) is_even(): bool { return true; }\n");
+    assert!(d.contains("extension_methods"));
+    let d = detected("// extension mtd (int self)\npub mtd (Box self) get(): int { return 1; }\n");
+    assert!(d.is_empty(), "{d:?}");
 }
 
 #[test]
@@ -763,7 +787,7 @@ fn declared_functions(source: &str) -> BTreeSet<String> {
             !hidden
         })
         .filter_map(|line| line.trim_start().strip_prefix("pub "))
-        .filter_map(|rest| match rest.strip_prefix("mtd (") {
+        .filter_map(|rest| match rest.trim_start_matches("extension ").strip_prefix("mtd (") {
             Some(method) => method.split_once(')').map(|(_, name)| name),
             None => Some(rest.trim_start_matches("static ").trim_start_matches("fnc ")),
         })

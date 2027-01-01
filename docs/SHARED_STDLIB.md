@@ -18,7 +18,7 @@ mechanics.
    one upstream pin and a nonempty `units` list.
    * `source` is `stdlib/<layer>/<unit>.atto` or, for a domain group,
      `stdlib/<layer>/<domain>/<unit>.atto` (for example
-     `stdlib/core/policy/mem.atto` or `stdlib/std/net/udp.atto`). The layer
+     `stdlib/core/policy/mem.atto` or `stdlib/core/net/udp.atto`). The layer
      always comes first. Names are lowercase identifiers of at most 64 bytes.
    * `output` is the compiler's existing path for the unit under its
      `stdlib/`, `library/`, `core/`, or `alloc/` tree, with the same file name
@@ -110,7 +110,10 @@ not a library: the workflow builds the units under `linked` with `attoc-c` from
 `ratio` counts code lines (non-blank, not a `//` comment) in the compiler's
 library roots. Lines that come verbatim from a pinned,
 non-variant unit are shared. Everything else is backend-local, including
-extension bodies and whole-file variants. A checkout whose lock does not
+extension bodies and whole-file variants. Test programs are not library code
+and are left out: files in a `tests`, `fixtures` or `testdata` folder, and
+files named `guest_*`. The report gives their number as `test_programs`.
+`audit` leaves out the same files, and `experimental` folders. A checkout whose lock does not
 verify has no ratio. `--min` fails the run below a floor. `--list N` prints the
 largest backend-local files, which is the hoisting worklist.
 

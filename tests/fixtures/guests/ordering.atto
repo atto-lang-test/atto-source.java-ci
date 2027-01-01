@@ -12,17 +12,17 @@ define pub class DigitHash implements ordering.Hasher<int> as
 end
 
 // These know only the interfaces.
-fnc sign(borrow! ordering.Order<int> rule, int left, int right): int {
+fnc sign(ordering.Order<int> rule, int left, int right): int {
   val int answer = rule.order(left, right);
   if answer < 0 do return -1; fi
   if answer > 0 do return 1; fi
   return 0;
 }
-fnc same(borrow! ordering.Equality<int> rule, int left, int right): bool { return rule.same(left, right); }
-fnc hash_of(borrow! ordering.Hasher<int> rule, int value): int { return rule.hash_of(value); }
+fnc same(ordering.Equality<int> rule, int left, int right): bool { return rule.same(left, right); }
+fnc hash_of(ordering.Hasher<int> rule, int value): int { return rule.hash_of(value); }
 
 // Checks the laws of an order for every triple in -3..3 and a few larger values.
-fnc lawful(borrow! ordering.Order<int> rule): bool {
+fnc lawful(ordering.Order<int> rule): bool {
   let mut Array<int> values = new Array<int>();
   for (let int i = -3; i < 4; set i <- i + 1) do values.add(i); done
   values.add(13);

@@ -1,4 +1,4 @@
-// Byte helpers for hosted programs. No I/O.
+// Byte helpers. No I/O.
 // Equality stops at the first difference: it is NOT constant-time, so never
 // use it for secrets.
 import module io from "atto.core/io";

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::{
-    fail, git, git_line, is_git_hash, load_lock, prepare, verify, Error, Mode, Result,
-    LIBRARY_ROOTS, LOCK,
+    fail, git, git_line, is_git_hash, is_test_program, load_lock, prepare, verify, Error, Mode,
+    Result, LIBRARY_ROOTS, LOCK,
 };
 
 const LAYERS: [&str; 5] = ["core", "alloc", "std", "actor", "total"];
@@ -57,9 +57,8 @@ fn layer(path: &str) -> Option<&'static str> {
     let (_, suffix) = relative.rsplit_once('.')?;
     if !matches!(suffix, "atto" | "ores")
         || !LIBRARY_ROOTS.contains(&root)
-        || relative
-            .split('/')
-            .any(|part| matches!(part, "tests" | "fixtures" | "testdata" | "experimental"))
+        || is_test_program(path)
+        || relative.split('/').any(|part| part == "experimental")
     {
         return None;
     }

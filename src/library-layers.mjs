@@ -107,6 +107,30 @@ export function lexAtto(source){
   return out;
 }
 const at=(t,i)=>t[i]?.value;
+// core may borrow an array, so `Array<T> name` is admitted as a parameter of a
+// named function, also with `mut`. Every other use could create, keep or return one
+// (atto-spec 2026-12-31-core-borrowed-arrays).
+function isBorrowedArrayParameter(t,i){
+  let end=i+1,depth=0;
+  if(at(t,end)!=='<')return false;
+  do{
+    const v=at(t,end++);
+    if(v==='<')depth++;
+    else if(v==='>')depth--;
+    else if(v===undefined||!(t[end-1].kind==='word'||v===','))return false;
+  }while(depth);
+  if(t[end]?.kind!=='word'||![',',')'].includes(at(t,end+1)))return false;
+  let open=i-1;
+  if(at(t,open)==='mut')open--;
+  if(!['(',','].includes(at(t,open)))return false;
+  for(let nested=0;;open--){
+    const v=at(t,open);
+    if(v===undefined||[';','{','}'].includes(v))return false;
+    if(v===')')nested++;
+    else if(v==='('&&nested--===0)break;
+  }
+  return t[open-1]?.kind==='word'&&at(t,open-2)==='fnc';
+}
 export function inspectAtto(source,layer){
   if(!Object.hasOwn(PROFILES,layer))FAIL('E_LIBRARY_MANIFEST','unknown layer');
   const t=lexAtto(source), imports=[];
@@ -139,7 +163,7 @@ export function inspectAtto(source,layer){
       FAIL('E_LIBRARY_HOST','foreign/host entrypoint in portable source');
     if(layer!=='std' && isWord){
       if(w==='using'&&next==='io')FAIL('E_LIBRARY_HOST','host I/O effect in freestanding layer');
-      if(['stdio','process','filesystem','socket','thread','net','os','std','wasi','libc','java','dotnet'].includes(w)
+      if(['stdio','stdin','stdout','stderr','env','fs','process','filesystem','socket','thread','net','os','std','wasi','libc','java','dotnet'].includes(w)
          && (next==='.' || (next===':' && at(t,i+2)===':')))FAIL('E_LIBRARY_HOST','host namespace '+w);
       if(w==='std'&&next==='.' )FAIL('E_LIBRARY_HOST','std reference');
       if(w==='System'&&next==='.')FAIL('E_LIBRARY_HOST','host system reference');
@@ -154,7 +178,7 @@ export function inspectAtto(source,layer){
     if(layer==='core' && isWord){
       if(w==='new')FAIL('E_LIBRARY_ALLOCATION','new in core');
       if(w==='alloc'&&next==='.')FAIL('E_LIBRARY_ALLOCATION','alloc namespace in core');
-      if(['Array','List','Map','Set','Box','Arc','String'].includes(w) && t[i].kind==='word')
+      if(['Array','List','Map','Set','Box','Arc','String'].includes(w) && !(w==='Array' && isBorrowedArrayParameter(t,i)))
         FAIL('E_LIBRARY_ALLOCATION','potential heap-backed '+w+' in core');
     }
   }

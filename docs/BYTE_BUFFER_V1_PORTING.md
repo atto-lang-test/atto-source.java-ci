@@ -1,6 +1,6 @@
 # ByteBuffer v1 — canonical Atto library implementation boundary
 
-**Status (2026-12-31):** `alloc/byte_region`, `std/buffer`, `alloc/string_builder`, `std/string_builder` and `std/byte_ops` are ordinary Atto code and need nothing special from a compiler. Their guest programs in `tests/fixtures/guests` run on Java and Cranelift; `contracts/stdlib-guests-v1/results` holds the recorded runs.
+**Status (2026-12-31):** `alloc/byte_region`, `std/buffer`, `alloc/string_builder`, `std/string_builder` and `core/byte_ops` are ordinary Atto code and need nothing special from a compiler. Their guest programs in `tests/fixtures/guests` run on Java and Cranelift; `contracts/stdlib-guests-v1/results` holds the recorded runs.
 
 `ByteRegion` keeps eight bytes in each `int` of an `Array<int>`, so the actor's heap and quota account for them. The sealed `OwnedBytes` type described below is optional: a compiler may add it later as faster storage behind the same methods.
 

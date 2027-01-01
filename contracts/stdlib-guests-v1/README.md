@@ -27,11 +27,18 @@ cargo run --manifest-path tools/atto-guests/Cargo.toml -- run --backend rs \
   --revision <compiler commit> --out /tmp/rs.tsv
 ```
 
+By default the unit's text becomes part of the program, so the results say what the compiler can
+compile. With `--library built-in` the program instead imports the unit from the compiler
+(`import module map from "atto.alloc/map";`), as a user's program does. Use it to check that a unit
+can also be imported. The recorded results are made without this option.
+
 `backends.tsv` says how each compiler builds and runs a program. For Java the compiler is
 `java -cp <classes and jars> dev.oreslang.launcher.OresMain`. For LLVM it is
 `env ORESLANG_LLVMC=<oreslang-llvmc> ORES_NO_GC_IR_AUDIT=<audit tool> bash <atto-source.llvm>/scripts/compile-aot.sh`.
 `llvm-nominal` is the other compiler in that repository, the one that compiles classes and interfaces:
 `env CC=<clang from LLVM 22> sh <atto-source.llvm>/scripts/compile-nominal-aot.sh <atto-llvm>`.
+`rs-nominal` is the compiler in `nominal/wasm` of atto-source.rs, which also compiles classes and interfaces. Run it like `rs`,
+with `atto-nominal-wasm` as the compiler.
 `graal` is run like Java, with the classes from atto-source.graal.
 For Cranelift it is `env ATTO_NATIVE_RUNTIME=<runtime> sh <atto-source.cranelift>/scripts/compile-nominal-aot.sh <orescranelift>`,
 where the runtime is `src/main/cpp/oreslang/runtime` in atto-source.llvm.
