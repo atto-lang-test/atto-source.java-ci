@@ -222,7 +222,8 @@ endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log
   write again.
 - **One process per directory:** a second one does not start. So several processes
   of one service need one directory each.
-- Saved actors are not part of this yet.
+- **Saved actors** (`AttoDurableDeployTargetV1`) take part too. What they saved
+  survives anyway, see [DURABLE_KEYED_ACTORS_V1](runtime/DURABLE_KEYED_ACTORS_V1.md).
 
 The path has not been run in a Native Image.
 
