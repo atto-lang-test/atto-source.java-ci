@@ -5859,6 +5859,8 @@ public final class Parser {
         Token token = input.get(at);
         if (token.type() != IDENT || !spelling.equals(token.lexeme())) return false;
         Token.Type next = input.get(at + 1).type();
+        // `rebind (int, Job) pair` and `rebind { job: Job } box`.
+        if (spelling.equals("rebind") && (next == LPAREN || next == LBRACE)) return true;
         // Preserve nominal types named byval/rebind and name-first parameters.
         if (next != IDENT && next != MUT) return false;
         Token.Type after = input.get(at + 2).type();
