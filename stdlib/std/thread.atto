@@ -70,15 +70,26 @@ define module thread_api as
     return outstanding(admitted, finished) == 0;
   }
 
-  // May one more thread start? 0=yes, anything else is the reason for no:
+  // A thread may have a name of 1 to 15 bytes, the longest Linux keeps.
+  pub fnc name_bytes_valid(int bytes): bool {
+    return bytes >= 1 && bytes <= 15;
+  }
+
+  // A stack is 256 KiB to 1 GiB. A size outside that is refused, never changed
+  // to one that fits.
+  pub fnc stack_bytes_valid(int bytes): bool {
+    return bytes >= 262144 && bytes <= 1073741824;
+  }
+
+  // May a created thread run? 0=yes, anything else is the reason for no:
   // 1=the bound leaves no room beside the threads already running, 2=the
   // counts or the quota are invalid, 3=the quota is used up, 4=the capture is
   // not an owned move, 5=a captured value may not cross threads (not Send).
   // The caller counts as a running thread, so a bound of 1 never admits one.
-  // On a refusal the caller keeps everything it meant to move.
+  // A refused thread never runs, and what it was given is released.
   // Decide and count in one atomic step, or two callers can both get the last
   // place.
-  pub fnc spawn_refusal(int max_threads_per_space, int quota, int admitted, int finished, int capture_mode, bool sendable): int {
+  pub fnc run_refusal(int max_threads_per_space, int quota, int admitted, int finished, int capture_mode, bool sendable): int {
     if capture_admissible(capture_mode) == false do return 4; fi
     if sendable == false do return 5; fi
     if quota < 0 || counts_valid(admitted, finished) == false || admitted == 2147483647 do return 2; fi
