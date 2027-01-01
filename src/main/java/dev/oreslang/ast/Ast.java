@@ -246,7 +246,15 @@ public final class Ast {
     public record ExternalActorMethodDecl(
             String actorName, String receiverName, String name,
             Visibility visibility, List<Param> parameters,
-            TypeRef returnType, List<Stmt> body) implements Decl {
+            TypeRef returnType, List<Stmt> body,
+            boolean runtimeExternal) implements Decl {
+        // Compatibility constructor: unmarked methods are NOT runtime ingress.
+        public ExternalActorMethodDecl(
+                String actorName, String receiverName, String name,
+                Visibility visibility, List<Param> parameters,
+                TypeRef returnType, List<Stmt> body) {
+            this(actorName, receiverName, name, visibility, parameters, returnType, body, false);
+        }
         public ExternalActorMethodDecl {
             if (actorName == null || actorName.isBlank()
                     || receiverName == null || receiverName.isBlank()
@@ -548,9 +556,29 @@ public final class Ast {
         }
     }
 
-    /** A source generic name and its optional compile-time default type. */
-    public record GenericParameter(String name, TypeRef defaultType) {
+    /**
+     * A source generic name, its optional compile-time default type and its
+     * optional bound. {@code Sendable} is the only bound: a compiler witness
+     * checked at every call, never a guest interface.
+     */
+    public record GenericParameter(String name, TypeRef defaultType, String bound) {
+        public static final String SENDABLE = "Sendable";
+
+        public GenericParameter(String name, TypeRef defaultType) { this(name, defaultType, null); }
+
+        public boolean sendable() { return SENDABLE.equals(bound); }
+
+        /** The names a body may treat as task-safe. */
+        public static java.util.Set<String> sendableNames(List<GenericParameter> specs) {
+            return specs.stream().filter(GenericParameter::sendable).map(GenericParameter::name)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        }
+
         public GenericParameter {
+            if (bound != null && !bound.equals(SENDABLE)) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: generic bound '" + bound
+                        + "' on '" + name + "' is not supported; the only bound is Sendable");
+            }
             if (name == null || name.isBlank() || name.equals("_") || name.startsWith("$")) {
                 throw new IllegalArgumentException("invalid generic parameter name");
             }
@@ -741,7 +769,28 @@ public final class Ast {
      * omitted, NOT that it permits arbitrary messages. Supervisor CONTROL
      * messages are outside both contracts.
      */
-    public record ActorMessageContract(TypeRef receives, TypeRef sends) {
+    public record ActorMessageContract(TypeRef receives, TypeRef sends, List<String> initInts) {
+        public ActorMessageContract {
+            initInts = List.copyOf(initInts);
+        }
+        public ActorMessageContract(TypeRef receives, TypeRef sends) {
+            this(receives, sends, List.of());
+        }
+        /** First slice admits a single unconditional immutable take at startup entry. */
+        public static BindingStmt startupBinding(MethodDecl method) {
+            if (!method.name().equals("on_start") || method.body().isEmpty()
+                    || !(method.body().getFirst() instanceof BindingStmt binding)
+                    || binding.kind() == BindingKind.LET || binding.declaredType() != null
+                    || !(binding.initializer() instanceof CallExpr call)
+                    || call.typeArgumentsPresent() || !call.arguments().isEmpty()
+                    || !(call.callee() instanceof MemberExpr member)
+                    || !member.member().equals("take_init")
+                    || !member.receiver().equals(new NameExpr("self"))) {
+                throw new IllegalArgumentException(
+                        "E_INIT_TAKE: on_start must begin with const data = self.take_init()");
+            }
+            return binding;
+        }
         public static ActorMessageContract unspecified() {
             return new ActorMessageContract(null, null);
         }
@@ -1026,12 +1075,26 @@ public final class Ast {
             TypeRef type,
             List<Annotation> annotations,
             Expr initializer,
-            boolean mutableReferent) implements Decl {
+            boolean mutableReferent,
+            boolean finalDeclaration,
+            boolean compileTimeRequired) implements Decl {
         public FieldDecl { annotations = List.copyOf(annotations); }
+        /** Keep explicit-final metadata separate from legacy val bindings. */
+        public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type,
+                         List<Annotation> annotations, Expr initializer,
+                         boolean mutableReferent, boolean finalDeclaration) {
+            this(name, visibility, bindingKind, type, annotations, initializer,
+                    mutableReferent, finalDeclaration, false);
+        }
+        /** Legacy val is fixed, but only the explicit final spelling seals inheritance. */
+        public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type,
+                         List<Annotation> annotations, Expr initializer, boolean mutableReferent) {
+            this(name, visibility, bindingKind, type, annotations, initializer, mutableReferent, false, false);
+        }
         public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type,
                          List<Annotation> annotations, Expr initializer) {
             this(name, visibility, bindingKind, type, annotations, initializer,
-                    bindingKind == BindingKind.VAL);
+                    bindingKind == BindingKind.VAL, false, false);
         }
         public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type, Expr initializer) {
             this(name, visibility, bindingKind, type, List.of(), initializer);
@@ -1754,7 +1817,7 @@ public final class Ast {
     public sealed interface Expr permits LiteralExpr, NameExpr, BinaryExpr, UnaryExpr, AssignExpr, ConditionalExpr, WithExpr, ClosedRecurExpr,
             MatchExpr, TypeTestExpr, PatternTestExpr, CastExpr, CaptureExpr, SpreadExpr, NamedArgExpr,
             CallExpr, RuntimeCallExpr, MemberExpr, IndexExpr, NewExpr, AwaitExpr, TaskExpr, TrapExpr, ChannelOpExpr, DynamicSelectExpr, SelectExpr,
-            ListExpr, TupleExpr, ObjectExpr, LambdaExpr, LocalAggregateConstructExpr,
+            ListExpr, ComprehensionExpr, TupleExpr, ObjectExpr, LambdaExpr, LocalAggregateConstructExpr,
             TypedEmptyAggregateExpr, ContextualEmptyMapExpr, MapLiteralExpr { }
 
     /** Statically named local aggregate constructor; not a dynamic object allocation.
@@ -2923,6 +2986,34 @@ public final class Ast {
             Expr cases) implements Expr {
         public DynamicSelectExpr {
             if (cases == null) throw new IllegalArgumentException("dynamic select requires a case collection");
+        }
+    }
+
+    // A body is syntax owned by the comprehension, never a free-standing
+    // expression or an argument list. Only the clause operands are expressions.
+    public sealed interface CompQualifier permits CompFor, CompWhen {}
+    public record CompFor(String binder, Expr source) implements CompQualifier {}
+    public record CompWhen(Expr predicate) implements CompQualifier {}
+    public record CompProjection(Expr value) {}
+    public record CompBody(List<CompQualifier> qualifiers, CompProjection projection) {
+        public CompBody {
+            qualifiers = List.copyOf(qualifiers);
+            if (qualifiers.isEmpty() || !(qualifiers.getFirst() instanceof CompFor))
+                throw new IllegalArgumentException("comprehension requires an initial generator");
+            java.util.Objects.requireNonNull(projection);
+        }
+    }
+
+
+    public enum ComprehensionForm { LIST_BANG, QUALIFIED_BANG, QUALIFIED_CALL }
+
+    /** Coordinates refer to the initial list or std token. */
+    public record ComprehensionExpr(ComprehensionForm form, CompBody body,
+                                    int line, int column) implements Expr {
+        public ComprehensionExpr {
+            java.util.Objects.requireNonNull(form);
+            java.util.Objects.requireNonNull(body);
+            if (line < 1 || column < 1) throw new IllegalArgumentException("invalid comprehension location");
         }
     }
 

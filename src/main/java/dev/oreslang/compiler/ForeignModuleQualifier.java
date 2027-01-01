@@ -153,7 +153,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef defaultType = qualifyType(node.defaultType(), scope);
         if (defaultType == node.defaultType()) return node;
         return new Ast.GenericParameter(node.name(),
-                defaultType);
+                defaultType, node.bound());
     }
 
     private Ast.EffectSpec rewriteEffectSpec(Ast.EffectSpec node, Set<String> scope) {
@@ -209,7 +209,9 @@ final class ForeignModuleQualifier {
                 type,
                 node.annotations(),
                 node.initializer(),
-                node.mutableReferent());
+                node.mutableReferent(),
+                node.finalDeclaration(),
+                node.compileTimeRequired());
     }
 
     private Ast.ConstructorDecl rewriteConstructorDecl(Ast.ConstructorDecl node, Set<String> scope) {
@@ -269,8 +271,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef sends = qualifyType(node.sends(), scope);
         if (receives == node.receives()
                 && sends == node.sends()) return node;
-        return new Ast.ActorMessageContract(receives,
-                sends);
+        return new Ast.ActorMessageContract(receives, sends, node.initInts());
     }
 
     private Ast.ClassDecl rewriteClassDecl(Ast.ClassDecl node, Set<String> outer) {

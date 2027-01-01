@@ -923,7 +923,7 @@ public final class IncrementalCompiler {
             "int", "uint", "float", "decimal", "complex", "bool", "String", "void",
             "Object", "List", "Map", "Tuple", "FixedArray", "Option", "Result", "Future",
             "Iterator", "AsyncIterator", "IteratorResult", "Generator", "AsyncGenerator",
-            "Channel", "SelectCase", "SelectSet", "SelectResult", "Fnc");
+            "Channel", "SelectCase", "SelectSet", "SelectResult", "Fnc", "Sendable");
 
     private static void validatePortableImportedContract(
             Ast.InterfaceDecl contract,
@@ -1225,12 +1225,13 @@ public final class IncrementalCompiler {
         return out.toString();
     }
 
-    /** Generic defaults are public source-ABI, even when execution is erased. */
+    /** Generic defaults and bounds are public source-ABI, even when execution is erased. */
     private static void appendGenericSpecs(
             StringBuilder abi, List<Ast.GenericParameter> specs) {
         abi.append('<');
         for (Ast.GenericParameter spec : specs) {
             abi.append(spec.name());
+            if (spec.bound() != null) abi.append(':').append(spec.bound());
             if (spec.defaultType() != null) {
                 abi.append('=').append(typeRef(spec.defaultType()));
             }

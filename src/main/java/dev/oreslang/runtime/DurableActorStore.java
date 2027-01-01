@@ -5,8 +5,9 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Experimental persistence port for future durable actors. No implementation is
- * installed by ActorRuntime yet. Storage drivers must provide atomic fencing,
+ * Experimental persistence port for durable actors, used by
+ * {@link AttoDurableKeyedActorsV1}. ActorRuntime itself installs no
+ * implementation. Storage drivers must provide atomic fencing,
  * inbox consumption, state CAS and outbox creation in ONE transaction.
  * Events and durable timers are deliberately outside this v0 API until their
  * typed payload and cancellation semantics are specified.
@@ -81,10 +82,20 @@ public interface DurableActorStore {
      * A turn is already computed under an actor-wide execution lease.
      * The store must reject old epochs, incompatible expected version,
      * and previously consumed delivery IDs.
+     *
+     * @param convertedFrom the code generation of the stored snapshot if this
+     *     turn replaces it with one of another, else null. A store that does not
+     *     support that must refuse the turn.
      */
     record Turn(Address address, long epoch, long expectedStateVersion,
                 String consumedDeliveryId, Snapshot nextSnapshot,
-                List<Outbound> outgoing) {
+                List<Outbound> outgoing, String convertedFrom) {
+        /** A turn that keeps the stored snapshot's code generation. */
+        public Turn(Address address, long epoch, long expectedStateVersion, String consumedDeliveryId,
+                    Snapshot nextSnapshot, List<Outbound> outgoing) {
+            this(address, epoch, expectedStateVersion, consumedDeliveryId, nextSnapshot, outgoing, null);
+        }
+
         public Turn {
             Objects.requireNonNull(address, "address");
             if (epoch <= 0 || expectedStateVersion < 0 || expectedStateVersion == Long.MAX_VALUE) {
@@ -105,6 +116,15 @@ public interface DurableActorStore {
             }
         }
     }
+
+    /** How many actors were saved by one code generation, and the state of one of them. */
+    record SavedStates(String codeGeneration, long actors, byte[] sample) { }
+
+    /**
+     * How many messages that wait to run start with the same payload byte, and
+     * the greatest of their payloads, compared as unsigned bytes.
+     */
+    record WaitingMessages(long messages, byte[] greatest) { }
 
     /**
      * A leased, revision-specific request to wake an actor placement.
@@ -152,6 +172,26 @@ public interface DurableActorStore {
      */
     default boolean releaseActivationWake(WakeClaim claim) {
         throw new UnsupportedOperationException("durable activation wake claims are not supported");
+    }
+
+    /** Whether the actor was ever provisioned here. A read or decode failure throws; it is not "no". */
+    default boolean exists(Address address) {
+        throw new UnsupportedOperationException("durable actor lookup is not supported");
+    }
+
+    /** The stored actors with this address prefix, by code generation. Only reads. */
+    default List<SavedStates> savedStates(String tenantId, String workflowId, String runId) {
+        throw new UnsupportedOperationException("durable actor summaries are not supported");
+    }
+
+    /** The unconsumed messages of the actors with this address prefix, by first payload byte. Only reads. */
+    default List<WaitingMessages> waitingMessages(String tenantId, String workflowId, String runId) {
+        throw new UnsupportedOperationException("durable actor summaries are not supported");
+    }
+
+    /** Provision an actor with its initial state. False, and no change, if it already exists. */
+    default boolean bootstrap(Address address, Snapshot initial) {
+        throw new UnsupportedOperationException("durable actor provisioning is not supported");
     }
 
     /** Atomically increments a persisted activation epoch before admitting guest work. */

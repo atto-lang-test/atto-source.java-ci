@@ -122,6 +122,18 @@ public final class OresContext implements AutoCloseable {
         return env.asGuestValue(value);
     }
 
+    // Set once and never cleared. A guard enters guest values only through a
+    // mutex member or a host channel/future; actor transport rejects guards.
+    private volatile boolean mutexUsed;
+
+    /** Call before this context's guest code can receive a mutex guard. */
+    public void recordMutexUse() { mutexUsed = true; }
+
+    /** False when no value of this context's guest code can hold a live guard. */
+    public boolean mayHoldMutexGuards() {
+        return mutexUsed && OresMutex.mayHaveLiveGuards();
+    }
+
     /** Recover only supported runtime handles from an allowlisted host call. */
     public Object unwrapHostRuntimeValue(Object value) {
         requireCapability(IsolatePolicy.Capability.JAVA_INTEROP, "Java runtime handle conversion");
@@ -129,7 +141,10 @@ public final class OresContext implements AutoCloseable {
             Object host = env.asHostObject(value);
             if (host instanceof ChannelRuntime.Channel<?>
                     || host instanceof OresFuture<?>
-                    || host instanceof CompletionStage<?>) {
+                    || host instanceof CompletionStage<?>
+                    || host instanceof java.util.concurrent.Future<?>) {
+                // Any of these may later deliver a guard acquired by host code.
+                recordMutexUse();
                 return host;
             }
         }
