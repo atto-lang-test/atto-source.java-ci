@@ -13,7 +13,7 @@ final class NominalFieldTransferProofTest {
         define class Parcel as
           pub let Leaf child = new Leaf();
         end
-        fnc consume(Leaf item): int { return item.number; }
+        fnc consume(take! Leaf item): int { return item.number; }
         """;
     private static void reject(String body) {
         var error = assertThrows(IllegalArgumentException.class,

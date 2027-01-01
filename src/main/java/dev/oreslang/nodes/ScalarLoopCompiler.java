@@ -32,7 +32,7 @@ final class ScalarLoopCompiler {
         Ast.FunctionDecl nestedCall(Ast.FunctionDecl caller, Ast.CallExpr call);
         /**
          * The operation when a call names one of the built-in {@code Integer}
-         * operations rem, mod, div_trunc or bitXor; otherwise null. {@code caller}
+         * operations rem, mod, div_trunc or bit_xor; otherwise null. {@code caller}
          * is null for a call written in the loop itself.
          */
         String integerOperation(Ast.FunctionDecl caller, Ast.CallExpr call);

@@ -307,8 +307,13 @@ final class AttoImportedModuleClassGuestTest {
         var compiler = new IncrementalCompiler();
         var fixture = Map.of("cells.atto", provider, "main.atto", consumer);
         compiler.compile(fixture);
-        // Same signature, different ownership. A cached caller must be rechecked.
-        String consuming = provider.replace("return item.value;", "val owned = take! item; return owned.value;");
+        // Changing the body alone must never upgrade the incoming read permission.
+        String invalid = provider.replace("return item.value;", "val owned = take! item; return owned.value;");
+        var invalidBody = assertThrows(IllegalArgumentException.class,
+                () -> compiler.compile(Map.of("cells.atto", invalid, "main.atto", consumer)));
+        assertTrue(invalidBody.getMessage().contains("E_BORROW"), invalidBody::getMessage);
+        // Declaring consumption changes the exported ownership contract.
+        String consuming = invalid.replace("inspect(Item item)", "inspect(take! Item item)");
         var problem = assertThrows(IllegalArgumentException.class,
                 () -> compiler.compile(Map.of("cells.atto", consuming, "main.atto", consumer)));
         assertTrue(problem.getMessage().contains("E_MOVED"), problem::getMessage);

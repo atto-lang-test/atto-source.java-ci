@@ -123,7 +123,7 @@ final class SourceCodeTest {
                 pub fnc main(): void { %s stdio.stdout.write("end"); return; }
                 """;
         for (String fault : List.of("val int q = values.get(at);", "val int q = values.get(0 - 1 - i);",
-                "val int q = Integer.rem(i, 600 - i);", "val int q = 1 / (600 - i);",
+                "val int q = Integer.rem(i, 600 - i);", "val int q = Integer.div_trunc(1, 600 - i);",
                 "val int q = 4611686018427387904 + (i * 46116860184273879);",
                 "if i == 650; do throw! new Error(\"stop\"); fi")) {
             Outcome caught = same(program.formatted(fault, "guarded();"));
@@ -132,6 +132,30 @@ final class SourceCodeTest {
             Outcome uncaught = same(program.formatted(fault, "val int r = run();"));
             assertTrue(!uncaught.failure().isEmpty(), uncaught + "\n" + fault);
         }
+    }
+
+    /** A truncating function would change its answer when it is compiled, without a type error. */
+    @Test
+    void intByIntIsADoubleInALoopingFunction() throws Exception {
+        assertEquals("172.25|0|700end", same("""
+                fnc run(int b, int zero): void {
+                  let float sum = 0.0;
+                  let int truncated = 0;
+                  let int infinite = 0;
+                  for (let int i = 0; i < 700; i = i + 1) {
+                    if i < b; do sum = sum + i / 4 - i / 8; fi
+                    if 4 > 9 / 2; do truncated = truncated + 1; fi
+                    if 1 / zero > 1000000.0; do infinite = infinite + 1; fi
+                  }
+                  stdio.stdout.write(sum);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(truncated);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(infinite);
+                  return;
+                }
+                pub fnc main(): void { run(53, 0); stdio.stdout.write("end"); return; }
+                """).output());
     }
 
     @Test

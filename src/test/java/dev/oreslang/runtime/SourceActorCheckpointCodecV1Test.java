@@ -1,4 +1,4 @@
-package dev.oreslang.nodes;
+package dev.oreslang.runtime;
 
 import org.junit.jupiter.api.Test;
 
@@ -106,6 +106,31 @@ final class SourceActorCheckpointCodecV1Test {
                 () -> SourceActorCheckpointCodecV1.encode(fields(), tooWide));
     }
 
+    /** Bytes never give access to an actor: only the upgrade that wrote a reference can read it. */
+    @Test
+    void referencesAreNotReadOrWrittenOutsideALiveUpgrade() {
+        var field = List.of(new SourceActorCheckpointCodecV1.Field("log", "ActorRef<Log>"));
+        LinkedHashMap<String, Object> none = new LinkedHashMap<>();
+        none.put("log", null);
+        var refused = assertThrows(IllegalArgumentException.class, () -> SourceActorCheckpointCodecV1.encode(field, none));
+        assertTrue(refused.getMessage().contains("cannot be stored or moved"), refused::getMessage);
+
+        // A forged checkpoint that names position 0: the same bytes as an int field with another tag.
+        LinkedHashMap<String, Object> number = new LinkedHashMap<>();
+        number.put("log", 0L);
+        byte[] asInt = SourceActorCheckpointCodecV1.encode(
+                List.of(new SourceActorCheckpointCodecV1.Field("log", "int")), number);
+        byte[] forged = java.util.Arrays.copyOf(asInt, asInt.length - 4);
+        forged[forged.length - 5] = 5;
+        refusedRead(field, forged, "outside a live upgrade");
+        refusedRead(field, asInt, "tag/size mismatch");
+    }
+
+    private static void refusedRead(List<SourceActorCheckpointCodecV1.Field> fields, byte[] bytes, String why) {
+        var refused = assertThrows(SecurityException.class, () -> SourceActorCheckpointCodecV1.decode(fields, bytes));
+        assertTrue(refused.getMessage().contains(why), refused::getMessage);
+    }
+
     @Test
     void preservesSignedInt64ExtremesAndUnicodeExactly() {
         for (long value : new long[]{Long.MIN_VALUE, -1L, 0L, 1L, Long.MAX_VALUE}) {
@@ -116,5 +141,31 @@ final class SourceActorCheckpointCodecV1Test {
             byte[] encoded = SourceActorCheckpointCodecV1.encode(fields(), values);
             assertEquals(values, SourceActorCheckpointCodecV1.decode(fields(), encoded));
         }
+    }
+
+    /** Every cut and every changed byte either still names fields or is refused. */
+    @Test
+    void readsTheFieldsOfACheckpointAndSurvivesDamage() {
+        LinkedHashMap<String, Object> values = new LinkedHashMap<>();
+        values.put("count", 42L);
+        values.put("ready", true);
+        values.put("name", "atto");
+        byte[] bytes = SourceActorCheckpointCodecV1.encode(fields(), values);
+        assertEquals(fields(), SourceActorCheckpointCodecV1.fields(bytes));
+        assertTimeoutPreemptively(java.time.Duration.ofSeconds(20), () -> {
+            for (int i = 0; i < bytes.length; i++) {
+                byte[] cut = java.util.Arrays.copyOf(bytes, i);
+                try { SourceActorCheckpointCodecV1.fields(cut); } catch (IllegalArgumentException | SecurityException refused) { }
+                for (int bit = 0; bit < 8; bit++) {
+                    byte[] changed = bytes.clone();
+                    changed[i] ^= (byte) (1 << bit);
+                    try { SourceActorCheckpointCodecV1.fields(changed); } catch (IllegalArgumentException | SecurityException refused) { }
+                }
+            }
+        });
+        byte[] backwards = bytes.clone();
+        // The string's length, then its four bytes, end the checkpoint.
+        java.nio.ByteBuffer.wrap(backwards).putInt(bytes.length - 8, -11);
+        assertThrows(IllegalArgumentException.class, () -> SourceActorCheckpointCodecV1.fields(backwards));
     }
 }

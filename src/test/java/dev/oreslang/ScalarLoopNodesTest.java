@@ -144,10 +144,34 @@ final class ScalarLoopNodesTest {
         assertTrue(ran.output().contains("xxxxxx"), ran.toString());
     }
 
+    /** A truncating loop would change its answer when it starts to run as nodes, without a type error. */
+    @Test
+    void intByIntIsADoubleInALoop() throws Exception {
+        assertEquals("249750.0|0|1000", same("""
+                fnc half(int x): float { return x / 2; }
+                pub fnc main(): void {
+                  let float sum = 0.0;
+                  let int truncated = 0;
+                  let int infinite = 0;
+                  for (let int i = 0; i < 1000; i = i + 1) {
+                    sum = sum + half(i);
+                    if 4 > 9 / 2; do truncated = truncated + 1; fi
+                    if 1 / (i - i) > 1000000.0; do infinite = infinite + 1; fi
+                  }
+                  stdio.stdout.write(sum);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(truncated);
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(infinite);
+                  return;
+                }
+                """).output());
+    }
+
     @Test
     void failuresLeaveTheSameBindingsAndMessage() throws Exception {
         String loop = """
-                fnc risky(int x): int { return 1000 / (200 - x); }
+                fnc risky(int x): int { return Integer.div_trunc(1000, 200 - x); }
                 fnc run(): void {
                   let int reached = 0;
                   try {
@@ -258,7 +282,7 @@ final class ScalarLoopNodesTest {
             }
             // Division by zero and overflow happen here on purpose; both must match.
             if (random.nextInt(4) == 0) {
-                return "Integer." + List.of("rem", "mod", "div_trunc", "bitXor").get(random.nextInt(4)) + "("
+                return "Integer." + List.of("rem", "mod", "div_trunc", "bit_xor").get(random.nextInt(4)) + "("
                         + number(depth - 1, variables) + ", " + number(depth - 1, variables) + ")";
             }
             String operator = List.of("+", "-", "*", "&", "^^").get(random.nextInt(5));

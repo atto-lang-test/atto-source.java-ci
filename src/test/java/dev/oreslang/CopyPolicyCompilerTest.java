@@ -41,7 +41,7 @@ final class CopyPolicyCompilerTest {
                 define class Connection as
                   pub val int id = 7;
                 end
-                fnc bad(Connection connection): Connection {
+                fnc bad(take! Connection connection): Connection {
                   return rt copy connection;
                 }
                 """;
@@ -170,7 +170,7 @@ final class CopyPolicyCompilerTest {
     void legacyShareCannotBypassNoCopyFieldPolicy() {
         String source = HEADER + """
                 fnc bad(Vault vault): int {
-                  return rt share vault.token;
+                  return share! vault.token;
                 }
                 """;
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
@@ -214,7 +214,7 @@ final class CopyPolicyCompilerTest {
                 define class Connection as
                   pub val int id = 7;
                 end
-                fnc transfer(Connection connection): Connection {
+                fnc transfer(take! Connection connection): Connection {
                   return rt take connection;
                 }
                 """;
@@ -228,7 +228,7 @@ final class CopyPolicyCompilerTest {
                 define class Connection as
                   pub val int id = 7;
                 end
-                fnc bad(Connection connection): int {
+                fnc bad(take! Connection connection): int {
                   val Connection moved = rt take connection;
                   return connection.id;
                 }
