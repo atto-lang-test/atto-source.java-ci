@@ -1462,6 +1462,10 @@ public final class TypeChecker {
                     nonFunctionDeclarations.add(klass.name());
                 }
                 else if (declaration instanceof Ast.InterfaceDecl iface) {
+                    if (SEALED_ACTOR_PROTOCOL_TYPES.contains(iface.name())) {
+                        throw new IllegalArgumentException(
+                                iface.name() + " is a reserved actor protocol type; interfaces cannot shadow it");
+                    }
                     { localNames.add(iface.name()); userDeclaredNames.add(iface.name()); }
                     nonFunctionDeclarations.add(iface.name());
                 }
@@ -9272,7 +9276,14 @@ public final class TypeChecker {
                                 + "struct{field: Type,...}{...}, or an explicit Map<K,V> collection");
             }
             Ast.ClassDecl klass = findClass(created.type().name());
-            if (klass == null) return resolve(created.type(), generics, self);
+            if (klass == null) {
+                Type constructed = resolve(created.type(), generics, self); // also sees through an alias
+                if (constructed instanceof Named handle && handle.name().equals("ActorRef")) {
+                    throw new IllegalArgumentException(
+                            "E_ACTOR_REF_FORGED: an ActorRef cannot be made with new; spawn returns one");
+                }
+                return constructed;
+            }
             rejectUnimportedClassNamespace(klass);
             if (klass.isAbstract()) {
                 throw new IllegalArgumentException("cannot instantiate abstract class '" + klass.name() + "'");
@@ -19692,6 +19703,8 @@ public final class TypeChecker {
     private boolean assignable(Type actual, Type expected) {
         // Any is the open top type for owned values (borrows never widen to Any).
         if (isAnyTop(expected) && !(actual instanceof Borrow)) return true;
+        // A value of unproven type T is not evidence of an actor handle, also inside Option or Array.
+        if (Types.containsGeneric(actual) && Types.containsActorRef(expected) && !actual.equals(expected)) return false;
         // A negative constraint requires positive evidence that values are disjoint.
         // The generic/Unknown and dynamic compatibility paths below are not evidence.
         if (expected instanceof Types.Not) return Types.isAssignable(actual, expected);
