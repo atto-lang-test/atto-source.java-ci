@@ -169,7 +169,7 @@ fn java_manifest_declares_partial_index_and_coverage_without_error_hooks() {
 
 #[test]
 fn cranelift_manifest_declares_aot_coverage_and_call_counts() {
-    // Real `--instrument-capabilities` output of atto-source.cranelift (#1206, #1239, #1248).
+    // Real `--instrument-capabilities` output of atto-source.cranelift (#1206, #1239, #1248, #1258, #1264, #1273).
     let m = json("cranelift-capabilities.json");
     let (r, ok) = check_capabilities(&m);
     assert!(ok, "{r:#}");
