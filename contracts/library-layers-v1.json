@@ -108,6 +108,24 @@
       "execution": "NOT_EXECUTED"
     },
     {
+      "path": "stdlib/alloc/net/http.atto",
+      "layer": "alloc",
+      "imports": [],
+      "capabilities": [
+        "allocator"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/alloc/path_lexical.atto",
+      "layer": "alloc",
+      "imports": [],
+      "capabilities": [
+        "allocator"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
       "path": "stdlib/alloc/perf_trace_buffer.atto",
       "layer": "alloc",
       "imports": [],
