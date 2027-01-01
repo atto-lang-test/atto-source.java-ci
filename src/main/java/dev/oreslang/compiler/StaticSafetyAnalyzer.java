@@ -280,7 +280,7 @@ public final class StaticSafetyAnalyzer {
                 }
                 walk(call.callee()); for (Ast.Expr arg : call.arguments()) walk(arg);
             } else if (expr instanceof Ast.RuntimeCallExpr rt) {
-                if (rt.operation().equals("spawn") && rt.arguments().size() == 1
+                if (rt.operation().equals("spawn") && !rt.arguments().isEmpty()
                         && rt.arguments().get(0) instanceof Ast.NewExpr n) {
                     String actor = module + "::" + n.type().name();
                     String dest = actorHandlers.get(actor);

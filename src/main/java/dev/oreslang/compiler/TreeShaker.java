@@ -622,7 +622,7 @@ public final class TreeShaker {
                         function.returnType(),
                         function.annotations(),
                         rewriteStatements(function.body(), module, locals),
-                        function.genericSpecs());
+                        function.genericSpecs(), function.effects(), function.namedLifetimes());
             }
             if (declaration instanceof Ast.FieldDecl field) {
                 Ast.Expr initializer = rewriteExpression(field.initializer(), module, Map.of());
@@ -757,7 +757,8 @@ public final class TreeShaker {
             }
             if (statement instanceof Ast.BlockStmt block) {
                 return List.of(new Ast.BlockStmt(
-                        rewriteStatements(block.body(), module, new LinkedHashMap<>(locals))));
+                        rewriteStatements(block.body(), module, new LinkedHashMap<>(locals)),
+                        block.localStreamTerminal()));
             }
             if (statement instanceof Ast.TaskScopeStmt scope) {
                 // Preserve the structured-concurrency boundary exactly. It is
@@ -1071,7 +1072,7 @@ public final class TreeShaker {
                 return new Ast.DynamicSelectExpr(
                         selected.mode(),
                         selected.policy(),
-                        rewriteExpression(selected.cases(), module, locals));
+                        rewriteExpression(selected.cases(), module, locals), selected.explicitAwait());
             }
             if (expression instanceof Ast.SelectExpr selected) {
                 List<Ast.SelectArm> arms = new ArrayList<>();
@@ -1088,7 +1089,7 @@ public final class TreeShaker {
                     values.add(rewriteExpression(selected.armValues().get(i), module, armLocals));
                 }
                 return new Ast.SelectExpr(new Ast.SelectStmt(selected.select().mode(),
-                        selected.select().policy(), arms, false), values, selected.armResultTypes());
+                        selected.select().policy(), arms, false), values, selected.armResultTypes(), selected.resultType());
             }
             if (expression instanceof Ast.ListExpr list) {
                 List<Ast.Expr> elements = new ArrayList<>();
@@ -1279,6 +1280,7 @@ public final class TreeShaker {
                 // immutable public/behavioral ABI. They must keep their nominal
                 // dependencies reachable even when no body mentions them.
                 scanType(klass.actorMessageContract().receives());
+                scanType(klass.actorMessageContract().emits());
                 scanType(klass.actorMessageContract().sends());
                 for (Ast.ProtectedStateField field : klass.sealedStateFields()) {
                     scanType(field.type());
@@ -1537,7 +1539,9 @@ public final class TreeShaker {
             } else if (expression instanceof Ast.DynamicSelectExpr selected) {
                 scanExpression(module, selected.cases(), locals);
             } else if (expression instanceof Ast.SelectExpr selected) {
+                if (selected.resultType() != null) scanType(selected.resultType());
                 for (Ast.SelectArm arm : selected.select().arms()) {
+                    if (arm.bindingType() != null) scanType(arm.bindingType());
                     scanExpression(module, arm.channel(), locals);
                     scanExpression(module, arm.value(), locals);
                 }
