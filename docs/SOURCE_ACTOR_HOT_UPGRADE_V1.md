@@ -172,6 +172,10 @@ endpoint.add("counters", "Counter", new AttoPoolDeployTargetV1(http, pool, store
 while (running) endpoint.poll(100);
 ```
 
+For a group of ordinary actors, `AttoCohortDeployTargetV1` offers an
+`AttoActorCohortV1` in the same way. There the share is a share of the actors,
+chosen by their keys. The rest of this section is about worker pools.
+
 - **Share:** each listener gives the new version that share of its workers, at
   least one if it is above 0. Requests go to the workers in turn.
 - **State:** workers switch one at a time and keep their state. One that is busy

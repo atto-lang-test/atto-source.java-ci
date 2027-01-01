@@ -1010,7 +1010,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /** A type letter, then the value: 8 bytes, big-endian, or UTF-8 text. */
-    private static byte[] encode(Object value) {
+    static byte[] encode(Object value) {
         Objects.requireNonNull(value, "message");
         if (value instanceof String text) {
             byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);

@@ -3490,6 +3490,25 @@ public final class Parser {
         }
     }
 
+    /** Takes an operator word. Call it only where an infix operator can stand. */
+    private boolean matchOperatorWord(String word) {
+        if (!isContextualIdentifier(word)) return false;
+        advance();
+        return true;
+    }
+
+    /** Whether `not` at the cursor is the operator word rather than a name. */
+    private boolean isNotOperator() {
+        if (!isContextualIdentifier("not") || current + 1 >= tokens.size()) return false;
+        Token next = tokens.get(current + 1);
+        return switch (next.type()) {
+            case LPAREN, BANG, UNICODE_NOT, TRUE, FALSE, SELF, AWAIT, TRAP -> true;
+            case IDENT -> !java.util.Set.of("and", "or", "xor", "eq", "neq", "is", "as", "in")
+                    .contains(next.lexeme());
+            default -> false;
+        };
+    }
+
     private boolean isContextualIdentifier(String lexeme) {
         return check(IDENT) && peek().lexeme().equals(lexeme);
     }
@@ -8729,22 +8748,12 @@ public final class Parser {
             advance(); // <
             advance(); // -
             Ast.Expr rhs = parseExpression();
-            if (target instanceof Ast.MemberExpr) {
-                // `set place <- value` on a field is simple reassignment
-                // (atto-spec spec/27-optional-and-named-arguments.md): it
-                // lowers to the same AssignExpr as the legacy `self.f = v`,
-                // so the existing field-assignment type, mutability and
-                // ownership checks own write authority. No transfer is implied.
-                value = rhs;
-            } else {
-                // A literal or an operator result is already a fresh value, so
-                // there is no source binding to retire. Every other source goes
-                // through the checked intrinsic transfer lane: a transfer arrow
-                // neither requests nor implies a deep copy, and affine/nominal
-                // local transfer remains separately gated.
-                value = isFreshUpdateValue(rhs)
-                        ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
+            if (target instanceof Ast.NameExpr local && arrowSource(rhs) instanceof Ast.NameExpr source
+                    && source.name().equals(local.name())) {
+                throw error(previous(), "E_OWNERSHIP: '" + local.name()
+                        + "' cannot be set from itself (self-move)");
             }
+            value = arrowValue(rhs);
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
             value = parseExpression();
@@ -8753,11 +8762,38 @@ public final class Parser {
         return new Ast.AssignExpr(target, value);
     }
 
+    // atto-spec decisions/2026-12-31-arrow-borrows.md: a plain place after
+    // `<-` is read, not moved. OwnershipChecker decides from its type whether
+    // that is a value (number, bool, string) or a loan of an object.
+    private static Ast.Expr arrowValue(Ast.Expr value) {
+        if (isFreshUpdateValue(value)) return value;
+        // An exclusive loan is always written out and means what it does after `=`.
+        if (value instanceof Ast.UnaryExpr loan && loan.operator().equals("&mut")) return value;
+        // `<- borrow! b` says the same as `<- b`.
+        Ast.Expr source = value instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
+                && loan.arguments().size() == 1 ? loan.arguments().getFirst() : value;
+        return new Ast.RuntimeCallExpr("$binding_transfer", List.of(source));
+    }
+
+    private static Ast.Expr arrowSource(Ast.Expr value) {
+        return value instanceof Ast.RuntimeCallExpr action && action.arguments().size() == 1
+                && java.util.Set.of("take", "borrow").contains(action.operation())
+                ? action.arguments().getFirst() : value;
+    }
+
     private static boolean isFreshUpdateValue(Ast.Expr value) {
         return switch (value) {
             case Ast.LiteralExpr literal ->
                     literal.value() instanceof Long || literal.value() instanceof Boolean
+                            || literal.value() instanceof Double
                             || literal.value() instanceof String;
+            case Ast.ListExpr list -> true;
+            case Ast.AwaitExpr awaited -> true;
+            case Ast.TaskExpr task -> true;
+            case Ast.ObjectExpr object -> true;
+            case Ast.TupleExpr tuple -> true;
+            case Ast.MapLiteralExpr map -> true;
+            case Ast.LambdaExpr lambda -> true;
             // Only operators that compute a new scalar or string. An operator
             // that can yield one of its operands must stay on the copy lane.
             case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.valueOperator());
@@ -8964,16 +9000,6 @@ public final class Parser {
                 : new Ast.TypedEmptyAggregateExpr(declaredType);
     }
 
-    // Literal-only pilot: no source place to invalidate and no hidden owner
-    // duplication. Named/compound RHS require a typed transfer operation.
-    private Ast.Expr requireLiteralBindingTransfer(Ast.Expr value) {
-        if (value instanceof Ast.LiteralExpr literal
-                && (literal.value() instanceof Long || literal.value() instanceof Boolean)) {
-            return value;
-        }
-        throw error(previous(), "E_OWNERSHIP: binding arrow currently requires an intrinsic int or bool literal");
-    }
-
     private Ast.BindingStmt parseBindingStatement() {
         return parseBindingStatement(List.of());
     }
@@ -9136,7 +9162,7 @@ public final class Parser {
                         new Ast.TypeRef("Array", List.of(Ast.TypeRef.simple("int")), false)), false);
             }
         }
-        if (transfer) initializer = requireLiteralBindingTransfer(initializer);
+        if (transfer) initializer = arrowValue(initializer);
         initializer = resolveDirectContextualEmptyMap(type, initializer);
         // A fixed local with an explicit shared loan initializer names the
         // referent type, not a new owner. Both contextual bang and legacy rt
@@ -12145,7 +12171,8 @@ public final class Parser {
 
     private Ast.Expr parseLogicalOr() {
         Ast.Expr expr = parseLogicalAnd();
-        while (current != delimitedSubjectEnd && !isChannelCallbackDelimiter() && matchAdjacentPair(PIPE)) {
+        while (current != delimitedSubjectEnd && !isChannelCallbackDelimiter()
+                && (matchAdjacentPair(PIPE) || matchOperatorWord("or"))) {
             expr = new Ast.BinaryExpr("||", expr, parseLogicalAnd());
         }
         return expr;
@@ -12161,7 +12188,9 @@ public final class Parser {
 
     private Ast.Expr parseLogicalAnd() {
         Ast.Expr expr = parseBitwiseOr();
-        while (matchAdjacentPair(AMP)) expr = new Ast.BinaryExpr("&&", expr, parseBitwiseOr());
+        while (matchAdjacentPair(AMP) || matchOperatorWord("and")) {
+            expr = new Ast.BinaryExpr("&&", expr, parseBitwiseOr());
+        }
         return expr;
     }
 
@@ -12514,6 +12543,12 @@ public final class Parser {
                     + canonical + ".of(...) to construct collections");
         }
         if (match(UNICODE_NOT)) return new Ast.UnaryExpr("!", parseUnary());
+        // `not x` is `!x`, with the same precedence. Like the other operator
+        // words, `not` is the operator only where it can be one.
+        if (isNotOperator()) {
+            advance();
+            return new Ast.UnaryExpr("!", parseUnary());
+        }
         if (match(BANG, PLUS)) return new Ast.UnaryExpr(previous().lexeme(), parseUnary());
         if (match(TILDE)) {
             Token sigil = previous();
