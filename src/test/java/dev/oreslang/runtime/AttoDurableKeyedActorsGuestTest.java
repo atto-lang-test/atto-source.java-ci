@@ -107,6 +107,13 @@ final class AttoDurableKeyedActorsGuestTest {
         @Override public Activation activate(Address a) { return real.activate(a); }
         @Override public boolean enqueue(Address a, Inbound m) { return real.enqueue(a, m); }
         @Override public void hibernate(Address a, long epoch) { real.hibernate(a, epoch); }
+        @Override public List<String> savedByOthers(String t, String w, String r, String generation, String after, int limit) {
+            return real.savedByOthers(t, w, r, generation, after, limit);
+        }
+        @Override public void convert(Address a, long epoch, Snapshot next, String from) {
+            if (failBeforeCommit) { failBeforeCommit = false; throw new IllegalStateException("disk full"); }
+            real.convert(a, epoch, next, from);
+        }
         @Override public long commitTurn(Turn turn) {
             if (failBeforeCommit) { failBeforeCommit = false; throw new IllegalStateException("disk full"); }
             CountDownLatch hold = holdCommit;
@@ -144,12 +151,14 @@ final class AttoDurableKeyedActorsGuestTest {
         Host(String source, int shards) throws Exception { this(source, shards, null); }
 
         /** @param newer a later version that may have saved some of the keys, or null */
-        Host(String source, int shards, String newer) throws Exception {
+        Host(String source, int shards, String newer) throws Exception { this(source, source, shards, newer); }
+
+        Host(String source, String sourceOfB, int shards, String newer) throws Exception {
             sqlite = SqliteDurableActorStore.open(folder.resolve("actors.db"));
             store = new Faults(sqlite);
             table = new AttoDurableKeyedActorsV1(store, storage, "tenant", "test", "Counter",
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), shards,
-                    List.of(link(contexts, "a", source), link(contexts, "b", source)), (key, id, value) -> {
+                    List.of(link(contexts, "a", source), link(contexts, "b", sourceOfB)), (key, id, value) -> {
                 assertEquals("storage", Thread.currentThread().getName());
                 outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(id + "=" + value);
             }, newer == null ? null : link(contexts, "newer", newer).executor());
@@ -251,6 +260,20 @@ final class AttoDurableKeyedActorsGuestTest {
         assertEquals(List.of("m1/0=5"), h.out("k"), "the slow message did not finish, and m3 may not overtake it");
         // Drop it on the third owner instead of waiting.
         assertEquals(Status.OK, h.table.takeOver(shard, h.other(shard), 2).get(60, TimeUnit.SECONDS).status());
+    }
+
+    @Test void aMessageForAnIdleKeyDuringAMoveRunsOnTheNewOwner() throws Exception {
+        Host h = new Host(COUNTER, 1);
+        h.tell("idle", "m1", 1L);
+        h.awaitOut("idle", "m1/0=1");
+        h.tell("k", "slow", -20_000_000_000L); // far longer than this test
+        var move = h.table.move(0, "b", 1);
+        assertEquals(Status.OK, h.tell("idle", "m2", 2L));
+        assertEquals(Status.OK, h.tell("new", "m1", 5L));
+        assertFalse(move.isDone(), "waits for the running message");
+        assertEquals(new Moved(Status.OK, 2), h.table.takeOver(0, "b", 1).get(60, TimeUnit.SECONDS));
+        h.awaitOut("idle", "m1/0=1", "m2/0=3");
+        h.awaitOut("new", "m1/0=5");
     }
 
     @Test void aReplacedHostCannotCommitOrPublish() throws Exception {
@@ -526,6 +549,130 @@ final class AttoDurableKeyedActorsGuestTest {
         assertTrue(check(COUNTER, RENAMED).ok());
     }
 
+    private static Moved move(Host h, int shard, String to) throws Exception {
+        return h.table.move(shard, to, h.table.placement(shard).epoch()).get(60, TimeUnit.SECONDS);
+    }
+
+    @Test void aVersionIsTriedOnOneShardAndTakenBack() throws Exception {
+        String v1 = version("v1"), v2 = version("v2");
+        try (Host h = new Host(v1, v2, 8, null)) {
+            for (int shard = 0; shard < 8; shard++) assertEquals("a", h.table.placement(shard).owner());
+            int tried = h.table.shardOf("k");
+            String quiet = LongStream.range(0, 1000).mapToObj(i -> "q" + i).filter(q -> h.table.shardOf(q) == tried).findFirst().orElseThrow();
+            String other = LongStream.range(0, 1000).mapToObj(i -> "o" + i).filter(o -> h.table.shardOf(o) != tried).findFirst().orElseThrow();
+            for (String key : List.of("k", quiet, other)) {
+                h.tell(key, "m1", 4L);
+                h.awaitOut(key, "m1/0=4017");
+            }
+            assertEquals(new Moved(Status.OK, 2), move(h, tried, "b"));
+            h.tell("k", "m2", 2L);
+            h.tell(other, "m2", 2L);
+            h.awaitOut("k", "m1/0=4017", "m2/0=6024");      // v2: the average of the state before is 4
+            h.awaitOut(other, "m1/0=4017", "m2/0=6027");    // v1: scratch is 7
+            String fresh = LongStream.range(0, 1000).mapToObj(i -> "n" + i).filter(n -> h.table.shardOf(n) == tried).findFirst().orElseThrow();
+            h.tell(fresh, "m1", 1L);                        // starts as v2's
+            await(() -> h.out(fresh).size() == 1);
+
+            assertEquals(new Moved(Status.OK, 3), move(h, tried, "a"));
+            h.tell("k", "m3", 1L);
+            h.tell(quiet, "m2", 1L);
+            h.tell(fresh, "m2", 1L);
+            h.awaitOut("k", "m1/0=4017", "m2/0=6024", "m3/0=7035");  // v2's downgrade block sets scratch to 5
+            h.awaitOut(quiet, "m1/0=4017", "m2/0=5027");             // never ran on v2
+            await(() -> h.out(fresh).size() == 2);
+            assertEquals("m2/0=2025", h.out(fresh).getLast());
+        }
+        open.clear();
+        run(v1, null, "k", 4, 8045, 1);         // all of it is v1's again
+    }
+
+    @Test void versionsThatCannotGoBothWaysAreNotMixed() throws Exception {
+        String v1 = version("v1"), v3 = version("v3-one-way");
+        String oneWay = assertThrows(IllegalArgumentException.class, () -> new Host(v1, v3, 8, null)).getMessage();
+        assertTrue(oneWay.contains("from node b to a") && oneWay.contains("state schema"), oneWay);
+        String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
+        String mail = assertThrows(IllegalArgumentException.class, () -> new Host(COUNTER, text, 8, null)).getMessage();
+        assertTrue(mail.contains("message ABI"), mail);
+    }
+
+    /** Calls convertIdle to the end, in small steps. Returns how many it converted and which keys have stopped. */
+    private static Map.Entry<Integer, List<String>> convertAll(Host h) throws Exception {
+        int converted = 0;
+        List<String> stopped = new ArrayList<>();
+        String after = null;
+        do {
+            var step = h.table.convertIdle(after, 2).get(60, TimeUnit.SECONDS);
+            converted += step.converted();
+            stopped.addAll(step.stopped());
+            after = step.last();
+        } while (after != null);
+        return Map.entry(converted, stopped);
+    }
+
+    @Test void keysWithoutMessagesAreConverted() throws Exception {
+        String v1 = version("v1"), v2 = version("v2"), v3 = version("v3-one-way");
+        try (Host h = new Host(v1, 8)) {
+            for (int i = 0; i < 5; i++) h.tell("k" + i, "m1", 4L);
+            h.tell("unlucky", "m1", 13L);
+            await(() -> h.outputs.size() == 6);
+            assertEquals(Map.entry(0, List.of()), convertAll(h));   // all of this version
+        }
+        open.clear();
+        try (Host h = new Host(v2, 8)) {
+            h.store.failBeforeCommit = true;
+            assertEquals(new AttoDurableKeyedActorsV1.Converted("k0", 0, List.of("k0")), h.table.convertIdle(null, 1).get(60, TimeUnit.SECONDS));
+            h.resume("k0", Resume.RETRY);
+            h.tell("k4", "m2", 2L);             // converted by its message
+            h.awaitOut("k4", "m2/0=6024");
+            assertEquals(Map.entry(5, List.of()), convertAll(h));
+            assertEquals(Map.entry(0, List.of()), convertAll(h));
+            assertEquals(new KeyStatus(KeyState.IDLE, ""), h.status("k1"));
+            h.tell("k1", "m2", 2L);
+            h.awaitOut("k1", "m2/0=6024");      // as if the message had converted it
+        }
+        open.clear();
+        var all = check(v2, null);
+        assertEquals(1, all.states().size(), all.toString());
+        assertEquals(6, all.states().getFirst().actors());
+        run(v1, v2, "k2", 2, 6025, 2);
+
+        folder = Files.createDirectory(folder.resolve("second"));
+        run(v1, null, "fine", 1, 4017, 4);
+        run(v1, null, "unlucky", 1, 13017, 13);
+        try (Host h = new Host(v3, 8)) {        // its block divides by total - 13
+            assertEquals(Map.entry(1, List.of("unlucky")), convertAll(h));
+            assertTrue(h.status("unlucky").reason().contains("DIVISION_BY_ZERO"), h.status("unlucky").reason());
+            assertEquals(Map.entry(0, List.of("unlucky")), convertAll(h));
+        }
+        open.clear();
+        run(v1, null, "unlucky", 2, 14027, 1);  // its data did not change
+    }
+
+    @Test void messagesThatArriveDuringTheConversionRunAfterIt() throws Exception {
+        int keys = 40;
+        try (Host h = new Host(COUNTER, 8)) {
+            for (int i = 0; i < keys; i++) h.tell("k" + i, "m1", 1L);
+            await(() -> h.outputs.size() == keys);
+        }
+        open.clear();
+        try (Host h = new Host(RENAMED, 8)) {
+            var converting = h.table.convertIdle(null, keys);
+            List<CompletableFuture<Status>> sent = new ArrayList<>();
+            List<CompletableFuture<Moved>> moves = new ArrayList<>();
+            for (int i = 0; i < keys; i++) {
+                sent.add(h.table.tell("k" + i, "m2", 2L));
+                if (i % 5 == 0) moves.add(h.table.move(i / 5, h.other(i / 5), 1));
+                sent.add(h.table.tell("k" + i, "m3", 3L));
+            }
+            for (var status : sent) assertEquals(Status.OK, status.get(60, TimeUnit.SECONDS));
+            for (var moved : moves) assertEquals(new Moved(Status.OK, 2), moved.get(60, TimeUnit.SECONDS));
+            assertEquals(List.of(), converting.get(60, TimeUnit.SECONDS).stopped());
+            for (int i = 0; i < keys; i++) h.awaitOut("k" + i, "m2/0=3", "m3/0=6");
+        }
+        open.clear();
+        assertEquals(1, check(RENAMED, null).states().size());
+    }
+
     /** Sends 1, waits, then adds the message. */
     private static final String WAITING = COUNTER.replace("receive(", "susp receive(")
             .replace("let int i =", "self.send(1); await process.sleep_async(100); let int i =");
@@ -543,7 +690,7 @@ final class AttoDurableKeyedActorsGuestTest {
 
     // Kill a real process.
 
-    /** Arguments: database, output log, whether to run {@link #RENAMED}. Reads message numbers and prints each one once it is accepted. */
+    /** Arguments: database, output log, "old" for {@link #COUNTER}, "new" for {@link #RENAMED}, or "both". Reads message numbers and prints each one once it is accepted. */
     static final class Child {
         public static void main(String[] args) throws Exception {
             List<Context> contexts = new ArrayList<>();
@@ -551,23 +698,27 @@ final class AttoDurableKeyedActorsGuestTest {
             var table = new AttoDurableKeyedActorsV1(SqliteDurableActorStore.open(Path.of(args[0])),
                     Executors.newSingleThreadExecutor(), "tenant", "test", "Counter",
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), 4,
-                    List.of(link(contexts, "a", Boolean.parseBoolean(args[2]) ? RENAMED : COUNTER)),
+                    List.of(link(contexts, "a", args[2].equals("new") ? RENAMED : COUNTER),
+                            link(contexts, "b", args[2].equals("old") ? COUNTER : RENAMED)),
                     (key, id, value) -> assertDoesNotThrow(() -> Files.writeString(log, key + " " + id + " " + value + "\n",
                             StandardOpenOption.CREATE, StandardOpenOption.APPEND)),
                     link(contexts, "newer", RENAMED).executor());
             for (int k = 0; k < 3; k++) table.resume("k" + k, Resume.RETRY).get();
+            if (args[2].equals("new")) table.convertIdle(null, 8); // the keys without a message
             System.out.println("ready");
             var in = new java.io.BufferedReader(new java.io.InputStreamReader(System.in));
             for (String line; (line = in.readLine()) != null; ) {
                 long n = Long.parseLong(line);
                 table.tell("k" + n % 3, "m" + n, n).get();
+                int shard = (int) (n % 4);
+                table.move(shard, table.placement(shard).owner().equals("a") ? "b" : "a", table.placement(shard).epoch());
                 System.out.println(n);
             }
             Runtime.getRuntime().halt(0);
         }
     }
 
-    /** Every second restart switches to the other version of the code, so some kills hit a conversion. */
+    /** Restarts go through the old version, both at once and the new one, and shards move all the time, so some kills hit a conversion. */
     @Test @DisabledOnOs(OS.WINDOWS)
     void killedAtRandomMomentsNoMessageIsLostOrAppliedTwice() throws Exception {
         long seed = Long.getLong("atto.durable.seed", System.nanoTime());
@@ -582,7 +733,7 @@ final class AttoDurableKeyedActorsGuestTest {
             Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "--enable-native-access=ALL-UNNAMED", "-cp",
                     System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                    Child.class.getName(), db.toString(), log.toString(), Boolean.toString(round % 4 > 1))
+                    Child.class.getName(), db.toString(), log.toString(), List.of("old", "both", "new", "both").get(round % 4))
                     .redirectError(errors.toFile()).start();
             try (var in = child.inputReader(); var out = child.outputWriter()) {
                 assertEquals("ready", in.readLine(), () -> assertDoesNotThrow(() -> Files.readString(errors)));
