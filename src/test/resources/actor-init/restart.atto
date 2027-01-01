@@ -9,7 +9,7 @@ define actor Counter as
   receive(ActorMail<int> mail): void {
     self.handle_state(critical-write |s| -> {
       if mail.value == 0; do
-        s.total = s.total / mail.value;
+        s.total = Integer.div_trunc(s.total, mail.value);
       fi
       s.total = s.total + mail.value;
     });
