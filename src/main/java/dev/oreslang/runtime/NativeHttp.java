@@ -494,14 +494,14 @@ public final class NativeHttp implements AutoCloseable {
         public Handler pooled(int size) {
             supervisor();
             if (size < 1 || size > 4096) throw new IllegalArgumentException("HTTP pool size must be 1..4096");
+            Handler pool = new Handler(code, type, kind, unary, binding, authorityClass, scopeGeneration);
+            pool.listenerSlots = new HttpPooledWorkerListenerSlots<>(size);
             synchronized (NativeHttp.this) {
                 if (closed) throw new IllegalStateException("HTTP runtime closed");
-                Handler pool = new Handler(code, type, kind, unary, binding, authorityClass, scopeGeneration);
-                pool.listenerSlots = new HttpPooledWorkerListenerSlots<>(size);
                 pools.add(pool);
-                if (poolOpened != null) poolOpened.accept(pool);
-                return pool;
             }
+            if (poolOpened != null) poolOpened.accept(pool); // it has no workers yet
+            return pool;
         }
         public synchronized long created() { supervisor(); return created; }
         public synchronized long reused() { supervisor(); return reused; }
