@@ -63,6 +63,7 @@ stdlib/core/cell.atto	core	-	general
 stdlib/core/cmp.atto	core	-	general
 stdlib/core/collection.atto	core	mutable_receivers,module_imports	general
 stdlib/core/convert.atto	core	int64_exact	general
+stdlib/core/counter_math.atto	core	int64_exact	general
 stdlib/core/deploy_receipt.atto	core	int64_exact	hot_deployment
 stdlib/core/deploy_route.atto	core	int64_exact	hot_deployment
 stdlib/core/deploy_upgrade.atto	core	-	hot_deployment
@@ -83,13 +84,16 @@ stdlib/core/math.atto	core	-	general
 stdlib/core/measure-derived-linear.atto	core	quantity_declarations	scientific
 stdlib/core/measure.atto	core	quantity_declarations,refinement_types	scientific
 stdlib/core/mem.atto	core	int64_exact	general
+stdlib/core/net/tcp_policy.atto	core	-	general
 stdlib/core/net/udp.atto	core	-	general
 stdlib/core/num.atto	core	int64_exact	general
 stdlib/core/option.atto	core	-	general
 stdlib/core/ordering.atto	core	classes	general
 stdlib/core/perf_ids.atto	core	-	general
+stdlib/core/perf_policy.atto	core	-	general
 stdlib/core/policy/arena_limits.atto	core	-	general
 stdlib/core/policy/mem.atto	core	int64_exact	general
+stdlib/core/policy/sync.atto	core	-	general
 stdlib/core/process_policy.atto	core	-	general
 stdlib/core/ptr.atto	core	-	general
 stdlib/core/quic.atto	core	int64_exact	general
