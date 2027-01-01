@@ -188,6 +188,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         }
 
         void execute(Runnable step) {
+            if (!used) synchronized (membership) { used = true; }
             synchronized (steps) {
                 steps.add(step);
                 if (scheduled) return;
@@ -228,6 +229,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private final Object membership = new Object();
     /** Nodes being removed. They get no more shards. */
     private final Set<String> leaving = ConcurrentHashMap.newKeySet();
+    /** Something was asked of a shard. Set under {@link #membership}. */
+    private volatile boolean used;
     private volatile boolean closed;
 
     /**
@@ -285,17 +288,55 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             if (nodes.containsKey(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
             ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
             requireSavable(actorType, code);
-            boolean known = false;
             for (AttoKeyedActorShardsV1.Node other : nodes.values()) {
                 ActorRuntime.SourceUpgradeIdentity present = other.executor().upgradeIdentity(actorType);
-                known |= present.equals(code);
                 requireSwitch(present, other.name(), code, node.name());
                 requireSwitch(code, node.name(), present, other.name());
             }
-            schemas.put(node.name(), schema(code));
-            counts.put(node.name(), new Counts());
-            if (!known) versions.add(node.executor());
-            nodes.put(node.name(), node);
+            join(node, code);
+        }
+    }
+
+    private void join(AttoKeyedActorShardsV1.Node node, ActorRuntime.SourceUpgradeIdentity code) {
+        boolean known = nodes.values().stream().anyMatch(other -> other.executor().upgradeIdentity(actorType).equals(code));
+        schemas.put(node.name(), schema(code));
+        counts.put(node.name(), new Counts());
+        if (!known) versions.add(node.executor());
+        nodes.put(node.name(), node);
+    }
+
+    /**
+     * Start on other nodes than those the table was made with, for instance on
+     * a version that was deployed to an earlier process. They get all shards.
+     * The first nodes stay in the table until {@link #removeNode}.
+     *
+     * <p>Unlike {@link #addNode} this does not ask that a shard could go back to
+     * the first nodes: several deploys may lie between the two versions.</p>
+     *
+     * @param start nodes that all run one version
+     * @return false, without any effect, if the table was used before
+     * @throws IllegalArgumentException without any effect, if a name is taken, the versions differ, or the
+     *     version cannot save its actors or receives other messages than the first nodes
+     */
+    public boolean startOn(List<AttoKeyedActorShardsV1.Node> start) {
+        if (start.isEmpty()) throw new IllegalArgumentException("at least one node is required");
+        synchronized (membership) {
+            if (used || closed) return false;
+            ActorRuntime.SourceUpgradeIdentity code = start.getFirst().executor().upgradeIdentity(actorType);
+            requireSavable(actorType, code);
+            // The host goes on sending what it was built to send.
+            if (!code.messageAbiSha256().equals(nodes.values().iterator().next().executor().upgradeIdentity(actorType).messageAbiSha256()))
+                throw new IllegalArgumentException("the version receives other messages");
+            Set<String> names = new HashSet<>(nodes.keySet());
+            for (AttoKeyedActorShardsV1.Node node : start) {
+                if (!names.add(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
+                if (!node.executor().upgradeIdentity(actorType).equals(code))
+                    throw new IllegalArgumentException("node " + node.name() + " runs another version than " + start.getFirst().name());
+            }
+            for (AttoKeyedActorShardsV1.Node node : start) join(node, code);
+            for (Shard s : shards) s.placement = new AttoKeyedActorShardsV1.Placement(
+                    s.index, start.get(s.index % start.size()).name(), s.placement.epoch(), false);
+            return true;
         }
     }
 
