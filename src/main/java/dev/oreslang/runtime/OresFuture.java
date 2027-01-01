@@ -218,6 +218,11 @@ public final class OresFuture<T> implements Future<T>, Awaitable<T> {
         sourceTaskReceipt = false;
     }
 
+    /** True once the program took this task's result: awaited it, or gave it to a Future operation. */
+    boolean sourceResultTaken() {
+        return sourceResultRight.get() != 0;
+    }
+
     /** Called only at a source await or a selected Future's committed winner. */
     public void claimSourceResultObservation() {
         if ((sourcePrincipalTask || sourceTaskReceipt) && !sourceResultRight.compareAndSet(0, 1))
