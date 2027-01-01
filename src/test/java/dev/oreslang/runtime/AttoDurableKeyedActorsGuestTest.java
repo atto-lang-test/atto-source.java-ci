@@ -55,7 +55,7 @@ final class AttoDurableKeyedActorsGuestTest {
                   i = i - 1;
                 }
                 self.handle_state(critical-write |s| -> { set s.count <- s.count + add; });
-                self.send(self.handle_state(critical-read |s| -> s.count) + 0 / add);
+                self.send(self.handle_state(critical-read |s| -> s.count) + Integer.div_trunc(0, add));
                 return;
               }
             end
