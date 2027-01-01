@@ -229,6 +229,12 @@
       "output_sha256": "3d2526bc276ffc728af382375d8009d1b5f0747e4fa40eb633304df65d35e8ba"
     },
     {
+      "source": "stdlib/core/html_text_width_v1.atto",
+      "output": "stdlib/core/html_text_width_v1.atto",
+      "source_sha256": "5269bef3fc9214df54da131d68ca681ec1f531f0aeb4c4d0eb56d4d1ee5d0459",
+      "output_sha256": "5269bef3fc9214df54da131d68ca681ec1f531f0aeb4c4d0eb56d4d1ee5d0459"
+    },
+    {
       "source": "stdlib/core/index_bounds.atto",
       "output": "stdlib/index_bounds.atto",
       "source_sha256": "1d77143ee666a536c3110c464762a00097954ad1ae22c14365739f7e06b5f0be",
@@ -309,6 +315,12 @@
       "output": "library/policy/core/types.atto",
       "source_sha256": "a5e7a50d04912bb6d2ce13ba406927a5f2542a4de7ad59ff7aa1a09589dc621f",
       "output_sha256": "a5e7a50d04912bb6d2ce13ba406927a5f2542a4de7ad59ff7aa1a09589dc621f"
+    },
+    {
+      "source": "stdlib/core/utf8_width_v1.atto",
+      "output": "stdlib/core/utf8_width_v1.atto",
+      "source_sha256": "eb6ec2e83eac3d07a798fb49e4e6c8dd09e2af104d1d9ea733d2ef17b67683bf",
+      "output_sha256": "eb6ec2e83eac3d07a798fb49e4e6c8dd09e2af104d1d9ea733d2ef17b67683bf"
     },
     {
       "source": "stdlib/core/websocket.atto",

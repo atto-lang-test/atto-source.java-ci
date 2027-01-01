@@ -47,7 +47,7 @@ final class PrivateVisibilityTest {
                     return other.reveal();
                   }
 
-                  pub destructured(Vault other): int {
+                  pub destructured(rebind Vault other): int {
                     val { secret } = other;
                     return secret;
                   }

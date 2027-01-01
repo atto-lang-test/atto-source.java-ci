@@ -26,9 +26,8 @@ final class ForwardedLoanArgumentTest {
             fnc both(Data a, Data b): int { return a.x + b.y; }
             fnc write_second(Data a, mut Data b): int { set b.y <- 1; return a.x; }
             fnc write_first(mut Data a, Data b): int { set a.y <- 1; return b.x; }
-            fnc id(Data a): Data { return a; }
+            fnc id(rebind Data a): Data { return a; }
             fnc eat(rebind Data a): int { return a.x; }
-            fnc write_undeclared(Data a): void { set a.x <- 1; return; }
 
             """;
 
@@ -75,9 +74,46 @@ final class ForwardedLoanArgumentTest {
         assertTrue(message.contains("cannot consume a borrowed value as an owned parameter"), message);
     }
 
+    /** A plain class parameter is a read loan, so the function that writes through it is refused. */
     @Test
-    void writingThroughAPlainParameterStillNeedsAnExplicitLoan() {
-        String message = refusal("fnc process(mut Data data): int { write_undeclared(data); return data.x; }");
-        assertTrue(message.contains("E_BORROW_MUT_REQUIRED"), message);
+    void writingThroughAPlainParameterIsRefusedWhereItIsWritten() {
+        String message = refusal("""
+                fnc write_undeclared(Data a): void { set a.x <- 1; return; }
+                fnc process(mut Data data): int { write_undeclared(data); return data.x; }
+                """);
+        assertTrue(message.contains("E_MUTABILITY"), message);
+    }
+
+    private static final String SUM = """
+            define class Sum as
+              let int total;
+              constructor(Data d, int more) { self.total = d.x + d.y + more; }
+            end
+            """;
+
+    /** The constructor copies numbers out of its argument, so the new object keeps no loan. */
+    @Test
+    void aConstructorThatOnlyReadsAcceptsALoan() {
+        for (String caller : new String[] {
+                "fnc make(Data d): Sum { return new Sum(d, 1); }",
+                "fnc make(mut Data d): Sum { return new Sum(d, d.x); }"}) {
+            var parsed = Parser.parse(PRELUDE + SUM + caller);
+            assertDoesNotThrow(() -> TypeChecker.check(parsed), caller);
+        }
+    }
+
+    @Test
+    void aConstructorThatKeepsItsArgumentRefusesALoan() {
+        for (String body : new String[] {
+                "self.kept = d;", "self.kept = take! d;", "val other = d; self.kept = take! other;"}) {
+            String message = refusal("""
+                    define class Keep as
+                      let Data kept;
+                      constructor(Data d) { %s }
+                    end
+                    fnc make(Data d): Keep { return new Keep(d); }
+                    """.formatted(body));
+            assertTrue(message.contains("cannot retain borrowed constructor arguments"), message);
+        }
     }
 }

@@ -41,7 +41,7 @@ final class CopyPolicyCompilerTest {
                 define class Connection as
                   pub val int id = 7;
                 end
-                fnc bad(Connection connection): Connection {
+                fnc bad(rebind Connection connection): Connection {
                   return rt copy connection;
                 }
                 """;
@@ -214,7 +214,7 @@ final class CopyPolicyCompilerTest {
                 define class Connection as
                   pub val int id = 7;
                 end
-                fnc transfer(Connection connection): Connection {
+                fnc transfer(rebind Connection connection): Connection {
                   return rt take connection;
                 }
                 """;
@@ -228,7 +228,7 @@ final class CopyPolicyCompilerTest {
                 define class Connection as
                   pub val int id = 7;
                 end
-                fnc bad(Connection connection): int {
+                fnc bad(rebind Connection connection): int {
                   val Connection moved = rt take connection;
                   return connection.id;
                 }

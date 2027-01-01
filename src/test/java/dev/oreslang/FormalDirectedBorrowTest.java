@@ -92,4 +92,94 @@ final class FormalDirectedBorrowTest {
         assertNotNull(Parser.parse(text));
         reject(text, "E_BORROW");
     }
+
+    @Test void aReadFormalCannotBecomeAnOwnedResultEvenWhenUncalled() {
+        for (String formal : new String[]{"LoanCell", "borrow! LoanCell"}) {
+            for (String result : new String[]{"arg", "take! arg"}) {
+                String source = TYPES + "fnc leak(" + formal + " arg): LoanCell { return " + result + "; }";
+                reject(source, "E_BORROW");
+                reject(source + "pub fnc main(): int { val item = new LoanCell(); return leak(item).total; }", "E_BORROW");
+            }
+        }
+    }
+
+    @Test void anOwnedDestinationDoesNotUpgradeItsCaller() {
+        String declarations = TYPES + "fnc eat(rebind LoanCell cell): int { return cell.total; }";
+        reject(declarations + "fnc bad(LoanCell input): int { return eat(take! input); }", "E_BORROW");
+        reject(declarations + "fnc bad(LoanCell input): int { return eat(input); }", "E_BORROW");
+    }
+
+    @Test void neitherWriteNorForwardingCanGrantExclusiveAuthority() {
+        reject(TYPES + "fnc bad(LoanCell input): void { set input.total <- 42; return; }", "E_MUTABILITY");
+        reject(TYPES + "fnc bad(LoanCell input): void { bump(borrow! input); return; }", "E_BORROW");
+    }
+
+    @Test void explicitOwnershipSurvivesAForwardingCall() throws Exception {
+        execute(TYPES + """
+                fnc move_out(rebind LoanCell item): LoanCell { return take! item; }
+                pub fnc main(): int {
+                  val item = new LoanCell();
+                  val detached = move_out(take! item);
+                  return detached.total + 41;
+                }
+                """);
+    }
+
+    @Test void readConstructorMayDetachAScalarButNeverRetainAClassLoan() throws Exception {
+        execute(TYPES + """
+                define class Snapshot as
+                  pub val int number;
+                  constructor(borrow LoanCell cell) { self.number = cell.total; }
+                end
+                pub fnc main(): int {
+                  val cell = new LoanCell();
+                  val snapshot = new Snapshot(borrow! cell);
+                  bump(borrow! cell);
+                  return cell.total + snapshot.number - 1;
+                }
+                """);
+        reject(TYPES + """
+                define class Leaked as
+                  pub val LoanCell retained;
+                  constructor(borrow LoanCell cell) { self.retained = cell; }
+                end
+                pub fnc main(): int {
+                  val cell = new LoanCell();
+                  val leaked = new Leaked(borrow! cell);
+                  return leaked.retained.total;
+                }
+                """, "assignment to retained has type Borrow");
+    }
+
+    @Test void primitiveGetKeepsItsRootBorrowedUntilTheIndexIsEvaluated() throws Exception {
+        execute("""
+                fnc read(Array<int> values): int {
+                  let int sum = 0;
+                  set sum <- values.get(0);
+                  return sum;
+                }
+                pub fnc main(): int {
+                  val Array<int> values = Array.of(20, 22);
+                  let int result = 0;
+                  set result <- values.get(1);
+                  return result + read(values);
+                }
+                """);
+        reject("""
+                fnc consume(rebind Array<int> values): int { return 0; }
+                pub fnc main(): int {
+                  val Array<int> values = Array.of(42);
+                  return values.get(consume(take! values));
+                }
+                """, "E_BORROW");
+    }
+
+    @Test void anUnrootedProjectionOrTransferCannotBeLent() {
+        reject(TYPES + """
+                define class Envelope as pub val LoanCell item; end
+                fnc create(): Envelope { return new Envelope(new LoanCell()); }
+                pub fnc main(): int { return read(create().item); }
+                """, "E_BORROW_AMBIGUOUS");
+        reject(guest("val previous = read(take! cell);"), "E_BORROW");
+    }
 }
