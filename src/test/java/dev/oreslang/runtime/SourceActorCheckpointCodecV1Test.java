@@ -1,4 +1,4 @@
-package dev.oreslang.nodes;
+package dev.oreslang.runtime;
 
 import org.junit.jupiter.api.Test;
 

@@ -157,7 +157,7 @@ final class SendableBoundTest {
                 "fnc hold<T: Sendable>(Mutex<T> m): Future<int> { return task { const k = m; return 1; }; }",
                 "return 0;");
         refused("E_MOVED",
-                "fnc both<T: Sendable>(T value): T { const f = task { return value; }; return value; }", "return 0;");
+                "susp fnc both<T: Sendable>(T value): T { val f = task { return value; }; return value; }", "return 0;");
     }
 
     @Test

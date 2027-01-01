@@ -115,6 +115,39 @@ final class SealedStateUpgradeGuestTest {
         }
     }
 
+    /** A state field without a literal is kept in the owned store, which has no checkpoint yet. */
+    @Test void stateWithoutALiteralIsRefusedAndTheActorKeepsRunning() throws Exception {
+        String open = """
+                define serial actor Counter as
+                  state { let int count; }
+                  on_start(): void using state.write {
+                    val int first = 5;
+                    self.handle_state(critical-write |s| -> { set s.count <- first; });
+                    return;
+                  }
+                  receive(ActorMail<int> mail): void using state.read, state.write {
+                    val int before = self.handle_state(critical-read |s| -> s.count);
+                    val int next = before + mail.value;
+                    self.handle_state(critical-write |s| -> { set s.count <- next; });
+                    self.send(next);
+                    return;
+                  }
+                end
+                """ + MAIN;
+        try (var host = new AttoActorCohortGuestTest.Host()) {
+            var v1 = host.link("v1.atto", open);
+            var v2 = host.link("v2.atto", open.replace("before + mail.value", "before + mail.value + 100"));
+            var ref = spawn(host, v1);
+            assertEquals(7, tell(ref, 2));
+            try {
+                assertNotEquals(ActorUpgrade.Outcome.COMMITTED, upgrade(ref, v2));
+            } catch (IllegalArgumentException | java.util.concurrent.ExecutionException refused) {
+                assertTrue(String.valueOf(refused.getMessage()).contains("hot-upgrade"), refused::toString);
+            }
+            assertEquals(10, tell(ref, 3), "the old code and state stay in place");
+        }
+    }
+
     /** on_start does not run in an upgrade, so a field it sets would keep only its literal. */
     @Test void aNewFieldThatOnStartSetsThroughAGuardIsRefused() throws Exception {
         String v2Source = counter("actor", block("second"), USING, 100)
