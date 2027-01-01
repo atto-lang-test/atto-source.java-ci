@@ -1,5 +1,7 @@
 package dev.oreslang.nodes;
 
+import dev.oreslang.runtime.NominalEnumValue;
+
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -14,25 +16,39 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * Compiler-private, deterministic source-actor persistent-state codec v1.
  *
- * V1 intentionally supports only int, bool and string fields. Unsupported
- * graphs fail closed rather than silently serializing JVM identities,
- * capabilities, actor refs, closures or native handles.
+ * V1 intentionally supports only int, bool and string fields, and enums of
+ * them. Unsupported graphs fail closed rather than silently serializing JVM
+ * identities, capabilities, actor refs, closures or native handles.
+ *
+ * An enum value is written by the name of its case, so two versions of a
+ * program can exchange it. The caller compares their definitions.
  */
 final class SourceActorCheckpointCodecV1 {
     private static final byte[] MAGIC = "ATTOAS01".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_BYTES = 1_048_576;
 
-    record Field(String name, String type) {
+    /** @param shape the cases of an {@code enum} field; null for a scalar */
+    record Field(String name, String type, EnumShape shape) {
         Field {
             if (name == null || name.isBlank()) throw new IllegalArgumentException("blank field name");
-            if (!List.of("int", "bool", "string").contains(type))
+            if (shape == null ? !List.of("int", "bool", "string").contains(type) : !type.equals("enum"))
                 throw new IllegalArgumentException("unsupported actor checkpoint field type: " + type);
         }
+        Field(String name, String type) { this(name, type, null); }
+        Field(String name, EnumShape shape) { this(name, "enum", Objects.requireNonNull(shape, "shape")); }
     }
+
+    /** An enum as the unit that reads or writes the checkpoint declares it. */
+    record EnumShape(String unitId, String name, Map<String, Case> cases,
+                     Function<Map<String, Object>, Object> newRecord) { }
+
+    /** One case: no fields, one value, or the fields of a record. */
+    record Case(int tag, boolean record, List<Field> fields) { }
 
     private SourceActorCheckpointCodecV1() { }
 
@@ -76,36 +92,7 @@ final class SourceActorCheckpointCodecV1 {
             writeU16(out, name.length);
             out.writeBytes(name);
             Object value = values.get(field.name());
-            switch (field.type()) {
-                case "int" -> {
-                    out.write(1);
-                    writeI64(out, exactInt64(value, field.name()));
-                }
-                case "bool" -> {
-                    if (!(value instanceof Boolean flag))
-                        throw new SecurityException("actor bool field has invalid runtime value: " + field.name());
-                    out.write(2);
-                    out.write(flag ? 1 : 0);
-                }
-                case "string" -> {
-                    if (!(value instanceof String text))
-                        throw new SecurityException("actor string field has invalid runtime value: " + field.name());
-                    if (text.length() > MAX_BYTES)
-                        throw new IllegalArgumentException(
-                                "actor string field exceeds checkpoint byte budget: "
-                                        + field.name());
-                    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-                    if (bytes.length > MAX_BYTES
-                            || out.size() + 5L + bytes.length > MAX_BYTES)
-                        throw new IllegalArgumentException(
-                                "actor string field exceeds checkpoint byte budget: "
-                                        + field.name());
-                    out.write(3);
-                    writeU32(out, bytes.length);
-                    out.writeBytes(bytes);
-                }
-                default -> throw new AssertionError(field.type());
-            }
+            writeValue(out, field, value);
             if (out.size() > MAX_BYTES)
                 throw new IllegalArgumentException("actor checkpoint state exceeds 1 MiB");
         }
@@ -135,38 +122,110 @@ final class SourceActorCheckpointCodecV1 {
             String name = strictUtf8(nameBytes);
             if (!name.equals(field.name()))
                 throw new SecurityException("source actor checkpoint field order/name mismatch");
-            if (!in.hasRemaining()) throw new IllegalArgumentException("missing actor field type tag");
-            int tag = Byte.toUnsignedInt(in.get());
-            Object value = switch (field.type()) {
-                case "int" -> {
-                    if (tag != 1 || in.remaining() < 8)
-                        throw new SecurityException("source actor int field tag/size mismatch");
-                    yield in.getLong();
-                }
-                case "bool" -> {
-                    if (tag != 2 || !in.hasRemaining())
-                        throw new SecurityException("source actor bool field tag/size mismatch");
-                    int bit = Byte.toUnsignedInt(in.get());
-                    if (bit > 1) throw new SecurityException("invalid source actor bool encoding");
-                    yield bit == 1;
-                }
-                case "string" -> {
-                    if (tag != 3 || in.remaining() < 4)
-                        throw new SecurityException("source actor string field tag/size mismatch");
-                    long length = Integer.toUnsignedLong(in.getInt());
-                    if (length > in.remaining())
-                        throw new IllegalArgumentException("truncated source actor string");
-                    byte[] text = new byte[(int) length];
-                    in.get(text);
-                    yield strictUtf8(text);
-                }
-                default -> throw new AssertionError(field.type());
-            };
-            restored.put(field.name(), value);
+            restored.put(field.name(), readValue(in, field));
         }
         if (in.hasRemaining())
             throw new SecurityException("trailing bytes in source actor checkpoint state");
         return restored;
+    }
+
+    private static void writeValue(ByteArrayOutputStream out, Field field, Object value) {
+        switch (field.type()) {
+            case "int" -> {
+                out.write(1);
+                writeI64(out, exactInt64(value, field.name()));
+            }
+            case "bool" -> {
+                if (!(value instanceof Boolean flag))
+                    throw new SecurityException("actor bool field has invalid runtime value: " + field.name());
+                out.write(2);
+                out.write(flag ? 1 : 0);
+            }
+            case "string" -> {
+                if (!(value instanceof String text))
+                    throw new SecurityException("actor string field has invalid runtime value: " + field.name());
+                if (text.length() > MAX_BYTES)
+                    throw new IllegalArgumentException(
+                            "actor string field exceeds checkpoint byte budget: "
+                                    + field.name());
+                byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > MAX_BYTES
+                        || out.size() + 5L + bytes.length > MAX_BYTES)
+                    throw new IllegalArgumentException(
+                            "actor string field exceeds checkpoint byte budget: "
+                                    + field.name());
+                out.write(3);
+                writeU32(out, bytes.length);
+                out.writeBytes(bytes);
+            }
+            case "enum" -> {
+                if (!(value instanceof NominalEnumValue nominal) || !nominal.ownerUnitId().equals(field.shape().unitId())
+                        || !nominal.enumName().equals(field.shape().name()))
+                    throw new SecurityException("actor enum field has invalid runtime value: " + field.name());
+                Case written = field.shape().cases().get(nominal.variant());
+                if (written == null || written.tag() != nominal.tag())
+                    throw new SecurityException("actor enum field has an unknown case: " + field.name());
+                out.write(4);
+                byte[] variant = nominal.variant().getBytes(StandardCharsets.UTF_8);
+                if (variant.length > 65_535) throw new IllegalArgumentException("enum case name too long");
+                writeU16(out, variant.length);
+                out.writeBytes(variant);
+                for (Field part : written.fields()) {
+                    Object held = !written.record() ? nominal.payload()
+                            : nominal.payload() instanceof Map<?, ?> parts ? parts.get(part.name()) : null;
+                    writeValue(out, part, held);
+                    // One value may hold another many times, so stop inside the field.
+                    if (out.size() > MAX_BYTES)
+                        throw new IllegalArgumentException("actor checkpoint state exceeds 1 MiB");
+                }
+            }
+            default -> throw new AssertionError(field.type());
+        }
+    }
+
+    private static Object readValue(ByteBuffer in, Field field) {
+        if (!in.hasRemaining()) throw new IllegalArgumentException("missing actor field type tag");
+        int tag = Byte.toUnsignedInt(in.get());
+        return switch (field.type()) {
+            case "int" -> {
+                if (tag != 1 || in.remaining() < 8)
+                    throw new SecurityException("source actor int field tag/size mismatch");
+                yield in.getLong();
+            }
+            case "bool" -> {
+                if (tag != 2 || !in.hasRemaining())
+                    throw new SecurityException("source actor bool field tag/size mismatch");
+                int bit = Byte.toUnsignedInt(in.get());
+                if (bit > 1) throw new SecurityException("invalid source actor bool encoding");
+                yield bit == 1;
+            }
+            case "string" -> {
+                if (tag != 3 || in.remaining() < 4)
+                    throw new SecurityException("source actor string field tag/size mismatch");
+                long length = Integer.toUnsignedLong(in.getInt());
+                if (length > in.remaining())
+                    throw new IllegalArgumentException("truncated source actor string");
+                byte[] text = new byte[(int) length];
+                in.get(text);
+                yield strictUtf8(text);
+            }
+            case "enum" -> {
+                if (tag != 4 || in.remaining() < 2)
+                    throw new SecurityException("source actor enum field tag/size mismatch");
+                byte[] name = new byte[Short.toUnsignedInt(readI16(in))];
+                if (name.length > in.remaining()) throw new IllegalArgumentException("truncated source actor enum case");
+                in.get(name);
+                String variant = strictUtf8(name);
+                Case read = field.shape().cases().get(variant);
+                if (read == null) throw new SecurityException("source actor enum field has an unknown case");
+                Map<String, Object> parts = new LinkedHashMap<>();
+                for (Field part : read.fields()) parts.put(part.name(), readValue(in, part));
+                Object payload = read.record() ? field.shape().newRecord().apply(parts)
+                        : parts.isEmpty() ? null : parts.values().iterator().next();
+                yield new NominalEnumValue(field.shape().unitId(), field.shape().name(), variant, read.tag(), payload);
+            }
+            default -> throw new AssertionError(field.type());
+        };
     }
 
     private static long exactInt64(Object value, String field) {

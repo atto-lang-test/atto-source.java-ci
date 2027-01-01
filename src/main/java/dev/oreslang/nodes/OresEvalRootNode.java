@@ -62,6 +62,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -459,6 +460,9 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private final NominalEnumRegistry.Registry nominalEnums;
+        /** One checkpoint shape and one descriptor spelling per enum, however often others name it. */
+        private final Map<String, SourceActorCheckpointCodecV1.EnumShape> enumShapes = new ConcurrentHashMap<>();
+        private final Map<String, String> enumStateTypes = new ConcurrentHashMap<>();
         /** Exact immutable image published by link(); shared by all source actors. */
         private volatile SharedCodeImageStore.CodeImage linkedCodeImage;
         private final Map<String, LinkedHashMap<Integer, Ast.FunctionDecl>> functions = new HashMap<>();
@@ -1062,10 +1066,7 @@ public final class OresEvalRootNode extends RootNode {
             StringBuilder out = new StringBuilder("atto.actor.state.v1|").append(actorTypeName).append('|');
             int index = 0;
             for (Ast.FieldDecl field : stateFields(klass)) {
-                String type = switch (checkpointScalarType(field.type())) {
-                    case "string" -> "String";
-                    default -> checkpointScalarType(field.type());
-                };
+                String type = stateType(field.type());
                 out.append(index++).append(':').append(SealedActorState.sourceName(field.name())).append(':').append(type).append(':')
                         .append(field.bindingKind() == Ast.BindingKind.LET ? "mut" : "let").append('|');
             }
@@ -1083,12 +1084,19 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
-        private static ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
+        private ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
             Map<String, String> schema = ActorMigration.schema(migrationFields(descriptor));
             for (ActorMigration block : klass.migrations()) {
-                if (block.reverse() == reverse && block.names(schema)) return block;
+                if (block.reverse() == reverse && described(block).equals(schema)) return block;
             }
             return null;
+        }
+
+        /** The header of a block as a state descriptor spells it. */
+        private Map<String, String> described(ActorMigration block) {
+            Map<String, String> schema = ActorMigration.schema(block.header());
+            schema.replaceAll((name, type) -> stateType(Ast.TypeRef.simple(type)));
+            return schema;
         }
 
         private static List<ActorMigration.Field> migrationFields(String descriptor) {
@@ -1096,15 +1104,22 @@ public final class OresEvalRootNode extends RootNode {
                     .map(field -> new ActorMigration.Field(field.name(), field.type())).toList();
         }
 
-        private static List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
-            return fields.stream().map(field -> new SourceActorCheckpointCodecV1.Field(
-                    field.name(), "String".equals(field.type()) ? "string" : field.type())).toList();
+        private List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
+            return fields.stream().map(field -> {
+                int digest = field.type().indexOf('#');
+                Ast.TypeRef type = Ast.TypeRef.simple(digest < 0 ? field.type() : field.type().substring(0, digest));
+                if (digest >= 0 && !stateType(type).equals(field.type())) {
+                    throw new IllegalArgumentException("enum " + type.name() + " of actor field '" + field.name()
+                            + "' has another definition in this version");
+                }
+                return checkpointField(field.name(), type);
+            }).toList();
         }
 
-        private static java.util.Set<Map<String, String>> migrationSchemas(Ast.ClassDecl klass, boolean reverse) {
+        private java.util.Set<Map<String, String>> migrationSchemas(Ast.ClassDecl klass, boolean reverse) {
             java.util.Set<Map<String, String>> schemas = new java.util.HashSet<>();
             for (ActorMigration block : klass.migrations()) {
-                if (block.reverse() == reverse) schemas.add(ActorMigration.schema(block.header()));
+                if (block.reverse() == reverse) schemas.add(described(block));
             }
             return schemas;
         }
@@ -1280,8 +1295,7 @@ public final class OresEvalRootNode extends RootNode {
         private List<SourceActorCheckpointCodecV1.Field> checkpointFields(Ast.ClassDecl klass) {
             ArrayList<SourceActorCheckpointCodecV1.Field> fields = new ArrayList<>();
             for (Ast.FieldDecl field : stateFields(klass)) {
-                fields.add(new SourceActorCheckpointCodecV1.Field(
-                        SealedActorState.sourceName(field.name()), checkpointScalarType(field.type())));
+                fields.add(checkpointField(SealedActorState.sourceName(field.name()), field.type()));
             }
             return List.copyOf(fields);
         }
@@ -1306,18 +1320,68 @@ public final class OresEvalRootNode extends RootNode {
                     actorContext, names, words ? kinds : null, UNINITIALIZED_FIELD);
         }
 
-        private static String checkpointScalarType(Ast.TypeRef type) {
+        /** How a state descriptor spells a field's type. An enum changes with its definition. */
+        private String stateType(Ast.TypeRef type) {
+            return stateType(checkpointField("type", type));
+        }
+
+        private String stateType(SourceActorCheckpointCodecV1.Field field) {
+            return switch (field.type()) {
+                case "string" -> "String";
+                case "enum" -> enumStateType(field.shape());
+                default -> field.type();
+            };
+        }
+
+        /** The digest covers the cases, their tags and payloads, and the digests of the enums inside them. */
+        private String enumStateType(SourceActorCheckpointCodecV1.EnumShape shape) {
+            String known = enumStateTypes.get(shape.name());
+            if (known != null) return known;
+            StringBuilder definition = new StringBuilder("atto-state-enum-v1\n").append(shape.name()).append('\n');
+            shape.cases().forEach((name, each) -> {
+                definition.append(name).append('=').append(each.tag()).append(each.record() ? '{' : '(');
+                each.fields().forEach(part ->
+                        definition.append(part.name()).append(':').append(stateType(part)).append(','));
+                definition.append('\n');
+            });
+            String type = shape.name() + "#"
+                    + SourceActorCheckpointCodecV1.digest(definition.toString()).substring(0, 32);
+            enumStateTypes.put(shape.name(), type);
+            return type;
+        }
+
+        /** What a checkpoint writes for a field: a scalar, or an enum of scalars and other enums. */
+        private SourceActorCheckpointCodecV1.Field checkpointField(String name, Ast.TypeRef type) {
             if (type == null || !type.arguments().isEmpty()) {
                 throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint supports only scalar actor fields");
+                        "v1 hot-upgrade checkpoint supports only scalar and enum actor fields");
             }
-            return switch (type.name()) {
-                case "int" -> "int";
-                case "bool", "boolean" -> "bool";
-                case "string", "String" -> "string";
-                default -> throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint does not support actor field type " + type.name());
-            };
+            NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(type.name());
+            if (enumeration == null) {
+                return new SourceActorCheckpointCodecV1.Field(name, switch (type.name()) {
+                    case "int" -> "int";
+                    case "bool", "boolean" -> "bool";
+                    case "string", "String" -> "string";
+                    default -> throw new IllegalArgumentException(
+                            "v1 hot-upgrade checkpoint does not support actor field type " + type.name());
+                });
+            }
+            SourceActorCheckpointCodecV1.EnumShape known = enumShapes.get(enumeration.name());
+            if (known != null) return new SourceActorCheckpointCodecV1.Field(name, known);
+            Map<String, SourceActorCheckpointCodecV1.Case> cases = new LinkedHashMap<>();
+            for (NominalEnumRegistry.Case each : enumeration.cases()) {
+                Ast.TypeRef payload = each.payload();
+                boolean record = payload != null && payload.isRecordType();
+                List<SourceActorCheckpointCodecV1.Field> fields = payload == null ? List.of()
+                        : !record ? List.of(checkpointField("value", payload))
+                        : payload.recordMembers().entrySet().stream()
+                                .map(part -> checkpointField(part.getKey(), part.getValue())).toList();
+                cases.put(each.name(), new SourceActorCheckpointCodecV1.Case(each.tag(), record, fields));
+            }
+            var shape = new SourceActorCheckpointCodecV1.EnumShape(
+                    codeUnitId, enumeration.name(), cases, ReadonlyRecordValue::new);
+            enumShapes.put(enumeration.name(), shape);
+            return new SourceActorCheckpointCodecV1.Field(name, shape);
         }
 
         /** Types with one meaning in every version of a program, so their name and arguments are enough. */
@@ -2915,7 +2979,7 @@ public final class OresEvalRootNode extends RootNode {
                     // even off the 128-edge poll cadence. No extra clock sample.
                     boolean deferredDue = !untrusted
                             && cooperationQuantum.hasPendingHandoff()
-                            && !guardEnv.hasLiveMutexGuards();
+                            && !hasLiveMutexGuards(guardEnv);
                     if (untrusted || checkDue || deferredDue) {
                         context.schedulerSafepoint();
                         // Poll under a guard only to record debt; the guard
@@ -2924,7 +2988,7 @@ public final class OresEvalRootNode extends RootNode {
                             boolean requested = deferredDue || (checkDue
                                     && cooperationQuantum.shouldCooperateAtCheck(
                                             context.watchdogPreemptionRequested()));
-                            if (requested && !guardEnv.hasLiveMutexGuards()) {
+                            if (requested && !hasLiveMutexGuards(guardEnv)) {
                                 context.recordSourceLoopCooperate();
                                 cooperate(next);
                                 return;
@@ -3242,7 +3306,7 @@ public final class OresEvalRootNode extends RootNode {
         private OresFuture<Object> startSourceBlockTask(
                 Ast.TaskExpr taskExpr,
                 Env env) {
-            if (env.hasLiveMutexGuards()) {
+            if (hasLiveMutexGuards(env)) {
                 throw new IllegalStateException(
                         "cannot launch task while holding a live MutexGuard");
             }
@@ -3948,7 +4012,7 @@ public final class OresEvalRootNode extends RootNode {
          */
         private Object evalSelectValue(Ast.SelectExpr valueSelect, Env env) {
             Ast.SelectStmt selected = valueSelect.select();
-            if (selected.mode() != Ast.WaitMode.IMMEDIATE && env.hasLiveMutexGuards()) {
+            if (selected.mode() != Ast.WaitMode.IMMEDIATE && hasLiveMutexGuards(env)) {
                 throw new IllegalStateException("cannot arm select while holding a live MutexGuard");
             }
             java.util.function.Function<ChannelRuntime.SelectResult, Object> mapping = null;
@@ -4765,7 +4829,7 @@ public final class OresEvalRootNode extends RootNode {
             if (defers.isEmpty()) {
                 SourceFlow completed = initialFlow;
                 try {
-                    env.releaseMutexGuards(
+                    releaseMutexGuards(env, 
                             initialFlow.kind() != SourceFlowKind.NORMAL);
                 } catch (RuntimeException | Error failure) {
                     completed = mergeCleanupFailure(initialFlow, failure);
@@ -4827,7 +4891,7 @@ public final class OresEvalRootNode extends RootNode {
             if (registration == null) {
                 SourceFlow completed = currentFlow;
                 try {
-                    env.releaseMutexGuards(
+                    releaseMutexGuards(env, 
                             currentFlow.kind() != SourceFlowKind.NORMAL);
                 } catch (RuntimeException | Error failure) {
                     completed = mergeCleanupFailure(currentFlow, failure);
@@ -5018,7 +5082,7 @@ public final class OresEvalRootNode extends RootNode {
                     } else {
                         // `return f(...)` with no pending defer: f's heap frame
                         // takes this frame's logical depth (a tail call).
-                        task.pendingTailReturn = defers.isEmpty() && !env.hasLiveMutexGuards()
+                        task.pendingTailReturn = defers.isEmpty() && !hasLiveMutexGuards(env)
                                 ? returned.value() : null;
                         evalSuspendableExpr(
                                 task,
@@ -5637,7 +5701,7 @@ public final class OresEvalRootNode extends RootNode {
             // Validate before selecting: late rejection could consume a
             // message, publish a send, or leave an armed callback behind.
             if (select.mode() != Ast.WaitMode.IMMEDIATE
-                    && env.hasLiveMutexGuards()) {
+                    && hasLiveMutexGuards(env)) {
                 continuation.accept(task, SourceFlow.throwing(
                         new IllegalStateException(
                                 "cannot arm select while holding a live MutexGuard")));
@@ -6583,7 +6647,7 @@ public final class OresEvalRootNode extends RootNode {
                     // itself suspend.
                     OresFuture<ChannelRuntime.SelectResult> future;
                     try {
-                        if (env.hasLiveMutexGuards()) {
+                        if (hasLiveMutexGuards(env)) {
                             throw new IllegalStateException(
                                     "cannot arm select while holding a live MutexGuard");
                         }
@@ -6657,7 +6721,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 null);
                                         return;
                                     }
-                                    if (env.hasLiveMutexGuards()) {
+                                    if (hasLiveMutexGuards(env)) {
                                         throw new IllegalStateException(
                                                 "cannot arm select while holding a live MutexGuard");
                                     }
@@ -7528,7 +7592,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             // The synchronous projection may run guest code. Guard checks
             // precede invocation, so side effects cannot bypass borrow rules.
-            if (env.hasLiveMutexGuards()) {
+            if (hasLiveMutexGuards(env)) {
                 throw new IllegalStateException(
                         "cannot project HasFuture while holding a live MutexGuard");
             }
@@ -7537,7 +7601,7 @@ public final class OresEvalRootNode extends RootNode {
                             object, "get_future", List.of(), env.accessClass()));
             // The projection may change ambient state. Do not let a new guard
             // slip past the preflight even when the future is already resolved.
-            if (env.hasLiveMutexGuards()) {
+            if (hasLiveMutexGuards(env)) {
                 throw new IllegalStateException(
                         "HasFuture projection retained a live MutexGuard across await");
             }
@@ -7571,7 +7635,7 @@ public final class OresEvalRootNode extends RootNode {
                 // must happen before getAwaited(), not just before Task.await.
                 try {
                     future = HostAwaitProjection.project(
-                            awaitable, env::hasLiveMutexGuards);
+                            awaitable, () -> hasLiveMutexGuards(env));
                 } catch (RuntimeException | Error failure) {
                     continuation.accept(task, null, failure);
                     return;
@@ -7580,7 +7644,7 @@ public final class OresEvalRootNode extends RootNode {
                 // from(stage) registers an arbitrary host completion callback.
                 try {
                     future = HostAwaitProjection.adapt(
-                            stage, env::hasLiveMutexGuards);
+                            stage, () -> hasLiveMutexGuards(env));
                 } catch (RuntimeException | Error failure) {
                     continuation.accept(task, null, failure);
                     return;
@@ -7614,7 +7678,7 @@ public final class OresEvalRootNode extends RootNode {
                 return;
             }
 
-            if (env.hasLiveMutexGuards()) {
+            if (hasLiveMutexGuards(env)) {
                 continuation.accept(
                         task,
                         null,
@@ -7697,7 +7761,7 @@ public final class OresEvalRootNode extends RootNode {
                             }
 
                             if (operation.mode() == Ast.WaitMode.BLOCKING
-                                    && env.hasLiveMutexGuards()) {
+                                    && hasLiveMutexGuards(env)) {
                                 continuation.accept(
                                         t, null,
                                         new IllegalStateException(
@@ -7811,7 +7875,7 @@ public final class OresEvalRootNode extends RootNode {
                                     }
 
                                     if (operation.mode() == Ast.WaitMode.BLOCKING
-                                            && env.hasLiveMutexGuards()) {
+                                            && hasLiveMutexGuards(env)) {
                                         continuation.accept(
                                                 t2, null,
                                                 new IllegalStateException(
@@ -7895,7 +7959,7 @@ public final class OresEvalRootNode extends RootNode {
                 // Explicit cooperate must obey the SAME no-yield authority
                 // boundary as automatic loop preemption. Otherwise a source
                 // task could park while owning an actor-local MutexGuard.
-                if (env.hasLiveMutexGuards()) {
+                if (hasLiveMutexGuards(env)) {
                     continuation.accept(
                             task,
                             null,
@@ -8081,7 +8145,7 @@ public final class OresEvalRootNode extends RootNode {
                     OresScheduler.Step<Object> step;
                     try {
                         if (owner.nextStep != null || owner.awaitingContinuation != null
-                                || env.hasLiveMutexGuards()) {
+                                || hasLiveMutexGuards(env)) {
                             throw new IllegalStateException("invalid buffered stdio continuation boundary");
                         }
                         requireOne(args, "buffered stdio");
@@ -8589,7 +8653,7 @@ public final class OresEvalRootNode extends RootNode {
                             () -> continuation.accept(task, value, null));
                     return;
                 }
-                if (env.hasLiveMutexGuards()) {
+                if (hasLiveMutexGuards(env)) {
                     task.dispatchImmediateSourceCallback(
                             () -> continuation.accept(task, null, new IllegalStateException(
                                     "cannot suspend on an implicit Future while holding a live MutexGuard")));
@@ -9936,7 +10000,7 @@ public final class OresEvalRootNode extends RootNode {
                     }
                 }
                 try {
-                    env.releaseMutexGuards(abnormalExit || pendingFailure != null);
+                    releaseMutexGuards(env, abnormalExit || pendingFailure != null);
                 } catch (RuntimeException | Error failure) {
                     pendingFailure = selectCleanupFailure(pendingFailure, failure);
                 }
@@ -10029,10 +10093,10 @@ public final class OresEvalRootNode extends RootNode {
                 returnFrom(
                         ret.value(),
                         env,
-                        inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                        inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
             }
             if (stmt instanceof Ast.YieldStmt yielded) {
-                if (env.hasLiveMutexGuards()) {
+                if (hasLiveMutexGuards(env)) {
                     throw new IllegalStateException("cannot yield while holding a live MutexGuard");
                 }
                 GeneratorRuntime.Emitter<Object> emitter = activeGeneratorEmitter.get();
@@ -10071,7 +10135,7 @@ public final class OresEvalRootNode extends RootNode {
                 executeBlock(
                         block.body(),
                         env,
-                        inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                        inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                 return;
             }
             if (stmt instanceof Ast.TaskScopeStmt) {
@@ -10092,7 +10156,7 @@ public final class OresEvalRootNode extends RootNode {
                         executeBlock(
                                 branch.body(),
                                 branchEnv,
-                                inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                         return;
                     }
                 }
@@ -10100,7 +10164,7 @@ public final class OresEvalRootNode extends RootNode {
                 executeBlock(
                         ifStmt.elseBody(),
                         env,
-                        inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                        inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                 return;
             }
             if (stmt instanceof Ast.MatchStmt matched) {
@@ -10129,7 +10193,7 @@ public final class OresEvalRootNode extends RootNode {
                         executeBlock(
                                 arm.body(),
                                 armEnv,
-                                inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                         return;
                     }
                     if (selected != null) {
@@ -10160,7 +10224,7 @@ public final class OresEvalRootNode extends RootNode {
                 executeBlock(
                         selected.body(),
                         selectedEnv,
-                        inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                        inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                 return;
             }
             if (stmt instanceof Ast.SwitchStmt switched) {
@@ -10182,21 +10246,21 @@ public final class OresEvalRootNode extends RootNode {
                         executeBlock(
                                 arm.body(),
                                 env,
-                                inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                         return;
                     }
                 }
                 executeBlock(
                         switched.defaultBody(),
                         env,
-                        inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                        inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                 return;
             }
             if (stmt instanceof Ast.SelectStmt selected) {
                 executeSelectStatement(
                         selected,
                         env,
-                        inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                        inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                 return;
             }
             if (stmt instanceof Ast.TryStmt tried) {
@@ -10266,7 +10330,7 @@ public final class OresEvalRootNode extends RootNode {
                             executeBlock(
                                     loop.body(),
                                     iteration,
-                                    inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                    inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                         } catch (ContinueSignal ignored) {
                             continue;
                         } catch (BreakSignal ignored) {
@@ -10292,7 +10356,7 @@ public final class OresEvalRootNode extends RootNode {
                             executeBlock(
                                     loop.body(),
                                     iteration,
-                                    inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                    inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                         } catch (ContinueSignal ignored) {
                             continue;
                         } catch (BreakSignal ignored) {
@@ -10311,7 +10375,7 @@ public final class OresEvalRootNode extends RootNode {
                             loop.initializer(),
                             loopEnv,
                             new ArrayDeque<>(),
-                            inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                            inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                 }
                 while (loop.condition() == null || truth(eval(loop.condition(), loopEnv))) {
                     context.schedulerSafepoint();
@@ -10319,7 +10383,7 @@ public final class OresEvalRootNode extends RootNode {
                         executeBlock(
                                 loop.body(),
                                 loopEnv,
-                                inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                     } catch (ContinueSignal ignored) {
                         // Conventional for-loops still execute their update on continue.
                     } catch (BreakSignal ignored) {
@@ -10339,7 +10403,7 @@ public final class OresEvalRootNode extends RootNode {
                         executeBlock(
                                 loop.body(),
                                 env,
-                                inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                     } catch (ContinueSignal ignored) {
                         // Continue in a post-test loop still evaluates the condition.
                     } catch (BreakSignal ignored) {
@@ -10355,7 +10419,7 @@ public final class OresEvalRootNode extends RootNode {
                         executeBlock(
                                 loop.body(),
                                 env,
-                                inheritedTailBarrier || !deferred.isEmpty() || env.hasLiveMutexGuards());
+                                inheritedTailBarrier || !deferred.isEmpty() || hasLiveMutexGuards(env));
                     } catch (ContinueSignal ignored) {
                         continue;
                     } catch (BreakSignal ignored) {
@@ -11566,7 +11630,7 @@ public final class OresEvalRootNode extends RootNode {
                 Object payload, Env env) {
             // A storage effect may become in-doubt even if its future is
             // cancelled: no implicit retry, and no held guest mutex guard.
-            if (env.hasLiveMutexGuards()) {
+            if (hasLiveMutexGuards(env)) {
                 throw new IllegalStateException(
                         "rt workflow_request cannot run while holding a live MutexGuard");
             }
@@ -11734,9 +11798,9 @@ public final class OresEvalRootNode extends RootNode {
                 // Borrow/take alter compiler ownership state, not the JVM handle.
                 case "borrow", "take" -> value;
                 case "copy!!" -> {
-                    if (!(value instanceof Long || value instanceof Boolean)) {
+                    if (!(value instanceof Long || value instanceof Boolean || value instanceof String)) {
                         throw new IllegalStateException(
-                                "E_COPY_GRAPH_UNPROVEN: copy!! requires an int or bool value");
+                                "E_COPY_GRAPH_UNPROVEN: copy!! requires an int, bool or immutable string");
                     }
                     yield value;
                 }
@@ -12210,7 +12274,7 @@ public final class OresEvalRootNode extends RootNode {
                         // compatibility bridge, not a SourceTask continuation.
                         // It must never bypass the language's no-yield guard
                         // rule just because the source evaluator runs directly.
-                        if (env.hasLiveMutexGuards()) {
+                        if (hasLiveMutexGuards(env)) {
                             throw new IllegalStateException(
                                     "cannot rt cooperate while holding a live MutexGuard");
                         }
@@ -15372,8 +15436,24 @@ public final class OresEvalRootNode extends RootNode {
             };
         }
 
+        /**
+         * True when {@code env} reaches an unreleased guard. The live-guard
+         * count is process-wide, so on its own it lets a guard held by any
+         * other program, or abandoned by one, turn this deep scan on here:
+         * every call in a loop over an n-element array then costs O(n).
+         */
+        private boolean hasLiveMutexGuards(Env env) {
+            return context.mayHoldMutexGuards() && env.hasLiveMutexGuards();
+        }
+
+        private void releaseMutexGuards(Env env, boolean failed) {
+            if (context.mayHoldMutexGuards()) env.releaseMutexGuards(failed);
+        }
+
         @SuppressWarnings("unchecked")
         private Object mutexMember(OresMutex.Lock<?> rawLock, String name) {
+            // Before any guard exists, so no scan can miss it.
+            context.recordMutexUse();
             if (rawLock instanceof OresMutex.Shared<?>) {
                 context.requireCapability(IsolatePolicy.Capability.SHARED_MEMORY, "SharedMutex." + name);
             }
