@@ -149,7 +149,7 @@ final class AttoNegativeSemanticGateTest {
             return switch (c.id()) {
                 case "duplicate-suspension-modifier" -> payload.equals("duplicate suspension modifier: 'susp', 'suspends' and 'async' mean the same");
                 case "removed-modulo" -> payload.equals("noncanonical '%' source operator: '%' is reserved; use named integer.rem or integer.mod");
-                case "removed-caret" -> payload.equals("'^' is reserved and is not attolang source syntax; use a ^^ b or integer.bitxor(a, b)");
+                case "removed-caret" -> payload.equals("'^' is reserved and is not attolang source syntax; use a ^^ b or integer.bit_xor(a, b)");
                 case "critical-suspends-modifier", "suspends-critical-modifier" ->
                         payload.equals("e_callable_modifiers: critical suspends callable is forbidden");
                 default -> false;
