@@ -102,6 +102,22 @@ final class CancelledAwaitGuestTest {
                 .collect(java.util.stream.Collectors.joining("\n", "", "\n")));
     }
 
+    /** In a scope, the child that failed is the reason, and not the sibling that was cancelled for it. */
+    @Test
+    void aCancelledSiblingDoesNotReplaceTheFailureOfAScope() throws Exception {
+        assertEquals("boom\n", main("""
+                try {
+                  task scope {
+                    val sibling = task<int> { await process.sleep_async(600000); return 1; };
+                    val bad = task<int> { await process.sleep_async(20); throw! new Error("boom"); };
+                    try { val x = await bad; } catch (e) { }
+                    val y = await sibling;
+                    stdio.println("wrong");
+                  }
+                } catch (e) { stdio.println(e.message); }
+                """));
+    }
+
     /** A hook may call what it likes, also in a file with imports, as long as it does not wait. */
     @Test
     void hooksMayPrintAndLoopInAFileWithImports() throws Exception {

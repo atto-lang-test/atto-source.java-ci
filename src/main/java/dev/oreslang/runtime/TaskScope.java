@@ -96,7 +96,8 @@ public final class TaskScope implements AutoCloseable {
     public boolean followsFromFailure(Throwable failure) {
         Throwable cause = OresFuture.unwrap(failure);
         return failed && (cause instanceof SealedAdmissionException
-                || cause instanceof java.util.concurrent.CancellationException);
+                || cause instanceof java.util.concurrent.CancellationException
+                || OresScheduler.isTaskCancelled(cause));
     }
 
     /** Runs {@code action} when a child of a fail-fast scope fails, on the child's thread. */
