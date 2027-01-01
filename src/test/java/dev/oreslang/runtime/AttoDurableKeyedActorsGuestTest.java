@@ -65,6 +65,14 @@ final class AttoDurableKeyedActorsGuestTest {
             }
             """;
 
+    /** The same actor with its field renamed, and the way there and back. */
+    private static final String RENAMED = COUNTER.replace("s.count", "s.total").replace("let int count = 0; }", """
+            let int total = 0; }
+
+              upgrade from (int count) as |old, s| -> { s.total = old.count; }
+              downgrade to (int count) as |cur, s| -> { s.count = cur.total; }
+            """);
+
     @TempDir Path folder;
     private final List<AutoCloseable> open = new ArrayList<>();
 
@@ -133,7 +141,10 @@ final class AttoDurableKeyedActorsGuestTest {
 
         Host() throws Exception { this(COUNTER, 8); }
 
-        Host(String source, int shards) throws Exception {
+        Host(String source, int shards) throws Exception { this(source, shards, null); }
+
+        /** @param newer a later version that may have saved some of the keys, or null */
+        Host(String source, int shards, String newer) throws Exception {
             sqlite = SqliteDurableActorStore.open(folder.resolve("actors.db"));
             store = new Faults(sqlite);
             table = new AttoDurableKeyedActorsV1(store, storage, "tenant", "test", "Counter",
@@ -141,7 +152,7 @@ final class AttoDurableKeyedActorsGuestTest {
                     List.of(link(contexts, "a", source), link(contexts, "b", source)), (key, id, value) -> {
                 assertEquals("storage", Thread.currentThread().getName());
                 outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(id + "=" + value);
-            });
+            }, newer == null ? null : link(contexts, "newer", newer).executor());
             open.add(this);
         }
 
@@ -324,9 +335,195 @@ final class AttoDurableKeyedActorsGuestTest {
             h.awaitOut("k", "m1/0=1");
         }
         open.clear();
-        Host h = new Host(COUNTER.replace("count", "total"), 8);
-        assertEquals(Status.OK, h.tell("k", "m2", 2L));
-        assertTrue(h.awaitStopped("k").reason().contains("another state schema"), h.status("k").reason());
+        try (Host h = new Host(COUNTER.replace("count", "total"), 8)) {
+            assertEquals(Status.OK, h.tell("k", "m2", 2L));
+            String reason = h.awaitStopped("k").reason();
+            assertTrue(reason.contains("another state schema") && reason.contains("removed field count"), reason);
+        }
+        open.clear();
+        Host h = new Host();
+        h.resume("k", Resume.RETRY);
+        h.awaitOut("k", "m2/0=3");
+    }
+
+    // State saved by another version of the code.
+
+    private static String version(String name) throws Exception {
+        try (var in = AttoDurableKeyedActorsGuestTest.class.getResourceAsStream("/atto-actor-migration/" + name + ".atto")) {
+            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Sends the messages, named after their position in the key's life, and checks the last output. */
+    private void run(String source, String newer, String key, int first, long last, long... messages) throws Exception {
+        try (Host h = new Host(source, 8, newer)) {
+            for (int i = 0; i < messages.length; i++) h.tell(key, "m" + (first + i), messages[i]);
+            await(() -> h.out(key).size() == messages.length || assertDoesNotThrow(() -> h.status(key)).state() == KeyState.STOPPED);
+            assertEquals("m" + (first + messages.length - 1) + "/0=" + last,
+                    h.out(key).isEmpty() ? h.status(key).reason() : h.out(key).getLast());
+        }
+        open.clear();
+    }
+
+    @Test void anUpgradeBlockConvertsSavedStateAndADowngradeBlockGoesBack() throws Exception {
+        String v1 = version("v1"), v2 = version("v2");
+        run(v1, null, "k", 1, 10027, 4, 6);     // total 10, count 2, scratch 7
+        run(v1, null, "quiet", 1, 1017, 1);
+        run(v2, null, "k", 3, 12035, 2);        // sum 12, count 3, average 10 / 2
+        run(v2, null, "k", 4, 13045, 1);        // saved as the new version's: not converted again
+        run(v1, null, "quiet", 2, 3027, 2);     // v2 never ran this key, so nothing changed for it
+        try (Host h = new Host(v1, 8)) {
+            h.tell("k", "m5", 1L);
+            assertTrue(h.awaitStopped("k").reason().contains("another state schema"), h.status("k").reason());
+        }
+        open.clear();
+        run(v1, v2, "quiet", 3, 6037, 3);
+        try (Host h = new Host(v1, 8, v2)) {    // scratch 5 comes from the downgrade block
+            h.resume("k", Resume.RETRY);
+            h.awaitOut("k", "m5/0=14055");
+        }
+        open.clear();
+        run(v1, null, "k", 6, 15065, 1);        // it is v1's own state again
+    }
+
+    @Test void aFailedConversionStopsTheKeyAndChangesNothing() throws Exception {
+        String v1 = version("v1"), v2 = version("v2"), v3 = version("v3-one-way");
+        run(v1, null, "k", 1, 13017, 13);
+        try (Host h = new Host(v3, 8)) {        // its block divides by total - 13
+            h.tell("k", "m2", 1L);
+            String reason = h.awaitStopped("k").reason();
+            assertTrue(reason.contains("saved state cannot be used") && reason.contains("DIVISION_BY_ZERO"), reason);
+            h.resume("k", Resume.RETRY);
+            h.awaitStopped("k");
+            h.resume("k", Resume.DISCARD);      // drops m2; the state stays v1's
+            h.tell("k", "m3", 2L);
+            assertEquals(reason, h.awaitStopped("k").reason());
+        }
+        open.clear();
+        try (Host h = new Host(v2, 8)) {
+            h.resume("k", Resume.RETRY);
+            h.awaitOut("k", "m3/0=15033");      // average 13 / 1
+        }
+        open.clear();
+    }
+
+    @Test void aVersionWithoutAWayFromTheSavedStateSaysWhy() throws Exception {
+        String v1 = version("v1"), v2 = version("v2"), v3 = version("v3-one-way"), v5 = version("v5-on-start");
+        run(v1, null, "k", 1, 4017, 4);
+        run(v2, null, "k", 2, 6024, 2);
+        try (Host h = new Host(v3, 8)) {
+            h.tell("k", "m3", 1L);
+            String reason = h.awaitStopped("k").reason();
+            assertTrue(reason.contains("removed field average"), reason);
+        }
+        open.clear();
+        // v5 can read v2's state. Its on_start would set origin to 100, but this actor started long ago.
+        try (Host h = new Host(v5, 8)) {
+            h.resume("k", Resume.RETRY);
+            h.awaitOut("k", "m3/0=7026");       // origin is minus the average, -4
+        }
+        open.clear();
+    }
+
+    @Test void newFieldsStartFromTheirLiteralsWithoutABlock() throws Exception {
+        String more = COUNTER.replace("let int count = 0; }", "let String label = \"b\"; let int count = 0; let bool armed = true; }")
+                .replace("s.count) +", "if s.armed then (if s.label eq \"b\" then s.count else 0 - 1 fi) else 0 - 1 fi) +");
+        run(COUNTER, null, "k", 1, 3, 1, 2);
+        run(more, null, "k", 3, 6, 3);
+        run(more, null, "k", 4, 10, 4);
+    }
+
+    @Test void aStorageFailureDuringTheConversionIsNotHalfDone() throws Exception {
+        run(COUNTER, null, "k", 1, 3, 1, 2);
+        try (Host h = new Host(RENAMED, 8)) {
+            h.store.failBeforeCommit = true;
+            h.tell("k", "m3", 3L);
+            assertTrue(h.awaitStopped("k").reason().contains("disk full"));
+        }
+        open.clear();
+        try (Host h = new Host(COUNTER, 8)) {   // the earlier version can still continue it
+            h.resume("k", Resume.RETRY);
+            h.awaitOut("k", "m3/0=6");
+        }
+        open.clear();
+        try (Host h = new Host(RENAMED, 8)) {
+            h.store.failAfterCommit = true;     // saved and converted, but the table does not know
+            h.tell("k", "m4", 4L);
+            h.awaitStopped("k");
+            h.resume("k", Resume.RETRY);
+            h.awaitOut("k", "m4/0=10");
+            h.tell("k", "m5", 5L);
+            h.awaitOut("k", "m4/0=10", "m5/0=15");
+        }
+        open.clear();
+    }
+
+    @Test void aStoredMessageOfAnotherTypeIsNotGivenToTheActor() throws Exception {
+        try (Host h = new Host()) {
+            h.store.failBeforeCommit = true;
+            h.tell("k", "m1", 1L);
+            h.awaitStopped("k");
+        }
+        open.clear();
+        String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
+        Host h = new Host(text, 8);
+        h.resume("k", Resume.RETRY);
+        String reason = h.awaitStopped("k").reason();
+        assertTrue(reason.contains("message m1 is not of a type"), reason);
+        assertThrows(IllegalArgumentException.class, () -> h.tell("k", "m2", 2L));
+        h.resume("k", Resume.DISCARD);
+        h.tell("k", "m2", "x");
+        h.awaitOut("k", "m2/0=1");
+    }
+
+    private AttoDurableKeyedActorsV1.UpgradeCheck check(String source, String newer) throws Exception {
+        List<Context> contexts = new ArrayList<>();
+        try (SqliteDurableActorStore store = SqliteDurableActorStore.open(folder.resolve("actors.db"))) {
+            return AttoDurableKeyedActorsV1.check(store, "tenant", "test", "Counter", link(contexts, "new", source).executor(),
+                    newer == null ? null : link(contexts, "newer", newer).executor());
+        } finally {
+            for (Context context : contexts) context.close(true);
+        }
+    }
+
+    @Test void aVersionIsCheckedAgainstStorageBeforeItRuns() throws Exception {
+        assertTrue(check(COUNTER, null).ok());  // nothing stored
+        String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
+        try (Host h = new Host()) {
+            for (String key : List.of("a", "b", "c")) {
+                h.tell(key, "m1", 1L);
+                h.awaitOut(key, "m1/0=1");
+            }
+            h.tell("c", "m2", 0L);              // crashes, and stays stored with the one after it
+            h.awaitStopped("c");
+            h.tell("c", "m3", 3L);
+
+            // The old version is still running while the new ones are checked.
+            var good = check(RENAMED, null);
+            assertTrue(good.ok(), good.toString());
+            assertEquals(3, good.states().getFirst().actors());
+            assertTrue(good.states().getFirst().descriptor().contains(":count:int:"), good.toString());
+            assertEquals(List.of(new AttoDurableKeyedActorsV1.WaitingType("int", 2, null)), good.messages());
+
+            var noWay = check(COUNTER.replace("count", "total"), null);
+            assertFalse(noWay.ok());
+            assertTrue(noWay.states().getFirst().problem().contains("removed field count"), noWay.toString());
+
+            var otherMail = check(text, null);
+            assertNull(otherMail.states().getFirst().problem());
+            assertEquals(List.of(new AttoDurableKeyedActorsV1.WaitingType("int", 2, "not received by this version")), otherMail.messages());
+            assertFalse(otherMail.ok());
+
+            h.tell("a", "m2", 2L);
+            h.awaitOut("a", "m1/0=1", "m2/0=3"); // the check took nothing over
+        }
+        open.clear();
+        run(RENAMED, null, "b", 2, 3, 2);
+        var back = check(COUNTER, null);
+        assertEquals(2, back.states().size());
+        assertEquals(List.of(1L), back.states().stream().filter(s -> s.problem() != null)
+                .map(AttoDurableKeyedActorsV1.SavedVersion::actors).toList());
+        assertTrue(check(COUNTER, RENAMED).ok());
     }
 
     /** Sends 1, waits, then adds the message. */
@@ -346,7 +543,7 @@ final class AttoDurableKeyedActorsGuestTest {
 
     // Kill a real process.
 
-    /** Arguments: database, output log. Reads message numbers and prints each one once it is accepted. */
+    /** Arguments: database, output log, whether to run {@link #RENAMED}. Reads message numbers and prints each one once it is accepted. */
     static final class Child {
         public static void main(String[] args) throws Exception {
             List<Context> contexts = new ArrayList<>();
@@ -354,9 +551,10 @@ final class AttoDurableKeyedActorsGuestTest {
             var table = new AttoDurableKeyedActorsV1(SqliteDurableActorStore.open(Path.of(args[0])),
                     Executors.newSingleThreadExecutor(), "tenant", "test", "Counter",
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), 4,
-                    List.of(link(contexts, "a", COUNTER)),
+                    List.of(link(contexts, "a", Boolean.parseBoolean(args[2]) ? RENAMED : COUNTER)),
                     (key, id, value) -> assertDoesNotThrow(() -> Files.writeString(log, key + " " + id + " " + value + "\n",
-                            StandardOpenOption.CREATE, StandardOpenOption.APPEND)));
+                            StandardOpenOption.CREATE, StandardOpenOption.APPEND)),
+                    link(contexts, "newer", RENAMED).executor());
             for (int k = 0; k < 3; k++) table.resume("k" + k, Resume.RETRY).get();
             System.out.println("ready");
             var in = new java.io.BufferedReader(new java.io.InputStreamReader(System.in));
@@ -369,6 +567,7 @@ final class AttoDurableKeyedActorsGuestTest {
         }
     }
 
+    /** Every second restart switches to the other version of the code, so some kills hit a conversion. */
     @Test @DisabledOnOs(OS.WINDOWS)
     void killedAtRandomMomentsNoMessageIsLostOrAppliedTwice() throws Exception {
         long seed = Long.getLong("atto.durable.seed", System.nanoTime());
@@ -383,7 +582,7 @@ final class AttoDurableKeyedActorsGuestTest {
             Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "--enable-native-access=ALL-UNNAMED", "-cp",
                     System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                    Child.class.getName(), db.toString(), log.toString())
+                    Child.class.getName(), db.toString(), log.toString(), Boolean.toString(round % 4 > 1))
                     .redirectError(errors.toFile()).start();
             try (var in = child.inputReader(); var out = child.outputWriter()) {
                 assertEquals("ready", in.readLine(), () -> assertDoesNotThrow(() -> Files.readString(errors)));

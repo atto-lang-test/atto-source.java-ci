@@ -1,4 +1,4 @@
-package dev.oreslang.nodes;
+package dev.oreslang.runtime;
 
 import org.junit.jupiter.api.Test;
 
@@ -116,5 +116,31 @@ final class SourceActorCheckpointCodecV1Test {
             byte[] encoded = SourceActorCheckpointCodecV1.encode(fields(), values);
             assertEquals(values, SourceActorCheckpointCodecV1.decode(fields(), encoded));
         }
+    }
+
+    /** Every cut and every changed byte either still names fields or is refused. */
+    @Test
+    void readsTheFieldsOfACheckpointAndSurvivesDamage() {
+        LinkedHashMap<String, Object> values = new LinkedHashMap<>();
+        values.put("count", 42L);
+        values.put("ready", true);
+        values.put("name", "atto");
+        byte[] bytes = SourceActorCheckpointCodecV1.encode(fields(), values);
+        assertEquals(fields(), SourceActorCheckpointCodecV1.fields(bytes));
+        assertTimeoutPreemptively(java.time.Duration.ofSeconds(20), () -> {
+            for (int i = 0; i < bytes.length; i++) {
+                byte[] cut = java.util.Arrays.copyOf(bytes, i);
+                try { SourceActorCheckpointCodecV1.fields(cut); } catch (IllegalArgumentException | SecurityException refused) { }
+                for (int bit = 0; bit < 8; bit++) {
+                    byte[] changed = bytes.clone();
+                    changed[i] ^= (byte) (1 << bit);
+                    try { SourceActorCheckpointCodecV1.fields(changed); } catch (IllegalArgumentException | SecurityException refused) { }
+                }
+            }
+        });
+        byte[] backwards = bytes.clone();
+        // The string's length, then its four bytes, end the checkpoint.
+        java.nio.ByteBuffer.wrap(backwards).putInt(bytes.length - 8, -11);
+        assertThrows(IllegalArgumentException.class, () -> SourceActorCheckpointCodecV1.fields(backwards));
     }
 }
