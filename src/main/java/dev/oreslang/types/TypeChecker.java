@@ -12394,15 +12394,6 @@ public final class TypeChecker {
             return inferBoundaryAutoTraits(bound, seen, genericBindings);
         }
 
-        // Mailbox authority is separate from value-level Send. Check every
-        // recursive edge, including a Channel or an aggregate field.
-        if (type instanceof Named envelope && switch (envelope.name()) {
-            case "ActorRef", "ActorMail", "ActorOutput", "ActorOutputStream" -> true;
-            default -> false;
-        }) {
-            return new AutoTraitRules.Capabilities(false, false, false);
-        }
-
         // Privileged native UDP handles are never task/actor Send just
         // because a guest declares an unrelated nominal class with the same
         // spelling. Packet snapshots stay non-transferable until their ABI
