@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -52,9 +53,16 @@ import java.util.function.Supplier;
  * end: until then its outputs are held back. If it needs an answer to one of
  * them, it waits forever; {@link #takeOver} ends it.</p>
  *
+ * <p><b>State of another version</b> is converted by the rules of a hot upgrade:
+ * an {@code upgrade from} block that names exactly the saved fields, or else the
+ * derived rule. The result is saved together with the key's first message, so
+ * until then the earlier version can still continue the key. Afterwards it
+ * needs the later version's {@code downgrade to} block ({@code newer} in the
+ * constructor). A key whose state cannot be converted stops, unchanged, and so
+ * does one with a message of a type that this version does not receive.</p>
+ *
  * <p>Not provided: output from {@code on_start}, mail sent straight to another
- * actor (it is not held back or saved), state schema changes, and choosing
- * owners. Host use only.</p>
+ * actor (it is not held back or saved), and choosing owners. Host use only.</p>
  */
 public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     public enum Status {
@@ -100,6 +108,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         final String turnEnd = "atto-turn-end:" + UUID.randomUUID();
         long epoch;
         DurableActorStore.Snapshot state;
+        /** How to read {@link #state}, if another version saved it. */
+        Conversion conversion;
         final Deque<DurableActorStore.Inbound> pending = new ArrayDeque<>();
         final List<Object> outputs = new ArrayList<>();
         ActorRuntime.ActorRef<Object> ref;
@@ -107,12 +117,20 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         boolean retired;
         /** Written by the actor before it emits {@link #turnEnd}. */
         volatile byte[] nextState;
+        /** Written by the actor if it cannot start from the saved state. */
+        volatile Throwable startFailure;
 
         Active(String key, AttoKeyedActorShardsV1.Node node) {
             this.key = key;
             this.node = node;
         }
     }
+
+    /**
+     * @param from   the saved state's descriptor
+     * @param byDowngrade whether the later version's {@code downgrade to} block does it
+     */
+    private record Conversion(String from, boolean byDowngrade) { }
 
     /** Everything about a shard happens on its lane, one step at a time, so it needs no lock. */
     private final class Shard {
@@ -165,8 +183,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private final OutputSink sink;
     private final Map<String, AttoKeyedActorShardsV1.Node> nodes = new HashMap<>();
     private final Shard[] shards;
+    private final ActorRuntime.SourceUpgradeIdentity code;
     /** Saved state can be read by any code with the same state schema. */
     private final String schema;
+    /** A later version that may have saved some of the keys, or null. */
+    private final ActorRuntime.ActorCodeExecutor newer;
     private volatile boolean closed;
 
     /**
@@ -178,6 +199,19 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     public AttoDurableKeyedActorsV1(DurableActorStore store, Executor storage, String tenant, String domain,
                                     String actorType, ActorRuntime.ActorKind kind, IsolatePolicy policy,
                                     int shardCount, List<AttoKeyedActorShardsV1.Node> nodes, OutputSink sink) {
+        this(store, storage, tenant, domain, actorType, kind, policy, shardCount, nodes, sink, null);
+    }
+
+    /**
+     * For going back to an earlier version.
+     *
+     * @param newer the version that ran before, whose {@code downgrade to} block
+     *     continues the keys it saved; or null
+     */
+    public AttoDurableKeyedActorsV1(DurableActorStore store, Executor storage, String tenant, String domain,
+                                    String actorType, ActorRuntime.ActorKind kind, IsolatePolicy policy,
+                                    int shardCount, List<AttoKeyedActorShardsV1.Node> nodes, OutputSink sink,
+                                    ActorRuntime.ActorCodeExecutor newer) {
         this.store = Objects.requireNonNull(store, "store");
         this.storage = Objects.requireNonNull(storage, "storage");
         this.tenant = Objects.requireNonNull(tenant, "tenant");
@@ -189,8 +223,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         if (shardCount < 1 || shardCount > AttoKeyedActorShardsV1.MAX_SHARDS)
             throw new IllegalArgumentException("shard count " + shardCount);
         if (nodes.isEmpty()) throw new IllegalArgumentException("at least one node is required");
-        ActorRuntime.SourceUpgradeIdentity code = nodes.get(0).executor().upgradeIdentity(actorType);
-        this.schema = "state:" + code.stateSchemaSha256();
+        this.code = nodes.get(0).executor().upgradeIdentity(actorType);
+        this.schema = schema(code);
+        this.newer = newer;
         for (AttoKeyedActorShardsV1.Node node : nodes) {
             if (this.nodes.putIfAbsent(node.name(), node) != null)
                 throw new IllegalArgumentException("duplicate node " + node.name());
@@ -199,6 +234,87 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         }
         this.shards = new Shard[shardCount];
         for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, nodes.get(i % nodes.size()).name());
+    }
+
+    /**
+     * Actors saved with one state schema.
+     *
+     * @param descriptor the schema's fields, or empty if they cannot be read
+     * @param problem why the checked version would stop these actors, or null
+     */
+    public record SavedVersion(String descriptor, long actors, String problem) { }
+
+    /** @param problem why the checked version would stop on these messages, or null */
+    public record WaitingType(String type, long messages, String problem) { }
+
+    public record UpgradeCheck(List<SavedVersion> states, List<WaitingType> messages) {
+        /** No actor would stop because of its version. */
+        public boolean ok() {
+            return states.stream().allMatch(s -> s.problem() == null)
+                    && messages.stream().allMatch(m -> m.problem() == null);
+        }
+    }
+
+    /**
+     * What a version would do with the actors in storage, before it runs there.
+     * It only reads, and the current version may keep running meanwhile.
+     *
+     * <p>It compares schemas and message types, not each actor's values: a
+     * migration block can still fail on some of them, for instance by overflow,
+     * and damaged data is found only when it is used.</p>
+     *
+     * @param newer as in the constructor, or null
+     */
+    public static UpgradeCheck check(DurableActorStore store, String tenant, String domain, String actorType,
+                                     ActorRuntime.ActorCodeExecutor version, ActorRuntime.ActorCodeExecutor newer) {
+        List<SavedVersion> states = new ArrayList<>();
+        for (DurableActorStore.SavedStates saved : store.savedStates(tenant, domain, actorType)) {
+            String descriptor = "";
+            String problem = null;
+            try {
+                descriptor = version.checkpointStateDescriptor(actorType, saved.sample());
+                conversion(actorType, saved.codeGeneration(), saved.sample(), version, newer);
+            } catch (RuntimeException failure) {
+                problem = failure.getMessage();
+            }
+            states.add(new SavedVersion(descriptor, saved.actors(), problem));
+        }
+        List<WaitingType> messages = new ArrayList<>();
+        for (DurableActorStore.WaitingMessages waiting : store.waitingMessages(tenant, domain, actorType)) {
+            String type = "unknown";
+            String problem = "unknown message type";
+            try {
+                Object message = decode(waiting.greatest());
+                type = switch (message) {
+                    case String text -> "String";
+                    case Long number -> "int";
+                    case Double number -> "double";
+                    default -> "bool";
+                };
+                problem = version.acceptsMessage(actorType, message) ? null : "not received by this version";
+            } catch (RuntimeException unreadable) {
+                // Reported as unknown.
+            }
+            messages.add(new WaitingType(type, waiting.messages(), problem));
+        }
+        return new UpgradeCheck(List.copyOf(states), List.copyOf(messages));
+    }
+
+    private static String schema(ActorRuntime.SourceUpgradeIdentity code) { return "state:" + code.stateSchemaSha256(); }
+
+    /** Null if {@code version} can read the state as it is. */
+    private static Conversion conversion(String actorType, String savedSchema, byte[] state,
+                                         ActorRuntime.ActorCodeExecutor version, ActorRuntime.ActorCodeExecutor newer) {
+        ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
+        if (savedSchema.equals(schema(code))) return null;
+        ActorRuntime.SourceUpgradeIdentity later = newer == null ? null : newer.upgradeIdentity(actorType);
+        if (later != null && !savedSchema.equals(schema(later))) later = null;
+        String from = version.checkpointStateDescriptor(actorType, state);
+        String problem = ActorRuntime.SourceUpgradeIdentity.stateIncompatibility(
+                from, later == null ? Set.of() : later.downgradesTo(), code);
+        if (problem != null)
+            throw new IllegalStateException("saved by a version with another state schema: " + problem);
+        return new Conversion(from, later != null && !later.upgradesByBlockTo(code) && later.downgradesByBlockTo(code));
     }
 
     /** The key's shard, the same as in {@link AttoKeyedActorShardsV1}. */
@@ -213,8 +329,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
      * Repeat it with the same {@code deliveryId} when the outcome is unknown. A
      * storage failure completes the result exceptionally. A stopped key still
      * accepts messages.
+     *
+     * @throws IllegalArgumentException if this version does not receive messages of this type
      */
     public CompletableFuture<Status> tell(String key, String deliveryId, Object message) {
+        if (!accepts(message)) throw new IllegalArgumentException(actorType + " does not receive this type of message");
         DurableActorStore.Inbound mail = new DurableActorStore.Inbound(deliveryId, encode(message));
         Shard s = shards[shardOf(key)];
         return onLane(s, Status.CLOSED, () -> {
@@ -229,6 +348,10 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             if (first) provision(s, key);
             return done;
         });
+    }
+
+    private boolean accepts(Object message) {
+        return nodes.values().iterator().next().executor().acceptsMessage(actorType, message);
     }
 
     private Status accept(Shard s, String key, DurableActorStore.Inbound mail) {
@@ -280,8 +403,6 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         Active a = new Active(key, owner(s));
         try {
             DurableActorStore.Activation saved = store.activate(address(key));
-            if (!saved.snapshot().codeGeneration().equals(schema))
-                throw new IllegalStateException("saved by a version with another state schema");
             a.epoch = saved.epoch();
             a.state = saved.snapshot();
             a.pending.addAll(saved.inbox());
@@ -292,6 +413,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 store.hibernate(address(key), a.epoch);
                 return;
             }
+            a.conversion = conversion(actorType, a.state.codeGeneration(), a.state.encodedState(), a.node.executor(), newer);
             a.ref = a.node.actors().spawnCodeActor(kind, policy, new Turns(a), actorType);
         } catch (RuntimeException failure) {
             stopKey(s, a, failure.toString());
@@ -305,8 +427,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private void next(Shard s, Active a) {
         if (a.running || a.retired || s.move != null || a.pending.isEmpty()) return;
         try {
+            Object message = decode(a.pending.peek().payload());
+            if (!accepts(message)) // accepted by another version
+                throw new IllegalStateException("message " + a.pending.peek().deliveryId() + " is not of a type this version receives");
             a.running = true;
-            a.ref.send(decode(a.pending.peek().payload()));
+            a.ref.send(message);
         } catch (RuntimeException failure) {
             stopKey(s, a, failure.toString());
         }
@@ -317,7 +442,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         a.ref.outputs().next().whenCompleteRuntime((step, failure) -> s.execute(() -> {
             if (a.retired) return;
             if (failure != null || step.done()) {
-                stopKey(s, a, "actor ended" + (failure == null ? "" : ": " + failure));
+                stopKey(s, a, a.startFailure != null ? "the saved state cannot be used: " + a.startFailure
+                        : "actor ended" + (failure == null ? "" : ": " + failure));
                 return;
             }
             collect(s, a, step.value().value());
@@ -344,7 +470,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 String id = mail.deliveryId() + "/" + outgoing.size();
                 outgoing.add(new DurableActorStore.Outbound(id, id, encode(value)));
             }
-            save(a, mail, a.nextState, outgoing);
+            save(a, mail, schema, a.nextState, outgoing);
             a.outputs.clear();
             a.running = false;
             for (DurableActorStore.Outbound output : outgoing) deliver(a, output);
@@ -357,11 +483,13 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         else next(s, a);
     }
 
-    private void save(Active a, DurableActorStore.Inbound mail, byte[] state, List<DurableActorStore.Outbound> outgoing) {
+    private void save(Active a, DurableActorStore.Inbound mail, String stateSchema, byte[] state,
+                      List<DurableActorStore.Outbound> outgoing) {
         DurableActorStore.Snapshot next = new DurableActorStore.Snapshot(a.state.formatVersion(),
-                a.state.stateSchemaVersion(), a.state.codeGeneration(), a.state.stateVersion() + 1, state);
+                a.state.stateSchemaVersion(), stateSchema, a.state.stateVersion() + 1, state);
         store.commitTurn(new DurableActorStore.Turn(
-                address(a.key), a.epoch, a.state.stateVersion(), mail.deliveryId(), next, outgoing));
+                address(a.key), a.epoch, a.state.stateVersion(), mail.deliveryId(), next, outgoing,
+                stateSchema.equals(a.state.codeGeneration()) ? null : a.state.codeGeneration()));
         a.state = next;
         a.pending.remove();
     }
@@ -410,7 +538,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 a.epoch = saved.epoch();
                 a.state = saved.snapshot();
                 a.pending.addAll(saved.inbox());
-                if (!a.pending.isEmpty()) save(a, a.pending.peek(), a.state.encodedState(), List.of());
+                if (!a.pending.isEmpty())
+                    save(a, a.pending.peek(), a.state.codeGeneration(), a.state.encodedState(), List.of());
             }
             s.stopped.remove(key);
             if (store.exists(address(key))) activate(s, key);
@@ -579,9 +708,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
         Provisioner(ActorRuntime.ActorCodeExecutor delegate) { super(delegate); }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
-            var state = delegate.initializeActor(type, context, startup);
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
+            var state = super.begin(type, context, start);
             initial = delegate.snapshotActorState(type, state, context);
             return state;
         }
@@ -590,7 +719,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /** Starts from the saved state and hands the new state over at the end of each message. */
-    private static final class Turns extends AttoDelegatingActorExecutorV1 {
+    private final class Turns extends AttoDelegatingActorExecutorV1 {
         private final Active active;
 
         Turns(Active active) {
@@ -598,9 +727,20 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             this.active = active;
         }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
-            return delegate.restoreActorState(type, active.state.encodedState(), context);
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
+            byte[] saved = active.state.encodedState();
+            try {
+                if (active.conversion != null && !active.conversion.byDowngrade())
+                    return delegate.migrateActorState(type, active.conversion.from(), saved, context);
+                byte[] restorable = active.conversion == null ? saved
+                        : ActorRuntime.underCodeOf(newer, context, under ->
+                                newer.downgradeActorState(type, code.stateDescriptor(), saved, under));
+                return delegate.restoreActorState(type, restorable, context);
+            } catch (Exception failure) {
+                active.startFailure = failure;
+                throw failure;
+            }
         }
         @Override public void receiveFinished(String type, ActorRuntime.ActorOwnedGuestState state,
                                               ActorRuntime.ActorContext<Object> context) throws Exception {
