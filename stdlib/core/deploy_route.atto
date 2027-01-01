@@ -126,6 +126,16 @@ pub fnc deploy_bucket_v1(int salt_hi, int salt_lo, int key_hi, int key_lo) -> in
   return splitmix_bucket(salt_hi, salt_lo, key_hi, key_lo);
 }
 
+// An int that chooses an actor, such as a customer number, is the key as it
+// stands: 64 bits in two's complement. These are its halves.
+pub fnc deploy_int_key_hi(int key) -> int {
+  return key >>> 32;
+}
+
+pub fnc deploy_int_key_lo(int key) -> int {
+  return key & 4294967295;
+}
+
 pub fnc deploy_bps_valid(int bps) -> bool {
   return bps >= 0 && bps <= 10000;
 }
