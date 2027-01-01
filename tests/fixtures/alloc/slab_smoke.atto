@@ -18,7 +18,7 @@ pub fnc main(): int {
   let slab.Handle shadow_second = shadow.insert(4).unwrap();
   if slots.contains(rt borrow shadow_second) || shadow.contains(rt borrow other) ||
      slots.replace(rt borrow shadow_second, 123); do return 8; fi
-  let slab.Handle fabricated = new slab.Handle(new slab.OwnerToken(),
+  let slab.Handle fabricated = new slab.Handle(share! new slab.OwnerToken(),
                                                  17, other.slot, other.generation);
   if slots.contains(rt borrow fabricated) || shadow.contains(rt borrow fabricated) ||
      slots.read(rt borrow fabricated).is_ok(); do return 9; fi
