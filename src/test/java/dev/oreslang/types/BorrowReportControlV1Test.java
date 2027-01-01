@@ -163,12 +163,17 @@ class BorrowReportControlV1Test {
                   val y = new Parcel(21);
                   val bound = pick(true, x, y).value;
                   val divisor = pick(false, x, y).value;
-                  return bound / divisor;
+                  return bound - divisor;
                 }
                 """;
         String strict = line(BorrowReportV1.report(source, "strict.atto", SHA, true), "main");
         hasMir(strict, "accept");
-        String ordinary = line(BorrowReportV1.report(source, "ordinary.atto", SHA), "<module>");
-        assertTrue(ordinary.contains("\"code\":\"E_TYPE\""), ordinary);
+        // The projected fields are still known to be int, and int / int is a double.
+        String real = source.replace("bound - divisor", "bound / divisor");
+        assertNotEquals(source, real);
+        for (boolean profile : new boolean[] {true, false}) {
+            String refused = line(BorrowReportV1.report(real, "real.atto", SHA, profile), "<module>");
+            assertTrue(refused.contains("\"code\":\"E_TYPE\""), refused);
+        }
     }
 }

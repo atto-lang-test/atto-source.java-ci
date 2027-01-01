@@ -799,7 +799,7 @@ public final class HttpReceiveAotCompiler {
                     case "+" -> expr(Kind.INT, "Math.addExact(" + args + ")");
                     case "-" -> expr(Kind.INT, "Math.subtractExact(" + args + ")");
                     case "*" -> expr(Kind.INT, "Math.multiplyExact(" + args + ")");
-                    case "/" -> expr(Kind.INT, "StrictIntegerArithmetic.div(" + args + ")");
+                    case "/" -> throw unsupported("int / int gives a double, which this compiler does not lower");
                     case "%" -> expr(Kind.INT, "StrictIntegerArithmetic.rem(" + args + ")");
                     case "<", "<=", ">", ">=" -> expr(Kind.BOOL, "(" + left + " " + operator + " " + right + ")");
                     default -> throw unsupported("unsupported scalar binary operation");
