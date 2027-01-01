@@ -43,7 +43,8 @@ public final class BorrowReportV1 {
     private static final int MAX_BLOCKS = 1024;
 
     /** Result of the check-only production lane. */
-    record Checked(List<String> order, String failure, Predicate<Ast.TypeRef> isCopy) { }
+    record Checked(List<String> order, String failure, Predicate<Ast.TypeRef> isCopy,
+                   Predicate<Ast.MethodDecl> writesReceiver) { }
 
     private BorrowReportV1() { }
 
@@ -99,7 +100,7 @@ public final class BorrowReportV1 {
             String local = failing ? localReject(checked.failure()) : "{\"verdict\":\"accept\",\"code\":null}";
             String mir;
             try {
-                mir = "\"mir\":" + new Lowering(checked.isCopy(), functions, classes,
+                mir = "\"mir\":" + new Lowering(checked.isCopy(), checked.writesReceiver(), functions, classes,
                         typed.shortInferredAliases()).lower(fn, compilerGitSha, sha, functionId);
             } catch (Unsupported u) {
                 mir = "\"mirUnavailable\":" + json(u.getMessage());
@@ -119,6 +120,7 @@ public final class BorrowReportV1 {
     /** Structured lowering of one function to canonical MIR. */
     private static final class Lowering {
         private final Predicate<Ast.TypeRef> isCopy;
+        private final Predicate<Ast.MethodDecl> writesReceiver;
         private final Map<String, Ast.FunctionDecl> functions;
         private final Map<String, Ast.ClassDecl> classes;
         /** Static type of each named local, when known (method receivers). */
@@ -135,13 +137,33 @@ public final class BorrowReportV1 {
         /** Owners consumed (moved or dropped) on every / on some path to this point. */
         private final Set<Integer> must = new HashSet<>();
         private final Set<Integer> may = new HashSet<>();
+        /** Owners of each open lexical statement list, innermost last. */
+        private final List<List<Integer>> scopes = new ArrayList<>();
+        /** Enclosing loops, innermost last, for break and continue. */
+        private final List<LoopFrame> loops = new ArrayList<>();
+
+        /** A jump to a loop's continue or exit edge, with the consumption state on it. */
+        private record Jump(int block, Set<Integer> must, Set<Integer> may) { }
+
+        private static final class LoopFrame {
+            final int scopeDepth;
+            final Set<String> outerLoans;
+            final List<Jump> breaks = new ArrayList<>();
+            final List<Jump> continues = new ArrayList<>();
+            LoopFrame(int scopeDepth, Set<String> outerLoans) {
+                this.scopeDepth = scopeDepth;
+                this.outerLoans = outerLoans;
+            }
+        }
         private int nextOwner = 1;
         private int nextLoan = 1;
         private boolean returnsCopy;
 
-        Lowering(Predicate<Ast.TypeRef> isCopy, Map<String, Ast.FunctionDecl> functions,
-                 Map<String, Ast.ClassDecl> classes, Map<Ast.BindingStmt, String> aliases) {
+        Lowering(Predicate<Ast.TypeRef> isCopy, Predicate<Ast.MethodDecl> writesReceiver,
+                 Map<String, Ast.FunctionDecl> functions, Map<String, Ast.ClassDecl> classes,
+                 Map<Ast.BindingStmt, String> aliases) {
             this.isCopy = isCopy;
+            this.writesReceiver = writesReceiver;
             this.functions = functions;
             this.classes = classes;
             this.aliases = aliases;
@@ -196,6 +218,16 @@ public final class BorrowReportV1 {
                 for (String name : referencedNames(stmts.get(i))) lastUse.put(name, i);
             }
             List<Integer> ownOwners = new ArrayList<>();
+            scopes.add(ownOwners);
+            try {
+                return lowerStatements(stmts, ownLoans, scoped, lastUse, ownOwners);
+            } finally {
+                scopes.removeLast();
+            }
+        }
+
+        private boolean lowerStatements(List<Ast.Stmt> stmts, Set<String> ownLoans, boolean scoped,
+                                        Map<String, Integer> lastUse, List<Integer> ownOwners) {
             for (int i = 0; i < stmts.size(); i++) {
                 Ast.Stmt stmt = stmts.get(i);
                 Set<String> before = new HashSet<>(loans.keySet());
@@ -215,6 +247,17 @@ public final class BorrowReportV1 {
                     // A discarded owned result is a temporary owner, dropped at scope end.
                     if (result != null && !result.isBorrow()
                             && !isCopy.test(result)) define("$discarded" + nextOwner, false);
+                } else if (stmt instanceof Ast.ExprStmt expression
+                        && expression.expression() instanceof Ast.AssignExpr assign) {
+                    assignment(assign);
+                } else if (stmt instanceof Ast.BreakStmt || stmt instanceof Ast.ContinueStmt) {
+                    if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after a jump");
+                    jump(stmt instanceof Ast.BreakStmt);
+                    return true;
+                } else if (stmt instanceof Ast.ForStmt loop) {
+                    loop(loop.initializer(), loop.condition(), loop.update(), loop.body());
+                } else if (stmt instanceof Ast.LoopStmt loop) {
+                    loop(null, null, null, loop.body());
                 } else if (stmt instanceof Ast.IfStmt conditional) {
                     if (ifStatement(conditional)) {
                         if (i != stmts.size() - 1) throw new Unsupported("unreachable statements after return");
@@ -224,24 +267,57 @@ public final class BorrowReportV1 {
                     throw new Unsupported(stmt.getClass().getSimpleName() + " outside " + PROFILE);
                 }
                 for (String name : loans.keySet()) if (!before.contains(name)) ownLoans.add(name);
-                for (int o = ownersBefore; o < nextOwner; o++) if (!copy.get(o)) ownOwners.add(o);
+                for (int o = ownersBefore; o < nextOwner; o++) ownOwners.add(o);
                 endLoansLastUsedAt(i, lastUse, ownLoans);
             }
             endLoansLastUsedAt(Integer.MAX_VALUE, Map.of(), ownLoans);
-            if (scoped) {
-                for (int k = ownOwners.size() - 1; k >= 0; k--) {
-                    int o = ownOwners.get(k);
-                    if (must.contains(o)) continue;
-                    emit("{\"op\":\"" + (may.contains(o) ? "DropIfOwned" : "Drop") + "\",\"owner\":" + o + "}");
-                    must.add(o);
-                    may.add(o);
-                }
-            }
+            if (scoped) endScope(ownOwners);
             return false;
+        }
+
+        /**
+         * Release a scope's owners, last defined first: Drop, or DropIfOwned when
+         * consumed on only some paths. A Copy local frees nothing, but its scope
+         * still ends: a loop body re-introduces it on the next iteration.
+         */
+        private void endScope(List<Integer> ownOwners) {
+            for (int k = ownOwners.size() - 1; k >= 0; k--) {
+                int o = ownOwners.get(k);
+                if (must.contains(o)) continue;
+                emit("{\"op\":\"" + (may.contains(o) ? "DropIfOwned" : "Drop") + "\",\"owner\":" + o + "}");
+                must.add(o);
+                may.add(o);
+            }
+        }
+
+        /** Owners defined inside a finished nested construct are out of scope after it. */
+        private void outOfScope(int firstOwner) {
+            for (int o = firstOwner; o < nextOwner; o++) {
+                must.add(o);
+                may.add(o);
+            }
+        }
+
+        /**
+         * `break` / `continue`: end the loans and scopes opened inside the loop,
+         * innermost first, then record the edge for the loop to wire up.
+         */
+        private void jump(boolean isBreak) {
+            if (loops.isEmpty()) throw new Unsupported((isBreak ? "break" : "continue") + " outside a loop");
+            LoopFrame frame = loops.getLast();
+            for (Map.Entry<String, int[]> live : new ArrayList<>(loans.entrySet())) {
+                if (frame.outerLoans.contains(live.getKey())) continue;
+                emit("{\"op\":\"EndBorrow\",\"loan\":" + live.getValue()[0] + "}");
+                loans.remove(live.getKey());
+            }
+            for (int s = scopes.size() - 1; s >= frame.scopeDepth; s--) endScope(scopes.get(s));
+            (isBreak ? frame.breaks : frame.continues)
+                    .add(new Jump(current, new HashSet<>(must), new HashSet<>(may)));
         }
 
         /** if / else-if / else as a structured CFG. True when every arm returns. */
         private boolean ifStatement(Ast.IfStmt conditional) {
+            int firstArmOwner = nextOwner;
             Map<String, Integer> savedOwners = new HashMap<>(owners);
             Map<String, int[]> savedLoans = new LinkedHashMap<>(loans);
             List<Integer> ends = new ArrayList<>();
@@ -293,8 +369,121 @@ public final class BorrowReportV1 {
                 must.retainAll(endMust.get(k));
                 may.addAll(endMay.get(k));
             }
+            outOfScope(firstArmOwner);
             current = join;
             return false;
+        }
+
+        /** `x = expr` on a Copy local: read the operands, then write the owner. */
+        private void assignment(Ast.AssignExpr assign) {
+            if (!(assign.target() instanceof Ast.NameExpr target) || loans.containsKey(target.name())) {
+                throw new Unsupported("assignment to a field, element or borrow local");
+            }
+            int owner = owner(target.name());
+            if (!copy.get(owner)) throw new Unsupported("reassignment of a move-only local");
+            copyOperands(assign.value(), true);
+            emit("{\"op\":\"Write\",\"owner\":" + owner + "}");
+        }
+
+        /**
+         * `for (init; cond; update) { body }`, `while cond { body }` (parsed as a
+         * ForStmt without init/update) and `loop { body }` as a loop CFG:
+         * entry -> head(cond) -> body -> [update ->] head, and head -> exit when
+         * there is an exit test. `continue` jumps to the update (or head) and
+         * `break` to the exit; a loop without an exit test must break. The
+         * initializer must bind a Copy value.
+         */
+        private void loop(Ast.Stmt initializer, Ast.Expr condition, Ast.Expr update, List<Ast.Stmt> body) {
+            boolean exitTest = condition != null
+                    && !(condition instanceof Ast.LiteralExpr literal && Boolean.TRUE.equals(literal.value()));
+            if (update != null && !(update instanceof Ast.AssignExpr)) {
+                throw new Unsupported("non-assignment loop update");
+            }
+            Map<String, Integer> savedOwners = new HashMap<>(owners);
+            Map<String, int[]> savedLoans = new LinkedHashMap<>(loans);
+            if (initializer != null) {
+                if (!(initializer instanceof Ast.BindingStmt init)) {
+                    throw new Unsupported("non-binding loop initializer");
+                }
+                int ownersBefore = nextOwner;
+                binding(init);
+                for (int o = ownersBefore; o < nextOwner; o++) {
+                    if (!copy.get(o)) throw new Unsupported("move-only loop variable");
+                }
+                if (!loans.keySet().equals(savedLoans.keySet())) throw new Unsupported("borrow loop variable");
+            }
+            int entry = current;
+            int head = newBlock();
+            successors.get(entry).add(head);
+            if (exitTest) copyOperands(condition, true);
+            int bodyBlock = newBlock();
+            successors.get(head).add(bodyBlock);
+            int exit = -1;
+            if (exitTest) {
+                exit = newBlock();
+                successors.get(head).add(exit);
+            }
+            Set<Integer> mustAtHead = new HashSet<>(must);
+            Set<Integer> mayAtHead = new HashSet<>(may);
+            int firstBodyOwner = nextOwner;
+            current = bodyBlock;
+            LoopFrame frame = new LoopFrame(scopes.size(), new HashSet<>(loans.keySet()));
+            loops.add(frame);
+            boolean terminated;
+            try {
+                terminated = lowerList(body, new HashSet<>(), true);
+            } finally {
+                loops.removeLast();
+            }
+            List<Jump> backs = new ArrayList<>(frame.continues);
+            if (!terminated) backs.add(new Jump(current, new HashSet<>(must), new HashSet<>(may)));
+            if (!backs.isEmpty()) {
+                // A later iteration may see the body's effects; zero iterations may not.
+                Set<Integer> backMust = new HashSet<>(backs.getFirst().must());
+                Set<Integer> backMay = new HashSet<>();
+                for (Jump j : backs) {
+                    backMust.retainAll(j.must());
+                    backMay.addAll(j.may());
+                }
+                if (update != null && backs.size() == 1) {
+                    // One way back: the update ends the body block itself.
+                    current = backs.getFirst().block();
+                    assignment((Ast.AssignExpr) update);
+                    successors.get(current).add(head);
+                } else {
+                    int target = head;
+                    if (update != null) {
+                        target = newBlock();
+                        must.clear();
+                        must.addAll(backMust);
+                        may.clear();
+                        may.addAll(backMay);
+                        assignment((Ast.AssignExpr) update);
+                        successors.get(current).add(head);
+                    }
+                    for (Jump j : backs) successors.get(j.block()).add(target);
+                }
+                mustAtHead.retainAll(backMust);
+                mayAtHead.addAll(backMay);
+            }
+            owners.clear();
+            owners.putAll(savedOwners);
+            loans.clear();
+            loans.putAll(savedLoans);
+            List<Jump> exits = new ArrayList<>(frame.breaks);
+            if (exitTest) exits.addFirst(new Jump(head, mustAtHead, mayAtHead));
+            if (exits.isEmpty()) throw new Unsupported("loop without an exit test or break");
+            if (exit < 0) exit = newBlock();
+            must.clear();
+            must.addAll(exits.getFirst().must());
+            may.clear();
+            for (Jump j : exits) {
+                if (j.block() != head) successors.get(j.block()).add(exit);
+                must.retainAll(j.must());
+                may.addAll(j.may());
+            }
+            outOfScope(firstBodyOwner);
+            current = exit;
         }
 
         private int newBlock() {
@@ -500,14 +689,13 @@ public final class BorrowReportV1 {
         }
 
         /** The production checker's receiver rule (OwnershipChecker method calls). */
-        private static boolean mutatesReceiver(Ast.MethodDecl m) {
+        private boolean mutatesReceiver(Ast.MethodDecl m) {
             if (m.explicitReceiverType() != null) {
                 if (!m.explicitReceiverType().isBorrow()) throw new Unsupported("by-value method receiver");
                 return m.explicitReceiverType().isBorrow() && m.explicitReceiverType().mutableBorrow();
             }
             return dev.oreslang.ast.AnnotationExpander.isGeneratedFromJsonSetter(m)
-                    || m.annotations().stream().noneMatch(a -> a.name().equals("$ReadonlySelf"))
-                    && OwnershipChecker.assignsSelfField(m.body());
+                    || writesReceiver.test(m);
         }
 
         /**

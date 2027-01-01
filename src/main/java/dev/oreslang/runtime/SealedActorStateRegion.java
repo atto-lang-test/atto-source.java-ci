@@ -19,6 +19,10 @@ import java.util.function.Function;
  * segment and the active {@link ActorReadWriteLoans} ticket. Retirement fences
  * access immediately and waits for the lexical finally release before
  * reclaiming scalar storage. No mutable state object/array escapes a view.</p>
+ *
+ * <p>Values live in the actor's own native heap ({@link AttoSealedStateCells}).
+ * An actor that has no heap, or no room left in it, cannot hold sealed state;
+ * there is no managed fallback.</p>
  */
 final class SealedActorStateRegion
         implements ActorRuntime.ActorOwnedGuestState, AutoCloseable {
@@ -32,21 +36,12 @@ final class SealedActorStateRegion
     private long generation = 1;
     private boolean retired;
     private boolean physicalTasksQuiesced;
+    private boolean heapFreesCells;
     private boolean reclaimed;
 
-    private record Slot(Class<?> type, Object initial, boolean rebindable) {
-        Slot {
-            Objects.requireNonNull(type, "type");
-            Objects.requireNonNull(initial, "initial");
-            if ((type != Long.class || !(initial instanceof Long))
-                    && (type != Boolean.class || !(initial instanceof Boolean))) {
-                throw new IllegalArgumentException("sealed slot must be typed int/bool");
-            }
-        }
-    }
+    private record Slot(Class<?> type, boolean rebindable) { }
 
-    // Values must remain region-owned; never expose this mutable array.
-    private final Object[] values;
+    private final AttoSealedStateCells cells;
 
     /**
      * Translate only a compiler-owned actor declaration's distinct sealed
@@ -55,9 +50,29 @@ final class SealedActorStateRegion
      * critical HIR/MIR access path is still unimplemented.
      */
     static SealedActorStateRegion allocateFromSealedDeclaration(Ast.ClassDecl declaration) {
+        return allocate(declaration, ActorRuntime.currentActorCodeImage(), ActorRuntime.currentSourceActorType(), null);
+    }
+
+    /**
+     * The same storage for state that already exists: a hot upgrade or a saved
+     * copy. The turn still runs under the old code image then, so the image comes
+     * from the restore context. Every field takes its value from {@code values},
+     * which must have exactly the declared fields and types.
+     */
+    static SealedActorStateRegion restoreFromSealedDeclaration(
+            Ast.ClassDecl declaration, ActorRuntime.ActorContext<?> context, Map<String, Object> values) {
+        Objects.requireNonNull(values, "restored sealed state");
+        if (!ActorRuntime.currentActorId().filter(context.self().id()::equals).isPresent()) {
+            throw new SecurityException("sealed state restore outside its owning actor");
+        }
+        return allocate(declaration, context.codeImage().orElse(null),
+                ActorRuntime.currentSourceActorType(), values);
+    }
+
+    private static SealedActorStateRegion allocate(
+            Ast.ClassDecl declaration, SharedCodeImageStore.CodeImage admitted, String admittedType,
+            Map<String, Object> restored) {
         Objects.requireNonNull(declaration, "sealed actor declaration");
-        SharedCodeImageStore.CodeImage admitted = ActorRuntime.currentActorCodeImage();
-        String admittedType = ActorRuntime.currentSourceActorType();
         if (admitted == null || admittedType == null) {
             throw new SecurityException(
                     "sealed declaration requires an admitted source actor code image");
@@ -92,9 +107,11 @@ final class SealedActorStateRegion
             if (!(field.initializer() instanceof Ast.LiteralExpr literal)) {
                 throw new IllegalArgumentException("sealed initializer must be literal");
             }
-            Object value = literal.value();
+            Object value = restored == null ? literal.value() : restored.get(field.name());
             boolean typed = (field.type().name().equals("int") && value instanceof Long)
-                    || (field.type().name().equals("bool") && value instanceof Boolean);
+                    || (field.type().name().equals("bool") && value instanceof Boolean)
+                    || (java.util.Set.of("String", "string").contains(field.type().name()) && value instanceof String s
+                        && (restored != null || s.length() <= 65536)); // the bound is on source literals
             if (!typed || field.type().inferArguments() || !field.type().arguments().isEmpty()) {
                 throw new IllegalArgumentException("sealed schema initializer type mismatch");
             }
@@ -102,6 +119,9 @@ final class SealedActorStateRegion
                 throw new IllegalArgumentException("duplicate compiler-sealed state field");
             }
             if (!field.rebindable()) immutableFields.add(field.name());
+        }
+        if (restored != null && restored.size() != initialized.size()) {
+            throw new IllegalArgumentException("restored sealed state has undeclared fields");
         }
         return allocate(initialized, declaration.actorConcurrency().serialReceive(), immutableFields);
     }
@@ -144,11 +164,13 @@ final class SealedActorStateRegion
                 throw new IllegalArgumentException("invalid sealed field identifier");
             }
             boolean rebindable = !immutableFields.contains(name);
-            if (initial instanceof Long) slots.put(name, new Slot(Long.class, initial, rebindable));
-            else if (initial instanceof Boolean) slots.put(name, new Slot(Boolean.class, initial, rebindable));
-            else throw new IllegalArgumentException("sealed field must initialize int/bool only");
+            if (initial instanceof Long || initial instanceof Boolean || initial instanceof String) {
+                slots.put(name, new Slot(initial.getClass(), rebindable));
+            } else {
+                throw new IllegalArgumentException("sealed field must initialize int, bool or String only");
+            }
         }
-        values = slots.values().stream().map(Slot::initial).toArray();
+        cells = new AttoSealedStateCells(ActorRuntime.currentActorHeap(), initializers.values().toArray());
     }
 
     @Override
@@ -220,26 +242,55 @@ final class SealedActorStateRegion
 
         long readInt(String field) {
             synchronized (lock) {
-                return (Long) values[index(field, Long.class, false)];
+                return cells.readInt(index(field, Long.class, false));
             }
         }
 
         boolean readBool(String field) {
             synchronized (lock) {
-                return (Boolean) values[index(field, Boolean.class, false)];
+                return cells.readBool(index(field, Boolean.class, false));
+            }
+        }
+
+        String readString(String field) {
+            synchronized (lock) { return cells.readText(index(field, String.class, false)); }
+        }
+
+        void writeString(String field, String value) {
+            store(field, Objects.requireNonNull(value, "sealed string"));
+        }
+
+        private void store(String field, Object value) {
+            synchronized (lock) {
+                cells.store(new int[] {index(field, value.getClass(), true)}, new Object[] {value});
+            }
+        }
+
+        /** Validate every staged scalar write under one physical loan lock,
+         * then publish all of them together. A racing STOP wins before any
+         * mutation or after the complete commit. */
+        void commitScalars(Map<String, Object> staged) {
+            synchronized (lock) {
+                int[] indices = new int[staged.size()];
+                Object[] next = new Object[staged.size()];
+                int cursor = 0;
+                for (var entry : staged.entrySet()) {
+                    Object value = Objects.requireNonNull(entry.getValue());
+                    if (!(value instanceof Long || value instanceof Boolean || value instanceof String))
+                        throw new IllegalArgumentException("invalid staged sealed scalar");
+                    indices[cursor] = index(entry.getKey(), value.getClass(), true);
+                    next[cursor++] = value;
+                }
+                cells.store(indices, next);
             }
         }
 
         void writeInt(String field, long value) {
-            synchronized (lock) {
-                values[index(field, Long.class, true)] = value;
-            }
+            store(field, value);
         }
 
         void writeBool(String field, boolean value) {
-            synchronized (lock) {
-                values[index(field, Boolean.class, true)] = value;
-            }
+            store(field, value);
         }
     }
 
@@ -314,6 +365,8 @@ final class SealedActorStateRegion
     /**
      * Called only after ActorRuntime has physically quiesced source work.
      * This second phase can release scalars once the last lexical loan exits.
+     * Frees the cells, so it runs on the owning actor's turn; actor
+     * finalization uses {@link #closeWithHeap} instead.
      */
     @Override
     public void close() {
@@ -324,12 +377,20 @@ final class SealedActorStateRegion
         }
     }
 
+    /** {@link #close} for a retiring actor: closing its heap wipes and frees the cells. */
+    void closeWithHeap() {
+        synchronized (lock) {
+            heapFreesCells = true;
+            close();
+        }
+    }
+
     private void reclaimIfQuiescent() {
         // STOP and zero live loans are NOT sufficient. Physical task cleanup
         // must also be complete before this storage is retired.
         if (retired && physicalTasksQuiesced && !reclaimed
                 && loans.activeCount() == 0) {
-            java.util.Arrays.fill(values, null);
+            if (!heapFreesCells) cells.close();
             slots.clear();
             reclaimed = true;
         }

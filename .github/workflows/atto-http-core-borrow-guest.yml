@@ -15,13 +15,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: atto-http-core-borrow-guest-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   java-http-borrow-guest:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - name: Checkout immutable event HEAD without retained tokens
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af683
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false

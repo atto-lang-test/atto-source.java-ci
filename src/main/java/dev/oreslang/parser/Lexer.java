@@ -47,7 +47,19 @@ public final class Lexer {
     private int column = 1;
     private int startColumn = 1;
 
-    public Lexer(String source) { this.source = source == null ? "" : source; }
+    private final java.util.function.IntConsumer lineComment;
+
+    public Lexer(String source) { this(source, null); }
+
+    private Lexer(String source, java.util.function.IntConsumer lineComment) {
+        this.source = source == null ? "" : source;
+        this.lineComment = lineComment;
+    }
+
+    /** Report the opening slash of each line comment, including interpolation expressions. */
+    public static void visitLineComments(String source, java.util.function.IntConsumer visitor) {
+        new Lexer(source, java.util.Objects.requireNonNull(visitor)).scan();
+    }
 
     public List<Token> scan() { return scan(false); }
 
@@ -119,7 +131,10 @@ public final class Lexer {
             case '=' -> add(match('>') ? FAT_ARROW : match('=') ? EQUAL_EQUAL : EQUAL);
             case '<' -> add(match('|') ? PIPE_REVERSE : match('=') ? LTE : LT); case '>' -> add(match('=') ? GTE : GT);
             case '/' -> {
-                if (match('/')) while (peek() != '\n' && peek() != '\r' && !isAtEnd()) advance();
+                if (match('/')) {
+                    if (lineComment != null) lineComment.accept(start);
+                    while (peek() != '\n' && peek() != '\r' && !isAtEnd()) advance();
+                }
                 else if (match('*')) blockComment();
                 else add(SLASH);
             }
@@ -205,7 +220,10 @@ public final class Lexer {
             if (c == '\r') { match('\n'); newline(); }
             else if (c == '\n') newline();
             else if (c == '/' && match('*')) {
-                if (++depth > 128) throw error("block comment nesting exceeds 128");
+                if (++depth > TemplateBoundaries.MAX_BLOCK_COMMENT_NESTING) {
+                    // Both characters of the offending opener have been consumed.
+                    throw errorAt(column - 2, TemplateBoundaries.BLOCK_COMMENT_OVERFLOW);
+                }
             }
             else if (c == '*' && match('/')) depth--;
         }
@@ -254,7 +272,7 @@ public final class Lexer {
         int tokenLine = line;
         PipeTemplateText.TemplateSpan span;
         try {
-            span = PipeTemplateText.scanTemplate(source, start, 0, new TemplateBoundaries.Budget());
+            span = PipeTemplateText.scanTemplate(source, start, 0, new TemplateBoundaries.Budget(lineComment));
         } catch (IllegalArgumentException e) {
             throw error(e.getMessage());
         }
@@ -271,7 +289,8 @@ public final class Lexer {
 
     private void template() {
         int tokenLine = line;
-        int end = TemplateLiterals.closingBacktick(source, current);
+        int end = TemplateBoundaries.backtickEnd(source, current, 0,
+                new TemplateBoundaries.Budget(lineComment), false);
         String contents = source.substring(start + 1, end);
         while (current <= end) {
             char c = advance();
@@ -404,6 +423,14 @@ public final class Lexer {
         if (text.equals("fail") && !tokens.isEmpty() && tokens.getLast().type() == RT) {
             throw diagnostic("E_REMOVED_RT_FAIL", "use typed throw! or raise!", current);
         }
+        if ((text.equals("lt") || text.equals("lifetime")) && peek() == '!') {
+            int next = current + 1;
+            while (next < source.length() && " \t\r\n\u000b\f".indexOf(source.charAt(next)) >= 0) next++;
+            if (next < source.length() && source.charAt(next) == '(') {
+                throw diagnostic("E_LIFETIME_CONTEXT",
+                        "declare lt! a in the signature and use lt=a on borrowed types", current + 1);
+            }
+        }
         // Keep contextual bare identifiers and inequality tokens unchanged.
         if (isBangKeyword(text)
                 && peek() == '!' && peekNext() != '='
@@ -431,6 +458,13 @@ public final class Lexer {
             return;
         }
         Token.Type type = KEYWORDS.getOrDefault(text, IDENT);
+        // Only `stop!` is reserved; bare `stop` is an ordinary name.
+        if (type == STOP && (peek() != '!' || peekNext() == '='
+                || (source.startsWith("!eq", current)
+                    && (current + 3 == source.length()
+                        || !isIdentPart(source.codePointAt(current + 3)))))) {
+            type = IDENT;
+        }
         // Bang-suffixed exceptional control and the mut alias use existing token kinds.
         // Preserve != and !eq, and do not consume an unrelated logical-not.
         if ((type == TRAP || type == THROW || type == RAISE || type == PANIC || type == MUT)
@@ -476,6 +510,9 @@ public final class Lexer {
     }
 
     private IllegalArgumentException error(String message) {
-        return new IllegalArgumentException("Oreslang lexer error at " + line + ":" + startColumn + ": " + message);
+        return errorAt(startColumn, message);
+    }
+    private IllegalArgumentException errorAt(int errorColumn, String message) {
+        return new IllegalArgumentException("Oreslang lexer error at " + line + ":" + errorColumn + ": " + message);
     }
 }

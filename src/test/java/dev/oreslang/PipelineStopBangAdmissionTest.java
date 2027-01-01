@@ -46,11 +46,13 @@ final class PipelineStopBangAdmissionTest {
         }
     }
 
-    @Test void gracefulStopAndStopBangRemainEquallyUnsupported() {
-        for (String source : new String[] { "stop worker;", "stop! worker;" }) {
-            IllegalArgumentException failure = rejected(source);
-            assertTrue(failure.getMessage().contains("E_STOP_BACKEND_UNSUPPORTED"),
-                    () -> source + ": " + failure.getMessage());
+    @Test void stopBangRemainsUnsupportedAndBareStopSuggestsIt() {
+        IllegalArgumentException bang = rejected("stop! worker;");
+        assertTrue(bang.getMessage().contains("E_STOP_BACKEND_UNSUPPORTED"), bang.getMessage());
+        for (String target : new String[] { "worker", "self" }) {
+            IllegalArgumentException bare = rejected("stop " + target + ";");
+            assertTrue(bare.getMessage().contains("E_STOP_REQUIRES_BANG"), bare.getMessage());
+            assertTrue(bare.getMessage().contains("'stop! " + target + ";'"), bare.getMessage());
         }
         for (String source : new String[] { "stop!worker;", "stop!self;", "stop!! worker;", "stop!/* boundary */self;" }) {
             IllegalArgumentException failure = rejected(source);
@@ -85,7 +87,7 @@ final class PipelineStopBangAdmissionTest {
     }
 
     @Test void stopSelfAndUnderscoreSuffixKeepDistinctAdmissionDiagnostics() {
-        for (String body : new String[] { "stop self;", "stop! self;", "stop! /* boundary */self;" }) {
+        for (String body : new String[] { "stop! self;", "stop! /* boundary */self;" }) {
             var failure = rejected(body);
             assertTrue(failure.getMessage().contains("E_STOP_BACKEND_UNSUPPORTED"),
                     () -> body + ": " + failure.getMessage());

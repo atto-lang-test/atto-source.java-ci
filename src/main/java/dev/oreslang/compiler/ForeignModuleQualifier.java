@@ -45,6 +45,15 @@ final class ForeignModuleQualifier {
         return Set.copyOf(names);
     }
 
+    /** True when a signature of {@code module} names one of {@code nominals}. */
+    static boolean mentions(Ast.ModuleDecl module, Set<String> nominals) {
+        ForeignModuleQualifier probe = new ForeignModuleQualifier("$", nominals);
+        for (Ast.Decl declaration : module.declarations()) {
+            if (!probe.rewriteDecl(declaration, Set.of()).equals(declaration)) return true;
+        }
+        return false;
+    }
+
     static Ast.ModuleDecl qualify(String alias, Ast.ModuleDecl module) {
         ForeignModuleQualifier qualifier = new ForeignModuleQualifier(alias, nominalNames(module));
         List<Ast.Decl> declarations = new ArrayList<>(module.declarations().size());
@@ -147,7 +156,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef defaultType = qualifyType(node.defaultType(), scope);
         if (defaultType == node.defaultType()) return node;
         return new Ast.GenericParameter(node.name(),
-                defaultType);
+                defaultType, node.bound());
     }
 
     private Ast.EffectSpec rewriteEffectSpec(Ast.EffectSpec node, Set<String> scope) {
@@ -263,8 +272,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef sends = qualifyType(node.sends(), scope);
         if (receives == node.receives()
                 && sends == node.sends()) return node;
-        return new Ast.ActorMessageContract(receives,
-                sends);
+        return new Ast.ActorMessageContract(receives, sends, node.initInts());
     }
 
     private Ast.ClassDecl rewriteClassDecl(Ast.ClassDecl node, Set<String> outer) {
@@ -299,7 +307,8 @@ final class ForeignModuleQualifier {
                 actorConcurrency,
                 sealedStateFields,
                 node.annotations(),
-                actorMessageContract);
+                actorMessageContract,
+                node.migrations());
     }
 
     private Ast.InterfaceDecl rewriteInterfaceDecl(Ast.InterfaceDecl node, Set<String> outer) {
@@ -451,7 +460,8 @@ final class ForeignModuleQualifier {
                 node.genericParameters(),
                 parameters,
                 returnType,
-                effects);
+                effects,
+                node.mutableReceiver());
     }
 
     private Ast.InterfaceFieldDecl rewriteInterfaceFieldDecl(Ast.InterfaceFieldDecl node, Set<String> scope) {

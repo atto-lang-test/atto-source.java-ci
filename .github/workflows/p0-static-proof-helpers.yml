@@ -22,6 +22,11 @@ on:
       - '.github/workflows/p0-static-proof-helpers.yml'
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: p0-static-proof-helpers-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   compiler-helper-tests:
     runs-on: ubuntu-24.04
@@ -44,7 +49,7 @@ jobs:
       - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
           cache: maven
       - name: Compile TypeChecker helpers and run the 3 exact test classes
         shell: bash

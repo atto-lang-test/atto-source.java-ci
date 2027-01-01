@@ -90,6 +90,16 @@ final class ConditionalPurity {
         return locals;
     }
 
+    private boolean integerRemainder(Ast.CallExpr call, Set<String> locals) {
+        if (!(call.callee() instanceof Ast.MemberExpr member)
+                || !(member.receiver() instanceof Ast.NameExpr owner)
+                || !owner.name().equals("Integer") || locals.contains("Integer")
+                || !Set.of("rem", "mod", "div_trunc").contains(member.member()) || call.arguments().size() != 2) return false;
+        // Rule out a source declaration or import that shadows Integer.
+        sawCall = true;
+        return true;
+    }
+
     private void expression(Ast.Expr expr, Set<String> locals, boolean restricted) {
         if (expr instanceof Ast.LiteralExpr) return;
         if (expr instanceof Ast.NameExpr n) {
@@ -117,7 +127,9 @@ final class ConditionalPurity {
             if (restricted && !Set.of("!", "-", "+", "~").contains(u.operator())) throw reject(u.operator());
             expression(u.operand(), locals, restricted);
         } else if (expr instanceof Ast.CallExpr c) {
-            if (restricted) {
+            if (restricted && integerRemainder(c, locals)) {
+                // A compiler-owned scalar operation, not a dispatch.
+            } else if (restricted) {
                 sawCall = true;
                 if (!(c.callee() instanceof Ast.NameExpr n) || locals.contains(n.name())
                         || !pure.contains(n.name())) throw reject("unverified call " + (c.callee() instanceof Ast.NameExpr callee
@@ -135,8 +147,9 @@ final class ConditionalPurity {
         } else if (!restricted && expr instanceof Ast.AssignExpr a) {
             expression(a.target(), locals, false);
             expression(a.value(), locals, false);
-        } else if (!restricted && expr instanceof Ast.MemberExpr m) {
-            expression(m.receiver(), locals, false);
+        } else if (expr instanceof Ast.MemberExpr m) {
+            // Fields are plain storage: reading one runs no source code.
+            expression(m.receiver(), locals, restricted);
         } else throw reject(expr.getClass().getSimpleName());
     }
 }

@@ -666,7 +666,7 @@ public final class OresFuture<T> implements Future<T>, Awaitable<T> {
      * must remain strictly host-only: source continuations must be queued
      * through an owning scheduler/actor mailbox, never invoked here.</p>
      */
-    void whenCompleteRuntime(BiConsumer<? super T, ? super Throwable> callback) {
+    public void whenCompleteRuntime(BiConsumer<? super T, ? super Throwable> callback) {
         whenCompleteRuntimeCancellable(callback);
     }
 
@@ -1067,7 +1067,8 @@ public final class OresFuture<T> implements Future<T>, Awaitable<T> {
     }
 
     private static void requireBlockingAllowed() {
-        if (ActorRuntime.inActorExecution() || OresScheduler.current() != null
+        if (ActorRuntime.inActorExecution() || ActorRuntime.isActorCarrierThread()
+                || OresScheduler.current() != null
                 || OresScheduler.isSchedulerCarrierThread()) {
             throw new IllegalStateException(
                     "await would block an actor dispatcher carrier or scheduler/CONTROL carrier; "
