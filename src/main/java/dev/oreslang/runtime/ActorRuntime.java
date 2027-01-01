@@ -9736,10 +9736,12 @@ public final class ActorRuntime implements AutoCloseable {
         synchronized (runtimeLifecycleLock) {
             for (ActorCell<?> cell : attempt.cells) {
                 cell.forceKillFenced = false;
+                // A turn that met the fence was dropped, including a pending tear_down.
                 if (resume
-                        && !cell.stopped.get()
                         && !cell.finalized()
-                        && cell.hasQueuedWork()) {
+                        && (cell.stopped.get()
+                                ? cell.gracefulTeardownPending || cell.sourceStopCleanupActive
+                                : cell.hasQueuedWork())) {
                     resumeCells.add(cell);
                 }
             }
@@ -12483,6 +12485,8 @@ public final class ActorRuntime implements AutoCloseable {
         /** Set when this actor ended only because its parent did. It is a
          * cancellation to observers, but its state is intact: tear_down runs. */
         private Throwable parentEnded;
+        /** Permanent: no guest code may start here again, nor in a child that stops later. */
+        private boolean guestRevoked;
         // finalized seals actor authority; the host barrier joins post-monitor notifications.
         private boolean finalized;
         private boolean finalizationReady;
@@ -15041,7 +15045,58 @@ public final class ActorRuntime implements AutoCloseable {
             completeFinalizationOutsideLock();
         }
 
+        /**
+         * Forbids guest code in every actor below this one, whether it is already
+         * ending or its STOP has yet to run. One lifecycle lock is held at a time.
+         */
+        private void revokeGuestCodeBelow() {
+            ArrayDeque<ActorCell<?>> below = new ArrayDeque<>();
+            synchronized (lifecycleLock) { below.addAll(children); }
+            while (!below.isEmpty()) {
+                ActorCell<?> child = below.removeFirst();
+                synchronized (child.lifecycleLock) {
+                    child.guestRevoked = true;
+                    child.gracefulTeardownPending = false;
+                    child.gracefulTeardownRevoked = true;
+                    below.addAll(child.children);
+                    // Nothing else may be left to wake a child that only waited to tear down.
+                    if (child.stopped.get()) child.finalizeStopLocked();
+                    child.lifecycleLock.notifyAll();
+                }
+                child.completeFinalizationOutsideLock();
+            }
+        }
+
         private void terminateTree(Throwable cause, Ending ending) {
+            boolean revoked;
+            synchronized (lifecycleLock) {
+                if (finalized) return;
+                // Captured here: a force-kill lifts its fence once this returns,
+                // while a child's STOP may still be queued.
+                guestRevoked |= !guestMayRunLocked(cause, ending);
+                revoked = guestRevoked && !closed.get(); // close stops every actor itself
+            }
+            // Also when this actor is already ending: its children may be too.
+            if (revoked) revokeGuestCodeBelow();
+            requestTermination(cause, ending);
+            if (revoked) {
+                synchronized (lifecycleLock) {
+                    if (stopped.get()) finalizeStopLocked();
+                    lifecycleLock.notifyAll();
+                }
+                completeFinalizationOutsideLock();
+            }
+        }
+
+        /** False after a force-kill, a fatal host error or runtime close. */
+        private boolean guestMayRunLocked(Throwable cause, Ending ending) {
+            return !guestRevoked && ending != Ending.WITH_REVOKED_PARENT
+                    && !closed.get() && !forceKillFenced
+                    && !(cause instanceof SupervisorStrategy.FatalChildFailureException)
+                    && (cause == null || actorFailureKind(cause) != ActorFailureKind.HOST_FATAL);
+        }
+
+        private void requestTermination(Throwable cause, Ending ending) {
             boolean guestMayRun;
             List<ActorCell<?>> descendants;
             List<OresFuture<?>> pending;
@@ -15053,13 +15108,7 @@ public final class ActorRuntime implements AutoCloseable {
             SealedActorStateRegion sealedRegionToFence;
             synchronized (lifecycleLock) {
                 if (finalized) return;
-                // No guest code may run in this subtree after a force-kill, a
-                // fatal host error or runtime close. Captured here because the
-                // force-kill fence can be lifted before a child's STOP runs.
-                guestMayRun = ending != Ending.WITH_REVOKED_PARENT
-                        && !closed.get() && !forceKillFenced
-                        && !(cause instanceof SupervisorStrategy.FatalChildFailureException)
-                        && (cause == null || actorFailureKind(cause) != ActorFailureKind.HOST_FATAL);
+                guestMayRun = guestMayRunLocked(cause, ending);
                 boolean withParent = ending == Ending.WITH_PARENT && guestMayRun;
                 // Already ending for its own reason: that decides its tear_down.
                 if (withParent && stopped.get()) return;
@@ -15070,7 +15119,8 @@ public final class ActorRuntime implements AutoCloseable {
                     gracefulTeardownPending = false;
                     gracefulTeardownRevoked = true;
                 } else if (!stopped.get() && codeExecutor != null
-                        && codeActorState != null && !sourceReceiveSuspended) {
+                        && codeActorState != null && !sourceReceiveSuspended
+                        && !gracefulTeardownRevoked) {
                     gracefulTeardownPending = true;
                 }
                 // STOP is single-shot. Reentrant supervisor/host requests must

@@ -22,6 +22,7 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -357,33 +358,161 @@ final class ActorParentEndTearDownTest {
         }
     }
 
-    /** The children's STOPs run after the force-kill fence has been lifted again. */
-    @Test
-    void forceKillAdmitsNoGuestCodeEvenWhenChildrenStopLater() throws Exception {
-        List<Runnable> queued = new ArrayList<>();
-        ActorRuntime.PhysicalStopDispatcher later = (Runnable stop, Consumer<Throwable> neverStarted) -> {
-            synchronized (queued) { queued.add(stop); }
-        };
-        try (ActorRuntime runtime = runtime(later)) {
-            runtime.setForceCancellationTreeHook(request -> true);
-            var inner = bothWorkers(Restart.PERMANENT, 1);
-            var root = started(runtime, SupervisorStrategy.supervisor(Mode.ONE_FOR_ONE, 1,
-                    Duration.ofMinutes(1), List.of(new ChildSpec<>("inner", ActorRuntime.ActorKind.SHARED,
-                            IsolatePolicy.developer(), Restart.PERMANENT, inner)), new Children()),
-                    first, second);
-            assertTrue(root.forceCancel());
-            for (;;) { // each STOP may queue the STOPs of the level below
-                List<Runnable> batch;
-                synchronized (queued) {
-                    batch = List.copyOf(queued);
-                    queued.clear();
-                }
-                if (batch.isEmpty()) break;
-                Thread other = Thread.ofPlatform().start(() -> batch.forEach(Runnable::run));
+    /** Holds child STOPs until the test runs them, as a busy host dispatcher would. */
+    private static final class QueuedStops implements ActorRuntime.PhysicalStopDispatcher {
+        private final List<Runnable> queued = new ArrayList<>();
+
+        @Override
+        public synchronized void execute(Runnable stop, Consumer<Throwable> neverStarted) { queued.add(stop); }
+
+        private synchronized List<Runnable> take() {
+            List<Runnable> batch = List.copyOf(queued);
+            queued.clear();
+            return batch;
+        }
+
+        void runAll() throws InterruptedException {
+            for (List<Runnable> batch = take(); !batch.isEmpty(); batch = take()) {
+                List<Runnable> level = batch; // each STOP may queue the level below
+                Thread other = Thread.ofPlatform().start(() -> level.forEach(Runnable::run));
                 other.join();
             }
+        }
+    }
+
+    private SupervisorStrategy.SupervisorFactory<String> nested(Children children) {
+        return SupervisorStrategy.supervisor(Mode.ONE_FOR_ONE, 1, Duration.ofMinutes(1),
+                List.of(new ChildSpec<>("inner", ActorRuntime.ActorKind.SHARED,
+                        IsolatePolicy.developer(), Restart.PERMANENT, bothWorkers(Restart.PERMANENT, 1))),
+                children);
+    }
+
+    /** Stops or cancels without waiting for a subtree that the test holds open. */
+    private static void beginEnding(ActorRuntime.ActorRef<String> supervisor, boolean cancel) throws Exception {
+        if (cancel) {
+            supervisor.cancel();
+            return;
+        }
+        Thread.ofPlatform().start(() -> {
+            try { supervisor.stop(); } catch (IllegalStateException slow) { /* held open */ }
+        }).join();
+    }
+
+    @Test
+    void forceKillAdmitsNoGuestCodeEvenWhenChildrenStopLater() throws Exception {
+        QueuedStops stops = new QueuedStops();
+        try (ActorRuntime runtime = runtime(stops)) {
+            runtime.setForceCancellationTreeHook(request -> true);
+            var root = started(runtime, nested(new Children()), first, second);
+            assertTrue(root.forceCancel());
+            stops.runAll();
             first.requireRetired(0);
             second.requireRetired(0);
+            assertTrue(root.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void forceKillAfterAStopOrCancelBeganRevokesPendingTearDowns() throws Exception {
+        for (boolean nested : new boolean[] {false, true}) {
+            for (boolean cancel : new boolean[] {false, true}) {
+                ActorParentEndTearDownTest each = new ActorParentEndTearDownTest();
+                try (ActorRuntime runtime = runtime(null)) {
+                    runtime.setForceCancellationTreeHook(request -> true);
+                    var root = each.started(runtime, nested ? each.nested(new Children())
+                            : each.bothWorkers(Restart.PERMANENT, 1), each.first, each.second);
+                    each.first.only().ref.send("busy");
+                    assertTrue(each.first.busy.await(10, TimeUnit.SECONDS));
+                    beginEnding(root, cancel);
+                    until(() -> !each.first.only().ref.isAlive(), "the child was told to end");
+                    each.second.requireRetired(1); // it was not busy: torn down before the kill
+                    assertTrue(root.forceCancel());
+                    each.first.receiveMayEnd.countDown();
+                    each.first.requireRetired(0);
+                    assertTrue(root.awaitTermination(10, TimeUnit.SECONDS));
+                } finally {
+                    each.closeStore();
+                }
+            }
+        }
+    }
+
+    /** The STOPs were queued while tear_down was still allowed, and run after the kill. */
+    @Test
+    void forceKillRevokesStopsThatWereAlreadyQueued() throws Exception {
+        for (boolean nested : new boolean[] {false, true}) {
+            for (boolean cancel : new boolean[] {false, true}) {
+                ActorParentEndTearDownTest each = new ActorParentEndTearDownTest();
+                QueuedStops stops = new QueuedStops();
+                try (ActorRuntime runtime = runtime(stops)) {
+                    runtime.setForceCancellationTreeHook(request -> true);
+                    var root = each.started(runtime, nested ? each.nested(new Children())
+                            : each.bothWorkers(Restart.PERMANENT, 1), each.first, each.second);
+                    beginEnding(root, cancel);
+                    assertTrue(each.first.only().ref.isAlive(), "its STOP is still queued");
+                    assertTrue(root.forceCancel());
+                    stops.runAll();
+                    each.first.requireRetired(0);
+                    each.second.requireRetired(0);
+                    assertTrue(root.awaitTermination(10, TimeUnit.SECONDS));
+                } finally {
+                    each.closeStore();
+                }
+            }
+        }
+    }
+
+    /**
+     * The child's turn ends behind the kill's fence, which drops its tear_down turn.
+     * A refused kill must give that turn back; a granted one must still retire the child.
+     */
+    @Test
+    void aTurnThatEndsBehindTheFenceIsNotForgotten() throws Exception {
+        for (boolean granted : new boolean[] {false, true}) {
+            ActorParentEndTearDownTest each = new ActorParentEndTearDownTest();
+            try (ActorRuntime runtime = runtime(null)) {
+                var supervisor = each.started(runtime, each.bothWorkers(Restart.PERMANENT, 1),
+                        each.first, each.second);
+                each.first.only().ref.send("busy");
+                assertTrue(each.first.busy.await(10, TimeUnit.SECONDS));
+                supervisor.cancel();
+                until(() -> !each.first.only().ref.isAlive(), "the child was told to end");
+                runtime.setForceCancellationTreeHook(request -> {
+                    each.first.receiveMayEnd.countDown();
+                    try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    return granted;
+                });
+                if (granted) assertTrue(supervisor.forceCancel());
+                else assertThrows(IllegalStateException.class, supervisor::forceCancel);
+                each.first.requireRetired(granted ? 0 : 1);
+                assertTrue(supervisor.awaitTermination(10, TimeUnit.SECONDS));
+            } finally {
+                each.closeStore();
+            }
+        }
+    }
+
+    /** The inner supervisor is already ending when a fatal error ends the outer one. */
+    @Test
+    void aFatalErrorAboveAnEndingSupervisorRevokesItsChildren() throws Exception {
+        Worker fatal = new Worker(image);
+        Children outer = new Children();
+        try (ActorRuntime runtime = runtime(null)) {
+            var root = started(runtime, SupervisorStrategy.supervisor(Mode.ONE_FOR_ONE, 1,
+                    Duration.ofMinutes(1), List.of(
+                            new ChildSpec<>("inner", ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(),
+                                    Restart.PERMANENT, bothWorkers(Restart.PERMANENT, 1)),
+                            source("fatal", fatal, Restart.PERMANENT)), outer), first, second, fatal);
+            first.only().ref.send("busy");
+            assertTrue(first.busy.await(10, TimeUnit.SECONDS));
+            outer.current("inner").orElseThrow().cancel();
+            until(() -> !first.only().ref.isAlive(), "the child was told to end");
+            fatal.only().ref.send("link-error");
+            until(() -> !root.isAlive(), "the fatal error reached the root");
+            assertInstanceOf(SupervisorStrategy.FatalChildFailureException.class, root.failure().orElseThrow());
+            Thread.sleep(50); // the root publishes its failure before it ends its children
+            first.receiveMayEnd.countDown();
+            first.requireRetired(0);
             assertTrue(root.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
