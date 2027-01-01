@@ -708,9 +708,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
         Provisioner(ActorRuntime.ActorCodeExecutor delegate) { super(delegate); }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
-            var state = delegate.initializeActor(type, context, startup);
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
+            var state = super.begin(type, context, start);
             initial = delegate.snapshotActorState(type, state, context);
             return state;
         }
@@ -727,16 +727,16 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             this.active = active;
         }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
             byte[] saved = active.state.encodedState();
             try {
                 if (active.conversion != null && !active.conversion.byDowngrade())
                     return delegate.migrateActorState(type, active.conversion.from(), saved, context);
-                if (active.conversion != null)
-                    saved = newer.downgradeActorState(type, code.stateDescriptor(), saved,
-                            ActorRuntime.underCodeOf(newer, context));
-                return delegate.restoreActorState(type, saved, context);
+                byte[] restorable = active.conversion == null ? saved
+                        : ActorRuntime.underCodeOf(newer, context, under ->
+                                newer.downgradeActorState(type, code.stateDescriptor(), saved, under));
+                return delegate.restoreActorState(type, restorable, context);
             } catch (Exception failure) {
                 active.startFailure = failure;
                 throw failure;

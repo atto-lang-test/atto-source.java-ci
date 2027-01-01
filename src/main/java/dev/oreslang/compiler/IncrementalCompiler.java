@@ -139,6 +139,44 @@ public final class IncrementalCompiler {
             Map<String, Map<String, String>> importResolutions,
             boolean strictAtto,
             PackageLayout layout) {
+        return compileWithProfile(sources, importResolutions, strictAtto, layout, null);
+    }
+
+    /** Fresh, source-linked runtime build. Keep executable parking evidence
+     * out of the ordinary incremental cache and artifact compiler. */
+    public static BuildResult compileLinkedSuspendingStdio(
+            Map<String, String> sources, Map<String, Map<String, String>> importResolutions,
+            boolean strictAtto, PackageLayout layout, String entry) {
+        String normalized = normalizeUnitId(entry);
+        if (!normalized.endsWith(".atto"))
+            throw new IllegalArgumentException("linked buffered stdio needs a canonical .atto entry");
+        return new IncrementalCompiler().compileWithProfile(sources, importResolutions, strictAtto, layout, normalized);
+    }
+
+    /**
+     * Fresh offline source-only build. A graph with no nominal inheritance
+     * admits exact method return provenance unavailable to open-world callers.
+     * The offline lowerer must still verify every reachable operation.
+     */
+    public static BuildResult compileStrictAttoForStaticAot(
+            Map<String, String> sources, Map<String, Map<String, String>> importResolutions,
+            PackageLayout layout) {
+        return new IncrementalCompiler().compileWithProfile(sources, importResolutions, true, layout, null, true);
+    }
+
+    private BuildResult compileWithProfile(
+            Map<String, String> sources,
+            Map<String, Map<String, String>> importResolutions,
+            boolean strictAtto,
+            PackageLayout layout, String bufferedStdioEntry) {
+        return compileWithProfile(sources, importResolutions, strictAtto, layout, bufferedStdioEntry, false);
+    }
+
+    private BuildResult compileWithProfile(
+            Map<String, String> sources,
+            Map<String, Map<String, String>> importResolutions,
+            boolean strictAtto,
+            PackageLayout layout, String bufferedStdioEntry, boolean staticAot) {
         if (layout == null) throw new IllegalArgumentException("package layout cannot be null");
         if (sources == null) throw new IllegalArgumentException("sources cannot be null");
         if (importResolutions == null) throw new IllegalArgumentException("import resolutions cannot be null");
@@ -241,6 +279,17 @@ public final class IncrementalCompiler {
             }
         }
         ImportGraph.validateLinkedImports(parsed, normalizedImportResolutions);
+        if (staticAot && parsed.values().stream().flatMap(program -> program.imports().stream())
+                .anyMatch(imported -> ImportRules.isJavaPath(imported.path()))) {
+            throw new IllegalArgumentException("ATTO_STATIC_SOURCE_GRAPH: Java host imports are unsupported");
+        }
+        // This is a fresh complete inventory, after annotation expansion.
+        // Without inheritance every statically resolved concrete nominal slot
+        // has an exact implementation. Do not reuse this proof in ordinary
+        // incremental, hot-reload, or host-interoperable builds.
+        boolean closedAotNominals = staticAot && parsed.values().stream().noneMatch(program ->
+                program.modules().stream().flatMap(module -> module.declarations().stream())
+                        .anyMatch(declaration -> declaration instanceof Ast.ClassDecl c && !c.parents().isEmpty()));
         Map<String, Set<String>> dependencies =
                 ImportGraph.resolveDependencies(parsed, normalized.keySet(), normalizedImportResolutions);
         List<List<String>> initializationGroups = ImportGraph.initializationGroups(dependencies);
@@ -368,27 +417,42 @@ public final class IncrementalCompiler {
             }
 
             Ast.Program checked;
+            TypeChecker.BufferedStdioParkingProof stdioProof = null;
+            TypeChecker.RequestEffectFacts requestEffects = null;
             LinkedClasses linked = linkedById.get(id);
             Map<String, Ast.InterfaceDecl> contracts =
                     linkedInterfaces(id, parsed.get(id), parsed, normalizedImportResolutions);
             try {
+                var linkedModules = linkedImportedModules(id, parsed.get(id), parsed,
+                        normalizedImportResolutions);
+                var linkedFunctions = linkedImportedFunctions(id, parsed.get(id), parsed,
+                        normalizedImportResolutions);
                 TypeChecker.TypeCheckResult analysis =
                         TypeChecker.checkTypesWithLinkedMetadataWithDiagnostics(
                                 stagedParsed.get(id).rawProgram(),
-                                linked.classes(), linked.aliases(), contracts,
-                                linkedImportedModules(id, parsed.get(id), parsed,
-                                        normalizedImportResolutions),
-                                linkedImportedFunctions(id, parsed.get(id), parsed,
-                                        normalizedImportResolutions),
-                                strictAtto, dev.oreslang.runtime.AttoCheckedI64Profile.select(normalized.get(id), id));
+                                linked.classes(), linked.aliases(), contracts, linkedModules,
+                                linkedFunctions, strictAtto,
+                                dev.oreslang.runtime.AttoCheckedI64Profile.select(normalized.get(id), id),
+                                id.equals(bufferedStdioEntry), true, closedAotNominals);
                 checked = analysis.program();
-                OwnershipChecker.checkWithImportedClasses(
-                        checked, linked.ownershipClasses(), analysis.shortInferredAliases(),
-                        modulesById.containsKey(id) ? modulesById.get(id) // the same parameters as in readSlots
-                                : linkedImportedModules(id, parsed.get(id), parsed, normalizedImportResolutions),
-                        linkedImportedFunctions(id, parsed.get(id), parsed, normalizedImportResolutions),
-                        contracts, readSlots, writers, OwnershipChecker.writerKeys(parsed.get(id), writers),
-                        OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots));
+                requestEffects = analysis.requestEffects();
+                var exportedModes = OwnershipChecker.exportedMethodModes(parsed.get(id), readSlots);
+                var ownWriters = OwnershipChecker.writerKeys(parsed.get(id), writers);
+                // The same parameter objects as in readSlots.
+                var linkedOwnershipModules = modulesById.getOrDefault(id, linkedModules);
+                if (analysis.typedStdioSites() != null) {
+                    if (dependencies.values().stream().anyMatch(deps -> deps.contains(id)))
+                        throw new IllegalArgumentException(
+                                "STDOUT_RUNTIME_PARK_LOWERING_UNVERIFIED: another unit imports the suspended stdio entry");
+                    stdioProof = OwnershipChecker.checkLinkedBufferedStdio(analysis,
+                            linked.ownershipClasses(), linkedOwnershipModules, linkedFunctions,
+                            contracts, readSlots, writers, ownWriters, exportedModes);
+                } else {
+                    OwnershipChecker.checkWithImportedClasses(
+                            checked, linked.ownershipClasses(), analysis.shortInferredAliases(),
+                            linkedOwnershipModules, linkedFunctions,
+                            contracts, readSlots, writers, ownWriters, exportedModes);
+                }
             } catch (IllegalArgumentException invalid) {
                 Ast.Program sourceProgram = parsed.get(id);
                 String moduleName = sourceProgram.modules().size() == 1
@@ -404,10 +468,14 @@ public final class IncrementalCompiler {
                     abiHashes.get(id),
                     dependencies.get(id),
                     normalized.get(id),
-                    checked);
+                    checked,
+                    stdioProof,
+                    requestEffects);
             next.put(id, unit);
             rebuilt.add(id);
         }
+
+        SourceRequestEffectVerifier.verify(next, normalizedImportResolutions);
 
         // Publish syntax, imported bindings and checked units together ONLY
         // after all graph validation, type/ownership checks have succeeded.
@@ -630,8 +698,8 @@ public final class IncrementalCompiler {
             }
             if (imported.kind() == Ast.ImportKind.MODULE) {
                 // The validated import graph establishes source-unit identity.
-                // Link public non-actor layouts only under the explicit module
-                // qualifier; never expose a short class name or a sibling module.
+                // Link public ordinary classes and actor declarations under the
+                // exact explicit module qualifier; no short-name export.
                 for (String moduleName : imported.names()) {
                     Ast.ModuleDecl selected = null;
                     for (Ast.ModuleDecl module : source.modules()) {
@@ -659,8 +727,7 @@ public final class IncrementalCompiler {
                     }
                     for (Ast.Decl declaration : selected.declarations()) {
                         if (declaration instanceof Ast.ClassDecl klass
-                                && klass.visibility() == Ast.Visibility.PUBLIC
-                                && klass.actorKind() == Ast.ActorKind.NONE) {
+                                && klass.visibility() == Ast.Visibility.PUBLIC) {
                             String qualified = prefix + klass.name();
                             // Signatures name sibling module classes by short
                             // name; the importer only reaches them as alias.X.
@@ -1063,8 +1130,10 @@ public final class IncrementalCompiler {
                                 : typeRef(contract.receives()))
                         .append(" sends=")
                         .append(contract.sends() == null ? "<undeclared>"
-                                : typeRef(contract.sends()))
-                        .append('\n');
+                                : typeRef(contract.sends()));
+                if (contract.emits() != null)
+                    abi.append(" emits=").append(typeRef(contract.emits()));
+                abi.append('\n');
                 Ast.ActorConcurrency policy = klass.actorConcurrency();
                 abi.append(" actor-policy=")
                         .append(policy.transport()).append(':')
@@ -1396,9 +1465,28 @@ public final class IncrementalCompiler {
             String abiDigest,
             Set<String> dependencies,
             String sourceText,
-            Ast.Program program) {
+            Ast.Program program,
+            TypeChecker.BufferedStdioParkingProof bufferedStdioProof,
+            TypeChecker.RequestEffectFacts requestEffects) {
+        public CompiledUnit(String unitId, String packageId, String namespace, String sourceDigest,
+                            String abiDigest, Set<String> dependencies, String sourceText,
+                            Ast.Program program, TypeChecker.BufferedStdioParkingProof proof) {
+            this(unitId, packageId, namespace, sourceDigest, abiDigest, dependencies, sourceText, program, proof, null);
+        }
+        public CompiledUnit(String unitId, String packageId, String namespace, String sourceDigest,
+                            String abiDigest, Set<String> dependencies, String sourceText,
+                            Ast.Program program) {
+            this(unitId, packageId, namespace, sourceDigest, abiDigest, dependencies,
+                    sourceText, program, null);
+        }
+
         public CompiledUnit {
             dependencies = Set.copyOf(dependencies);
+            if (requestEffects != null && !requestEffects.belongsTo(program))
+                throw new IllegalArgumentException("request effect proof does not bind this checked unit");
+            if (bufferedStdioProof != null && (!bufferedStdioProof.closedExecutable()
+                    || bufferedStdioProof.program() != program))
+                throw new IllegalArgumentException("buffered stdio proof does not bind this checked unit");
         }
     }
 
