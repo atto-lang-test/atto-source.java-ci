@@ -13,7 +13,7 @@ executable images, turn-boundary adoption).
 | core | `stdlib/core/deploy_route.atto` | keyed bucket (`deploy_bucket_v1`), basis-point routing rule, epoch CAS, non-wrapping generations, code-ABI compatibility (state schema, DATA protocol, parent CONTROL contract, field count) |
 | core | `stdlib/core/canary_control.atto` | automatic canary decisions, in one process or several, and message admission |
 | core | `stdlib/core/deploy_receipt.atto` | operation IDs: run once, replay, conflict, expiry |
-| core | `stdlib/core/deploy_upgrade.atto` | may this image replace that one: seam, heap layout, derived or written migration, way back, queued mail |
+| core | `stdlib/core/deploy_upgrade.atto` | may this image replace that one: seam, heap layout, derived or written migration, way back, when to switch, which sends to admit meanwhile |
 | actor | `stdlib/actor/code_lease.atto` | `CodeImageLedger`: leases + cohort references per loaded image; retirement only at zero, never resurrected |
 | actor | `stdlib/actor/deployment.atto` | `CohortRouting`: stage / set_traffic / promote / abort decisions and the restart routing rule |
 
@@ -90,15 +90,31 @@ traffic once members migrated, returns `9 ROLLBACK_UNAVAILABLE` (#662 §5).
 `CohortRouting.stage_migrating` models this case only; it has no input yet for
 a candidate that can go back.
 
-## Queued mail
+## Waiting for the old code
 
-Owner decision of 2026-12-31: mail that was accepted before the upgrade and
-that the candidate cannot read is handled by the old code, in mailbox order, up
-to the last such message. Then the candidate takes over. If the time limit runs
-out first, the actor stays on the old version and keeps its mail.
-`upgrade_mail` is that rule. Hosts that require the same DATA protocol have no
-such mail. How a send is refused during the wait is still in review (atto-spec
-#1256), so it is not in this contract.
+Chapter 27 of atto-spec, rules 10 to 13 and 19, and the owner decision of
+2026-12-31. `upgrade-wait-vectors-v1.txt` is normative for both functions.
+
+`upgrade_wait` decides when an upgrade may switch. Invocations that are running
+or suspended finish on the old code, and so does mail that was accepted before
+the upgrade and that the candidate cannot read, in mailbox order up to the last
+such message. Accepted means that `send` returned Ok, even if the sender's turn
+has not ended and the message is not in the mailbox yet. One time limit covers
+both. When it runs out, the supervisor's policy decides:
+
+- **roll back:** the actor stays on the old version and keeps all of its mail;
+- **cancel:** the invocations are cancelled, and old mail that is left is a
+  counted, reported loss. Mail that the candidate can read is kept.
+
+`upgrade_send` decides about a message that is sent during the wait. It is
+admitted only if both versions can read it. `CLOSED` means that the candidate
+cannot read it; `FULL` means that only the candidate can, so the sender may try
+again. The host finds out which version can read a message. For an enum, a
+variant with the same name and payload is the same, wherever it stands.
+
+`upgrade_mail` is `upgrade_wait` for mail alone under roll back. Hosts that
+require the same DATA protocol have no old mail and refuse no send for this
+reason.
 
 ## Automatic canary control
 
@@ -192,8 +208,12 @@ A controller that loses the reply to a deployment request can send it again.
   `ATTO_COMMON_SOURCE` points at this repository, next to the native
   same-process deploy end-to-end test.
 - Host: `tests/deploy-upgrade.test.mjs` compares the field rules with a model of
-  whole schemas, and the mail rule with a mailbox simulation.
-- No backend calls `deploy_upgrade.atto` yet. Each still has its own copy of
-  these rules.
+  whole schemas, and the wait and send rules with a simulation of whole upgrades.
+- Compiled guest, LLVM: atto-source.llvm
+  `scripts/test-atto-stdlib-deploy-upgrade-v1.sh` compiles `deploy_upgrade.atto`
+  and compares it with that backend's runtime for actors with int state. It
+  does not cover `upgrade_wait` and `upgrade_send` yet.
+- No backend calls `deploy_upgrade.atto` at run time. Each still has its own
+  copy of these rules.
 - `alloc` / `std` modules are structurally admitted only (NOT_EXECUTED);
   the LLVM scalar subset does not yet compile class methods.

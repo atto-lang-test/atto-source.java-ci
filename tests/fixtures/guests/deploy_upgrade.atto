@@ -137,6 +137,28 @@ fnc vectors(): int {
   return mail_rows(traffic_rows(plan_rows(field_rows(heap_rows(seam_rows(image_rows(0)))))));
 }
 
+// The rows of contracts/v1/hot-deploy/upgrade-wait-vectors-v1.txt, in file order.
+fnc wait_vectors(): int {
+  let int sum = 0;
+  for (let int old_mail = -1; old_mail <= 2; set old_mail <- old_mail + 1) do
+    for (let int running = -1; running <= 2; set running <- running + 1) do
+      for (let int elapsed = 0; elapsed < 5; set elapsed <- elapsed + 1) do
+        for (let int limit = 0; limit < 4; set limit <- limit + 1) do
+          for (let int cancel = 0; cancel <= 1; set cancel <- cancel + 1) do
+            set sum <- mix(sum, upgrade_wait(old_mail, running, pick(elapsed, -1, 0, 1, 4, 5, 5), pick(limit, -1, 0, 1, 5, 5, 5), cancel == 1));
+          done
+        done
+      done
+    done
+  done
+  for (let int old_reads = 0; old_reads <= 1; set old_reads <- old_reads + 1) do
+    for (let int new_reads = 0; new_reads <= 1; set new_reads <- new_reads + 1) do
+      set sum <- mix(sum, upgrade_send(old_reads == 1, new_reads == 1));
+    done
+  done
+  return sum;
+}
+
 pub fnc main(): int {
   // 625556 is the same checksum over the result column of the published file.
   if vectors() != 625556 do return 2; fi
@@ -153,5 +175,8 @@ pub fnc main(): int {
   if upgrade_traffic_allowed(0, 100, false) || !upgrade_traffic_allowed(0, 100, true) || !upgrade_traffic_allowed(0, 10000, false) || upgrade_traffic_allowed(10000, 0, false) do return 9; fi
   if !upgrade_after_failure(top, top) || upgrade_after_failure(top, top + 1) do return 10; fi
   if upgrade_mail(0, 9, 5) != 0 || upgrade_mail(1, 4, 5) != 1 || upgrade_mail(1, 5, 5) != 2 do return 11; fi
+  if wait_vectors() != 755983 do return 12; fi
+  if upgrade_wait(0, 0, 9, 5, true) != 0 || upgrade_wait(0, 1, 4, 5, true) != 1 || upgrade_wait(1, 0, 5, 5, false) != 2 || upgrade_wait(0, 1, 5, 5, true) != 3 do return 13; fi
+  if upgrade_send(true, true) != 0 || upgrade_send(false, true) != 1 || upgrade_send(true, false) != 2 || upgrade_send(false, false) != 2 do return 14; fi
   return 42;
 }
