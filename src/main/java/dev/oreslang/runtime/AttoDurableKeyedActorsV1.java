@@ -284,6 +284,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         synchronized (membership) {
             if (nodes.containsKey(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
             ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
+            requireSavable(actorType, code);
             boolean known = false;
             for (AttoKeyedActorShardsV1.Node other : nodes.values()) {
                 ActorRuntime.SourceUpgradeIdentity present = other.executor().upgradeIdentity(actorType);
@@ -368,10 +369,16 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     public Set<String> nodes() { return Set.copyOf(nodes.keySet()); }
 
-    /** A shard must be able to go to another version and back. */
+    /**
+     * A shard must be able to go to another version and back. Its stored messages
+     * go with it, and no old version finishes them first, so both versions must
+     * receive the same message type.
+     */
     private static void requireSwitch(ActorRuntime.SourceUpgradeIdentity from, String fromNode,
                                       ActorRuntime.SourceUpgradeIdentity to, String toNode) {
-        String problem = from.equals(to) ? null : from.incompatibilityWith(to);
+        String problem = from.equals(to) ? null
+                : !from.messageAbiSha256().equals(to.messageAbiSha256()) ? "DATA message ABI"
+                : from.incompatibilityWith(to);
         if (problem != null) throw new IllegalArgumentException(
                 "a shard cannot move from node " + fromNode + " to " + toNode + ", which runs another version: " + problem);
     }
@@ -425,6 +432,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
                 descriptor = saved.codeGeneration().equals(schema(code)) ? code.stateDescriptor()
                         : version.checkpointStateDescriptor(actorType, saved.sample());
+                requireSavable(actorType, code);
                 conversion(actorType, saved.codeGeneration(), saved.sample(), version, versions);
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();
@@ -450,6 +458,14 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             messages.add(new WaitingType(type, waiting.messages(), problem));
         }
         return new UpgradeCheck(List.copyOf(states), List.copyOf(messages));
+    }
+
+    /** Saved state outlives the actors it names, so refuse before the first message is accepted. */
+    private static void requireSavable(String actorType, ActorRuntime.SourceUpgradeIdentity code) {
+        if (code.stateDescriptor() == null) return;
+        for (var field : AttoActorStateMigratorV1.Descriptor.parse(code.stateDescriptor()).fields())
+            if (field.type().startsWith("ActorRef<")) throw new IllegalArgumentException(
+                    "actor " + actorType + " cannot be saved: field '" + field.name() + "' holds an ActorRef");
     }
 
     private static String schema(ActorRuntime.SourceUpgradeIdentity code) { return "state:" + code.stateSchemaSha256(); }
@@ -881,9 +897,20 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     private Moved refusal(Shard s, AttoKeyedActorShardsV1.Node to, long expectedEpoch) {
         long epoch = s.placement.epoch();
-        node(to.name()); // it may have been removed since
+        if (isLeaving(to)) return new Moved(Status.BUSY, epoch);
         return expectedEpoch != epoch ? new Moved(Status.STALE_EPOCH, epoch)
-                : s.move != null || leaving.contains(to.name()) ? new Moved(Status.BUSY, epoch) : null;
+                : s.move != null ? new Moved(Status.BUSY, epoch) : null;
+    }
+
+    /**
+     * Whether the node is being removed. Refuses one that is gone. In this order:
+     * a removal ends by forgetting the node and then the mark, so the other way
+     * round could find the node, and then no mark any more.
+     */
+    private boolean isLeaving(AttoKeyedActorShardsV1.Node node) {
+        if (leaving.contains(node.name())) return true;
+        if (nodes.get(node.name()) != node) throw new IllegalArgumentException("unknown node " + node.name());
+        return false;
     }
 
     private void finishMoveIfQuiet(Shard s) {
@@ -902,10 +929,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         AttoKeyedActorShardsV1.Node to = node(target);
         Shard s = shards[shard];
         return onLane(s, new Moved(Status.CLOSED, 0), () -> {
-            node(target);
+            if (isLeaving(to)) return CompletableFuture.completedFuture(new Moved(Status.BUSY, s.placement.epoch()));
             if (expectedEpoch != s.placement.epoch())
                 return CompletableFuture.completedFuture(new Moved(Status.STALE_EPOCH, s.placement.epoch()));
-            if (leaving.contains(target)) return CompletableFuture.completedFuture(new Moved(Status.BUSY, s.placement.epoch()));
             CompletableFuture<Moved> move = s.move;
             s.move = null;
             long epoch = changeOwner(s, to);
@@ -994,7 +1020,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     /** A type letter, then the value: 8 bytes, big-endian, or UTF-8 text. */
-    private static byte[] encode(Object value) {
+    static byte[] encode(Object value) {
         Objects.requireNonNull(value, "message");
         if (value instanceof String text) {
             byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);

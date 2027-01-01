@@ -3490,6 +3490,25 @@ public final class Parser {
         }
     }
 
+    /** Takes an operator word. Call it only where an infix operator can stand. */
+    private boolean matchOperatorWord(String word) {
+        if (!isContextualIdentifier(word)) return false;
+        advance();
+        return true;
+    }
+
+    /** Whether `not` at the cursor is the operator word rather than a name. */
+    private boolean isNotOperator() {
+        if (!isContextualIdentifier("not") || current + 1 >= tokens.size()) return false;
+        Token next = tokens.get(current + 1);
+        return switch (next.type()) {
+            case LPAREN, BANG, UNICODE_NOT, TRUE, FALSE, SELF, AWAIT, TRAP -> true;
+            case IDENT -> !java.util.Set.of("and", "or", "xor", "eq", "neq", "is", "as", "in")
+                    .contains(next.lexeme());
+            default -> false;
+        };
+    }
+
     private boolean isContextualIdentifier(String lexeme) {
         return check(IDENT) && peek().lexeme().equals(lexeme);
     }
@@ -4354,7 +4373,7 @@ public final class Parser {
         do {
             Token at = peek();
             String type = dev.oreslang.ast.ActorMigration.fieldType(parseTypeRef());
-            if (type == null) throw error(at, title + ": state fields are int, bool, String or an enum here");
+            if (type == null) throw error(at, title + ": state fields are int, bool, String, an enum or ActorRef<Name> here");
             String name = consume(IDENT, "expected a field name").lexeme();
             if (!names.add(name)) throw error(previous(), title + ": duplicate field '" + name + "'");
             header.add(new dev.oreslang.ast.ActorMigration.Field(name, type));
@@ -6458,7 +6477,8 @@ public final class Parser {
 
     /**
      * `mut T x` is an exclusive loan unless the body gives the value away with
-     * `return x` or `take! x`. Then the parameter owns it, and calls must give it up.
+     * `return x` or `take! x`, or keeps an HTTP exchange through its response. Then
+     * the parameter owns it, and calls must give it up.
      */
     private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
         if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
@@ -8387,9 +8407,7 @@ public final class Parser {
                 && tokens.get(current + 1).lexeme().equals("in")) {
             String name = advance().lexeme();
             advance(); // contextual in
-            Ast.Expr iterable = parseExpression();
-            return new Ast.ForOfStmt(Ast.BindingKind.VAL, name, iterable, asyncIteration,
-                    parseLoopBody(), true);
+            return parseIteratorLoopRest(Ast.BindingKind.VAL, name, asyncIteration, true, false);
         }
         if (!match(LPAREN)) {
             if (looksLikeUnparenthesizedForOf()) {
@@ -8410,9 +8428,7 @@ public final class Parser {
                 }
                 String name = consume(IDENT, "iterator for-loop requires a binding name").lexeme();
                 consume(OF, "iterator for-loop shorthand uses 'for x of iterable'");
-                Ast.Expr iterable = parseExpression();
-                return new Ast.ForOfStmt(
-                        kind, name, iterable, asyncIteration, parseLoopBody(), mutableReferent);
+                return parseIteratorLoopRest(kind, name, asyncIteration, mutableReferent, false);
             }
 
             if (asyncIteration) {
@@ -8451,10 +8467,7 @@ public final class Parser {
                 requireForOfBindingKind(kind);
                 String name = advance().lexeme();
                 consume(OF, "expected 'of' in for-of loop");
-                Ast.Expr iterable = parseExpression();
-                consume(RPAREN, "expected ')' after for-of header");
-                return new Ast.ForOfStmt(
-                        kind, name, iterable, asyncIteration, parseLoopBody(), mutableReferent);
+                return parseIteratorLoopRest(kind, name, asyncIteration, mutableReferent, true);
             }
 
             if (asyncIteration) {
@@ -8524,6 +8537,69 @@ public final class Parser {
         Ast.Expr update = check(RPAREN) ? null : parseForUpdate();
         consume(RPAREN, "expected ')' after for header");
         return new Ast.ForStmt(initializer, condition, update, parseLoopBody());
+    }
+
+    /** The rest of an iterator loop, from its iterable on. A range there becomes a counting loop. */
+    private Ast.Stmt parseIteratorLoopRest(Ast.BindingKind kind, String name, boolean asyncIteration,
+            boolean mutableReferent, boolean parenthesized) {
+        int start = current, outerStart = loopIterableStart;
+        RangeBounds outerRange = loopRange;
+        loopIterableStart = start;
+        loopRange = null;
+        Ast.Expr iterable;
+        RangeBounds range;
+        try {
+            iterable = parseExpression();
+            range = loopRange;
+        } finally {
+            loopIterableStart = outerStart;
+            loopRange = outerRange;
+        }
+        if (range != null && iterable != range.first())
+            throw error(tokens.get(start), "a range can only be the whole iterable of a 'for' loop");
+        if (range != null && asyncIteration)
+            throw error(tokens.get(start), "'for await' cannot iterate over a range; use 'for'");
+        if (parenthesized) consume(RPAREN, "expected ')' after for-of header");
+        List<Ast.Stmt> body = parseLoopBody();
+        return range == null
+                ? new Ast.ForOfStmt(kind, name, iterable, asyncIteration, body, mutableReferent)
+                : lowerRangeLoop(kind, name, mutableReferent, range, body, start);
+    }
+
+    private record RangeBounds(Ast.Expr first, Ast.Expr last, boolean inclusive) { }
+
+    /** Token index where the iterable now being parsed begins; a range is accepted only there. */
+    private int loopIterableStart = -1;
+    private RangeBounds loopRange;
+
+    /**
+     * {@code for x in a..b} as an ordinary counting loop, so every later pass
+     * sees only statements it already knows. Each bound is evaluated once, left
+     * to right. The next value is computed only when there is one, so a range
+     * ending at the largest int does not overflow. The user's body is a block of
+     * its own: it gets a fresh binding per pass and may shadow it, and
+     * {@code continue} cannot skip the step because the step comes first.
+     */
+    private Ast.Stmt lowerRangeLoop(Ast.BindingKind kind, String name, boolean mutableReferent,
+            RangeBounds range, List<Ast.Stmt> body, int site) {
+        Ast.TypeRef integer = Ast.TypeRef.simple("int"), bool = Ast.TypeRef.simple("bool");
+        String next = "$range_next_" + site, end = "$range_end_" + site, more = "$range_more_" + site;
+        Ast.Expr nextValue = new Ast.NameExpr(next), endValue = new Ast.NameExpr(end);
+        Ast.Expr successor = new Ast.BinaryExpr("+", nextValue, new Ast.LiteralExpr(1L));
+        // next < end here, so next + 1 cannot overflow in the exclusive form.
+        Ast.Expr isLast = new Ast.BinaryExpr("==", range.inclusive() ? nextValue : successor, endValue);
+        List<Ast.Stmt> pass = List.of(
+                new Ast.BindingStmt(kind, integer, name, nextValue, mutableReferent),
+                new Ast.IfStmt(List.of(new Ast.IfBranch(isLast,
+                        List.of(new Ast.ExprStmt(new Ast.AssignExpr(new Ast.NameExpr(more), new Ast.LiteralExpr(false)))))),
+                        List.of(new Ast.ExprStmt(new Ast.AssignExpr(new Ast.NameExpr(next), successor)))),
+                new Ast.BlockStmt(body));
+        return new Ast.BlockStmt(List.of(
+                new Ast.BindingStmt(Ast.BindingKind.LET, integer, next, range.first()),
+                new Ast.BindingStmt(Ast.BindingKind.CONST, integer, end, range.last()),
+                new Ast.BindingStmt(Ast.BindingKind.LET, bool, more,
+                        new Ast.BinaryExpr(range.inclusive() ? "<=" : "<", nextValue, endValue)),
+                new Ast.ForStmt(null, new Ast.NameExpr(more), null, pass)));
     }
 
     private boolean looksLikeUnparenthesizedForOf() {
@@ -8672,22 +8748,12 @@ public final class Parser {
             advance(); // <
             advance(); // -
             Ast.Expr rhs = parseExpression();
-            if (target instanceof Ast.MemberExpr) {
-                // `set place <- value` on a field is simple reassignment
-                // (atto-spec spec/27-optional-and-named-arguments.md): it
-                // lowers to the same AssignExpr as the legacy `self.f = v`,
-                // so the existing field-assignment type, mutability and
-                // ownership checks own write authority. No transfer is implied.
-                value = rhs;
-            } else {
-                // A literal or an operator result is already a fresh value, so
-                // there is no source binding to retire. Every other source goes
-                // through the checked intrinsic transfer lane: a transfer arrow
-                // neither requests nor implies a deep copy, and affine/nominal
-                // local transfer remains separately gated.
-                value = isFreshUpdateValue(rhs)
-                        ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
+            if (target instanceof Ast.NameExpr local && arrowSource(rhs) instanceof Ast.NameExpr source
+                    && source.name().equals(local.name())) {
+                throw error(previous(), "E_OWNERSHIP: '" + local.name()
+                        + "' cannot be set from itself (self-move)");
             }
+            value = arrowValue(rhs);
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
             value = parseExpression();
@@ -8696,11 +8762,38 @@ public final class Parser {
         return new Ast.AssignExpr(target, value);
     }
 
+    // atto-spec decisions/2026-12-31-arrow-borrows.md: a plain place after
+    // `<-` is read, not moved. OwnershipChecker decides from its type whether
+    // that is a value (number, bool, string) or a loan of an object.
+    private static Ast.Expr arrowValue(Ast.Expr value) {
+        if (isFreshUpdateValue(value)) return value;
+        // An exclusive loan is always written out and means what it does after `=`.
+        if (value instanceof Ast.UnaryExpr loan && loan.operator().equals("&mut")) return value;
+        // `<- borrow! b` says the same as `<- b`.
+        Ast.Expr source = value instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
+                && loan.arguments().size() == 1 ? loan.arguments().getFirst() : value;
+        return new Ast.RuntimeCallExpr("$binding_transfer", List.of(source));
+    }
+
+    private static Ast.Expr arrowSource(Ast.Expr value) {
+        return value instanceof Ast.RuntimeCallExpr action && action.arguments().size() == 1
+                && java.util.Set.of("take", "borrow").contains(action.operation())
+                ? action.arguments().getFirst() : value;
+    }
+
     private static boolean isFreshUpdateValue(Ast.Expr value) {
         return switch (value) {
             case Ast.LiteralExpr literal ->
                     literal.value() instanceof Long || literal.value() instanceof Boolean
+                            || literal.value() instanceof Double
                             || literal.value() instanceof String;
+            case Ast.ListExpr list -> true;
+            case Ast.AwaitExpr awaited -> true;
+            case Ast.TaskExpr task -> true;
+            case Ast.ObjectExpr object -> true;
+            case Ast.TupleExpr tuple -> true;
+            case Ast.MapLiteralExpr map -> true;
+            case Ast.LambdaExpr lambda -> true;
             // Only operators that compute a new scalar or string. An operator
             // that can yield one of its operands must stay on the copy lane.
             case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.valueOperator());
@@ -8907,16 +9000,6 @@ public final class Parser {
                 : new Ast.TypedEmptyAggregateExpr(declaredType);
     }
 
-    // Literal-only pilot: no source place to invalidate and no hidden owner
-    // duplication. Named/compound RHS require a typed transfer operation.
-    private Ast.Expr requireLiteralBindingTransfer(Ast.Expr value) {
-        if (value instanceof Ast.LiteralExpr literal
-                && (literal.value() instanceof Long || literal.value() instanceof Boolean)) {
-            return value;
-        }
-        throw error(previous(), "E_OWNERSHIP: binding arrow currently requires an intrinsic int or bool literal");
-    }
-
     private Ast.BindingStmt parseBindingStatement() {
         return parseBindingStatement(List.of());
     }
@@ -9079,7 +9162,7 @@ public final class Parser {
                         new Ast.TypeRef("Array", List.of(Ast.TypeRef.simple("int")), false)), false);
             }
         }
-        if (transfer) initializer = requireLiteralBindingTransfer(initializer);
+        if (transfer) initializer = arrowValue(initializer);
         initializer = resolveDirectContextualEmptyMap(type, initializer);
         // A fixed local with an explicit shared loan initializer names the
         // referent type, not a new owner. Both contextual bang and legacy rt
@@ -12042,8 +12125,22 @@ public final class Parser {
         }
     }
 
+    /** {@code a..b} or {@code a..=b}: below logical-or, above the ternary, and not chainable. */
+    private Ast.Expr parseLoopRange(Ast.Expr first, int start) {
+        Token dots = advance();
+        if (start != loopIterableStart)
+            throw error(dots, "a range is supported only as the iterable of a 'for' loop, as in 'for x in 1..5'");
+        boolean inclusive = check(EQUAL) && adjacent(dots, peek()) && match(EQUAL);
+        Ast.Expr last = parseLogicalOr();
+        if (check(RANGE_DOTS)) throw error(peek(), "non_associative_range: ranges cannot be chained");
+        loopRange = new RangeBounds(first, last, inclusive);
+        return first;
+    }
+
     private Ast.Expr parseConditional() {
+        int start = current;
         Ast.Expr condition = parseLogicalOr();
+        if (check(RANGE_DOTS)) return parseLoopRange(condition, start);
         if (!match(QUESTION)) return condition;
         Ast.Expr whenTrue = canonicalAttoSource && check(LBRACE)
                 ? parseSingleResultTernaryBlock() : parseAssignment();
@@ -12074,7 +12171,8 @@ public final class Parser {
 
     private Ast.Expr parseLogicalOr() {
         Ast.Expr expr = parseLogicalAnd();
-        while (current != delimitedSubjectEnd && !isChannelCallbackDelimiter() && matchAdjacentPair(PIPE)) {
+        while (current != delimitedSubjectEnd && !isChannelCallbackDelimiter()
+                && (matchAdjacentPair(PIPE) || matchOperatorWord("or"))) {
             expr = new Ast.BinaryExpr("||", expr, parseLogicalAnd());
         }
         return expr;
@@ -12090,7 +12188,9 @@ public final class Parser {
 
     private Ast.Expr parseLogicalAnd() {
         Ast.Expr expr = parseBitwiseOr();
-        while (matchAdjacentPair(AMP)) expr = new Ast.BinaryExpr("&&", expr, parseBitwiseOr());
+        while (matchAdjacentPair(AMP) || matchOperatorWord("and")) {
+            expr = new Ast.BinaryExpr("&&", expr, parseBitwiseOr());
+        }
         return expr;
     }
 
@@ -12443,6 +12543,12 @@ public final class Parser {
                     + canonical + ".of(...) to construct collections");
         }
         if (match(UNICODE_NOT)) return new Ast.UnaryExpr("!", parseUnary());
+        // `not x` is `!x`, with the same precedence. Like the other operator
+        // words, `not` is the operator only where it can be one.
+        if (isNotOperator()) {
+            advance();
+            return new Ast.UnaryExpr("!", parseUnary());
+        }
         if (match(BANG, PLUS)) return new Ast.UnaryExpr(previous().lexeme(), parseUnary());
         if (match(TILDE)) {
             Token sigil = previous();
@@ -15834,7 +15940,8 @@ public final class Parser {
                 args.add(new Ast.NamedArgExpr(name, new Ast.NameExpr(name), true));
                 continue;
             }
-            if (check(IDENT) && (checkNext(COLON) || (canonicalAttoSource && checkNext(EQUAL)))) {
+            // `label: value` and `label = value` mean the same. A call argument never assigns.
+            if (check(IDENT) && (checkNext(COLON) || checkNext(EQUAL))) {
                 namedStarted = true;
                 String name = advance().lexeme();
                 advance(); // The lookahead proved the named argument separator.
@@ -16078,6 +16185,9 @@ public final class Parser {
         }
         if (expression instanceof Ast.SpreadExpr spread) {
             return containsExpressionBodyLambda(spread.expression());
+        }
+        if (expression instanceof Ast.NamedArgExpr named) {
+            return containsExpressionBodyLambda(named.value());
         }
         if (expression instanceof Ast.CallExpr call) {
             if (containsExpressionBodyLambda(call.callee())) return true;
