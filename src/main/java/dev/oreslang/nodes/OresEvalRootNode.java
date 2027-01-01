@@ -3016,6 +3016,12 @@ public final class OresEvalRootNode extends RootNode {
             private final IdentityHashMap<Env, List<SourceLinePlan>> scopedLinePlans = new IdentityHashMap<>();
             private final IdentityHashMap<Env, List<SourceFlowSubscription>> scopedFlows = new IdentityHashMap<>();
             private final IdentityHashMap<Env, List<OwnedSourcePipe>> scopedPipes = new IdentityHashMap<>();
+
+            /** False when leaving a block has nothing of its own to close. */
+            private boolean hasScopedResources() {
+                return !pendingRequests.isEmpty() || !scopedLinePlans.isEmpty()
+                        || !scopedFlows.isEmpty() || !scopedPipes.isEmpty();
+            }
             private boolean cancellationUnwinding;
             private boolean drainingCancellationCleanup;
             private boolean cancellationCleanupNeedsAdvance;
@@ -5118,6 +5124,10 @@ public final class OresEvalRootNode extends RootNode {
             // disarms the heap-owned cancellation frame exactly once.
             runStatements(task, statements, env, defers, 0, (owner, flow) -> {
                 owner.disarmSourceCleanup(cleanup);
+                if (!owner.hasScopedResources()) { // every turn of a loop leaves a block
+                    continuation.accept(owner, flow);
+                    return;
+                }
                 SourceFlow result = flow;
                 for (PendingSourceRequest request : List.copyOf(owner.pendingRequests.values())) {
                     if (request.scope != env) continue;
