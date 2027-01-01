@@ -2,10 +2,10 @@ name: Java Atto core slice/iter/cmp packaged guest
 on:
   pull_request:
     paths:
-      - 'core/slice.atto'
-      - 'core/iter.atto'
-      - 'core/cmp.atto'
-      - 'src/main/resources/dev/oreslang/core/**'
+      - 'library/core/slice.atto'
+      - 'library/core/iter.atto'
+      - 'library/core/cmp.atto'
+      - 'library/policy/core/tests/**'
       - 'src/main/java/dev/oreslang/stdlib/CoreLibrarySources.java'
       - 'src/test/java/dev/oreslang/runtime/AttoCoreSliceIterCmpGuestTest.java'
       - '.github/workflows/atto-core-slice-iter-cmp-java.yml'
@@ -27,7 +27,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Verify exact HEAD, clean tree and source/resource blobs
+      - name: Verify exact HEAD, and a clean tree
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
@@ -37,9 +37,6 @@ jobs:
           git diff --quiet
           git diff --cached --quiet
           test -z "$(git ls-files --others --exclude-standard)"
-          for name in slice iter cmp; do
-            test "$(git hash-object core/$name.atto)" = "$(git hash-object src/main/resources/dev/oreslang/core/$name.atto)"
-          done
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

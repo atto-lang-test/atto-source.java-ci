@@ -244,7 +244,10 @@ final class CaptureExpressionAuditTest {
         rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;} else {ready(owner);fi}");
         rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;} elif ready(owner) {return;fi}");
         rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;fi ready(owner);}");
-        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); while ready(owner as let v) {return;} return;}");
+        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); while ready(owner as let v) {ready(new Box());} return;}");
+        // This condition runs once, but it has moved the owner by the time the loop ends.
+        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); while ready(owner as let v) {return;} ready(owner);}");
+        check(prefix+"fnc f():void{val Box owner=new Box(); while ready(owner as let v) {return;} return;}");
     }
 
     @Test
