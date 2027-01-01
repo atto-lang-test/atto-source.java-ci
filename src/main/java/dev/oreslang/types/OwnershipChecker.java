@@ -1440,7 +1440,7 @@ public final class OwnershipChecker {
                 && findClass("Array") == null
                 && isCopyType(type.arguments().getFirst())
                 && !containsSuspension(body)
-                && onlyReads(body, param.name(), OwnershipChecker::isArrayRead, false, forwards);
+                && onlyReads(body, param.name(), ARRAY_READS, false, forwards);
         if (reads && !forwards.isEmpty()) readForwards.put(param, forwards);
         return reads;
     }
@@ -1476,6 +1476,10 @@ public final class OwnershipChecker {
         forwards.add(formal); // withdrawn by the fixed point unless this is a loan too
         return true;
     }
+
+    /** One instance, so that onlyReads can tell an Array formal from a generic class. */
+    private static final java.util.function.BiPredicate<Ast.MemberExpr, Boolean> ARRAY_READS =
+            OwnershipChecker::isArrayRead;
 
     private static boolean isArrayRead(Ast.MemberExpr member, boolean called) {
         return called ? member.member().equals("get") || member.member().equals("get_copy")
@@ -1524,6 +1528,12 @@ public final class OwnershipChecker {
                 if (!onlyReads(argument, name, reads, false, forwards)) return false;
             }
             return true;
+        }
+        // for (x of values) copies each element out of an Array of Copy elements.
+        if (!inLambda && reads == ARRAY_READS && node instanceof Ast.ForOfStmt loop
+                && !loop.asyncIteration() && isName(loop.iterable(), name)
+                && !loop.bindingName().equals(name)) {
+            return onlyReads(loop.body(), name, reads, false, forwards);
         }
         // Comparing owners reads them.
         if (!inLambda && node instanceof Ast.BinaryExpr compared
@@ -7480,6 +7490,12 @@ public final class OwnershipChecker {
                 }
                 if (mutable && state.kind != ValueKind.MUT_BORROW) {
                     throw error(E_BORROW, callable + " argument " + position + " requires a mutable borrowed value");
+                }
+                // The formal is written plain, so nothing at either end says that
+                // the call lends for writing.
+                if (mutable && isImplicitBorrowParam(param)) {
+                    throw error(E_BORROW_MUT_REQUIRED, callable + " argument " + position
+                            + " requires an explicit mutable borrow (borrow! " + name.name() + ")");
                 }
                 if (!mutable && state.kind != ValueKind.IMM_BORROW && state.kind != ValueKind.MUT_BORROW) {
                     throw error(E_BORROW, callable + " argument " + position + " requires borrowed value; pass rt borrow " + name.name());

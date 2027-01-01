@@ -7193,7 +7193,7 @@ public final class TypeChecker {
                     && asyncFactory.name().equals("Future")
                     && env.lookup("Future") == null
                     && switch (asyncCall.member()) {
-                        case "all_settled", "any", "map_limit", "parallel_limit" -> true;
+                        case "settle", "all_settled", "any", "map_limit", "parallel_limit" -> true;
                         default -> false;
                     }) {
                 String op = "Future." + asyncCall.member();
@@ -7213,6 +7213,24 @@ public final class TypeChecker {
                             : deref(typeOf(call.arguments().get(index), env, generics, self)));
                 }
                 switch (asyncCall.member()) {
+                    case "settle" -> {
+                        if (args.size() != 1) {
+                            throw new IllegalArgumentException(op + " expects exactly one Future value");
+                        }
+                        Type input = args.getFirst();
+                        Type value;
+                        if (input == Unknown.INSTANCE) {
+                            value = Unknown.INSTANCE;
+                        } else if (input instanceof Named named && named.name().equals("Future")
+                                && named.arguments().size() == 1) {
+                            value = named.arguments().getFirst();
+                        } else {
+                            throw new IllegalArgumentException(op + " expects Future<T>; got " + input
+                                    + ". A susp fnc call is direct-style; create Futures with task { }");
+                        }
+                        return new Named("Future", List.of(
+                                new Named("Result", List.of(value, Unknown.INSTANCE))));
+                    }
                     case "all_settled", "any" -> {
                         if (args.size() != 1) {
                             throw new IllegalArgumentException(op + " expects exactly one list of Future values");
@@ -15836,6 +15854,11 @@ public final class TypeChecker {
 
     private Type iterableElementType(Type iterable) {
         iterable = receiverDispatchType(iterable);
+        // A loan may be walked when that only copies: no element leaves its owner.
+        if (iterable instanceof Borrow loan && loan.target() instanceof ListType lent
+                && Set.of(Primitive.INT, Primitive.BOOL, Primitive.FLOAT, Primitive.STRING).contains(lent.element())) {
+            return lent.element();
+        }
         if (iterable instanceof ListType list) return list.element();
         if (iterable instanceof Tuple tuple) {
             Type result = Unknown.INSTANCE;
@@ -20371,8 +20394,9 @@ public final class TypeChecker {
     }
 
     /**
-     * An explicit {@code rt [mut] borrow x} written directly as an argument to
-     * a plain formal is checked against its referent. OwnershipChecker decides
+     * An explicit {@code rt [mut] borrow x}, or the plain name of a loan such as a
+     * {@code mut} formal, written directly as an argument to a plain formal is
+     * checked against its referent. OwnershipChecker decides
      * whether that formal is an inferred loan, and refuses a loan passed to an
      * owned formal. Every other borrowed value stays a type mismatch here.
      */
@@ -20389,7 +20413,7 @@ public final class TypeChecker {
                 ? runtime.operation().equals("borrow")
                 : argument instanceof Ast.UnaryExpr unary
                         && (unary.operator().equals("&") || unary.operator().equals("&mut"));
-        return explicit && actual instanceof Borrow loan && !(expected instanceof Borrow)
+        return (explicit || argument instanceof Ast.NameExpr) && actual instanceof Borrow loan && !(expected instanceof Borrow)
                 && assignable(loan.target(), expected) ? loan.target() : actual;
     }
 
