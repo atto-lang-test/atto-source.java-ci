@@ -67,32 +67,89 @@ The test is intentionally run only under full Java/Truffle dependency compilatio
 
 Keep this PR draft; execute pinned JDBC and real ActorRuntime tests on an approved runner before merger.
 
-## Durable actor crash test (2026-12-31)
+## Event-sourced actors written in Atto (2026-12-31)
 
-`DurableActorCrashTest` runs a bank account actor in its own process, kills that
-process with SIGKILL and starts a new owner on the same SQLite file.
+A durable actor can now be declared in Atto and compiled to a class file:
 
-| Case | Result required |
+```sh
+java -cp ... dev.oreslang.launcher.OresMain --event-sourced-actor-v1 bank_account.atto -o DIRECTORY
+```
+
+The complete example is `src/test/resources/durable-actor/bank_account.atto`. It
+defines a record for the state, enums for the commands and events, and two pure
+functions: `decide` turns a command into events or refuses it, and `apply_event`
+folds one event into the state.
+
+`EventSourcedActorSourceV1` compiles it. `EventSourcedActorV1` runs it and fixes
+the order of steps:
+
+1. Fence older owners, then recover the state (see below).
+2. Look the operation ID up. If it is stored, return the original result.
+3. Call `decide`.
+4. Call `apply_event` on the new events, in memory. If that overflows, refuse the
+   command. Otherwise the event would be stored and every later replay would fail.
+5. Store the events and the resulting state in one transaction.
+6. Publish the new state and reply.
+
+One command is in flight at a time. At most 256 more can wait.
+
+How the state is recovered:
+
+- Every command stores the state after it, in the same transaction as its events.
+  A new owner reads the last one, so there is no separate snapshot to write.
+- A stored state carries a SHA-256 of the state type, the initial state and the
+  compiled `apply_event`. If that differs from the running program, the owner ignores the
+  stored state and replays every event with the new rules. Renaming a parameter of
+  `apply_event` also counts as a change; that costs a replay but is safe.
+- Replay reads pages of at most 65,536 events, so a stream can be any length.
+- The last command and its events are checked at every start. Older events are
+  checked only when they are replayed.
+
+What the compiler accepts:
+
+- State, command and event can each be `int`, `bool`, `string`, or a record or enum
+  defined in the same file. Fields are `int`, `bool` or `string`. The error is a
+  `string`. The signatures must match exactly.
+- Bodies can use `const`, `if`, `match` on an enum, `return`, record and enum
+  values, field reads, `+ - *` on `int`, comparisons and boolean operators. They
+  cannot call anything, so they cannot have effects. A `match` must cover every case.
+- Other members, such as `receive`, and other declarations in the file are rejected.
+- Constant overflow is rejected with `E_CONST_OVERFLOW`. Overflow at run time
+  refuses the command with `ArithmeticOverflowError`.
+
+What can change between versions of an actor:
+
+| Change | Result |
 |---|---|
-| Killed after commit, before the reply | The retry returns the original receipt; no second event |
-| Killed before commit | The retry applies the command once |
-| Old owner wakes up after a new one started | Its write is refused with `STALE_EPOCH` |
-| Operation ID reused for another request | `OP_ID_CONFLICT`; nothing changes |
-| Killed at random moments in a stream of commands | Every command is stored exactly once |
+| `decide`, or the command type | No replay. A retry of an old command must still have the same case and fields |
+| `apply_event`, the state type or the initial value | The next start replays every event |
+| A new event case at the end | Allowed. It is recorded with the first command that stores an event |
+| Any other change to the event type | The actor does not start: `EVENT_TYPE_CHANGED` |
+| The actor or state field is renamed | The actor starts with an empty stream |
 
-**Order of steps.** The owner looks the operation ID up *before* it decides. The
-store refuses a retry that carries a recomputed result, so deciding first turns a
-valid retry into an error. `ActorRuntimeCommandPersistenceIntegrationTestMain`
-did that and had failed since #3349; it now sends the recorded result.
+An older version can take over again, until the newer one stores an event that the
+older one does not know. Fields are stored in order of name, so their order in the
+source does not matter.
 
-**What is Atto.** `decide` and `apply_event` are Atto functions
-(`src/test/resources/durable-actor/bank_account.atto`), compiled to a class file
-before the first process starts. The actor, the store and the order of steps are
-Java host code.
+What callers need to know:
 
-**Not covered.** An event-sourced actor declared in Atto source, power loss
-(SIGKILL keeps the kernel's file cache), several nodes, Native Image, and stored
-receipts for refused commands: a refusal is not recorded, so a retry decides again.
+- `OUTCOME_UNKNOWN` means the command may be stored. The actor stops. Ask the next
+  owner with the same operation ID and the same command.
+- Build commands with `commandType().value(case, fields)`, and read a state with
+  `stateType().field(state, name)`. A command of another type is refused.
+- A command, its events and the state after it can take 1 MiB together.
+- Refusals and empty decisions are not stored, so a retry decides again and can
+  get a different answer.
+- The host must authenticate the tenant and the entity, and give each owner a
+  higher epoch than the one before. Two owners with the same epoch are not fenced
+  from each other.
+- Starting is fast at any stream length, except after a change to `apply_event`.
+  Then the first start replays the whole stream.
+- Building an actor needs a full JDK, because the compiler uses `javac`.
 
-To repeat a random run, pass `-Ddurable.crash.seed=N -Ddurable.crash.kills=N`.
-Timing also depends on the machine, so a seed does not reproduce a run exactly.
+`EventSourcedActorV1Test` covers the compiler and the runtime.
+`DurableActorCrashTest` runs the example in its own process, kills it with SIGKILL
+between the steps and at random moments, and recovers in a new process. To repeat
+a random run, pass `-Ddurable.crash.seed=N -Ddurable.crash.kills=N`.
+
+Not covered: power loss, Native Image, and owners on different machines.
