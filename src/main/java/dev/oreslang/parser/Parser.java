@@ -6399,6 +6399,8 @@ public final class Parser {
             consume(RBRACKET, "expected ']' after sequence type shape");
         }
 
+        // The spec's name for binary64, which this compiler calls float.
+        if (name.equals("double") && args.isEmpty() && !infer) name = "float";
         return new Ast.TypeRef(name, args, infer);
     }
 
