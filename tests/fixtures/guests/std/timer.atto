@@ -30,7 +30,7 @@ pub susp fnc main(): int {
 
   // One tick per period, numbered from 0, the first after a full period.
   val int from_here = timer.now().ticks_ns;
-  if await timer.every(span(40)).take(3).fold<int>(7, digits) != 7012; do return 3; fi
+  if await stream.take<int>(timer.every(span(40)), 3).fold<int>(7, digits) != 7012; do return 3; fi
   if timer.now().ticks_ns - from_here < 120000000; do return 4; fi
   if !zero_period_refused(); do return 5; fi
 
@@ -88,8 +88,9 @@ pub susp fnc main(): int {
   writech flaky, 2;
   writech flaky, 3;
   flaky.close();
-  val risky = timer.debounce<int>(stream.from_ch<int>(flaky).map<int>(refuse_two), span(300));
-  val failed = await Future.settle(risky.next());
-  if failed.is_ok() || await risky.fold<int>(0, digits) != 3; do return 11; fi
+  val risky = timer.debounce<int>(stream.map<int, int>(stream.from_ch<int>(flaky), refuse_two), span(300));
+  let mut bool failed = false;
+  try { val never = await risky.next(); } catch (e) { set failed <- true; }
+  if !failed || await risky.fold<int>(0, digits) != 3; do return 11; fi
   return 42;
 }

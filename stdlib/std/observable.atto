@@ -7,7 +7,10 @@
 // Observation. Operators are lazy and run once per subscription. A Subject is
 // the producer side and broadcasts to its subscribers.
 //
-// next_signal() settles to one of four signals:
+//   val odd = observable.filter<int>(observable.defer_stream<int>(numbers), is_odd);
+//   val sum = await observable.values<int>(await odd.subscribe()).fold<int>(0, add);
+//
+// next_signal() gives one of four signals:
 //   Ok(Some(v))   a value; v may itself be None or Err
 //   Ok(None)      complete
 //   Err(None)     this subscription was cancelled
@@ -15,9 +18,9 @@
 // The last three are final: every later next_signal() repeats them.
 //
 // Known limits:
-// - Atto cannot withdraw a pending channel read. Cancelling an Observation of a
-//   borrowed channel (from_ch) while next_signal() is outstanding leaves that
-//   read in place, and it takes one later item. A Subject's feed is not affected.
+// - A subscription calls the function of map and filter together with every
+//   other one, so that function may only keep values that can be copied. For any
+//   other function, use the operators of std/stream on values().
 // - A cancelled or failed emit() may already have reached some subscribers.
 // - An error is passed on by message, as a new Error.
 import module stream from "atto.std/stream";
@@ -26,165 +29,187 @@ import module timer from "atto.std/timer";
 
 define module observable as
   define pub class Observation<T> as
-    // Owns the state: `true` cancels, `false` pulls.
-    let (fnc(bool) => Future<Result<Option<T>, Option<Error>>>) drive;
-    pub constructor((fnc(bool) => Future<Result<Option<T>, Option<Error>>>) drive) {
-      self.drive = drive;
+    // Owns the state. `cancel` ends it; otherwise it waits for a signal until the
+    // due time, and gives None if that passes first. 0 means no due time.
+    let (susp fnc(bool, int) => Option<Result<Option<T>, Option<Error>>>) drive;
+    pub constructor(rebind (susp fnc(bool, int) => Option<Result<Option<T>, Option<Error>>>) drive) {
+      self.drive = take! drive;
     }
-    // One call may be outstanding. A second one throws E_CONCURRENT_PULL.
-    pub fnc next_signal(): Future<Result<Option<T>, Option<Error>>> {
-      return self.drive(false);
+    pub susp fnc next_signal(): Result<Option<T>, Option<Error>> {
+      val signal = await self.drive(false, 0);
+      return signal.unwrap();
+    }
+    // None if `due_ns`, on the clock of process.monotonic_ns(), passes first.
+    pub susp fnc next_signal_until(int due_ns): Option<Result<Option<T>, Option<Error>>> {
+      return await self.drive(false, due_ns);
     }
     // Stop receiving. Safe to repeat. Never affects other subscribers.
-    pub fnc cancel(): void {
-      val settled = self.drive(true);
+    pub susp fnc cancel(): void {
+      val last = await self.drive(true, 0);
       return;
-    }
-    // The values as a Stream. It ends on complete or cancel, and next() fails
-    // with the source's error.
-    pub fnc values(): stream.Stream<T> {
-      return values_of<T>(self);
     }
   end
 
-  fnc values_of<T>(Observation<T> source): stream.Stream<T> {
-    return new stream.Stream<T>(|| -> source.next_signal()
-        .map(|Result<Option<T>, Option<Error>> signal| -> value_step<T>(signal)));
+  // The values as a Stream. It ends on complete or cancel, and next() fails with
+  // the source's error.
+  pub fnc values<T: Sendable>(rebind Observation<T> source): stream.Stream<T> {
+    return new stream.Stream<T>(susp |int due_ns| : stream.Step<T> -> {
+      val signal = await source.next_signal_until(due_ns);
+      match signal over
+        on Some(given) -> { return value_step<T>(take! given); }
+        on None -> { return stream.late<T>(); }
+      end
+    });
   }
 
-  fnc value_step<T>(Result<Option<T>, Option<Error>> signal): stream.Step<T> {
+  fnc value_step<T>(rebind Result<Option<T>, Option<Error>> signal): stream.Step<T> {
     match signal over
       on Ok(item) -> {
         match item over
-          on Some(v) -> { return new stream.Step<T>(false, Some(v)); }
-          on None -> { return new stream.Step<T>(true, None); }
+          on Some(v) -> { return stream.yielded<T>(take! v); }
+          on None -> { return stream.ended<T>(); }
         end
       }
       on Err(cause) -> {
         match cause over
           on Some(e) -> { throw! e; }
-          on None -> { return new stream.Step<T>(true, None); }
+          on None -> { return stream.ended<T>(); }
         end
       }
     end
   }
 
-  // `failure` is asked once, when `source` ends: Some(e) means it failed.
-  // `release` runs once, on the first terminal signal or on cancel().
-  fnc observe<T>(stream.Stream<T> source, (fnc() => Option<Error>) failure,
-      (fnc() => void) release): Observation<T> {
+  // `stop` runs once, on the first final signal or on cancel().
+  fnc observe<T: Sendable>(rebind stream.Stream<T> source, rebind (fnc() => void) stop): Observation<T> {
     // 0 open, 1 complete, 2 cancelled, 3 failed
     let mut int state = 0;
-    let mut bool pulling = false;
     let mut string reason = "";
-    return new Observation<T>(|bool cancel| : Future<Result<Option<T>, Option<Error>>> -> {
-      if cancel && state == 0; do
-        set state <- 2;
-        release();
+    return new Observation<T>(susp |bool cancel, int due_ns| : Option<Result<Option<T>, Option<Error>>> -> {
+      if state != 0; do return Some(final_signal<T>(state, reason)); fi
+      if cancel; do set state <- 2; else
+        try {
+          val step = await source.next_until(due_ns);
+          if step.late; do return None; fi
+          match step.item over
+            on Some(v) -> { return Some(Ok(Some(take! v))); }
+            on None -> { set state <- 1; }
+          end
+        } catch (e) {
+          set reason = e.message;
+          set state <- 3;
+        }
       fi
-      if state != 0; do
-        return stream.ready<Result<Option<T>, Option<Error>>>(terminal_signal<T>(state, reason));
-      fi
-      if pulling; do throw! new Error("E_CONCURRENT_PULL: await the outstanding next_signal() first"); fi
-      set pulling <- true;
-      return Future.settle(source.next())
-          .map(|Result<stream.Step<T>, Error> settled| : Result<Option<T>, Option<Error>> -> {
-            set pulling <- false;
-            if state != 0; do return terminal_signal<T>(state, reason); fi
-            match settled over
-              on Ok(step) -> {
-                match step.item over
-                  on Some(v) -> { return Ok(Some(v)); }
-                  on None -> { }
-                end
-                match failure() over
-                  on Some(e) -> {
-                    set reason = e.message;
-                    set state <- 3;
-                  }
-                  on None -> { set state <- 1; }
-                end
-              }
-              on Err(e) -> {
-                set reason = e.message;
-                set state <- 3;
-              }
-            end
-            release();
-            return terminal_signal<T>(state, reason);
-          });
+      stop();
+      return Some(final_signal<T>(state, reason));
     });
   }
 
-  fnc terminal_signal<T>(int state, string reason): Result<Option<T>, Option<Error>> {
+  fnc final_signal<T>(int state, string reason): Result<Option<T>, Option<Error>> {
     if state == 1; do return Ok(None); fi
     if state == 2; do return Err(None); fi
     return Err(Some(new Error(reason)));
   }
 
-  // A factory of Observations. Nothing happens before subscribe().
+  // A factory of subscriptions. Nothing happens before subscribe().
   define pub class Observable<T> as
-    let (fnc() => Observation<T>) open;
-    pub constructor((fnc() => Observation<T>) open) {
-      self.open = open;
+    let (fnc() => (stream.Stream<T>, fnc() => void)) source;
+    constructor(rebind (fnc() => (stream.Stream<T>, fnc() => void)) source) {
+      self.source = take! source;
     }
-    pub fnc subscribe(): Observation<T> {
-      return self.open();
+    // It does not wait. It is a susp fnc because a class cannot ask for a T that is
+    // Sendable, so the call of a susp fnc proves it.
+    pub susp fnc subscribe(): Observation<T> {
+      val (items, stop) = self.source();
+      return observe<T>(take! items, take! stop);
     }
-    // Apply any std/stream pipeline to each subscription.
-    pub fnc through<U>((fnc(stream.Stream<T>) => stream.Stream<U>) f): Observable<U> {
-      return through_observable<T, U>(self, f);
-    }
-    pub fnc map<U>((fnc(T) => U) f): Observable<U> {
-      return through_observable<T, U>(self, |stream.Stream<T> s| -> s.map<U>(f));
-    }
-    pub fnc filter((fnc(T) => bool) keep): Observable<T> {
-      return through_observable<T, T>(self, |stream.Stream<T> s| -> s.filter(keep));
-    }
-    // Completes after `count` values and then releases the source.
-    pub fnc take(int count): Observable<T> {
-      return through_observable<T, T>(self, |stream.Stream<T> s| -> s.take(count));
-    }
-    pub fnc skip(int count): Observable<T> {
-      return through_observable<T, T>(self, |stream.Stream<T> s| -> s.skip(count));
-    }
-    // Only the last value of a burst, once `quiet` has passed without another.
-    pub fnc debounce(time.Duration quiet): Observable<T> {
-      val int quiet_ns = quiet.nanos;
-      return through_observable<T, T>(self,
-          |stream.Stream<T> s| -> timer.debounce<T>(s, time.nanoseconds(quiet_ns).unwrap()));
-    }
-    // The first value, then none of those that follow it within `period`.
-    pub fnc throttle(time.Duration period): Observable<T> {
-      val int period_ns = period.nanos;
-      return through_observable<T, T>(self,
-          |stream.Stream<T> s| -> timer.throttle<T>(s, time.nanoseconds(period_ns).unwrap()));
-    }
+    // For operators: a fresh stream, and what to call once it is no longer read.
+    // subscribe() takes care of that call.
+    pub fnc open(): (stream.Stream<T>, fnc() => void) { return self.source(); }
   end
 
-  fnc through_observable<T, U>(Observable<T> source,
-      (fnc(stream.Stream<T>) => stream.Stream<U>) f): Observable<U> {
-    return new Observable<U>(|| : Observation<U> -> {
-      val upstream = source.subscribe();
-      return observe<U>(f(upstream.values()), || : Option<Error> -> None,
-          || : void -> { upstream.cancel(); return; });
+  pub fnc map<T: Sendable, U: Sendable>(rebind Observable<T> source, Sendable<fnc(T) -> U> f): Observable<U> {
+    return new Observable<U>(|| : (stream.Stream<U>, fnc() => void) -> {
+      val (items, stop) = source.open();
+      return (map_items<T, U>(take! items, f), take! stop);
+    });
+  }
+
+  fnc map_items<T: Sendable, U: Sendable>(rebind stream.Stream<T> items, Sendable<fnc(T) -> U> f): stream.Stream<U> {
+    return new stream.Stream<U>(susp |int due_ns| : stream.Step<U> -> {
+      val step = await items.next_until(due_ns);
+      match step.item over
+        on Some(v) -> { return stream.yielded<U>(f(v)); }
+        on None -> { return if step.late then stream.late<U>() else stream.ended<U>() fi; }
+      end
+    });
+  }
+
+  // Values for which `keep` returns true.
+  pub fnc filter<T: Sendable>(rebind Observable<T> source, Sendable<fnc(T) -> bool> keep): Observable<T> {
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> {
+      val (items, stop) = source.open();
+      return (filter_items<T>(take! items, keep), take! stop);
+    });
+  }
+
+  fnc filter_items<T: Sendable>(rebind stream.Stream<T> items, Sendable<fnc(T) -> bool> keep): stream.Stream<T> {
+    return new stream.Stream<T>(susp |int due_ns| : stream.Step<T> -> {
+      while true {
+        val step = await items.next_until(due_ns);
+        match step.item over
+          on Some(v) -> { if keep(v); do return stream.yielded<T>(take! v); fi }
+          on None -> { return if step.late then stream.late<T>() else stream.ended<T>() fi; }
+        end
+      }
+    });
+  }
+
+  // Completes after `count` values and then releases the source.
+  pub fnc take<T: Sendable>(rebind Observable<T> source, int count): Observable<T> {
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> {
+      val (items, stop) = source.open();
+      return (stream.take<T>(take! items, count), take! stop);
+    });
+  }
+
+  pub fnc skip<T: Sendable>(rebind Observable<T> source, int count): Observable<T> {
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> {
+      val (items, stop) = source.open();
+      return (stream.skip<T>(take! items, count), take! stop);
+    });
+  }
+
+  // Only the last value of a burst, once `quiet` has passed without another.
+  pub fnc debounce<T: Sendable>(rebind Observable<T> source, time.Duration quiet): Observable<T> {
+    val int quiet_ns = quiet.nanos;
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> {
+      val (items, stop) = source.open();
+      return (timer.debounce<T>(take! items, time.nanoseconds(quiet_ns).unwrap()), take! stop);
+    });
+  }
+
+  // The first value, then none of those that follow it within `period`.
+  pub fnc throttle<T: Sendable>(rebind Observable<T> source, time.Duration period): Observable<T> {
+    val int period_ns = period.nanos;
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> {
+      val (items, stop) = source.open();
+      return (timer.throttle<T>(take! items, time.nanoseconds(period_ns).unwrap()), take! stop);
     });
   }
 
   // Cold: `make` builds a fresh stream for every subscription.
-  pub fnc defer_stream<T>((fnc() => stream.Stream<T>) make): Observable<T> {
-    return new Observable<T>(|| : Observation<T> ->
-        observe<T>(make(), || : Option<Error> -> None, || : void -> { return; }));
+  pub fnc defer_stream<T: Sendable>(rebind (fnc() => stream.Stream<T>) make): Observable<T> {
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> (make(), || : void -> { return; }));
   }
 
   // One subscriber only: two readers of a channel would split its items. A
   // second subscribe() throws. The channel is borrowed and is never closed.
-  pub fnc from_ch<T>(Channel<T> ch): Observable<T> {
+  pub fnc from_ch<T: Sendable>(Channel<T> ch): Observable<T> {
     let mut bool taken = false;
-    return new Observable<T>(|| : Observation<T> -> {
+    return new Observable<T>(|| : (stream.Stream<T>, fnc() => void) -> {
       if taken; do throw! new Error("E_OBSERVABLE_UNICAST: a channel has one subscriber; use a Subject to broadcast"); fi
       set taken <- true;
-      return observe<T>(stream.from_ch<T>(ch), || : Option<Error> -> None, || : void -> { return; });
+      return (stream.from_ch<T>(ch), || : void -> { return; });
     });
   }
 
@@ -199,16 +224,26 @@ define module observable as
       self.values = values;
       self.failure = failure;
     }
-    pub fnc subscribe(): Observation<T> {
-      return feed_observation<T>(self.values, self.failure);
+    // Cancelling closes this subscriber's own channel, which is how the Subject
+    // learns that it left. See Observable.subscribe for why it is a susp fnc.
+    pub susp fnc subscribe(): Observation<T> {
+      val Channel<T> values = self.values;
+      return observe<T>(feed_items<T>(values, self.failure), || : void -> { values.close(); return; });
     }
   end
 
-  // Cancelling closes this subscriber's own channel, which is how the Subject
-  // learns that it left.
-  fnc feed_observation<T>(Channel<T> values, Channel<Error> failure): Observation<T> {
-    return observe<T>(stream.from_ch<T>(values), || : Option<Error> -> try readch failure,
-        || : void -> { values.close(); return; });
+  fnc feed_items<T: Sendable>(Channel<T> values, Channel<Error> failure): stream.Stream<T> {
+    val items = stream.from_ch<T>(values);
+    return new stream.Stream<T>(susp |int due_ns| : stream.Step<T> -> {
+      val step = await items.next_until(due_ns);
+      if step.ended; do
+        match (try readch failure) over
+          on Some(cause) -> { throw! cause; }
+          on None -> { }
+        end
+      fi
+      return step;
+    });
   }
 
   define class Slot<T> as
@@ -313,7 +348,7 @@ define module observable as
       self.slots = live;
       if waits == 0; do
         release_turn(self.turn);
-        return stream.ready<int>(dropped);
+        return ready(dropped);
       fi
       return settle_emit(self.turn, Future.all(pending), dropped);
     }
@@ -376,6 +411,11 @@ define module observable as
       }
       on Closed(rejected) -> { return 0; }
     end
+  }
+
+  // A Future that already holds `dropped`.
+  fnc ready(int dropped): Future<int> {
+    return Future.all([]).map(|xs| -> dropped);
   }
 
   fnc settle_emit(Channel<bool> turn, Future<List<Result<void, Error>>> writes, int dropped): Future<int> {
