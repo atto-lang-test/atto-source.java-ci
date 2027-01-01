@@ -4900,10 +4900,10 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.TaskScopeStmt taskScope) {
-            if (currentActorKind != Ast.ActorKind.NONE) {
+            if (currentActorKind == Ast.ActorKind.UNTRUSTED) {
                 throw new IllegalArgumentException(
-                        "task scope is not enabled inside actor execution until "
-                                + "actor quota/hot-reload structured lifetime authority is proven");
+                        "task scope is not enabled inside untrusted actors until "
+                                + "their tasks are admitted against the actor quota");
             }
             if (!currentMaySuspend) {
                 throw new IllegalArgumentException(

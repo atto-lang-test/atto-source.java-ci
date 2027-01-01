@@ -4038,20 +4038,30 @@ public final class OresEvalRootNode extends RootNode {
             return startSourceTask(new SourceTask(function, arguments), false);
         }
 
+        /**
+         * Starts the callee of `await f(args)`, which the awaiting task owns.
+         * Null if this is not such a call; the caller then starts the task.
+         */
+        private OresFuture<Object> startOwnedCallee(SourceTask task) {
+            java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> owner =
+                    OWNED_CALLEE_SINK.get();
+            if (owner == null || !callablesOwnTheirTasks()) return null;
+            // The actor runtime has its own way to fail an actor that has no room left.
+            if (ActorRuntime.inActorExecution() && context.actors().currentActorTaskQuotaExhausted()) return null;
+            OresScheduler current = OresScheduler.current();
+            TaskHandle<Object> handle = ActorRuntime.inActorExecution()
+                    ? context.actors().startTrackedActorTask(task)
+                    : (current != null ? current : context.vm().rootScheduler()).startTracked(task);
+            owner.accept(handle);
+            return handle.result();
+        }
+
         /** @param principal whether the returned Future is the handle that controls the task */
         private OresFuture<Object> startSourceTask(SourceTask task, boolean principal) {
             chargeHeapCallFrame(task);
             OresFuture<Object> future;
-            java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> owner =
-                    OWNED_CALLEE_SINK.get();
-            if (owner != null && !ActorRuntime.inActorExecution()) {
-                OresScheduler current = OresScheduler.current();
-                dev.oreslang.runtime.TaskHandle<Object> handle = (current != null
-                        ? current
-                        : context.vm().rootScheduler()).startTracked(task);
-                owner.accept(handle);
-                return handle.result();
-            }
+            OresFuture<Object> owned = startOwnedCallee(task);
+            if (owned != null) return owned;
             if (ActorRuntime.inActorExecution()) {
                 future = context.actors().startActorTask(task);
                 context.actors().ownCurrentActorFuture(future);
@@ -4348,11 +4358,9 @@ public final class OresEvalRootNode extends RootNode {
                 // guest work on the supervisor CONTROL workers.
                 TaskHandle<Object> handle;
                 if (ActorRuntime.inActorExecution()) {
-                    if (structuredScope != null) {
-                        throw new IllegalStateException(
-                                "actor task scopes require separate lifetime/quota admission");
-                    }
-                    handle = context.actors().startTrackedActorTask(task);
+                    handle = structuredScope == null
+                            ? context.actors().startTrackedActorTask(task)
+                            : context.actors().startScopedActorTask(structuredScope, task);
                 } else if (structuredScope != null) {
                     handle = structuredScope.startTask(task);
                 } else {
@@ -4397,6 +4405,8 @@ public final class OresEvalRootNode extends RootNode {
             requireSnapshotDispatchReceiver(receiver, method);
             SourceTask task = new SourceTask(method, receiver, arguments);
             chargeHeapCallFrame(task);
+            OresFuture<Object> owned = receive ? null : startOwnedCallee(task);
+            if (owned != null) return owned;
             OresFuture<Object> future;
             if (ActorRuntime.inActorExecution()) {
                 future = receive ? context.actors().startActorReceiveTask(task)
@@ -5888,12 +5898,11 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (stmt instanceof Ast.TaskScopeStmt taskScope) {
-                    if (ActorRuntime.inActorExecution()) {
+                    if (!callablesOwnTheirTasks()) {
                         continuation.accept(
                                 task,
                                 SourceFlow.throwing(new IllegalStateException(
-                                        "task scope inside actor execution is not enabled until "
-                                                + "actor quota/hot-reload lifetime authority is proven")));
+                                        "task scope is not enabled inside untrusted actors")));
                         return;
                     }
 
@@ -7394,7 +7403,7 @@ public final class OresEvalRootNode extends RootNode {
                     final boolean ready = Ast.CheckedReadyAwait.contains(awaited);
                     final ArrayList<dev.oreslang.runtime.TaskHandle<Object>> callees =
                             awaited.expression() instanceof Ast.CallExpr call
-                                    && !ActorRuntime.inActorExecution()
+                                    && callablesOwnTheirTasks()
                                     && call.arguments().stream().noneMatch(argument ->
                                             expressionContainsPotentialSuspension(
                                                     argument, java.util.Collections.newSetFromMap(
@@ -10135,11 +10144,19 @@ public final class OresEvalRootNode extends RootNode {
             // the consumer within an invocation catch would deliver a failure
             // twice if downstream threw during synchronous completion.
             Object result;
+            List<TaskHandle<Object>> callee = !declaredFuture && startsItsOwnTask(invocation)
+                    ? new ArrayList<>(1) : null;
+            java.util.function.Consumer<TaskHandle<Object>> previousSink = OWNED_CALLEE_SINK.get();
             try {
                 if (tail) dev.oreslang.runtime.LogicalStackQuota.markTailCall();
+                if (callee != null) OWNED_CALLEE_SINK.set(callee::add);
                 try {
                     result = invoke(invocation, !hasLiveMutexGuards(env));
                 } finally {
+                    if (callee != null) {
+                        if (previousSink == null) OWNED_CALLEE_SINK.remove();
+                        else OWNED_CALLEE_SINK.set(previousSink);
+                    }
                     if (tail) dev.oreslang.runtime.LogicalStackQuota.clearTailCall();
                 }
             } catch (RuntimeException | Error failure) {
@@ -10179,6 +10196,10 @@ public final class OresEvalRootNode extends RootNode {
                                     "cannot suspend on an implicit Future while holding a live MutexGuard")));
                     return;
                 }
+                if (callee != null && !callee.isEmpty()) {
+                    awaitCallee(task, callee.getFirst(), continuation);
+                    return;
+                }
                 // suspend() can synchronously resume a completed Future. Its
                 // callback's exception must never enter an evaluation catch.
                 task.suspend(future, (t, value, failure) ->
@@ -10190,7 +10211,40 @@ public final class OresEvalRootNode extends RootNode {
                     () -> continuation.accept(task, result, null));
         }
 
-                private boolean invocationDeclaresAsync(Invocation invocation) {
+                /** Whether invoking this starts one task for its body, whose result the caller waits for. */
+        private static boolean startsItsOwnTask(Invocation invocation) {
+            if (!callablesOwnTheirTasks() || invocation.owner().guardedCallActive()) return false;
+            return switch (invocation.target()) {
+                case Ast.MethodDecl method -> !method.async() && !method.returnType().name().equals("Future")
+                        && invocation.owner().runsAsSourceTask(method);
+                case Ast.FunctionDecl function -> !function.async() && !function.returnType().name().equals("Future")
+                        && invocation.owner().runsAsSourceTask(function);
+                default -> false;
+            };
+        }
+
+        /**
+         * Waits for a call whose body is a task of its own. Nobody else can hold
+         * that task. If the caller is stopped or cancelled, so is the callee, and
+         * the caller goes on only after the callee has cleaned up and retired.
+         */
+        private void awaitCallee(SourceTask task, TaskHandle<Object> callee, SourceValueCont continuation) {
+            OresFuture<?> retired = callee.getDone();
+            SourceCleanupFrame cleanup = task.registerSourceCleanup((owner, finished) -> {
+                callee.cancel("caller cancelled");
+                owner.suspend(retired, (t, ignored, failure) -> finished.accept(t, SourceFlow.normal()));
+            });
+            task.suspend(callee.result(), (t, value, failure) -> {
+                SourceValueCont deliver = (t2, ignored, ignoredFailure) -> {
+                    t2.disarmSourceCleanup(cleanup);
+                    t2.dispatchImmediateSourceCallback(() -> continuation.accept(t2, value, failure));
+                };
+                if (retired.isDone()) deliver.accept(t, null, null);
+                else t.suspend(retired, deliver);
+            });
+        }
+
+        private boolean invocationDeclaresAsync(Invocation invocation) {
             return switch (invocation.kind()) {
                 case FUNCTION, FUNCTION_BODY ->
                         ((Ast.FunctionDecl) invocation.target()).async()
@@ -11342,6 +11396,14 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         /**
+         * A function, and a receive, cancels the tasks that it leaves unfinished.
+         * Untrusted actors start tasks under their own quota, without scopes.
+         */
+        private static boolean callablesOwnTheirTasks() {
+            return ActorRuntime.currentActorKind() != ActorRuntime.ActorKind.UNTRUSTED;
+        }
+
+        /**
          * Heap-continuation counterpart of the recover boundary in
          * callFunctionBodyUnchecked. Defers have already run when the body
          * delivers its flow; cancellation unwinding is never recoverable.
@@ -11362,7 +11424,7 @@ public final class OresEvalRootNode extends RootNode {
             // so retiring them here would cancel the result it returns.
             boolean handsBackTasks = returnType != null
                     && (returnType.name().equals("Future") || returnType.name().equals("TaskFuture"));
-            if (!handsBackTasks && !ActorRuntime.inActorExecution()) {
+            if (!handsBackTasks && callablesOwnTheirTasks()) {
                 params.structuredTaskScope = null;
                 ImplicitSourceTaskScope lexical = new ImplicitSourceTaskScope();
                 params.implicitTaskScope = lexical;
