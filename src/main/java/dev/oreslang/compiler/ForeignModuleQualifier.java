@@ -148,7 +148,8 @@ final class ForeignModuleQualifier {
         return new Ast.Param(type,
                 node.name(),
                 node.structural(),
-                node.mutable());
+                node.mutable(),
+                node.consuming());
     }
 
     private Ast.GenericParameter rewriteGenericParameter(Ast.GenericParameter node, Set<String> scope) {
@@ -199,7 +200,7 @@ final class ForeignModuleQualifier {
                 node.annotations(),
                 node.body(),
                 genericSpecs,
-                effects);
+                effects, node.namedLifetimes());
     }
 
     private Ast.FieldDecl rewriteFieldDecl(Ast.FieldDecl node, Set<String> scope) {
@@ -271,10 +272,11 @@ final class ForeignModuleQualifier {
     private Ast.ActorMessageContract rewriteActorMessageContract(Ast.ActorMessageContract node, Set<String> scope) {
         if (node == null) return null;
         Ast.TypeRef receives = qualifyType(node.receives(), scope);
+        Ast.TypeRef emits = qualifyType(node.emits(), scope);
         Ast.TypeRef sends = qualifyType(node.sends(), scope);
-        if (receives == node.receives()
+        if (receives == node.receives() && emits == node.emits()
                 && sends == node.sends()) return node;
-        return new Ast.ActorMessageContract(receives, sends, node.initInts());
+        return new Ast.ActorMessageContract(receives, emits, sends, node.initInts());
     }
 
     private Ast.ClassDecl rewriteClassDecl(Ast.ClassDecl node, Set<String> outer) {
