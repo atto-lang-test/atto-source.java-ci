@@ -12652,31 +12652,22 @@ public final class Parser {
     }
 
     /**
-     * A std.async worker slot admits suspension. Lower `susp |x| -> body` there to
-     * `|x| -> task { return body; }`: the worker child awaits the handle it
-     * returns, owns it, and cancels it when the child is cancelled.
+     * A worker slot admits suspension: Future.map_limit, and any parameter of
+     * type `Sendable<fnc(...) -> R>`. Lower `susp |x| -> body` in an argument to
+     * `|x| -> task { return body; }`: the caller awaits the handle it returns,
+     * owns it, and cancels it when it is cancelled itself. The lambda stays
+     * marked as suspending, so every other slot still refuses it.
      */
     private static List<Ast.Expr> lowerSuspendingWorkers(Ast.Expr callee, List<Ast.Expr> arguments) {
-        if (!(callee instanceof Ast.MemberExpr member)
-                || !(member.receiver() instanceof Ast.NameExpr factory) || !factory.name().equals("Future")) {
-            return arguments;
-        }
-        int slot = switch (member.member()) {
-            case "map_limit" -> 2;
-            case "parallel_limit" -> 0;
-            default -> -1;
-        };
-        if (slot < 0 || arguments.size() <= slot) return arguments;
-        List<Ast.Expr> lowered = new ArrayList<>(arguments);
-        Ast.Expr worker = arguments.get(slot);
-        if (slot == 0 && worker instanceof Ast.ListExpr steps) {
-            lowered.set(slot, new Ast.ListExpr(
-                    steps.elements().stream().map(Parser::lowerSuspendingWorker).toList(),
-                    steps.explicitArrayConstructor()));
-        } else {
-            lowered.set(slot, lowerSuspendingWorker(worker));
-        }
-        return lowered;
+        return arguments.stream().map(argument -> argument instanceof Ast.ListExpr steps
+                && steps.elements().stream().anyMatch(Parser::suspendingLambda)
+                ? new Ast.ListExpr(steps.elements().stream().map(Parser::lowerSuspendingWorker).toList(),
+                        steps.explicitArrayConstructor())
+                : lowerSuspendingWorker(argument)).toList();
+    }
+
+    private static boolean suspendingLambda(Ast.Expr expression) {
+        return expression instanceof Ast.LambdaExpr lambda && lambda.suspends();
     }
 
     private static Ast.Expr lowerSuspendingWorker(Ast.Expr worker) {
