@@ -175,6 +175,16 @@
           "void*",
           "int"
         ]
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": [
+          "void*",
+          "void*",
+          "void*",
+          "int",
+          "void*"
+        ]
       }
     ]
   }
