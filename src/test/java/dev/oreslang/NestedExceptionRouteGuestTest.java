@@ -32,7 +32,8 @@ final class NestedExceptionRouteGuestTest {
                   val Option<int> absent = None;
                   val int value = absent.expect("nested route panic");
                 """ : """
-                  val Dog dog = animal as Dog;
+                  val Animal other = new Cat();
+                  val Dog dog = other as Dog;
                 """);
         p.append("  stdio.stdout.write(\"unreachable|\"); return;\n}\n");
         for (int i = 1; i <= depth; i++) {
@@ -142,6 +143,36 @@ final class NestedExceptionRouteGuestTest {
                         compilerFailure::getMessage);
             }
         }
+    }
+
+    @Test
+    void explicitlyRethrownTypedUnwrapErrorSettlesAsyncTrapAfterCleanup() throws Exception {
+        String program = """
+                async fnc ready(): int { rt cooperate; return 1; }
+                async trap fnc reroute(bool pause): int {
+                  defer stdio.stdout.write("D|");
+                  if pause then
+                    val n = await ready();
+                  fi
+                  try {
+                    val Option<int> missing = None;
+                    return missing.unwrap();
+                  } catch (err) {
+                    val Error typed = err as Error;
+                    stdio.stdout.write("C|");
+                    throw typed;
+                  }
+                }
+                pub async fnc main(): void {
+                  val Result<int, Error> first = await reroute(false);
+                  stdio.stdout.write(first.is_err());
+                  stdio.stdout.write("|");
+                  val Result<int, Error> second = await reroute(true);
+                  stdio.stdout.write(second.is_err());
+                  return;
+                }
+                """;
+        assertEquals("C|D|true|C|D|true", run(program));
     }
 
     private static String run(String program) throws Exception {
