@@ -284,6 +284,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         synchronized (membership) {
             if (nodes.containsKey(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
             ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
+            requireSavable(actorType, code);
             boolean known = false;
             for (AttoKeyedActorShardsV1.Node other : nodes.values()) {
                 ActorRuntime.SourceUpgradeIdentity present = other.executor().upgradeIdentity(actorType);
@@ -425,6 +426,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
                 descriptor = saved.codeGeneration().equals(schema(code)) ? code.stateDescriptor()
                         : version.checkpointStateDescriptor(actorType, saved.sample());
+                requireSavable(actorType, code);
                 conversion(actorType, saved.codeGeneration(), saved.sample(), version, versions);
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();
@@ -450,6 +452,14 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             messages.add(new WaitingType(type, waiting.messages(), problem));
         }
         return new UpgradeCheck(List.copyOf(states), List.copyOf(messages));
+    }
+
+    /** Saved state outlives the actors it names, so refuse before the first message is accepted. */
+    private static void requireSavable(String actorType, ActorRuntime.SourceUpgradeIdentity code) {
+        if (code.stateDescriptor() == null) return;
+        for (var field : AttoActorStateMigratorV1.Descriptor.parse(code.stateDescriptor()).fields())
+            if (field.type().startsWith("ActorRef<")) throw new IllegalArgumentException(
+                    "actor " + actorType + " cannot be saved: field '" + field.name() + "' holds an ActorRef");
     }
 
     private static String schema(ActorRuntime.SourceUpgradeIdentity code) { return "state:" + code.stateSchemaSha256(); }
