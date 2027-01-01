@@ -11,8 +11,9 @@ executable images, turn-boundary adoption).
 | Layer | Module | Owns |
 | --- | --- | --- |
 | core | `stdlib/core/deploy_route.atto` | keyed bucket (`deploy_bucket_v1`), basis-point routing rule, epoch CAS, non-wrapping generations, code-ABI compatibility (state schema, DATA protocol, parent CONTROL contract, field count) |
-| core | `stdlib/core/canary_control.atto` | automatic canary decisions and message admission |
+| core | `stdlib/core/canary_control.atto` | automatic canary decisions, in one process or several, and message admission |
 | core | `stdlib/core/deploy_receipt.atto` | operation IDs: run once, replay, conflict, expiry |
+| core | `stdlib/core/deploy_upgrade.atto` | may this image replace that one: seam, heap layout, derived or written migration, way back, queued mail |
 | actor | `stdlib/actor/code_lease.atto` | `CodeImageLedger`: leases + cohort references per loaded image; retirement only at zero, never resurrected |
 | actor | `stdlib/actor/deployment.atto` | `CohortRouting`: stage / set_traffic / promote / abort decisions and the restart routing rule |
 
@@ -37,9 +38,16 @@ that would break the seam is refused at staging.
 
 ## State schema changes
 
-A candidate with a different state schema (same DATA protocol and parent
-CONTROL contract) may stage only with a **derived migration** (atto-spec
-#662 §3, #684):
+`stdlib/core/deploy_upgrade.atto` holds these rules, and
+`upgrade-vectors-v1.txt` is normative for it. A candidate must have the same
+DATA protocol and parent CONTROL contract. If its state schema, field count or
+slot capacity differs, its state comes from the first of these that exists:
+
+1. the candidate's `upgrade from` block for the running schema;
+2. the running image's `downgrade to` block for the candidate's schema;
+3. a **derived migration** (atto-spec #662 §3, #684).
+
+Otherwise it is refused. In a derived migration:
 
 - a field with the same name and type is carried;
 - a newly added field takes its compile-time constant initializer;
@@ -51,10 +59,22 @@ CONTROL contract) may stage only with a **derived migration** (atto-spec
 The migration runs on the actor's own lane between turns, into a fresh heap
 of the same incarnation, and is published together with the new code (the
 per-actor commit point of atto-spec #680). Failure keeps the old heap and
-route. With no reverse migrator the candidate is **promote-all or
+route, and the actor then takes only code for the schema it kept.
+Without a written block that leads back, the candidate is **promote-all or
 abort-before-routing**: `set_traffic` with partial traffic, or reducing
 traffic once members migrated, returns `9 ROLLBACK_UNAVAILABLE` (#662 §5).
-`CohortRouting.stage_migrating` models this.
+`CohortRouting.stage_migrating` models this case only; it has no input yet for
+a candidate that can go back.
+
+## Queued mail
+
+Owner decision of 2026-12-31: mail that was accepted before the upgrade and
+that the candidate cannot read is handled by the old code, in mailbox order, up
+to the last such message. Then the candidate takes over. If the time limit runs
+out first, the actor stays on the old version and keeps its mail.
+`upgrade_mail` is that rule. Hosts that require the same DATA protocol have no
+such mail. How a send is refused during the wait is still in review (atto-spec
+#1256), so it is not in this contract.
 
 ## Automatic canary control
 
@@ -87,6 +107,30 @@ applies the decision. `canary-vectors-v1.txt` is normative for `canary_decide`.
   cohort. A member on a fenced candidate, or with a failure of its own, gets
   `10 NO_ELIGIBLE_ROUTE`; the message is never silently sent elsewhere.
   Messages already accepted are not recalled.
+
+## One canary in several processes
+
+A controller can move the canaries of several processes together. Each process
+starts a **held** canary with the same steps. `canary_held_decide` is applied
+to what `canary_decide` says, and `canary-held-vectors-v1.txt` is normative
+for it.
+
+- A step that has passed does not advance. The process reports that it waits,
+  and the controller releases it when every process waits.
+- A release names the routing epoch of the step. Every step has its own, so a
+  late release cannot move a later step (3 `STALE_EPOCH`). A step that does
+  not wait cannot be released (4 `BUSY`).
+- Failures count while the canary waits, and after the release until the step
+  advances.
+- **Without a controller the candidate goes back.** The deadline of the step
+  also ends the wait. No separate lease or heartbeat is needed.
+- **Release and deadline:** both are decided in the process, one after the
+  other. A release that came first advances the step even if the deadline
+  passes before the next check. After the rollback a release is refused, and
+  its receipt says so.
+- The last step can still end differently in two processes: one promotes, and
+  the other fails before its release arrives. The controller must report that.
+  Sending the same operation again repeats its receipt and starts nothing.
 
 ## Operation receipts
 
@@ -123,5 +167,9 @@ A controller that loses the reply to a deployment request can send it again.
   with the LLVM backend and runs it against these vectors when
   `ATTO_COMMON_SOURCE` points at this repository, next to the native
   same-process deploy end-to-end test.
+- Host: `tests/deploy-upgrade.test.mjs` compares the field rules with a model of
+  whole schemas, and the mail rule with a mailbox simulation.
+- No backend calls `deploy_upgrade.atto` yet. Each still has its own copy of
+  these rules.
 - `alloc` / `std` modules are structurally admitted only (NOT_EXECUTED);
   the LLVM scalar subset does not yet compile class methods.

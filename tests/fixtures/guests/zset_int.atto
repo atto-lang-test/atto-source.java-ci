@@ -1,4 +1,4 @@
-// Guest for stdlib/std/incremental/zset_int.atto. Append this file to the unit, compile, and call
+// Guest for stdlib/alloc/incremental/zset_int.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
 fnc list(int a, int b, int c, int d): Array<int> {

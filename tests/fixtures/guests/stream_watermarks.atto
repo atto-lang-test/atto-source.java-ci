@@ -1,4 +1,4 @@
-// Guest for stdlib/std/stream_watermarks.atto. Append this file to the unit, compile, and call
+// Guest for stdlib/core/stream_watermarks.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
 pub fnc main(): int {

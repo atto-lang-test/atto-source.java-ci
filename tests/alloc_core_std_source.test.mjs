@@ -12,17 +12,17 @@ const sourcePaths = [
   'stdlib/alloc/byte_region.atto',
   'stdlib/core/borrow_ranges.atto',
   'stdlib/core/byte_bounds.atto',
+  'stdlib/core/byte_ops.atto',
   'stdlib/core/identity.atto',
   'stdlib/core/io.atto',
   'stdlib/core/measure.atto',
   'stdlib/core/size_math.atto',
   'stdlib/core/u32_endian.atto',
-  'stdlib/std/buffer.atto',
-  'stdlib/std/byte_ops.atto'
+  'stdlib/std/buffer.atto'
 ];
 const core = read('stdlib/core/size_math.atto');
 const alloc = read('stdlib/alloc/byte_region.atto');
-const std = read('stdlib/std/byte_ops.atto');
+const std = read('stdlib/core/byte_ops.atto');
 
 test('all canonical Atto sources are pinned by exact bytes and layer inventory', () => {
   assert.deepEqual(manifest.sources.map(s => s.path), sourcePaths);
@@ -47,7 +47,7 @@ test('layer DAG is core -> alloc -> std only; no ambient host capabilities', () 
     for (const dep of imports) {
       assert.ok(sourcePaths.includes(dep), path + ' missing import ' + dep);
       const target = dep.split('/')[1];
-      if (layer === 'core') assert.fail('core must not import: ' + dep);
+      if (layer === 'core') assert.equal(target, 'core', path + ' may import only core: ' + dep);
       if (layer === 'alloc') assert.equal(target, 'core');
       if (layer === 'std') assert.ok(target === 'alloc' || target === 'core' || target === 'std');
     }
