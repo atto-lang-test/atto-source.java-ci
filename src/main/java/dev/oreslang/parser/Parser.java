@@ -15881,7 +15881,8 @@ public final class Parser {
                 args.add(new Ast.NamedArgExpr(name, new Ast.NameExpr(name), true));
                 continue;
             }
-            if (check(IDENT) && (checkNext(COLON) || (canonicalAttoSource && checkNext(EQUAL)))) {
+            // `label: value` and `label = value` mean the same. A call argument never assigns.
+            if (check(IDENT) && (checkNext(COLON) || checkNext(EQUAL))) {
                 namedStarted = true;
                 String name = advance().lexeme();
                 advance(); // The lookahead proved the named argument separator.
@@ -16125,6 +16126,9 @@ public final class Parser {
         }
         if (expression instanceof Ast.SpreadExpr spread) {
             return containsExpressionBodyLambda(spread.expression());
+        }
+        if (expression instanceof Ast.NamedArgExpr named) {
+            return containsExpressionBodyLambda(named.value());
         }
         if (expression instanceof Ast.CallExpr call) {
             if (containsExpressionBodyLambda(call.callee())) return true;
