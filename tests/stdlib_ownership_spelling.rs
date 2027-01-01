@@ -167,29 +167,14 @@ fn declared_with_an_operator(line: &str) -> usize {
     count
 }
 
-/// atto-spec (language/checked-handle-call-loans-v1.md) allows ownership operators
-/// at calls only. These parameters still carry one because a compiler that passes
-/// the unit's guest does not accept the new form yet. Lower a number when you
-/// convert a parameter. Do not raise one.
-const OPERATORS_LEFT_IN_SIGNATURES: [(&str, usize); 11] = [
-    ("stdlib/actor/actor_heap.atto", 1),
-    ("stdlib/alloc/box.atto", 2),
-    ("stdlib/alloc/option_with.atto", 11),
-    ("stdlib/alloc/policy/vec.atto", 1),
-    ("stdlib/alloc/result_with.atto", 10),
-    ("stdlib/alloc/slab.atto", 1),
-    ("stdlib/core/incremental/single_key_transaction.atto", 3),
-    ("stdlib/std/policy/io.atto", 1),
-    ("stdlib/std/reflect.atto", 2),
-    ("stdlib/std/time.atto", 3),
-    ("stdlib/std/zorde.atto", 1),
-];
-
+/// atto-spec (decisions/2026-12-31-ownership-operators-call-site-only.md) allows
+/// ownership operators at calls only. Write `T name` for a parameter that is only
+/// read, `mut T name` for one that is written, `rebind T name` for one that is kept.
 #[test]
-fn signatures_gain_no_ownership_operators() {
+fn signatures_have_no_ownership_operators() {
     let mut files = Vec::new();
     sources(Path::new("stdlib"), &mut files);
-    let mut found: Vec<(String, usize)> = files
+    let found: Vec<(String, usize)> = files
         .iter()
         .map(|file| {
             let source = fs::read_to_string(file).unwrap();
@@ -198,14 +183,9 @@ fn signatures_gain_no_ownership_operators() {
         })
         .filter(|(_, count)| *count > 0)
         .collect();
-    found.sort();
-    let allowed: Vec<(String, usize)> = OPERATORS_LEFT_IN_SIGNATURES
-        .iter()
-        .map(|(file, count)| (file.to_string(), *count))
-        .collect();
-    assert_eq!(
-        found, allowed,
-        "write `T name` for a parameter that is only read"
+    assert!(
+        found.is_empty(),
+        "ownership operators in signatures: {found:?}"
     );
 
     for (line, count) in [
