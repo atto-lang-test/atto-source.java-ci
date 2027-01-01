@@ -2,6 +2,7 @@ package dev.oreslang.runtime;
 
 import dev.oreslang.compiler.ActorImageCli;
 import dev.oreslang.compiler.HttpReceiveAotCompiler;
+import dev.oreslang.runtime.AttoLoadClient.Answer;
 import dev.oreslang.runtime.deploy.AttoDeployEndpointV1;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -10,13 +11,10 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 
+import java.io.IOException;
 import java.net.Socket;
-import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -78,12 +76,9 @@ final class AttoPoolDeployV1Test {
             "serial", counter(COUNT, "s.count + 1", "serial", 200).replace("define actor", "define serial actor"),
             "other", counter(COUNT, "s.count + 1", "other", 200).replace("actor Counter", "actor Other"));
 
-    private record Answer(int status, String version, String body) { }
-
     private final SharedCodeImageStore store = new SharedCodeImageStore();
     private final ActorRuntime runtime = new ActorRuntime(IsolatePolicy.developer());
     private final NativeHttp http = new NativeHttp(runtime);
-    private final HttpClient client = HttpClient.newHttpClient();
     private final List<NativeHttp.Server> servers = new ArrayList<>();
     /** Every answer, and those since the last look at the versions. */
     private final Queue<Answer> all = new ConcurrentLinkedQueue<>(), answers = new ConcurrentLinkedQueue<>();
@@ -134,7 +129,6 @@ final class AttoPoolDeployV1Test {
         endpoint.close();
         http.close();
         for (Thread acceptor : acceptors) acceptor.join();
-        client.close();
         runtime.close();
         store.close();
         loader.close();
@@ -159,22 +153,16 @@ final class AttoPoolDeployV1Test {
         return server;
     }
 
-    /** A POST, because the client may send a GET again by itself. */
-    private Answer get(NativeHttp.Server server) throws Exception {
-        var response = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + "/"))
-                .POST(HttpRequest.BodyPublishers.noBody())
-                .timeout(Duration.ofSeconds(20)).build(), HttpResponse.BodyHandlers.ofString());
-        return new Answer(response.statusCode(), response.headers().firstValue("X-Version").orElse("none"), response.body());
-    }
+    private static Answer get(NativeHttp.Server server) throws IOException { return AttoLoadClient.once(server.port(), "/"); }
 
     /** Requests to every listener until the test ends. */
     private void load() {
         for (int i = 0; i < 6; i++) {
             NativeHttp.Server server = servers.get(i % servers.size());
             Thread sender = new Thread(() -> {
-                try {
+                try (var client = new AttoLoadClient(server.port())) {
                     while (!quiet) {
-                        Answer answer = get(server);
+                        Answer answer = client.post("/");
                         all.add(answer);
                         answers.add(answer);
                     }

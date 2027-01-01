@@ -110,6 +110,9 @@ public final class NativeHttp implements AutoCloseable {
                 "NativeHttp actor runtime not initialized");
     }
 
+    /** Called with every new worker pool, by the thread that makes it. Must not block. */
+    volatile java.util.function.Consumer<Handler> poolOpened;
+
     private OresVM vm() { return context == null ? compiledVm : context.vm(); }
 
     /**
@@ -145,13 +148,8 @@ public final class NativeHttp implements AutoCloseable {
     }
 
     /** The actor has finished, its teardown has returned, and no carrier still runs its code. */
-    private boolean physicallyRetired(ActorRuntime.ActorRef<?> actor) {
-        if (!actor.done().isDone() || !actors().httpCarrierQuiescent(actor)) return false;
-        try { return actor.awaitTermination(0, TimeUnit.NANOSECONDS); }
-        catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("interrupted while checking an HTTP actor", interrupted);
-        }
+    boolean physicallyRetired(ActorRuntime.ActorRef<?> actor) {
+        return actor.done().isDone() && actors().httpCarrierQuiescent(actor) && actor.retired();
     }
 
     /** Compiler-only sleep step, revoked by the originating task runner on cancellation/STOP. */
@@ -501,6 +499,7 @@ public final class NativeHttp implements AutoCloseable {
                 Handler pool = new Handler(code, type, kind, unary, binding, authorityClass, scopeGeneration);
                 pool.listenerSlots = new HttpPooledWorkerListenerSlots<>(size);
                 pools.add(pool);
+                if (poolOpened != null) poolOpened.accept(pool);
                 return pool;
             }
         }
@@ -643,6 +642,8 @@ public final class NativeHttp implements AutoCloseable {
             } else if (failure != null) receipt.failFromRuntime(OresFuture.unwrap(failure));
             else receipt.completeFromRuntime(new PoolUpgrade(upgraded, result));
         }
+
+        String actorType() { return type; }
 
         /**
          * Hand the pool's code to one deploy target, for good. The returned
