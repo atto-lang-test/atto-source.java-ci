@@ -72,7 +72,9 @@ public final class SealedScalarState implements AutoCloseable {
                 || !actor.fields().isEmpty() || !actor.parents().isEmpty() || !actor.genericParameters().isEmpty())) {
             throw denied("sealed scalar state requires a trusted concrete actor with no ordinary/inherited fields");
         }
-        if (schema) {
+        if (SealedOwnedState.selected(actor)) {
+            SealedOwnedState.validateDeclaration(actor);
+        } else if (schema) {
             if (actor.sealedStateFields().size() > 64) throw denied("sealed scalar field capacity");
             for (var field : actor.sealedStateFields()) {
                 String type = checkedScalarRef(field.type());
@@ -88,8 +90,10 @@ public final class SealedScalarState implements AutoCloseable {
         for (Ast.MethodDecl method : actor.methods()) {
             boolean read = method.annotations().stream().anyMatch(a -> a.name().equals(READ_AUTHORITY));
             boolean write = method.annotations().stream().anyMatch(a -> a.name().equals(WRITE_AUTHORITY));
-            if ((read || write) && (!schema || method.isStatic() || method.name().equals("tear_down")))
-                throw denied("state authority requires the owning actor's admitted instance method; teardown guards are not enabled");
+            if ((read || write) && (!schema || method.isStatic()
+                    || method.name().equals("tear_down") && (!SealedOwnedState.selected(actor)
+                            || method.async() || method.suspends())))
+                throw denied("state authority requires an owning instance method or synchronous serial teardown");
             if (schema) guardedCalls += verifySites(method.body(), read && !method.isStatic(), write && !method.isStatic(), fieldNames, 0);
         }
         if (schema && guardedCalls == 0) throw denied("sealed state requires a checked critical-state operation");
