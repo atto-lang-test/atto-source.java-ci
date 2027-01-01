@@ -31,7 +31,7 @@ import java.util.function.Predicate;
  *       together; the old heap is then scrubbed and retired.</li>
  *   <li><b>Queued mail.</b> The other mail runs on generation N+1, in order.
  *       Only a missed deadline under {@link DeadlinePolicy#CANCEL} can leave old
- *       mail behind. It is handed to {@link #onRejected} with its sender, and
+ *       mail behind. It is handed to {@link #on_rejected} with its sender, and
  *       counted.</li>
  * </ol>
  *
@@ -107,16 +107,16 @@ public final class ActorUpgrade<M> {
     /** Source actors only: generation N+1's executor, restored from a checkpoint. */
     final ActorRuntime.ActorCodeExecutor sourceCandidate;
     final Predicate<? super M> admitsQueued;
-    final Consumer<ActorRuntime.ActorInboxMail<M>> onRejected;
+    final Consumer<ActorRuntime.ActorInboxMail<M>> on_rejected;
     final Duration drainDeadline;
     final DeadlinePolicy deadlinePolicy;
-    /** The actor moves elsewhere: all its queued mail goes to {@link #onRejected}, in order. */
+    /** The actor moves elsewhere: all its queued mail goes to {@link #on_rejected}, in order. */
     final boolean handOff;
 
     private ActorUpgrade(Rebind<M> rebind, Migrate<M> migrate,
                          ActorRuntime.ActorCodeExecutor sourceCandidate,
                          Predicate<? super M> admitsQueued,
-                         Consumer<ActorRuntime.ActorInboxMail<M>> onRejected, Duration drainDeadline,
+                         Consumer<ActorRuntime.ActorInboxMail<M>> on_rejected, Duration drainDeadline,
                          DeadlinePolicy deadlinePolicy, boolean handOff) {
         this.handOff = handOff;
         this.deadlinePolicy = Objects.requireNonNull(deadlinePolicy, "deadlinePolicy");
@@ -124,7 +124,7 @@ public final class ActorUpgrade<M> {
         this.migrate = migrate;
         this.sourceCandidate = sourceCandidate;
         this.admitsQueued = Objects.requireNonNull(admitsQueued, "admitsQueued");
-        this.onRejected = Objects.requireNonNull(onRejected, "onRejected");
+        this.on_rejected = Objects.requireNonNull(on_rejected, "on_rejected");
         this.drainDeadline = Objects.requireNonNull(drainDeadline, "drainDeadline");
         if (drainDeadline.isNegative() || drainDeadline.isZero()) {
             throw new IllegalArgumentException("drain deadline must be positive");
@@ -166,7 +166,7 @@ public final class ActorUpgrade<M> {
      * at the message. A source actor's message type already decides this.
      */
     public ActorUpgrade<M> admitsQueued(Predicate<? super M> admits) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits, onRejected, drainDeadline, deadlinePolicy, handOff);
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admits, on_rejected, drainDeadline, deadlinePolicy, handOff);
     }
 
     /** All queued mail goes to {@code sink}, in order, and the candidate runs none of it. */
@@ -175,16 +175,16 @@ public final class ActorUpgrade<M> {
     }
 
     /** Receives each rejected queued message, with its sender, on the actor's turn. */
-    public ActorUpgrade<M> onRejected(Consumer<ActorRuntime.ActorInboxMail<M>> sink) {
+    public ActorUpgrade<M> on_rejected(Consumer<ActorRuntime.ActorInboxMail<M>> sink) {
         return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, sink, drainDeadline, deadlinePolicy, handOff);
     }
 
     public ActorUpgrade<M> drainDeadline(Duration deadline) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, onRejected, deadline, deadlinePolicy, handOff);
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, on_rejected, deadline, deadlinePolicy, handOff);
     }
 
     public ActorUpgrade<M> onDrainDeadline(DeadlinePolicy policy) {
-        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, onRejected, drainDeadline, policy, handOff);
+        return new ActorUpgrade<>(rebind, migrate, sourceCandidate, admitsQueued, on_rejected, drainDeadline, policy, handOff);
     }
 
     /**

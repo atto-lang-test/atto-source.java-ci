@@ -302,7 +302,7 @@ final class ActorHotUpgradeTest {
             for (String message : List.of("legacy:1", "keep:1", "legacy:2", "keep:2")) ref.send(message);
             OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(toV2(seen)
                     .admitsQueued(message -> !message.startsWith("legacy:"))
-                    .onRejected(mail -> rejected.add(mail.value())));
+                    .on_rejected(mail -> rejected.add(mail.value())));
             assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> ref.send("legacy:3"));
             queued.countDown();
             held.get().completeFromRuntime("done");
@@ -337,7 +337,7 @@ final class ActorHotUpgradeTest {
             for (String message : List.of("legacy:1", "keep:1", "legacy:2", "keep:2")) ref.send(message);
             OresFuture<ActorUpgrade.Result> upgrade = ref.upgrade(toV2(seen)
                     .admitsQueued(message -> !message.startsWith("legacy:"))
-                    .onRejected(mail -> lost.add(mail.value()))
+                    .on_rejected(mail -> lost.add(mail.value()))
                     .drainDeadline(Duration.ofSeconds(1))
                     .onDrainDeadline(ActorUpgrade.DeadlinePolicy.CANCEL));
             Thread.sleep(1300); // past the first deadline, and before the second

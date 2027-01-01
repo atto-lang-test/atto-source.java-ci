@@ -4679,6 +4679,8 @@ public final class ActorRuntime implements AutoCloseable {
         boolean cancelIssued;
         /** Queued messages that generation N still takes: up to the last one that only it can read. */
         long oldMail;
+        /** What CANCEL left of it, at the head of the queue. Under ROLL_BACK there is none at the switch. */
+        long leftMail;
         /** Source actors: both generations declare the same message type. */
         boolean sameMessages;
         // Written on the actor's own turn only.
@@ -13905,7 +13907,8 @@ public final class ActorRuntime implements AutoCloseable {
                 if (pending.plan.deadlinePolicy == ActorUpgrade.DeadlinePolicy.CANCEL
                         && !pending.cancelIssued) {
                     pending.cancelIssued = true;
-                    pending.oldMail = 0; // what is left of it is rejected after the switch, and counted
+                    pending.leftMail = pending.oldMail; // rejected after the switch, and counted
+                    pending.oldMail = 0;
                     toCancel = new ArrayList<>(pendingOperations);
                 } else {
                     pendingUpgrade = null;
@@ -14046,10 +14049,7 @@ public final class ActorRuntime implements AutoCloseable {
                     if (directorSourceSlot != null) {
                         directorSourceSlot.commit(ref.generation(), candidate);
                     }
-                    long queued;
-                    synchronized (mailboxAccountingLock) {
-                        queued = queuedUserMessages;
-                    }
+                    long queued = mailToFilterLocked(pending);
                     pending.heapMigrated = false;
                     pending.generation = codeGeneration;
                     upgradeFilterRemaining = queued;
@@ -14131,10 +14131,7 @@ public final class ActorRuntime implements AutoCloseable {
                     heap = fresh;
                 }
                 codeGeneration++;
-                long queued;
-                synchronized (mailboxAccountingLock) {
-                    queued = queuedUserMessages;
-                }
+                long queued = mailToFilterLocked(pending);
                 pending.heapMigrated = fresh != null;
                 pending.generation = codeGeneration;
                 upgradeFilterRemaining = queued;
@@ -14153,6 +14150,17 @@ public final class ActorRuntime implements AutoCloseable {
             retireQuietly(retired);
             if (settleNow) pending.settleCommitted();
             schedule();
+        }
+
+        /**
+         * How many messages from the head of the queue the switch must still judge. A sender
+         * that holds a slot but has not published yet is checked when it publishes.
+         */
+        private long mailToFilterLocked(PendingUpgrade<M> upgrade) {
+            if (!upgrade.plan.handOff) return upgrade.leftMail;
+            synchronized (mailboxAccountingLock) {
+                return queuedUserMessages;
+            }
         }
 
         /** Whether generation N+1 reads this queued message. */
@@ -14206,7 +14214,7 @@ public final class ActorRuntime implements AutoCloseable {
             boolean rejected = !readByNext(filtering, envelope);
             if (rejected) {
                 filtering.rejected++;
-                filtering.plan.onRejected.accept(mail);
+                filtering.plan.on_rejected.accept(mail);
             }
             if (last) filtering.settleCommitted();
             return rejected;

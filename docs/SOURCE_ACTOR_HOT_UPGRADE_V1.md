@@ -58,7 +58,7 @@ Every accepted message is handled. The actor stays on its old code up to and
 including the last queued message that the new code cannot read, and then it
 switches. This time is part of the drain deadline. If it runs out, the actor
 keeps its old code and all its mail. With `DeadlinePolicy.CANCEL` it may switch
-without the old mail that is left. That mail goes to `onRejected` and is counted
+without the old mail that is left. That mail goes to `on_rejected` and is counted
 in the result.
 
 A send is checked when it is made:

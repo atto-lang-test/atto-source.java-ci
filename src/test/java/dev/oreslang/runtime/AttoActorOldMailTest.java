@@ -282,4 +282,58 @@ final class AttoActorOldMailTest {
             assertEquals(List.of("new3", "new4"), answers(ref, 2));
         }
     }
+
+    /** A number does not say which version its sender meant, so one sent just after the switch must not pass for old mail. */
+    @Test
+    void numbersSentDuringTheSwitchAreNotLost() throws Exception {
+        try (var host = new AttoActorCohortGuestTest.Host()) {
+            var one = host.link("one.atto", counter("int", "mail.value"));
+            var two = host.link("two.atto", counter("i32", "mail.value"));
+            for (int round = 0; round < 40; round++) {
+                var ref = spawn(host, one);
+                var upgraded = new java.util.concurrent.atomic.AtomicBoolean();
+                var started = new java.util.concurrent.CountDownLatch(4);
+                List<List<Long>> accepted = new ArrayList<>();
+                List<Throwable> failures = new java.util.concurrent.CopyOnWriteArrayList<>();
+                List<Thread> threads = new ArrayList<>();
+                for (int s = 0; s < 4; s++) {
+                    long base = 1000L * s;
+                    List<Long> mine = new ArrayList<>();
+                    accepted.add(mine);
+                    threads.add(Thread.ofPlatform().start(() -> {
+                        for (int i = 0, after = 0; after < 5 && i < 900; i++) {
+                            if (upgraded.get()) after++;
+                            try {
+                                ref.send(base + i);
+                                mine.add(base + i);
+                            } catch (ActorRuntime.ActorMessageClosedException | ActorRuntime.ActorMailboxFullException refused) {
+                                Thread.onSpinWait(); // told at once, so it is not lost
+                                i--;
+                                if (upgraded.get()) after++;
+                            } catch (Throwable failure) {
+                                failures.add(failure);
+                                return;
+                            } finally {
+                                if (i >= 3) started.countDown();
+                            }
+                        }
+                    }));
+                }
+                assertTrue(started.await(30, TimeUnit.SECONDS));
+                var result = ref.upgrade(to(two)).get(60, TimeUnit.SECONDS);
+                upgraded.set(true);
+                for (Thread thread : threads) thread.join(30_000);
+                assertEquals(List.of(), failures);
+                assertEquals(new ActorUpgrade.Result(ActorUpgrade.Outcome.COMMITTED, 2, 0, false, ""), result);
+                int sent = accepted.stream().mapToInt(List::size).sum();
+                List<Long> seen = new ArrayList<>();
+                for (int i = 0; i < sent; i++) seen.add((Long) ref.outputs().next().get(30, TimeUnit.SECONDS).value().value());
+                for (int s = 0; s < 4; s++) {
+                    long base = 1000L * s;
+                    assertEquals(accepted.get(s), seen.stream().filter(n -> n / 1000 * 1000 == base).toList());
+                }
+                ref.stop();
+            }
+        }
+    }
 }
