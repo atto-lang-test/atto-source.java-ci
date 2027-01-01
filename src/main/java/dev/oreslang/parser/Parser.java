@@ -4207,7 +4207,7 @@ public final class Parser {
                 throw error(peek(), "actor contracts accept only mtd signatures");
             advance();
             String method = consumeCallableName("expected actor contract method name");
-            if (java.util.Set.of("init", "receive", "send", "end", "endWithCleanup",
+            if (java.util.Set.of("init", "receive", "send", "end", "end_with_cleanup",
                     "tear_down", "handle_state", "on_panic", "on_throw", "on_throws",
                     "on_raise", "on_recover", "on_start", "on_stop", "on_restart").contains(method))
                 throw error(previous(), "actor contract cannot expose runtime-owned hook: " + method);
@@ -11466,7 +11466,7 @@ public final class Parser {
             expr = new Ast.BinaryExpr("^^", expr, parseBitwiseAnd());
         }
         if (matchSingleOperator(CARET)) throw error(previous(),
-                "'^' is reserved and is not AttoLang source syntax; use a ^^ b or Integer.bitXor(a, b)");
+                "'^' is reserved and is not AttoLang source syntax; use a ^^ b or Integer.bit_xor(a, b)");
         return expr;
     }
 
