@@ -638,7 +638,9 @@ public final class TreeShaker {
                         field.type(),
                         field.annotations(),
                         initializer,
-                        field.mutableReferent());
+                        field.mutableReferent(),
+                        field.finalDeclaration(),
+                        field.compileTimeRequired());
             }
             if (declaration instanceof Ast.ClassDecl klass) {
                 List<Ast.FieldDecl> fields = new ArrayList<>();
