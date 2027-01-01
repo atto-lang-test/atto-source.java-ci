@@ -13,6 +13,7 @@ stdlib/alloc/box.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/byte_array.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/byte_region.atto	alloc	classes,mutable_receivers,module_imports	general
 stdlib/alloc/callable.atto	alloc	collections_closures,function_values	general
+stdlib/alloc/db_pool.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/dense_index.atto	alloc	-	general
 stdlib/alloc/deque.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/drop.atto	alloc	classes,mutable_receivers,collections_closures	general
@@ -86,6 +87,7 @@ stdlib/core/math.atto	core	-	general
 stdlib/core/measure-derived-linear.atto	core	quantity_declarations	scientific
 stdlib/core/measure.atto	core	quantity_declarations,refinement_types	scientific
 stdlib/core/mem.atto	core	int64_exact	general
+stdlib/core/net/pool_expiry_policy.atto	core	-	general
 stdlib/core/net/tcp_policy.atto	core	-	general
 stdlib/core/net/udp.atto	core	-	general
 stdlib/core/num.atto	core	int64_exact	general
@@ -102,6 +104,7 @@ stdlib/core/ptr.atto	core	-	general
 stdlib/core/quic.atto	core	int64_exact	general
 stdlib/core/random_philox.atto	core	-	general
 stdlib/core/random_range.atto	core	-	general
+stdlib/core/range.atto	core	int64_exact	general
 stdlib/core/reactive.atto	core	-	general
 stdlib/core/result.atto	core	-	general
 stdlib/core/shard_route.atto	core	int64_exact	actors,distributed
@@ -147,6 +150,7 @@ stdlib/std/io.atto	std	-	general
 stdlib/std/json.atto	std	classes,mutable_receivers,int64_exact,collections_closures	general
 stdlib/std/json_text_object.atto	std	classes,mutable_receivers,int64_exact,collections_closures	general
 stdlib/std/log.atto	std	-	general
+stdlib/std/log_buffer.atto	std	classes,mutable_receivers,collections_closures	general
 stdlib/std/metrics.atto	std	classes,mutable_receivers,collections_closures	general
 stdlib/std/net/http3_frames.atto	std	int64_exact	general
 stdlib/std/net/http_policy.atto	std	-	general

@@ -46,14 +46,14 @@ a compiler's share (`compare_base`). The largest parts that are still local:
 | What | Where | What it needs |
 | --- | --- | --- |
 | `telemetry` (the rest) | Java, Graal, .NET | the rules are shared; the span classes and the header check are still local, and each differs |
-| `db_pool`, `actor_event_sourcing`, `actor_persistence`, `testing`, `tensor`, `data_pool` | Java, Graal | review, then move the portable part |
+| `actor_event_sourcing`, `actor_persistence`, `testing`, `tensor`, `data_pool` | Java, Graal | review, then move the portable part |
 | `bigint`, `decimal`, `path` | .NET | review, then move the portable part |
 | `cell` | LLVM | its copy has other function names, and tests use them |
 | `option`, `result` | all but Java and Graal | generic enums with methods on every compiler |
 | `iter` | Rust, .NET, LLVM | functions as parameters in imported modules |
 | `slice` | LLVM | its sealed profile refuses a module in which any function uses arrays or `Option`, even when nothing calls that function |
 | `slice`, `arena` | .NET | its module lane does not read plain `match` or array parameters |
-| `net/tcp_policy` | Java, Graal | its header says that it is maintained locally; the owner has to decide |
+| `net/tcp_policy` | Java, Graal | the shared file has the same functions and gives the same results; Java and Graal still have to switch |
 
 ## 2. Layers, as in Rust
 
