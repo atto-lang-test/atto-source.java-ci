@@ -68,7 +68,7 @@ final class SourceActorTaskBlockExecutionTest {
         Files.writeString(main, """
                 import fnc delayed from "./helper.atto";
                 define actor Worker as
-                  receive(ActorMail<int> mail): void {
+                  susp receive(ActorMail<int> mail): void {
                     val int result = await imports::delayed(mail.value, true);
                     self.send(result);
                     self.end();

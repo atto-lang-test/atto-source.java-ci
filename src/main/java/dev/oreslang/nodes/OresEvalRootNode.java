@@ -10916,7 +10916,10 @@ public final class OresEvalRootNode extends RootNode {
          */
         private boolean recoverEligible(RuntimeException failure) {
             if (failure instanceof GuestRaise) return true;
-            return failure instanceof GuestThrow && activeCatchers.get()[0] == 0;
+            return activeCatchers.get()[0] == 0
+                    && (failure instanceof GuestThrow
+                        || (failure instanceof dev.oreslang.runtime.GuestOrdinaryThrow typed
+                            && typed.isExplicitSourceThrow() && isTrappableFailure(typed)));
         }
 
         /** Run handlers newest-first; `cursor.next()` delegates to the next older one. */
@@ -13386,7 +13389,12 @@ public final class OresEvalRootNode extends RootNode {
                     if (value instanceof RuntimeException failure) throw failure;
                     throw new IllegalStateException("strict rethrow requires an original typed Error");
                 }
-                case "throw" -> throw new GuestThrow(value);
+                case "throw" -> {
+                    if (value instanceof dev.oreslang.runtime.GuestErrorValue typed) {
+                        throw dev.oreslang.runtime.GuestOrdinaryThrow.sourceRethrow(typed);
+                    }
+                    throw new GuestThrow(value);
+                }
                 case "raise" -> throw new GuestRaise(value);
                 case "panic" -> throw new OresPanic(guestErrorMessage(value));
                 case "fail" -> {
