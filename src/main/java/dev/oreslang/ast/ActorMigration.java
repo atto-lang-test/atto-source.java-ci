@@ -106,7 +106,19 @@ public record ActorMigration(int index, boolean reverse, List<Field> header,
         for (Object child : SealedActorState.children(node)) collectEnumNames(child, names);
     }
 
-    private record Purifier(String from, Set<String> source, List<String> dropped, Set<String> read) {
+    private static final class Purifier {
+        private final String from;
+        private final Set<String> source;
+        private final List<String> dropped;
+        private final Set<String> read;
+
+        Purifier(String from, Set<String> source, List<String> dropped, Set<String> read) {
+            this.from = from;
+            this.source = source;
+            this.dropped = dropped;
+            this.read = read;
+        }
+
         /** @param bound names that an enclosing {@code match} arm binds */
         private Ast.Expr pure(Ast.Expr expr, Set<String> bound) {
             return switch (expr) {
