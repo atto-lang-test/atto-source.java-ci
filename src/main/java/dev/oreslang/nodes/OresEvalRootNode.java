@@ -6789,7 +6789,7 @@ public final class OresEvalRootNode extends RootNode {
                         task.dispatchImmediateSourceCallback(() -> winner.accept(task, chosen, null));
                         return;
                     }
-                    task.suspend(future, winner);
+                    suspendOnOwnOperation(task, future, winner);
                     return;
                 }
 
@@ -6850,7 +6850,8 @@ public final class OresEvalRootNode extends RootNode {
                                                 null);
                                         return;
                                     }
-                                    t.suspend(
+                                    suspendOnOwnOperation(
+                                            t,
                                             future,
                                             (t2, value, failure2) ->
                                                     continuation.accept(
@@ -7801,6 +7802,23 @@ public final class OresEvalRootNode extends RootNode {
                                     failure));
         }
 
+        /**
+         * Waits for a channel operation that this task has just registered and
+         * that nobody else can see. Cancelling the task withdraws it, so a dead
+         * reader takes no item and a dead writer delivers none.
+         */
+        private void suspendOnOwnOperation(
+                SourceTask task, OresFuture<?> operation, SourceValueCont continuation) {
+            SourceCleanupFrame withdraw = task.registerSourceCleanup((owner, finished) -> {
+                operation.cancel(false);
+                finished.accept(owner, SourceFlow.normal());
+            });
+            task.suspend(operation, (t, value, failure) -> {
+                t.disarmSourceCleanup(withdraw);
+                continuation.accept(t, value, failure);
+            });
+        }
+
         private void evalSuspendableChannel(
                 SourceTask task,
                 Ast.ChannelOpExpr operation,
@@ -7898,13 +7916,7 @@ public final class OresEvalRootNode extends RootNode {
                                     continuation.accept(t, null, failure);
                                 }
                             } else {
-                                t.suspend(
-                                        future,
-                                        (t2, value, failure) ->
-                                                continuation.accept(
-                                                        t2,
-                                                        value,
-                                                        failure));
+                                suspendOnOwnOperation(t, future, continuation);
                             }
                             return;
                         }
@@ -8016,7 +8028,8 @@ public final class OresEvalRootNode extends RootNode {
                                                     failure);
                                         }
                                     } else {
-                                        t2.suspend(
+                                        suspendOnOwnOperation(
+                                                t2,
                                                 future,
                                                 (t3, ignored, failure) ->
                                                         continuation.accept(
