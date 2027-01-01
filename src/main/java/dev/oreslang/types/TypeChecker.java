@@ -8891,6 +8891,9 @@ public final class TypeChecker {
             String checkedArmWidth = null;
             boolean allArmWidthsKnown = true;
             boolean hasCheckedLocal = false;
+            boolean declaredWidthProven = strictAttoEquality && valueMatch.resultType() != null
+                    && strictNumericName(valueMatch.resultType()) != null
+                    && !valueMatch.arms().isEmpty();
             env.checkedLocalMatchWidths.remove(valueMatch);
             boolean allExactInt = strictAttoEquality && !valueMatch.arms().isEmpty()
                     && (valueMatch.resultType() == null
@@ -8962,6 +8965,10 @@ public final class TypeChecker {
                             requireReadonlyCapabilityPreserved(actual, armDeclared, "value match arm result");
                             requireAssignable(actual, armDeclared, "value match arm result");
                         }
+                        // The declared result is evidence of a width only when
+                        // every arm proves it. A known different width fails here.
+                        declaredWidthProven = declaredWidthProven && provesStrictNumericWidth(
+                                valueMatch.resultType(), arm.value(), armEnv);
                         if (allExactInt) {
                             // Do not infer from the erased actual type or a result annotation.
                             // A direct explicitly typed arm-local binding has passed its
@@ -9038,6 +9045,9 @@ public final class TypeChecker {
                         && (valueMatch.resultType() == null
                             || checkedArmWidth.equals(strictNumericName(valueMatch.resultType())))) {
                     env.checkedLocalMatchWidths.put(valueMatch, checkedArmWidth);
+                }
+                if (declaredWidthProven) {
+                    env.checkedLocalMatchWidths.put(valueMatch, strictNumericName(valueMatch.resultType()));
                 }
                 if (allExactInt && result == Primitive.INT) {
                     checkedIntMatchScopes.put(valueMatch, env);
@@ -15316,6 +15326,15 @@ public final class TypeChecker {
      * against the declared width, never treated as a widening conversion of
      * an already typed source value. Legacy numeric assignment is untouched.
      */
+    /** True when the value has exactly this width, false when unknown; a known mismatch is an error. */
+    private boolean provesStrictNumericWidth(Ast.TypeRef expectedType, Ast.Expr value, Env env) {
+        if (contextualIntegerLiteral(value) == null
+                && !(value instanceof Ast.LiteralExpr literal && literal.value() instanceof Double)
+                && strictNumericSource(value, env) == null) return false;
+        requireStrictNumericSourceAssignment(expectedType, value, env, "value match arm");
+        return true;
+    }
+
     private void requireStrictNumericSourceAssignment(
             Ast.TypeRef expectedType, Ast.Expr value, Env env, String where) {
         if (!strictAttoEquality) return;

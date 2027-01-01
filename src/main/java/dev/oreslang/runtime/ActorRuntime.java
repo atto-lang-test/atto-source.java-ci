@@ -1304,6 +1304,11 @@ public final class ActorRuntime implements AutoCloseable {
     private final Object runtimeLifecycleLock = new Object();
     private final Set<SyncCell<?>> syncCells = ConcurrentHashMap.newKeySet();
     private final Set<Shared<?>> sharedValues = ConcurrentHashMap.newKeySet();
+    /** Runtime-owned ETS tables; table storage is never actor-private heap state. */
+    private final Set<EtsTable<?, ?>> etsTables = ConcurrentHashMap.newKeySet();
+    /** Owner-linked ETS tables close when their creating actor retires. */
+    private final Map<ActorId, Set<EtsTable<?, ?>>> etsTablesByOwner =
+            new ConcurrentHashMap<>();
     /** Read-only parent-observable streams retained until drained/runtime close. */
     private final Set<ActorOutputStream<?>> actorOutputStreams =
             ConcurrentHashMap.newKeySet();
@@ -6406,6 +6411,11 @@ public final class ActorRuntime implements AutoCloseable {
         // into a different supervisor before stop actually dispatches.
         private final Set<ActorId> stoppingWorkers = new java.util.HashSet<>();
         private final AtomicBoolean groupClosed = new AtomicBoolean();
+        // Manager-owned shutdown admission fence; mailbox work already admitted may drain.
+        private boolean workerAdmissionFenced; // guarded by authorityLock
+        // A group has precisely one supervisor shutdown owner across ALL
+        // coordinators in this ActorRuntime; cannot be rebound after closing.
+        private SupervisorShutdownTree shutdownTreeOwner; // guarded by authorityLock
         // Runtime-owned, non-cancellable observer; actor retirement may outlive
         // group admission revocation and clearing managed-worker references.
         private final OresFuture<Void> closedWorkersDone =
@@ -6413,6 +6423,12 @@ public final class ActorRuntime implements AutoCloseable {
         // Protected by authorityLock. Cardinality of the workers captured at
         // close admission, after their public ActorRefs have been revoked.
         private int closedWorkerCount;
+        // Group completion requires BOTH worker finalization and transport
+        // teardown. A zero-worker group must not complete before its Mailman,
+        // event bus and membership state have actually been closed.
+        private final AtomicInteger closePendingWorkers = new AtomicInteger(-1);
+        private final AtomicBoolean closeTransportTeardownDone = new AtomicBoolean();
+        private final AtomicReference<Throwable> closeTerminalFailure = new AtomicReference<>();
         private final Object authorityLock = new Object();
         /** Optional host CONTROL callback; copied into each physical binding. */
         private Function<VirtualActorTerminalNotice, CompletionStage<Void>>
@@ -6659,6 +6675,21 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        boolean ownedBy(ActorRuntime runtime) { return ActorRuntime.this == runtime; }
+
+        /** Trusted-host exclusive supervisor assignment, before CONTROL publication. */
+        void bindSupervisorShutdownTree(SupervisorShutdownTree owner) {
+            Objects.requireNonNull(owner, "owner");
+            requireSupervisorContext("bind an ActorGroup to a shutdown supervisor");
+            synchronized (authorityLock) {
+                requireOpen();
+                if (workerAdmissionFenced || shutdownTreeOwner != null) {
+                    throw new IllegalStateException("ActorGroup already fenced or supervised: " + id);
+                }
+                shutdownTreeOwner = owner;
+            }
+        }
+
         public Optional<ActorId> creatorId() {
             requireObserver("inspect ActorGroup creator");
             return Optional.ofNullable(creator);
@@ -6703,6 +6734,7 @@ public final class ActorRuntime implements AutoCloseable {
             requireActorLifecycleAuthority(worker, "manage an ActorGroup worker");
             synchronized (authorityLock) {
                 requireOpen();
+                requireWorkerAdmissionOpen();
                 ActorCell<?> cell = actors.get(worker.id());
                 if (cell == null || cell.stopped.get() || stoppingWorkers.contains(worker.id())) {
                     throw new IllegalStateException("cannot manage a stopped, stopping or unknown worker");
@@ -6753,6 +6785,7 @@ public final class ActorRuntime implements AutoCloseable {
             requireManager("spawn an ActorGroup worker");
             synchronized (authorityLock) {
                 requireOpen();
+                requireWorkerAdmissionOpen();
                 ActorRef<M> worker = ActorRuntime.this.spawn(kind, policy, behaviorFactory);
                 try {
                     return manageWorker(worker);
@@ -6791,6 +6824,7 @@ public final class ActorRuntime implements AutoCloseable {
             }
             synchronized (authorityLock) {
                 requireOpen();
+                requireWorkerAdmissionOpen();
                 if (stoppingWorkers.contains(worker.id())) {
                     throw new IllegalStateException(
                             "cannot transfer worker after stop/cancellation was admitted");
@@ -7004,6 +7038,36 @@ public final class ActorRuntime implements AutoCloseable {
             return closedWorkersDone;
         }
 
+        /**
+         * Fence new managed-worker admissions without sealing actor mailboxes.
+         * An in-flight spawn that loses this fence cancels its unpublished worker.
+         * This is a CONTROL/manager operation, not a cooperation-membership right.
+         */
+        public void fenceWorkerAdmissions() {
+            requireManager("fence ActorGroup worker admissions");
+            synchronized (authorityLock) {
+                if (!groupClosed.get()) workerAdmissionFenced = true;
+            }
+        }
+
+        private void requireWorkerAdmissionOpen() {
+            if (workerAdmissionFenced) {
+                throw new IllegalStateException("ActorGroup worker admission is sealed: " + id);
+            }
+        }
+
+        /**
+         * Gracefully close the managed group: atomically revoke new admissions,
+         * preserve accepted mailbox work and await each actor's done barrier.
+         * Cancellation/timeout escalation belongs to the supervisor CONTROL
+         * coordinator and must never forge successful physical finalization.
+         */
+        public OresFuture<Void> gracefulCloseAsync() {
+            requireManager("gracefully close ActorGroup");
+            closeFromRuntime(true);
+            return closedWorkersDone;
+        }
+
         /** Request group shutdown and obtain its noncancellable drain barrier. */
         public OresFuture<Void> closeAsync() {
             requireManager("close ActorGroup asynchronously");
@@ -7131,6 +7195,18 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         /**
+         * Runtime-internal join authority for runtime-owned named groups such as
+         * otp/pg. Package-private on purpose: guest actors must receive an
+         * explicit capability rather than minting one from a group id.
+         */
+        ActorGroupJoinCapability runtimeJoinCapability() {
+            synchronized (authorityLock) {
+                requireOpen();
+                return new ActorGroupJoinCapability(id, joinSecret);
+            }
+        }
+
+        /**
          * Invalidates previously issued join capabilities without disturbing
          * actors that are already members. Rotation and join admission are
          * linearized on authorityLock so a stale capability cannot validate
@@ -7249,6 +7325,21 @@ public final class ActorRuntime implements AutoCloseable {
                     && members.contains(actorId);
         }
 
+        /** Trusted runtime-facade observation without guest membership authority. */
+        int runtimeMemberCount() {
+            return groupClosed.get() ? 0 : members.size();
+        }
+
+        /** Trusted runtime-facade membership test without guest observer authority. */
+        boolean runtimeContains(ActorId actorId) {
+            return !groupClosed.get() && members.contains(actorId);
+        }
+
+        /** Trusted runtime-facade teardown for runtime-owned groups. */
+        void runtimeClose() {
+            closeFromRuntime();
+        }
+
         ActorId requireCurrentMember(String operation) {
             requireCallerRuntimeAffinity(operation);
             ActorId actorId = currentActorId().orElseThrow(() ->
@@ -7298,23 +7389,40 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
-        private void leaveId(ActorId actorId) {
-            ActorGroupColumnarEpoch revoked = null;
+        /**
+         * Logical membership revocation is serialized with join admission.
+         * This is also used by the runtime-owned pg facade while its registry
+         * lock is held: returning a cleanup instead of running it allows pg to
+         * revoke the handle epoch and member together before another join.
+         *
+         * The returned action may settle Channel/Future callbacks. The caller
+         * MUST run it only after dropping all registry and membership locks.
+         */
+        Runnable runtimeDetachCurrentMembership() {
+            ActorId actorId = requireCurrentMember("leave an ActorGroup");
+            return detachMemberWithoutFinalizing(actorId);
+        }
+
+        private Runnable detachMemberWithoutFinalizing(ActorId actorId) {
+            final ActorGroupColumnarEpoch revoked;
             final Runnable subscriptionCleanup;
             synchronized (groupMembershipLock) {
-                if (!members.remove(actorId)) return;
+                if (!members.remove(actorId)) return () -> { };
                 Set<ActorGroupId> joined = groupMemberships.get(actorId);
                 if (joined != null) {
                     joined.remove(id);
                     if (joined.isEmpty()) groupMemberships.remove(actorId);
                 }
                 ActorGroupColumnarEpoch epoch = activeColumnarEpoch.get();
-                if (epoch != null && epoch.expects(actorId) && epoch.abort()) {
-                    revoked = epoch;
-                }
+                revoked = epoch != null && epoch.expects(actorId) && epoch.abort() ? epoch : null;
                 // Detach under the membership fence; callbacks run after unlock.
                 subscriptionCleanup = eventBus.detachActorSubscriptions(actorId);
             }
+            return () -> finishMemberDetach(subscriptionCleanup, revoked);
+        }
+
+        /** Runs completion callbacks, so the caller must hold no group or registry lock. */
+        private void finishMemberDetach(Runnable subscriptionCleanup, ActorGroupColumnarEpoch revoked) {
             Throwable cleanupFailure = null;
             try { subscriptionCleanup.run(); }
             catch (Throwable failure) { cleanupFailure = failure; }
@@ -7331,15 +7439,29 @@ public final class ActorRuntime implements AutoCloseable {
             if (cleanupFailure != null) throw new IllegalStateException("ActorGroup leave cleanup failed", cleanupFailure);
         }
 
+        private void leaveId(ActorId actorId) {
+            detachMemberWithoutFinalizing(actorId).run();
+        }
+
         private void actorTerminated(ActorId actorId) {
             // Fenced against concurrent worker admission so stale actor refs
             // cannot be resurrected after finalization.
+            final boolean creatorMustClose;
             synchronized (authorityLock) {
                 managedWorkers.remove(actorId);
                 stoppingWorkers.remove(actorId);
+                // Both fields are guarded by authorityLock. A creator exit
+                // racing supervisor fencing must observe one linearization
+                // order, not an unfenced volatile/stale read.
+                creatorMustClose = Objects.equals(creator, actorId)
+                        && (!workerAdmissionFenced || shutdownTreeOwner == null);
             }
             leaveId(actorId);
-            if (Objects.equals(creator, actorId)) closeFromRuntime();
+            if (creatorMustClose) {
+                // During supervised tree shutdown, CONTROL owns graceful
+                // drain; creator exit must not replace it with cancellation.
+                closeFromRuntime();
+            }
         }
 
         private void requireOpen() {
@@ -7355,6 +7477,10 @@ public final class ActorRuntime implements AutoCloseable {
         }
 
         private void closeFromRuntime() {
+            closeFromRuntime(false);
+        }
+
+        private void closeFromRuntime(boolean graceful) {
             List<ActorRef<?>> owned;
             List<Runnable> infrastructureClosures;
             synchronized (authorityLock) {
@@ -7362,6 +7488,7 @@ public final class ActorRuntime implements AutoCloseable {
                 // Pending generations are burned; live bindings remain
                 // quarantined until the final physical retirement gate.
                 virtualActorFences.abortPendingForGroup(id);
+                workerAdmissionFenced = true;
                 // Revocation is part of close: even a capability held by code
                 // racing teardown can no longer pass validation.
                 joinSecret = UUID.randomUUID();
@@ -7369,6 +7496,7 @@ public final class ActorRuntime implements AutoCloseable {
                 closedWorkerCount = owned.size();
                 infrastructureClosures = List.copyOf(infrastructureCloseHooks);
                 infrastructureCloseHooks.clear();
+                closePendingWorkers.set(owned.size());
                 managedWorkers.clear();
                 stoppingWorkers.clear();
             }
@@ -7400,21 +7528,13 @@ public final class ActorRuntime implements AutoCloseable {
             // Attach completion handlers before requesting cancellation: an
             // actor might finalize synchronously during the first stop call.
             // Keep only a future, not strong actor heap/arena references.
-            if (owned.isEmpty()) {
-                closedWorkersDone.completeFromRuntime(null);
-            } else {
-                AtomicInteger pending = new AtomicInteger(owned.size());
-                AtomicReference<Throwable> firstFailure = new AtomicReference<>();
-                for (ActorRef<?> worker : owned) {
-                    worker.done().whenCompleteRuntime((ignored, failure) -> {
-                        if (failure != null) firstFailure.compareAndSet(null, failure);
-                        if (pending.decrementAndGet() == 0) {
-                            Throwable terminal = firstFailure.get();
-                            if (terminal == null) closedWorkersDone.completeFromRuntime(null);
-                            else closedWorkersDone.failFromRuntime(terminal);
-                        }
-                    });
-                }
+            for (ActorRef<?> worker : owned) {
+                worker.done().whenCompleteRuntime((ignored, failure) -> {
+                    if (failure != null) recordCloseFailure(failure);
+                    if (closePendingWorkers.decrementAndGet() == 0) {
+                        completeCloseIfReady();
+                    }
+                });
             }
 
             Throwable closeFailure = null;
@@ -7439,10 +7559,23 @@ public final class ActorRuntime implements AutoCloseable {
                 // the manager.
                 for (ActorRef<?> worker : owned) {
                     try {
-                        worker.cancel();
+                        if (graceful) worker.gracefulStop();
+                        else worker.cancel();
                     } catch (VirtualMachineError | ThreadDeath | LinkageError fatal) {
                         throw preservePriorCleanupFailure(closeFailure, fatal);
                     } catch (RuntimeException | Error failure) {
+                        // The registry no longer holds this worker, so a refused
+                        // graceful stop must still end it. This only requests
+                        // cancellation; done() reports the physical exit.
+                        if (graceful && worker.isAlive()) {
+                            try {
+                                worker.cancel();
+                            } catch (VirtualMachineError | ThreadDeath | LinkageError fatal) {
+                                throw preservePriorCleanupFailure(failure, fatal);
+                            } catch (RuntimeException | Error cancellation) {
+                                accumulateCleanupFailure(failure, cancellation);
+                            }
+                        }
                         if (worker.isAlive()) {
                             closeFailure = accumulateCleanupFailure(closeFailure, failure);
                         }
@@ -7467,12 +7600,41 @@ public final class ActorRuntime implements AutoCloseable {
                 // Publication retirement is structural, not best-effort
                 // cleanup. It must happen even when a fatal JVM error escapes.
                 actorGroups.remove(id, this);
+                // closeAsync() settles only after this teardown and every
+                // worker's exit, and reports the first failure of either.
+                recordCloseFailure(closeFailure);
+                closeTransportTeardownDone.set(true);
+                completeCloseIfReady();
             }
             if (closeFailure != null) {
                 if (closeFailure instanceof RuntimeException runtimeFailure)
                     throw runtimeFailure;
                 throw (Error) closeFailure;
             }
+        }
+
+        /**
+         * Preserve secondary cleanup failures without allowing concurrent
+         * terminal worker callbacks to overwrite the first authoritative
+         * failure. Throwable.addSuppressed is synchronized by the JDK.
+         */
+        private void recordCloseFailure(Throwable failure) {
+            if (failure == null) return;
+            for (;;) {
+                Throwable first = closeTerminalFailure.get();
+                if (first != null) {
+                    if (first != failure) first.addSuppressed(failure);
+                    return;
+                }
+                if (closeTerminalFailure.compareAndSet(null, failure)) return;
+            }
+        }
+
+        private void completeCloseIfReady() {
+            if (!closeTransportTeardownDone.get() || closePendingWorkers.get() != 0) return;
+            Throwable failure = closeTerminalFailure.get();
+            if (failure == null) closedWorkersDone.completeFromRuntime(null);
+            else closedWorkersDone.failFromRuntime(failure);
         }
 
         @Override
@@ -8073,6 +8235,44 @@ public final class ActorRuntime implements AutoCloseable {
         return group;
     }
 
+    /**
+     * Create a runtime-owned cooperation group even when invoked from an actor
+     * turn. Used by trusted runtime facilities (not guest code) that must
+     * outlive whichever actor first discovers or joins the group.
+     */
+    ActorGroup createRuntimeOwnedActorGroup() {
+        requireCallerRuntimeAffinity("create a runtime-owned ActorGroup");
+        requireNotActorGroupMailman("create a runtime-owned ActorGroup");
+        if (closed.get()) throw new IllegalStateException("actor runtime is closed");
+
+        synchronized (runtimeLifecycleLock) {
+            if (closed.get() || linkedExitSealed) throw new IllegalStateException("actor runtime is closed");
+            if (actorGroups.size() >= dispatcherConfig.maxActors()) {
+                throw new IllegalStateException(
+                        "ActorGroup runtime limit exceeded: maximum "
+                                + dispatcherConfig.maxActors());
+            }
+            while (true) {
+                ActorGroupId id = ActorGroupId.create();
+                ActorGroup group = new ActorGroup(id, null, policyCeiling, rootSupervisor);
+                if (actorGroups.putIfAbsent(id, group) == null) {
+                    if (closed.get()) {
+                        group.closeFromRuntime();
+                        throw new IllegalStateException("actor runtime closed during group creation");
+                    }
+                    return group;
+                }
+            }
+        }
+    }
+
+    /** Resolve one live runtime-local ActorRef for trusted runtime facades. */
+    ActorRef<?> resolveLocalActorRef(ActorId id) {
+        Objects.requireNonNull(id, "id");
+        ActorCell<?> cell = actors.get(id);
+        return cell == null || cell.stopped.get() ? null : cell.ref;
+    }
+
     public ActorGroup createActorGroup() {
         return createActorGroupInternal(rootSupervisor);
     }
@@ -8247,6 +8447,12 @@ public final class ActorRuntime implements AutoCloseable {
                     "scheduler/source tasks cannot " + operation
                             + "; use immutable actor failure metadata");
         }
+    }
+
+    // Package-scoped host authority check for the dedicated supervisor tree
+    // coordinator. ActorGroup creator privileges are not supervisor authority.
+    void requireSupervisorShutdownAuthority(String operation) {
+        requireSupervisorContext(operation);
     }
 
     private void requireBlockingHostContext(String operation) {
@@ -8973,6 +9179,10 @@ public final class ActorRuntime implements AutoCloseable {
                             // atomically against group close/worker transfer.
                             synchronized (inherited.authorityLock) {
                                 inherited.requireOpen();
+                                // Exactly the same shutdown fence used by
+                                // manageWorker/spawnWorker. Parent lineage
+                                // cannot silently reopen a supervised group.
+                                inherited.requireWorkerAdmissionOpen();
                                 if (!inheritedId.equals(parent.managedByGroup.get())) {
                                     throw new IllegalStateException(
                                             "parent's lifecycle ActorGroup changed during spawn");
@@ -9367,6 +9577,14 @@ public final class ActorRuntime implements AutoCloseable {
                         accumulateCleanupFailure(deregistrationFailure, failure);
             }
         }
+        try {
+            closeOwnedEtsTables(cell.ref.id());
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            deregistrationFailure =
+                    accumulateCleanupFailure(deregistrationFailure, failure);
+        }
         ActorObservation retiredObservation = observeCell(cell, true);
         synchronized (observationLock) {
             observationRetired.put(cell.ref.id(), retiredObservation);
@@ -9397,6 +9615,70 @@ public final class ActorRuntime implements AutoCloseable {
         // Physical retirement authority must wait for parent child-finalization
         // as well; this method reports only group and actor-map cleanup.
         return physicallyRemoved;
+    }
+
+    /**
+     * Create a bounded runtime-owned ETS-style SET table. Source-level otp/ets
+     * decides the generic K/V types and table kind; this first substrate
+     * intentionally implements SET only and fails closed for future kinds.
+     */
+    public <K, V> EtsTable<K, V> createEtsTable(
+            int capacity,
+            EtsTable.Access access) {
+        requireCallerRuntimeAffinity("create an ETS table");
+        if (closed.get()) throw new IllegalStateException("actor runtime is closed");
+
+        ActorId owner = currentActorId().orElse(null);
+        ActorCell<?> ownerCell = owner == null ? null : actors.get(owner);
+        if (owner != null && (ownerCell == null || ownerCell.stopped.get())) {
+            throw new IllegalStateException("ETS owner actor is no longer alive");
+        }
+
+        EtsTable<K, V> table = new EtsTable<>(this, owner, capacity, access);
+        etsTables.add(table);
+        if (owner != null) {
+            etsTablesByOwner.computeIfAbsent(
+                    owner, ignored -> ConcurrentHashMap.newKeySet()).add(table);
+            // If retirement won the race before owner indexing completed,
+            // unregisterActor either observed the set or this recheck closes it.
+            if (ownerCell.stopped.get() || !actors.containsKey(owner)) {
+                table.closeFromRuntime();
+                throw new IllegalStateException("ETS owner stopped during table creation");
+            }
+        }
+        if (closed.get()) {
+            table.closeFromRuntime();
+            throw new IllegalStateException("actor runtime closed during ETS creation");
+        }
+        return table;
+    }
+
+    void unregisterEtsTable(EtsTable<?, ?> table) {
+        etsTables.remove(table);
+        table.ownerId().ifPresent(owner -> {
+            Set<EtsTable<?, ?>> owned = etsTablesByOwner.get(owner);
+            if (owned == null) return;
+            owned.remove(table);
+            if (owned.isEmpty()) etsTablesByOwner.remove(owner, owned);
+        });
+    }
+
+    private void closeOwnedEtsTables(ActorId owner) {
+        Set<EtsTable<?, ?>> owned = etsTablesByOwner.remove(owner);
+        if (owned == null) return;
+        for (EtsTable<?, ?> table : List.copyOf(owned)) {
+            table.closeFromRuntime();
+        }
+    }
+
+    /**
+     * Materialize a table value for the current caller. Private/untrusted
+     * actors get an isolated immutable copy; shared actors and host code may
+     * reuse the already-deeply-frozen representation.
+     */
+    Object materializeEtsValue(Object frozen) {
+        ActorKind kind = currentActorKind();
+        return isPrivateKind(kind) ? isolateCopy(frozen) : frozen;
     }
 
     public <T> SyncCell<T> syncCell(T initialValue) {
@@ -12098,6 +12380,17 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
         syncCells.clear();
+        for (EtsTable<?, ?> table : List.copyOf(etsTables)) {
+            try {
+                table.closeFromRuntime();
+            } catch (VirtualMachineError | ThreadDeath | LinkageError fatal) {
+                throw preservePriorCleanupFailure(cleanupFailure, fatal);
+            } catch (RuntimeException | Error failure) {
+                cleanupFailure = accumulateCleanupFailure(cleanupFailure, failure);
+            }
+        }
+        etsTables.clear();
+        etsTablesByOwner.clear();
         for (Shared<?> shared : List.copyOf(sharedValues)) {
             try {
                 shared.closeFromRuntime();
