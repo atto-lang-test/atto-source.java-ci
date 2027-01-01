@@ -112,6 +112,21 @@ The constructor refuses versions that cannot go both ways: each must be able to
 convert the other's state, and both must receive the same messages. A change
 without a way back is still deployed to all shards at once, by a new table.
 
+`AttoDurableCanaryV1` does this by itself. It moves more shards step by step, and
+puts all of them back if keys stop on the new version, if the host's health check
+fails, or if a step takes too long. The keys that stopped on the new version are
+then tried again on the old one, from the state before the message:
+
+```java
+var policy = new AttoDurableCanaryV1.Policy(List.of(100, 1000, 5000, 10_000), 1000, 600, 0, null);
+var canary = new AttoDurableCanaryV1(table, List.of("new"), policy, seconds());
+// In the host's control loop, until the phase is PROMOTED or ROLLED_BACK:
+canary.tick(seconds());
+```
+
+A rollout is not stored. After a restart of the host, the new table starts on the
+first node's version again.
+
 ### Keys that get no messages
 
 They keep their old state, and the code must keep the migration block for it.

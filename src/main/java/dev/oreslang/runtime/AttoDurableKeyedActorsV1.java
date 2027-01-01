@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -143,6 +144,21 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
      */
     private record Conversion(String from, ActorRuntime.ActorCodeExecutor downgrade) { }
 
+    private record Stop(String node, String reason) { }
+
+    private static final class Counts {
+        final AtomicLong saved = new AtomicLong(), stopped = new AtomicLong(), converted = new AtomicLong();
+    }
+
+    /**
+     * What a node did since the table was made.
+     *
+     * @param saved     messages that were run and saved
+     * @param stopped   times that a key stopped
+     * @param converted keys whose state, saved by another version, was converted
+     */
+    public record NodeStats(long saved, long stopped, long converted) { }
+
     private enum Outcome { CONVERTED, STOPPED, NOTHING_TO_DO }
 
     /** Everything about a shard happens on its lane, one step at a time, so it needs no lock. */
@@ -150,7 +166,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         final int index;
         volatile AttoKeyedActorShardsV1.Placement placement;
         final Map<String, Active> active = new HashMap<>();
-        final Map<String, String> stopped = new HashMap<>();
+        final Map<String, Stop> stopped = new HashMap<>();
         /** Messages, in order, that wait for their key's first state. */
         final Map<String, List<Consumer<RuntimeException>>> provisioning = new HashMap<>();
         CompletableFuture<Moved> move;
@@ -202,6 +218,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private final List<ActorRuntime.ActorCodeExecutor> versions = new ArrayList<>();
     /** By node: what its version calls its state schema. Any version with the same one can read the state. */
     private final Map<String, String> schemas = new HashMap<>();
+    private final Map<String, Counts> counts = new HashMap<>();
     private volatile boolean closed;
 
     /**
@@ -244,6 +261,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 throw new IllegalArgumentException("duplicate node " + node.name());
             ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
             schemas.put(node.name(), schema(code));
+            counts.put(node.name(), new Counts());
             distinct.forEach((other, name) -> {
                 requireSwitch(other, name, code, node.name());
                 requireSwitch(code, node.name(), other, name);
@@ -490,6 +508,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 DurableActorStore.Snapshot next = nextSnapshot(a, schemas.get(a.node.name()), a.nextState);
                 store.convert(address(a.key), a.epoch, next, a.state.codeGeneration());
                 a.state = next;
+                counts.get(a.node.name()).converted.incrementAndGet();
             }
             a.converting.complete(a.conversion == null ? Outcome.NOTHING_TO_DO : Outcome.CONVERTED);
             a.running = false;
@@ -561,7 +580,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 String id = mail.deliveryId() + "/" + outgoing.size();
                 outgoing.add(new DurableActorStore.Outbound(id, id, encode(value)));
             }
+            boolean foreign = !a.state.codeGeneration().equals(schemas.get(a.node.name()));
             save(a, mail, schemas.get(a.node.name()), a.nextState, outgoing);
+            Counts done = counts.get(a.node.name());
+            done.saved.incrementAndGet();
+            if (foreign) done.converted.incrementAndGet();
             a.outputs.clear();
             a.running = false;
             for (DurableActorStore.Outbound output : outgoing) deliver(a, output);
@@ -599,7 +622,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private void stopKey(Shard s, Active a, String reason) {
         if (a.converting != null) a.converting.complete(Outcome.STOPPED);
         retire(s, a);
-        s.stopped.put(a.key, reason);
+        s.stopped.put(a.key, new Stop(a.node.name(), reason));
+        counts.get(a.node.name()).stopped.incrementAndGet();
         if (s.move != null) finishMoveIfQuiet(s);
     }
 
@@ -666,7 +690,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         Shard s = shards[shardOf(key)];
         CompletableFuture<KeyStatus> done = new CompletableFuture<>();
         s.execute(() -> done.complete(s.active.containsKey(key) ? new KeyStatus(KeyState.ACTIVE, "")
-                : s.stopped.containsKey(key) ? new KeyStatus(KeyState.STOPPED, s.stopped.get(key))
+                : s.stopped.containsKey(key) ? new KeyStatus(KeyState.STOPPED, s.stopped.get(key).reason())
                 : new KeyStatus(KeyState.IDLE, "")));
         return done;
     }
@@ -694,6 +718,36 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             if (store.exists(address(key))) activate(s, key);
             return CompletableFuture.completedFuture(Status.OK);
         });
+    }
+
+    /**
+     * Run the stopped keys again that stopped on this node, each on its shard's
+     * current owner. Meant for after a move to another version.
+     *
+     * @return how many there were
+     */
+    public CompletableFuture<Integer> retryStopped(String node) {
+        node(node);
+        AtomicLong retried = new AtomicLong();
+        List<CompletableFuture<Status>> all = new ArrayList<>();
+        for (Shard s : shards) all.add(onLane(s, Status.CLOSED, () -> {
+            List<String> keys = new ArrayList<>();
+            s.stopped.forEach((key, stop) -> { if (stop.node().equals(node)) keys.add(key); });
+            for (String key : keys) {
+                s.stopped.remove(key);
+                activate(s, key);
+            }
+            retried.addAndGet(keys.size());
+            return CompletableFuture.completedFuture(Status.OK);
+        }));
+        return CompletableFuture.allOf(all.toArray(CompletableFuture[]::new)).thenApply(done -> retried.intValue());
+    }
+
+    public int shardCount() { return shards.length; }
+
+    public NodeStats stats(String node) {
+        Counts c = counts.get(node(node).name());
+        return new NodeStats(c.saved.get(), c.stopped.get(), c.converted.get());
     }
 
     /**
