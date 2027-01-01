@@ -141,8 +141,9 @@ public final class OresContext implements AutoCloseable {
             Object host = env.asHostObject(value);
             if (host instanceof ChannelRuntime.Channel<?>
                     || host instanceof OresFuture<?>
-                    || host instanceof CompletionStage<?>) {
-                // Either may later deliver a guard acquired by host code.
+                    || host instanceof CompletionStage<?>
+                    || host instanceof java.util.concurrent.Future<?>) {
+                // Any of these may later deliver a guard acquired by host code.
                 recordMutexUse();
                 return host;
             }
