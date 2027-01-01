@@ -34,6 +34,7 @@ public final class IsolateSuite {
             FilesSuite.runAll(Path.of(library), Path.of(folder));
             HttpSuite.runAll(Path.of(library), Path.of(folder));
             UpgradeSuite.main(new String[] {library, folder});
+            DeploySuite.main(new String[] {library, folder});
             return result;
         } catch (Throwable thrown) {
             thrown.printStackTrace();
@@ -110,6 +111,7 @@ public final class IsolateSuite {
             FilesSuite.runAll(Path.of(args[1]), Path.of(args[5]));
             HttpSuite.runAll(Path.of(args[1]), Path.of(args[5]));
             UpgradeSuite.main(new String[] {args[1], args[5]});
+            DeploySuite.main(new String[] {args[1], args[5]});
         }
         System.out.println(bad.get() == 0 ? "ISOLATE_SUITE_PASS: " + count + " isolates" : "ISOLATE_SUITE_FAIL: " + bad);
         System.exit(bad.get() == 0 ? 0 : 1);
