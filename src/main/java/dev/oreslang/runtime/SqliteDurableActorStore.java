@@ -95,6 +95,40 @@ public final class SqliteDurableActorStore implements DurableActorStore, AutoClo
         }
     }
 
+    @Override public synchronized List<SavedStates> savedStates(String tenantId, String workflowId, String runId) {
+        return summary("""
+                SELECT a.code_generation, g.actors, a.state FROM durable_actors a JOIN (
+                  SELECT max(rowid) AS id, count(*) AS actors FROM durable_actors
+                  WHERE tenant=? AND workflow=? AND run=? GROUP BY code_generation) g ON a.rowid=g.id
+                ORDER BY a.code_generation""", tenantId, workflowId, runId,
+                r -> new SavedStates(r.getString(1), r.getLong(2), r.getBytes(3)));
+    }
+
+    @Override public synchronized List<WaitingMessages> waitingMessages(String tenantId, String workflowId, String runId) {
+        return summary("""
+                SELECT count(*), max(payload) FROM durable_inbox
+                WHERE tenant=? AND workflow=? AND run=? AND consumed=0 GROUP BY substr(payload,1,1)
+                ORDER BY substr(payload,1,1)""", tenantId, workflowId, runId,
+                r -> new WaitingMessages(r.getLong(1), r.getBytes(2)));
+    }
+
+    private interface Row<T> { T read(ResultSet r) throws SQLException; }
+
+    private <T> List<T> summary(String sql, String tenantId, String workflowId, String runId, Row<T> row) {
+        try (PreparedStatement q = db.prepareStatement(sql)) {
+            q.setString(1, tenantId);
+            q.setString(2, workflowId);
+            q.setString(3, runId);
+            List<T> rows = new ArrayList<>();
+            try (ResultSet r = q.executeQuery()) {
+                while (r.next()) rows.add(row.read(r));
+            }
+            return rows;
+        } catch (SQLException failure) {
+            throw new IllegalStateException("SQLite durable actor summary failed", failure);
+        }
+    }
+
     @Override public synchronized boolean bootstrap(Address a, Snapshot initial) {
         if (initial.stateVersion() != 0) throw new IllegalArgumentException("initial state version must be zero");
         byte[] state = checked(initial.encodedState());

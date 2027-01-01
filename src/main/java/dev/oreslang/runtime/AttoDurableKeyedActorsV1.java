@@ -236,14 +236,80 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, nodes.get(i % nodes.size()).name());
     }
 
+    /**
+     * Actors saved with one state schema.
+     *
+     * @param descriptor the schema's fields, or empty if they cannot be read
+     * @param problem why the checked version would stop these actors, or null
+     */
+    public record SavedVersion(String descriptor, long actors, String problem) { }
+
+    /** @param problem why the checked version would stop on these messages, or null */
+    public record WaitingType(String type, long messages, String problem) { }
+
+    public record UpgradeCheck(List<SavedVersion> states, List<WaitingType> messages) {
+        /** No actor would stop because of its version. */
+        public boolean ok() {
+            return states.stream().allMatch(s -> s.problem() == null)
+                    && messages.stream().allMatch(m -> m.problem() == null);
+        }
+    }
+
+    /**
+     * What a version would do with the actors in storage, before it runs there.
+     * It only reads, and the current version may keep running meanwhile.
+     *
+     * <p>It compares schemas and message types, not each actor's values: a
+     * migration block can still fail on some of them, for instance by overflow,
+     * and damaged data is found only when it is used.</p>
+     *
+     * @param newer as in the constructor, or null
+     */
+    public static UpgradeCheck check(DurableActorStore store, String tenant, String domain, String actorType,
+                                     ActorRuntime.ActorCodeExecutor version, ActorRuntime.ActorCodeExecutor newer) {
+        List<SavedVersion> states = new ArrayList<>();
+        for (DurableActorStore.SavedStates saved : store.savedStates(tenant, domain, actorType)) {
+            String descriptor = "";
+            String problem = null;
+            try {
+                descriptor = version.checkpointStateDescriptor(actorType, saved.sample());
+                conversion(actorType, saved.codeGeneration(), saved.sample(), version, newer);
+            } catch (RuntimeException failure) {
+                problem = failure.getMessage();
+            }
+            states.add(new SavedVersion(descriptor, saved.actors(), problem));
+        }
+        List<WaitingType> messages = new ArrayList<>();
+        for (DurableActorStore.WaitingMessages waiting : store.waitingMessages(tenant, domain, actorType)) {
+            String type = "unknown";
+            String problem = "unknown message type";
+            try {
+                Object message = decode(waiting.greatest());
+                type = switch (message) {
+                    case String text -> "String";
+                    case Long number -> "int";
+                    case Double number -> "double";
+                    default -> "bool";
+                };
+                problem = version.acceptsMessage(actorType, message) ? null : "not received by this version";
+            } catch (RuntimeException unreadable) {
+                // Reported as unknown.
+            }
+            messages.add(new WaitingType(type, waiting.messages(), problem));
+        }
+        return new UpgradeCheck(List.copyOf(states), List.copyOf(messages));
+    }
+
     private static String schema(ActorRuntime.SourceUpgradeIdentity code) { return "state:" + code.stateSchemaSha256(); }
 
-    /** Null if this version can read the state as it is. */
-    private Conversion conversion(DurableActorStore.Snapshot saved) {
-        if (saved.codeGeneration().equals(schema)) return null;
+    /** Null if {@code version} can read the state as it is. */
+    private static Conversion conversion(String actorType, String savedSchema, byte[] state,
+                                         ActorRuntime.ActorCodeExecutor version, ActorRuntime.ActorCodeExecutor newer) {
+        ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
+        if (savedSchema.equals(schema(code))) return null;
         ActorRuntime.SourceUpgradeIdentity later = newer == null ? null : newer.upgradeIdentity(actorType);
-        if (later != null && !saved.codeGeneration().equals(schema(later))) later = null;
-        String from = nodes.values().iterator().next().executor().checkpointStateDescriptor(actorType, saved.encodedState());
+        if (later != null && !savedSchema.equals(schema(later))) later = null;
+        String from = version.checkpointStateDescriptor(actorType, state);
         String problem = ActorRuntime.SourceUpgradeIdentity.stateIncompatibility(
                 from, later == null ? Set.of() : later.downgradesTo(), code);
         if (problem != null)
@@ -347,7 +413,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 store.hibernate(address(key), a.epoch);
                 return;
             }
-            a.conversion = conversion(a.state);
+            a.conversion = conversion(actorType, a.state.codeGeneration(), a.state.encodedState(), a.node.executor(), newer);
             a.ref = a.node.actors().spawnCodeActor(kind, policy, new Turns(a), actorType);
         } catch (RuntimeException failure) {
             stopKey(s, a, failure.toString());

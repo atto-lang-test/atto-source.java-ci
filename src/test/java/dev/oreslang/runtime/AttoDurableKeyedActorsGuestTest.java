@@ -476,6 +476,56 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("k", "m2/0=1");
     }
 
+    private AttoDurableKeyedActorsV1.UpgradeCheck check(String source, String newer) throws Exception {
+        List<Context> contexts = new ArrayList<>();
+        try (SqliteDurableActorStore store = SqliteDurableActorStore.open(folder.resolve("actors.db"))) {
+            return AttoDurableKeyedActorsV1.check(store, "tenant", "test", "Counter", link(contexts, "new", source).executor(),
+                    newer == null ? null : link(contexts, "newer", newer).executor());
+        } finally {
+            for (Context context : contexts) context.close(true);
+        }
+    }
+
+    @Test void aVersionIsCheckedAgainstStorageBeforeItRuns() throws Exception {
+        assertTrue(check(COUNTER, null).ok());  // nothing stored
+        String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
+        try (Host h = new Host()) {
+            for (String key : List.of("a", "b", "c")) {
+                h.tell(key, "m1", 1L);
+                h.awaitOut(key, "m1/0=1");
+            }
+            h.tell("c", "m2", 0L);              // crashes, and stays stored with the one after it
+            h.awaitStopped("c");
+            h.tell("c", "m3", 3L);
+
+            // The old version is still running while the new ones are checked.
+            var good = check(RENAMED, null);
+            assertTrue(good.ok(), good.toString());
+            assertEquals(3, good.states().getFirst().actors());
+            assertTrue(good.states().getFirst().descriptor().contains(":count:int:"), good.toString());
+            assertEquals(List.of(new AttoDurableKeyedActorsV1.WaitingType("int", 2, null)), good.messages());
+
+            var noWay = check(COUNTER.replace("count", "total"), null);
+            assertFalse(noWay.ok());
+            assertTrue(noWay.states().getFirst().problem().contains("removed field count"), noWay.toString());
+
+            var otherMail = check(text, null);
+            assertNull(otherMail.states().getFirst().problem());
+            assertEquals(List.of(new AttoDurableKeyedActorsV1.WaitingType("int", 2, "not received by this version")), otherMail.messages());
+            assertFalse(otherMail.ok());
+
+            h.tell("a", "m2", 2L);
+            h.awaitOut("a", "m1/0=1", "m2/0=3"); // the check took nothing over
+        }
+        open.clear();
+        run(RENAMED, null, "b", 2, 3, 2);
+        var back = check(COUNTER, null);
+        assertEquals(2, back.states().size());
+        assertEquals(List.of(1L), back.states().stream().filter(s -> s.problem() != null)
+                .map(AttoDurableKeyedActorsV1.SavedVersion::actors).toList());
+        assertTrue(check(COUNTER, RENAMED).ok());
+    }
+
     /** Sends 1, waits, then adds the message. */
     private static final String WAITING = COUNTER.replace("receive(", "susp receive(")
             .replace("let int i =", "self.send(1); await process.sleep_async(100); let int i =");

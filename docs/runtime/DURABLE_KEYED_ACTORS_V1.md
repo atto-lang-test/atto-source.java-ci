@@ -83,7 +83,20 @@ A key whose state cannot be converted stops, with the reason, and its data stays
 as it is. The same happens if its next message, accepted by another version, is
 of a type that this version does not receive. `tell` refuses such a message.
 
-`PostgresDurableActorStore` refuses to save a converted state.
+Before deploying, `check` lists every state schema in storage with its number of
+actors, and every type of waiting message, and says which of them the new
+version would stop on. It only reads, so the current version can keep running:
+
+```java
+var check = AttoDurableKeyedActorsV1.check(store, tenant, domain, actorType, newVersion, null);
+if (!check.ok()) throw new IllegalStateException("not deployed: " + check);
+```
+
+To check going back, pass the earlier version and the later one as `newer`. The
+check compares schemas and types, not the values of each actor: a block can
+still fail on some of them.
+
+`PostgresDurableActorStore` refuses to save a converted state and does not support `check`.
 
 ## Storage
 
