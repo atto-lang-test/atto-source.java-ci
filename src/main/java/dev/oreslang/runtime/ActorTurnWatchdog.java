@@ -83,6 +83,17 @@ final class ActorTurnWatchdog {
 
     private static void monitorLoop() {
         for (;;) {
+            if (Thread.interrupted()) {
+                // Only an isolate being torn down interrupts this thread, and it
+                // waits for the thread to end. Parking would return at once and
+                // spin. A later lease starts a new monitor.
+                synchronized (START_LOCK) {
+                    if (monitor == Thread.currentThread()) monitor = null;
+                }
+                if (ACTIVE.isEmpty()) return;
+                startMonitor();
+                return;
+            }
             if (ACTIVE.isEmpty()) {
                 idle = true;
                 if (ACTIVE.isEmpty()) LockSupport.parkNanos(IDLE_PARK_NANOS);
