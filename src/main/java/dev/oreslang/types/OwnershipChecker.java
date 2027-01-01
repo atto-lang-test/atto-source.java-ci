@@ -673,9 +673,11 @@ public final class OwnershipChecker {
         currentAsyncGenerator = fn.generator() && (fn.async() || fn.suspends());
         Object previousParkingCallable = currentParkingCallable;
         currentParkingCallable = fn;
+        sendableGenerics = Ast.GenericParameter.sendableNames(fn.genericSpecs());
         try {
             checkBlock(fn.body(), scope, fn.returnType());
         } finally {
+            sendableGenerics = Set.of();
             currentAsyncGenerator = previousAsyncGenerator;
             currentParkingCallable = previousParkingCallable;
             scope.close();
@@ -8417,6 +8419,12 @@ public final class OwnershipChecker {
         return plain ? fn : null;
     }
 
+    /** The declared result of calling one ordinary function, or the inference marker. */
+    private Ast.TypeRef plainCallResult(Ast.CallExpr call, Scope scope) {
+        Ast.FunctionDecl callee = selectedPlainFunction(call.callee(), scope);
+        return callee == null || callee.returnType() == null ? Ast.TypeRef.inferred() : callee.returnType();
+    }
+
     private Ast.TypeRef namedCallableType(Ast.Expr expression, Scope scope) {
         Ast.FunctionDecl fn = selectedPlainFunction(expression, scope);
         if (fn == null || fn.returnType() == null) return Ast.TypeRef.inferred();
@@ -8449,8 +8457,7 @@ public final class OwnershipChecker {
         if (result == null && lambda.expressionBody() != null) {
             result = syntacticType(lambda.expressionBody(), body);
             if (result.name().equals("$infer$") && lambda.expressionBody() instanceof Ast.CallExpr inner) {
-                Ast.FunctionDecl callee = selectedPlainFunction(inner.callee(), body);
-                if (callee != null && callee.returnType() != null) result = callee.returnType();
+                result = plainCallResult(inner, body);
             }
         }
         if (result != null) {
@@ -8494,8 +8501,19 @@ public final class OwnershipChecker {
                 && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance);
         for (int i = 0; i < Math.min(parameters.size(), actualTypes.size()); i++) {
             Ast.TypeRef actual = actualTypes.get(i);
-            if (positional && actual.name().equals("$infer$")) {
-                actual = namedCallableType(call.arguments().get(i), scope);
+            if (positional) {
+                Ast.Expr argument = call.arguments().get(i);
+                Ast.TypeRef formal = parameters.get(i).type();
+                if (argument instanceof Ast.ListExpr list && !list.elements().isEmpty()
+                        && Set.of("Array", "List").contains(formal.name())) {
+                    // A literal is whichever list type its parameter names.
+                    Ast.Expr first = list.elements().getFirst();
+                    actual = new Ast.TypeRef(formal.name(), List.of(first instanceof Ast.CallExpr inner
+                            ? plainCallResult(inner, scope) : syntacticType(first, scope)), false);
+                } else if (actual.name().equals("$infer$")) {
+                    actual = argument instanceof Ast.CallExpr inner
+                            ? plainCallResult(inner, scope) : namedCallableType(argument, scope);
+                }
             }
             inferGenericBindings(parameters.get(i).type(), actual, genericNames, bindings, fixed);
         }
@@ -8995,6 +9013,9 @@ public final class OwnershipChecker {
      * the await graph is VM-wide, and Future is affine so Task capture uses
      * MOVE rather than duplicating cancellation/consumer authority.
      */
+    /** Generic parameters of the function being checked that are bounded by Sendable. */
+    private Set<String> sendableGenerics = Set.of();
+
     private boolean forbiddenTaskCapability(Ast.TypeRef type) {
         // TraceContext is safe to inherit; the mutable lexical span HANDLE is
         // not a Send capability even when its underlying IDs are immutable.
@@ -9119,6 +9140,11 @@ public final class OwnershipChecker {
         }
 
         String name = type.name();
+        // A `T: Sendable` parameter shadows any class or alias called T. It
+        // may move, and nothing more is known about it.
+        if (type.arguments().isEmpty() && sendableGenerics.contains(name)) {
+            return new AutoTraitRules.Capabilities(true, false, false);
+        }
         if (hasLocalTypeAliasNamed(name)) return none;
         Ast.ClassDecl declaredClass = findClass(name);
         if (declaredClass != null && java.util.Set.of(
