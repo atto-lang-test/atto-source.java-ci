@@ -55,10 +55,8 @@ final class ActorRetirementVectorV1Test {
     static {
         EXPECTED.put("clean-stop-retires", CONFORMS);
         EXPECTED.put("panic-retires-from-ledger", CONFORMS);
-        EXPECTED.put("pinned-deadline-quarantines-then-retires",
-                "GAP at deadline quarantines and publishes cleanup_incomplete 0.0");
-        EXPECTED.put("restart-beside-quarantined-predecessor",
-                "GAP at deadline quarantines and publishes cleanup_incomplete 0.0");
+        EXPECTED.put("pinned-deadline-quarantines-then-retires", CONFORMS);
+        EXPECTED.put("restart-beside-quarantined-predecessor", CONFORMS);
         EXPECTED.put("restart-waits-for-physical-under-tight-budget", CONFORMS);
         EXPECTED.put("queued-mail-carries-over", "GAP at expected outcome");
         EXPECTED.put("queued-mail-abandoned-at-end", "GAP at expected outcome");
@@ -70,8 +68,7 @@ final class ActorRetirementVectorV1Test {
         EXPECTED.put("negative-timeout-frees-pinned", CONFORMS);
         EXPECTED.put("negative-notice-before-cleanup", CONFORMS);
         EXPECTED.put("negative-mail-dropped-at-retirement", "GAP at send to instance 0");
-        EXPECTED.put("negative-restart-ignores-retiring-charge",
-                "GAP at deadline quarantines and publishes cleanup_incomplete 0.0");
+        EXPECTED.put("negative-restart-ignores-retiring-charge", CONFORMS);
         EXPECTED.put("negative-subtree-needs-supervisor", "GAP at send to instance 0");
     }
 
@@ -331,10 +328,13 @@ final class ActorRetirementVectorV1Test {
                         IsolatePolicy.developer(), restarts ? Restart.PERMANENT : Restart.TEMPORARY,
                         workers[slot], "Worker"));
             }
+            // That trace holds cleanup open to look for an early notice, so its limit must not pass.
+            boolean holdsCleanup = trace.id().equals("negative-notice-before-cleanup");
             supervisor = runtime.spawnShared(SupervisorStrategy.<String>supervisor(Mode.ONE_FOR_ONE, 5,
-                    Duration.ofMinutes(1), specs, children, RETIREMENT_LIMIT));
+                    Duration.ofMinutes(1), specs, children,
+                    holdsCleanup ? Duration.ofSeconds(30) : RETIREMENT_LIMIT));
             supervisor.ready().get(5, TimeUnit.SECONDS);
-            if (trace.actions().size() == 2 && trace.actions().get(1).startsWith("runtime publishes")) {
+            if (holdsCleanup) {
                 runtime.setActorExitHook(domain -> {
                     cleanupEntered.countDown();
                     try {
@@ -411,10 +411,13 @@ final class ActorRetirementVectorV1Test {
                     need(within(5_000, () -> notices() == 1), "no notice");
                     need(actor.heap.closed() && actor.slice.closed(), "notice before the memory was released");
                 }
-                case "deadline quarantines and publishes cleanup_incomplete" ->
-                        need(within(ABSENCE_MILLIS, () -> notices() == 1), "the supervisor is not told about a "
-                                + "crashed child while it is pinned (waited " + ABSENCE_MILLIS + " ms, limit "
-                                + RETIREMENT_LIMIT.toMillis() + " ms)");
+                case "deadline quarantines and publishes cleanup_incomplete" -> {
+                    long charged = actor.slice.usedBytes();
+                    need(within(5_000, () -> children.incompleteCleanups() == 1),
+                            "the supervisor is not told about a crashed child while it is pinned");
+                    need(!actor.retired() && charged > 0 && actor.memoryHeld(charged),
+                            "the deadline released pinned memory");
+                }
                 default -> throw new AssertionError("unmapped action: " + action);
             }
         }
