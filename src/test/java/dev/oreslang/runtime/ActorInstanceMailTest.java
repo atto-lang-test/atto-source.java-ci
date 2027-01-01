@@ -138,6 +138,30 @@ final class ActorInstanceMailTest {
         }
     }
 
+    /** Held mail has no place for a reply, so the sender is told instead of waiting for ever. */
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void aQueuedRequestFailsAtOnceAndItsNeighboursAreCarried() throws Exception {
+        Children children = new Children();
+        try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
+            supervise(runtime, Mode.ONE_FOR_ONE, 5, children,
+                    spec("a", ActorRuntime.ActorKind.SHARED, Restart.PERMANENT));
+            var a = instance(children, "a");
+            a.send("hold-fail");
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            a.send("m0");
+            var reply = runtime.sourceRequest((ActorRuntime.ActorRef) a.current().orElseThrow(), "ask");
+            a.send("m1");
+            assertFalse(reply.isDone());
+            letGo.countDown();
+            assertFalse(reply.get(10, TimeUnit.SECONDS).ok());
+            await(() -> STARTED.size() == 3, "the carried mail");
+            assertEquals(List.of("hold-fail", "m0", "m1"), List.copyOf(STARTED));
+            assertEquals(1, a.abandonedMail());
+            assertEquals(1, children.abandonedMail());
+        }
+    }
+
     @Test
     void mailOfAChildThatIsNotReplacedIsCountedAndItsMemoryReturned() throws Exception {
         Children children = new Children();
