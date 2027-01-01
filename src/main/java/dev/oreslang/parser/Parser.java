@@ -4147,7 +4147,7 @@ public final class Parser {
         do {
             Token at = peek();
             String type = dev.oreslang.ast.ActorMigration.fieldType(parseTypeRef());
-            if (type == null) throw error(at, title + ": state fields are int, bool or String here");
+            if (type == null) throw error(at, title + ": state fields are int, bool, String or an enum here");
             String name = consume(IDENT, "expected a field name").lexeme();
             if (!names.add(name)) throw error(previous(), title + ": duplicate field '" + name + "'");
             header.add(new dev.oreslang.ast.ActorMigration.Field(name, type));
@@ -4191,7 +4191,7 @@ public final class Parser {
         String title = dev.oreslang.ast.ActorMigration.title(block.reverse());
         List<dev.oreslang.ast.ActorMigration.Field> ownFields = dev.oreslang.ast.ActorMigration.fields(fields, sealed);
         if (ownFields == null || ownFields.isEmpty()) {
-            throw new IllegalArgumentException(title + ": the actor needs state fields of type int, bool or String");
+            throw new IllegalArgumentException(title + ": the actor needs state fields of type int, bool, String or an enum");
         }
         var ownSchema = dev.oreslang.ast.ActorMigration.schema(ownFields);
         var otherSchema = dev.oreslang.ast.ActorMigration.schema(block.header());
@@ -4200,7 +4200,8 @@ public final class Parser {
                     + ": these are the actor's own fields, so there is nothing to migrate");
         }
         if (block.from().equals(block.to()) || java.util.stream.Stream.of(block.from(), block.to())
-                .anyMatch(name -> ownSchema.containsKey(name) || otherSchema.containsKey(name))) {
+                .anyMatch(name -> name.equals("Integer") || ownSchema.containsKey(name) || otherSchema.containsKey(name)
+                        || ownSchema.containsValue(name) || otherSchema.containsValue(name))) {
             throw new IllegalArgumentException(title + ": the two binders need names of their own");
         }
         var source = block.reverse() ? ownFields : block.header();
@@ -11875,6 +11876,7 @@ public final class Parser {
         boolean mutableBorrow = check(MUT);
         if (mutableBorrow) advance();
         String operation = advance().lexeme();
+        if (operation.equals("move")) operation = "take";
         Token marker = consume(BANG, "expected '!' attached to ownership operation");
         if (operation.equals("copy") && check(BANG) && adjacent(marker, peek())) {
             advance();
@@ -11910,7 +11912,7 @@ public final class Parser {
             return false;
         }
         String verb = tokens.get(verbIndex).lexeme();
-        if (!verb.equals("copy") && !verb.equals("take")
+        if (!verb.equals("copy") && !verb.equals("take") && !verb.equals("move")
                 && !verb.equals("borrow") && !verb.equals("share")) return false;
         if (verbIndex + 1 >= tokens.size()) return false;
         Token marker = tokens.get(verbIndex + 1);
@@ -13010,6 +13012,9 @@ public final class Parser {
                 RootAggregate shape = rootAggregateShapes.get(name.name());
                 expr = parseObjectLiteral(shape.struct() ? Ast.ObjectKind.EXPLICIT_STRUCT : Ast.ObjectKind.RECORD,
                         shape.struct() ? shape.fields() : List.of());
+            } else if (expr instanceof Ast.MemberExpr enumCase && startsEnumPayload(enumCase)) {
+                // `Level.High { by: 1 }` is `Level.High({ by: 1 })`.
+                expr = new Ast.CallExpr(expr, List.of(parseAnonymousRecord(true)));
             } else if (expr instanceof Ast.NameExpr name
                     && check(LBRACE) && isLocalTypeName(name.name())) {
                 expr = parseLocalAggregateConstructor(name.name());
@@ -15997,6 +16002,13 @@ public final class Parser {
         Token.Type second = tokens.get(current + 2).type();
         return (first == COLON && second == IDENT)
                 || (first == IDENT && (second == COLON || second == EQUAL));
+    }
+
+    /** {@code Enum.Case { field:}. Whether the name is an enum case is the type checker's question. */
+    private boolean startsEnumPayload(Ast.MemberExpr member) {
+        return member.receiver() instanceof Ast.NameExpr owner && Character.isUpperCase(owner.name().charAt(0))
+                && Character.isUpperCase(member.member().charAt(0)) && check(LBRACE) && current + 2 < tokens.size()
+                && tokens.get(current + 1).type() == IDENT && tokens.get(current + 2).type() == COLON;
     }
 
     private Ast.ObjectExpr parseAnonymousRecord(boolean explicit) {
