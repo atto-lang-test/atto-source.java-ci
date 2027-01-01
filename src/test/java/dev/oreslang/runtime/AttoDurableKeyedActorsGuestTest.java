@@ -749,7 +749,7 @@ final class AttoDurableKeyedActorsGuestTest {
     @Test void aRolloutCancelledAtOnceLeavesNoShardBehind() throws Exception {
         Host h = new Host(COUNTER, RENAMED, 8, null);
         var all = new AttoDurableCanaryV1.Policy(List.of(10_000), 1, 10, 0, null);
-        for (int round = 0; round < 50; round++) {
+        for (int round = 0; round < Integer.getInteger("atto.durable.cancels", 500); round++) {
             var canary = new AttoDurableCanaryV1(h.table, List.of("b"), all, 1);
             canary.cancel();
             awaitRolledBack(canary, 2);

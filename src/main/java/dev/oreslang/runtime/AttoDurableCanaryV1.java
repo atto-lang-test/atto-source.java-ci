@@ -192,9 +192,11 @@ public final class AttoDurableCanaryV1 {
     }
 
     private CompletableFuture<Void> takeBack(int shard, Origin origin) {
+        // First this, then the owner: the other way round, a move that finishes in between would go unseen.
+        boolean ended = origin.move().isDone();
         var at = table.placement(shard);
         // The host may have moved it elsewhere, or the move may never have happened.
-        if (!candidates.contains(at.owner()) && origin.move().isDone()) return CompletableFuture.completedFuture(null);
+        if (!candidates.contains(at.owner()) && ended) return CompletableFuture.completedFuture(null);
         // If the move still waits, this ends it. If it finishes first, the epoch is stale and this looks again.
         return table.takeOver(shard, origin.node(), at.epoch()).thenCompose(result ->
                 result.status() == Status.STALE_EPOCH ? takeBack(shard, origin) : CompletableFuture.completedFuture(null));
