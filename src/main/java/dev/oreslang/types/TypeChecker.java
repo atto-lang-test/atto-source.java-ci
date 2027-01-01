@@ -6462,7 +6462,7 @@ public final class TypeChecker {
                     // A readonly structural view may still alias a writable owner.
                     if (runtime.operation().equals("share")
                             && operand instanceof Record record && record.readOnly()) {
-                        throw new IllegalArgumentException("rt share cannot publish a readonly record view");
+                        throw new IllegalArgumentException("share! cannot publish a readonly record view");
                     }
                     if (containsUnprovenAtomicCell(operand, 0)) {
                         throw new IllegalArgumentException(
