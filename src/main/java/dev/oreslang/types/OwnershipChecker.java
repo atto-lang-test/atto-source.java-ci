@@ -7874,8 +7874,9 @@ public final class OwnershipChecker {
                 }
             }
         }
+        // The name of a declared function is not an owner that the call could give up.
         if (param.receives() != null && !param.type().isBorrow() && kindOfType(param.type()) != ValueKind.COPY
-                && lendsPlace(arg)) {
+                && lendsPlace(arg) && selectedFunction(arg, scope, true) == null) {
             checkExpr(arg, scope, false);
             throw error(E_OWNERSHIP, callable + " argument " + position
                     + " is kept by the callable, so the call must give it up with take!");

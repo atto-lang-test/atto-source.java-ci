@@ -2383,6 +2383,34 @@ public final class TypeChecker {
      * whether the operand is ready: an immediate value and an unreachable
      * branch need {@code susp} as well.
      */
+    /**
+     * Whether every value of this type is an ordinary value, so that `await` is
+     * the identity on it. A type that may stand for a Future is not: a type
+     * parameter, Any, a complement, or a union with such an alternative.
+     */
+    private boolean isReadyValue(Type type) {
+        return switch (type) {
+            case Primitive primitive -> primitive != Primitive.VOID;
+            case Named named -> {
+                if (isAnyTop(named) || Set.of("Future", "TaskFuture", "ActorRef", "PipeHandle")
+                        .contains(named.name())) yield false;
+                Ast.ClassDecl klass = findClass(named.name());
+                yield (klass == null || klass.actorKind() == Ast.ActorKind.NONE)
+                        && hasFutureResult(named, new LinkedHashSet<>()) == null;
+            }
+            case SelfType receiver -> isReadyValue(receiver.bound());
+            case Borrow loan -> isReadyValue(loan.target());
+            case Union union -> union.options().stream().allMatch(this::isReadyValue);
+            case Record ignored -> true;
+            case Function ignored -> true;
+            case ListType ignored -> true;
+            case Tuple ignored -> true;
+            case Types.StringLiteral ignored -> true;
+            case Types.BoolLiteral ignored -> true;
+            default -> false;
+        };
+    }
+
     private void requireAwaitContext() {
         if (!currentMaySuspend)
             throw new IllegalArgumentException(insideMutexCallback
@@ -9849,18 +9877,23 @@ public final class TypeChecker {
                 actorClassForRef(actorRef);
                 return actorRef;
             }
-            // Immediate int values already use the non-suspending identity
-            // path in both guest evaluators. Canonical explicit `await f()` of a
-            // suspends callable already completes in this suspendable scope, so
-            // await is identity too. Anything else must be a Future.
-            if (!awaited.coreAdapter() && (awaitedType == Primitive.INT
-                    || (currentMaySuspend && awaited.expression() instanceof Ast.CallExpr call
-                        && !(call.callee() instanceof Ast.MemberExpr member
-                            && Set.of("cancel_task", "cooperate").contains(member.member()))))) {
-                return awaitedType;
+            // An ordinary value is already ready: await evaluates it once and
+            // gives it back (ready-or-future-v1). That includes the result of a
+            // direct call to a suspending callable, which the call completed.
+            boolean call = awaited.expression() instanceof Ast.CallExpr;
+            boolean control = awaited.expression() instanceof Ast.CallExpr target
+                    && target.callee() instanceof Ast.MemberExpr member
+                    && Set.of("cancel_task", "cooperate").contains(member.member());
+            if (!awaited.coreAdapter() && !control) {
+                if (isReadyValue(awaitedType)) {
+                    Ast.CheckedReadyAwait.record(awaited);
+                    return awaitedType;
+                }
+                if (call) return awaitedType;
             }
             throw new IllegalArgumentException(
-                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, or ActorRef<T>; got " + awaitedType);
+                    "E_AWAIT_TYPE: await requires Future<T>, TaskFuture<T>, HasFuture<T>, ActorRef<T>, "
+                            + "or an ordinary non-void value; got " + awaitedType);
         }
         if (expr instanceof Ast.ChannelOpExpr channelOp) {
             // A direct `writech stdio.out, v` / `readch stdio.in` names the endpoint without
