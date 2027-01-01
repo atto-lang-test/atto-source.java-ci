@@ -3909,6 +3909,11 @@ public final class TypeChecker {
                             + ".receive' must return " + (concurrency.unaryHttp() ? "HttpResponse" : "void"));
                 }
             }
+            Set<String> previousSendable = sendableGenerics;
+            if (method.suspends()) {
+                // Each call proves them: see requireSendableBindings.
+                sendableGenerics = generics;
+            }
             if (method.async()) {
                 validateAsyncBoundaryType(
                         returns,
@@ -3965,6 +3970,7 @@ public final class TypeChecker {
                 lexicalClassOrigin = previousLexicalClass;
                 currentMaySuspend = previousMaySuspend;
                 currentTaskHandoff = previousTaskHandoff;
+                sendableGenerics = previousSendable;
             }
             if (!method.isAbstract() && returns != Primitive.VOID && !definitelyReturns(method.body())) {
                 String label = method.isStatic() ? "static function" : "method";
@@ -8509,6 +8515,7 @@ public final class TypeChecker {
                             explicitGenericBindings(fn.genericParameters(), call.typeArguments(), generics, self, label),
                             label);
                     channelPayloadGenerics.recordCall(currentGenericCaller, fn, acceptedCallBindings, label);
+                    requireSendableBindings(fn.suspends(), label);
                     requireSuspendableCall(fn.suspends(), "static function '" + fn.name() + "'");
                     // Only the exact class identity can consume this direct
                     // target: a new code generation has different AST owners.
@@ -8566,7 +8573,7 @@ public final class TypeChecker {
                                         classFieldType(field.owner(), field.field()),
                                         classGenericBindings(field.owner(), field.ownerType()));
                                 if (sendableShape(fieldType) != null) {
-                                    fieldType = waitingCallee(fieldType, member.member());
+                                    fieldType = waitingCallee(fieldType, member.member(), generics);
                                 }
                                 if (!(fieldType instanceof Function fn)) {
                                     throw new IllegalArgumentException(
@@ -8645,6 +8652,7 @@ public final class TypeChecker {
                                 bindings,
                                 label);
                         channelPayloadGenerics.recordCall(currentGenericCaller, method, acceptedCallBindings, label);
+                        requireSendableBindings(method.suspends(), label);
                         // No sealed/final proof exists here. Record an open
                         // method slot, not a direct-call assertion. Runtime may
                         // skip the slot lookup only if the receiver's *actual*
@@ -8766,7 +8774,7 @@ public final class TypeChecker {
             }
             if (sendableShape(callee) != null) {
                 // The function may wait, and so may this call.
-                callee = waitingCallee(callee, calleeLabel(call.callee()));
+                callee = waitingCallee(callee, calleeLabel(call.callee()), generics);
             }
             if (!(callee instanceof Function fn)) {
                 // No static type decides this call, so it must not pass for an extension
@@ -13391,7 +13399,7 @@ public final class TypeChecker {
             return new ContinuationProof().admits(named.arguments().getFirst(), 0);
         }
         if (new ContinuationProof().admits(type, 0)) return true;
-        // A function, a value of a type parameter and an object that holds one stay in the caller's task.
+        // A function, and an object that holds one, stay in the caller's task.
         boolean previous = staysWithCaller;
         staysWithCaller = true;
         try {
@@ -13930,7 +13938,7 @@ public final class TypeChecker {
             if (bound == null || bound == type) {
                 // Every call already proved a `T: Sendable` argument safe to move.
                 return new AutoTraitRules.Capabilities(
-                        staysWithCaller || sendableGenerics.contains(generic.name()), false, false);
+                        sendableGenerics.contains(generic.name()), false, false);
             }
             return inferBoundaryAutoTraits(bound, seen, genericBindings);
         }
@@ -19157,18 +19165,42 @@ public final class TypeChecker {
     }
 
     /** The function that a call of this value runs. The call may wait, so its caller must be able to. */
-    private Function waitingCallee(Type callee, String label) {
+    private Function waitingCallee(Type callee, String label, Set<String> generics) {
         if (!currentMaySuspend) {
             throw new IllegalArgumentException("E_SUSP_REQUIRED: calling the "
                     + (isSuspendingFunction(callee) ? "suspending" : "Sendable") + " function "
                     + label + " may wait; call it from a susp fnc or a task { }");
         }
+        if (isSuspendingFunction(callee)) requireSendableGenerics(callee, generics, "suspending function " + label);
         return sendableShape(callee);
     }
 
     /** `susp fnc(...) -> R`: one owner, and it may keep what any other lambda may keep. */
     private static boolean isSuspendingFunction(Type type) {
         return type instanceof Named named && named.name().equals("susp");
+    }
+
+    /**
+     * What waits may go on in another thread, so a value of a type parameter that it takes or returns
+     * needs the Sendable bound. Classes and methods cannot state it: see requireSendableBindings.
+     */
+    private void requireSendableGenerics(Type type, Set<String> generics, String what) {
+        for (String name : generics) {
+            if (!sendableGenerics.contains(name) && containsGenericNamed(type, Set.of(name))) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: a " + what + " takes or returns a value of type "
+                        + name + ", and may go on in another thread; declare <" + name + ": Sendable>");
+            }
+        }
+    }
+
+    /** Proves the type arguments of the class and the method that are called, because neither can state a bound. */
+    private void requireSendableBindings(boolean waits, String label) {
+        if (!waits) return;
+        for (Map.Entry<String, Type> binding : acceptedCallBindings.entrySet()) {
+            if (isSendSafe(binding.getValue(), new LinkedHashSet<>(), Map.of())) continue;
+            throw new IllegalArgumentException("E_GENERIC_BOUND: " + label + " may wait, so '" + binding.getKey()
+                    + "' must be Sendable; '" + binding.getValue() + "' cannot be handed to a task");
+        }
     }
 
     private static Type suspendingFunction(Function shape) {
@@ -19180,7 +19212,9 @@ public final class TypeChecker {
         if (expr instanceof Ast.LambdaExpr lambda && lambda.suspends()) {
             Ast.LambdaExpr written = lambda.suspendingAsWritten();
             suspendingValue = written;
-            return suspendingFunction((Function) typeOf(written, env, generics, self));
+            Type waiting = suspendingFunction((Function) typeOf(written, env, generics, self));
+            requireSendableGenerics(waiting, generics, "suspending lambda");
+            return waiting;
         }
         Ast.FunctionDecl fn = suspendingDesignator(expr, env);
         return fn == null ? null : suspendingFunction(trapFunctionType(fn, Set.of(), null));
@@ -19204,6 +19238,7 @@ public final class TypeChecker {
             Ast.LambdaExpr written = lambda.suspendingAsWritten();
             suspendingValue = written;
             validateLambdaAgainstExpected(written, sendableShape(expected), env, generics, self);
+            requireSendableGenerics(expected, generics, "suspending lambda");
             return expected;
         }
         Type named = suspendingValueType(expr, env, generics, self);

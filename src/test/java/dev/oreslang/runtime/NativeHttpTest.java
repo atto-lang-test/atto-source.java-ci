@@ -191,17 +191,16 @@ class NativeHttpTest {
             });
     }
 
-    @Test void suspendingDispatcherDoesNotAuthorizeOrdinaryReceiverLoan() {
-        String actor = """
+    @Test void suspendingDispatcherDoesNotAuthorizeWritingItsReceiver() {
+        String program = """
                 define class Dispatcher as
+                  let int seen = 0;
                   pub susp dispatch(take! HttpExchange mut request): void {
+                    %s
                     await request.respond(200, "text/plain", "ok");
                     return;
                   }
                 end
-                """;
-        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(actor));
-        var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(actor + """
                 pub susp fnc main(): void {
                   val server = http.listen("127.0.0.1", 0, 1, 1024, 1000);
                   val request = await server.accept();
@@ -209,7 +208,10 @@ class NativeHttpTest {
                   dispatcher.dispatch(take! request);
                   return;
                 }
-                """));
+                """;
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(program.formatted("")));
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(program.formatted("self.seen = self.seen + 1;")));
         assertTrue(failure.getMessage().contains("E_LOAN_SUSPEND"), failure::getMessage);
     }
 

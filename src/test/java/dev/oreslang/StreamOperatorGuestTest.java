@@ -506,7 +506,7 @@ final class StreamOperatorGuestTest {
                   val s = Stream.from_ch(ch).map(slow);
                 }
                 """));
-        assertTrue(e.getMessage().contains("cannot be used as a first-class callable"), e.getMessage());
+        assertTrue(e.getMessage().contains("its type is susp fnc"), e.getMessage());
     }
 
     /** Rejected: wrong callback parameter. */

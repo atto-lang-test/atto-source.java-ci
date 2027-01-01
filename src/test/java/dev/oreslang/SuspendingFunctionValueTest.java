@@ -72,7 +72,7 @@ final class SuspendingFunctionValueTest {
             " # val b = new Box(1); return await b.later() + b.get();",
             // A suspending function may take and return any function.
             "susp fnc twice((fnc(int) => int) f): int { sleep(1); return f(f(1)); } # return await twice(quick);",
-            "susp fnc both<T>((susp fnc(T) => T) f, T v): T { return await f(v); } # return await both<int>(slow, 1);",
+            "susp fnc both<T: Sendable>((susp fnc(T) => T) f, T v): T { return await f(v); } # return await both<int>(slow, 1);",
     })
     void accepted(String declarations, String body) {
         String code = program(declarations == null ? "" : declarations, body);
@@ -102,6 +102,13 @@ final class SuspendingFunctionValueTest {
             // What a lambda keeps has to be given to the function that makes it.
             "fnc bad(Box b): fnc() => int { return || : int -> b.get(); } # return 0; # cannot capture borrowed",
             "fnc bad(mut Box b): fnc() => int { return || : int -> b.get(); } # return 0; # cannot capture borrowed",
+            // What waits may go on in another thread, so a value of a type parameter has to be Sendable.
+            "susp fnc bad<T>((susp fnc(T) => T) f, T v): int { return 0; } # return 0; # unresolved generics",
+            "fnc bad<T>(): susp fnc(T) => T { return susp |T v| : T -> v; } # return 0; # declare <T: Sendable>",
+            "pub define class Cell<T> as pub susp fnc same(rebind T v): T { return v; } end "
+                    + "# val c = new Cell<Mutex<int>>(); val m = await c.same(new Mutex<int>(1)); return 0; # E_GENERIC_BOUND",
+            "pub define class Cell as pub susp fnc same<T>(rebind T v): T { return v; } end "
+                    + "# val c = new Cell(); val m = await c.same<Mutex<int>>(new Mutex<int>(1)); return 0; # E_GENERIC_BOUND",
             // A borrow that can write does not cross a wait.
             " # let mut Box b = new Box(1); await b.grow_later(); return b.get(); # E_LOAN_SUSPEND",
     })

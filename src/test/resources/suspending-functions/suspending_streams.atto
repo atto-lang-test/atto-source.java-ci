@@ -12,12 +12,12 @@ define module stream as
   end
   pub fnc yielded<T>(rebind T value): Step<T> { return new Step<T>(false, Some(take! value)); }
   pub fnc ended<T>(): Step<T> { return new Step<T>(true, None); }
-  pub fnc from_ch<T>(Channel<T> ch): Stream<T> {
+  pub fnc from_ch<T: Sendable>(Channel<T> ch): Stream<T> {
     return new Stream<T>(susp || : Step<T> -> {
       try { return yielded<T>(readch ch); } catch (e) { return ended<T>(); }
     });
   }
-  pub fnc map_stream<T, U>(rebind Stream<T> source, rebind (fnc(T) => U) f): Stream<U> {
+  pub fnc map_stream<T: Sendable, U: Sendable>(rebind Stream<T> source, rebind (fnc(T) => U) f): Stream<U> {
     return new Stream<U>(susp || : Step<U> -> {
       val step = await source.next();
       match step.item over
@@ -26,7 +26,7 @@ define module stream as
       end
     });
   }
-  pub fnc filter_stream<T>(rebind Stream<T> source, rebind (fnc(T) => bool) keep): Stream<T> {
+  pub fnc filter_stream<T: Sendable>(rebind Stream<T> source, rebind (fnc(T) => bool) keep): Stream<T> {
     return new Stream<T>(susp || : Step<T> -> {
       while true do
         val step = await source.next();
@@ -37,7 +37,7 @@ define module stream as
       done
     });
   }
-  pub fnc take_stream<T>(rebind Stream<T> source, int count): Stream<T> {
+  pub fnc take_stream<T: Sendable>(rebind Stream<T> source, int count): Stream<T> {
     let mut int left = count;
     return new Stream<T>(susp || : Step<T> -> {
       if left <= 0 do return ended<T>(); fi

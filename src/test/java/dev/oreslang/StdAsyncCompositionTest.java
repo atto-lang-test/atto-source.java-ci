@@ -749,7 +749,6 @@ final class StdAsyncCompositionTest {
         String lambda = "susp |int x| : int -> x + 1";
         for (String use : new String[] {
                 "const (fnc(int) => int) f = " + lambda + ";",
-                "const f = " + lambda + ";",
                 "stdio.stdout.write(apply(" + lambda + ", 1));",
                 "stdio.stdout.write([1].map(" + lambda + "));",
                 "const Option<int> o = Some(1); stdio.stdout.write(o.map(" + lambda + "));",
