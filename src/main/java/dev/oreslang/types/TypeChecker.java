@@ -6473,7 +6473,7 @@ public final class TypeChecker {
                     && asyncFactory.name().equals("Future")
                     && env.lookup("Future") == null
                     && switch (asyncCall.member()) {
-                        case "all_settled", "any", "map_limit", "parallel_limit" -> true;
+                        case "settle", "all_settled", "any", "map_limit", "parallel_limit" -> true;
                         default -> false;
                     }) {
                 String op = "Future." + asyncCall.member();
@@ -6493,6 +6493,24 @@ public final class TypeChecker {
                             : deref(typeOf(call.arguments().get(index), env, generics, self)));
                 }
                 switch (asyncCall.member()) {
+                    case "settle" -> {
+                        if (args.size() != 1) {
+                            throw new IllegalArgumentException(op + " expects exactly one Future value");
+                        }
+                        Type input = args.getFirst();
+                        Type value;
+                        if (input == Unknown.INSTANCE) {
+                            value = Unknown.INSTANCE;
+                        } else if (input instanceof Named named && named.name().equals("Future")
+                                && named.arguments().size() == 1) {
+                            value = named.arguments().getFirst();
+                        } else {
+                            throw new IllegalArgumentException(op + " expects Future<T>; got " + input
+                                    + ". A susp fnc call is direct-style; create Futures with task { }");
+                        }
+                        return new Named("Future", List.of(
+                                new Named("Result", List.of(value, Unknown.INSTANCE))));
+                    }
                     case "all_settled", "any" -> {
                         if (args.size() != 1) {
                             throw new IllegalArgumentException(op + " expects exactly one list of Future values");
