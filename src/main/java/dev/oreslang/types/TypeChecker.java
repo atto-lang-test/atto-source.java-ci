@@ -2032,9 +2032,11 @@ public final class TypeChecker {
                     "async actor callables require mailbox continuation lowering; use an ordinary async fnc or a mailbox actor");
         }
         boolean asyncGeneratorProtocol = fn.generator() && (fn.async() || fn.suspends());
-        if ((fn.async() || asyncGeneratorProtocol) && !fn.genericParameters().isEmpty()) {
+        sendableGenerics = Ast.GenericParameter.sendableNames(fn.genericSpecs());
+        if ((fn.async() || asyncGeneratorProtocol) && !sendableGenerics.containsAll(fn.genericParameters())) {
             throw new IllegalArgumentException(
-                    "generic continuation-backed callables require an explicit task-safe/sendable generic bound, which is not available yet");
+                    "generic continuation-backed callable '" + fn.name()
+                            + "' must bound every generic parameter, as in <T: Sendable>");
         }
 
         Set<String> generics = uniqueGenerics(
@@ -2129,6 +2131,7 @@ public final class TypeChecker {
         try {
             checkBlock(fn.body(), env, generics, returns, null);
         } finally {
+            sendableGenerics = Set.of();
             currentGenericCaller = null;
             currentFunction = previousFunction;
             strictCallableReturnSource = previousStrictReturnSource;
@@ -12184,6 +12187,9 @@ public final class TypeChecker {
         }
     }
 
+    /** Generic parameters of the function being checked that are bounded by Sendable. */
+    private Set<String> sendableGenerics = Set.of();
+
     private boolean isSendSafe(
             Type type,
             Set<Ast.ClassDecl> seen,
@@ -12198,7 +12204,9 @@ public final class TypeChecker {
         if (type instanceof Generic generic) {
             Type bound = genericBindings.get(generic.name());
             if (bound == null || bound == type) {
-                return new AutoTraitRules.Capabilities(false, false, false);
+                // Every call already proved a `T: Sendable` argument safe to move.
+                return new AutoTraitRules.Capabilities(
+                        sendableGenerics.contains(generic.name()), false, false);
             }
             return inferBoundaryAutoTraits(bound, seen, genericBindings);
         }
@@ -12236,8 +12244,11 @@ public final class TypeChecker {
 
         // A recursive nominal edge does not introduce a new unsafe capability
         // by itself; the outer traversal still checks every concrete field.
+        // Its type arguments may: Node<T> can hold a Node<Mutex<T>>.
         if (!seen.add(klass)) {
-            return new AutoTraitRules.Capabilities(true, false, false);
+            return new AutoTraitRules.Capabilities(named.arguments().stream()
+                    .allMatch(argument -> inferBoundaryAutoTraits(argument, seen, genericBindings).send()),
+                    false, false);
         }
 
         try {
@@ -12245,13 +12256,13 @@ public final class TypeChecker {
                 return new AutoTraitRules.Capabilities(false, false, false);
             }
 
-            Map<String, Type> classBindings = new HashMap<>(genericBindings);
+            // Substitute the class's own parameters once. Its fields are then in
+            // the caller's scope, where a parameter may have the same name.
+            Map<String, Type> classBindings = new HashMap<>();
             for (int i = 0; i < klass.genericParameters().size(); i++) {
                 classBindings.put(
                         klass.genericParameters().get(i),
-                        resolveSharedGeneric(
-                                named.arguments().get(i),
-                                genericBindings));
+                        named.arguments().get(i));
             }
 
             Type nominal = nominalClassType(klass);
@@ -12259,11 +12270,11 @@ public final class TypeChecker {
             boolean send = true;
 
             for (Ast.FieldDecl field : klass.fields()) {
-                Type fieldType = resolveSharedGeneric(
+                Type fieldType = substituteGenerics(
                         resolve(field.type(), classGenerics, nominal),
                         classBindings);
                 if (!inferBoundaryAutoTraits(
-                        fieldType, seen, classBindings).send()) {
+                        fieldType, seen, genericBindings).send()) {
                     send = false;
                     break;
                 }
@@ -12275,11 +12286,11 @@ public final class TypeChecker {
                             || parentRef.name().equals("List")) {
                         continue;
                     }
-                    Type parentType = resolveSharedGeneric(
+                    Type parentType = substituteGenerics(
                             resolve(parentRef, classGenerics, nominal),
                             classBindings);
                     if (!inferBoundaryAutoTraits(
-                            parentType, seen, classBindings).send()) {
+                            parentType, seen, genericBindings).send()) {
                         send = false;
                         break;
                     }
@@ -16977,6 +16988,13 @@ public final class TypeChecker {
                 type -> containsGenericNamed(type, unique),
                 label);
         GenericCallArguments.requireBound(genericNames, bindings, label);
+        for (Ast.GenericParameter spec : genericSpecs) {
+            if (spec.sendable() && !isSendSafe(bindings.get(spec.name()), new LinkedHashSet<>(), Map.of())) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: " + label + " requires generic '"
+                        + spec.name() + "' to be Sendable; '" + bindings.get(spec.name())
+                        + "' cannot be handed to a task");
+            }
+        }
         Set<String> unbound = new HashSet<>(unique);
         unbound.removeAll(bindings.keySet());
 

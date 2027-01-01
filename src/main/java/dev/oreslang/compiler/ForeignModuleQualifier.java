@@ -156,7 +156,7 @@ final class ForeignModuleQualifier {
         Ast.TypeRef defaultType = qualifyType(node.defaultType(), scope);
         if (defaultType == node.defaultType()) return node;
         return new Ast.GenericParameter(node.name(),
-                defaultType);
+                defaultType, node.bound());
     }
 
     private Ast.EffectSpec rewriteEffectSpec(Ast.EffectSpec node, Set<String> scope) {
