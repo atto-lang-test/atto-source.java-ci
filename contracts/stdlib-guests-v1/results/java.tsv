@@ -8,6 +8,7 @@ actor/policy	pass		df47d0510ee38fbb	4167889977167d47
 alloc/allocator	pass		cc7a940f95141c18	89844d10e59462e9
 alloc/arc	pass		48ca43ecc0b1f63b	3a3fc314be2c5a6e
 alloc/arena	pass		6e1870691d515e4b	1ee31b6ac2858321
+alloc/bitset	pass		13f986a88b1f7c22	4bc73baa714c0f43
 alloc/bounds	pass		ce7c526c96187170	85b75c556c38a1d1
 alloc/box	rejected	main.atto:33:22: error: external receiver must be a non-generic nominal actor	229c879730d63b1a	5f999c6c88a2717c
 alloc/byte_array	pass		046ce166ee93059f	1b34f323f0622c0e
@@ -16,12 +17,16 @@ alloc/callable	pass		e57ca6c17ae893d5	d8e90d89d47f8101
 alloc/dense_index	pass		2d0aa78fa96add50	f34fad4ef1c5f039
 alloc/deque	pass		0b710449d0caafaa	bc807940dbbfce69
 alloc/drop	pass		aca493b502a1b26f	a64b85317a31575e
+alloc/heap	pass		60f5eac0ffd4e12b	12ecfbca285ff7d0
 alloc/incremental/zset_int	pass		a2993c4d521efe0c	3ed2eeff1dc35379
 alloc/io_copy	pass		548704c3d7541934	f82d1a447a33d256
 alloc/layout_policy	pass		d69e0af626a69a2f	65d6fe74f84dcef0
 alloc/linked_list	pass		c5e953149689f4a6	bb42d8c9964eec2f
+alloc/map	pass		367c0dec9124d258	42a60964aa3f66bb
+alloc/net/http	pass		d26c28c21d4fe014	58ef81782bef4084
 alloc/net/udp_stream_budget	pass		f49b16b3793eb26b	fc07f919cd1f98e3
 alloc/option_with	pass		7286405cbcc65d69	6bcd7c70a84ba731
+alloc/path_lexical	fail	oreslang: java.util.concurrent.CompletionException: java.lang.IllegalArgumentException: method component_start returned OresFuture but declared TypeRef[name=int	dcde19734eda9a37	7c5d0ba89e353582
 alloc/perf_trace_buffer	pass		d6509af9dcc740cb	24cee99db5bf1a4f
 alloc/policy/arena_lifecycle	pass		e0b2941ef3158cd3	2ab2beffcbbdf695
 alloc/policy/vec	rejected	main.atto:18:17: error: external receiver must be a non-generic nominal actor	7c182624a62dc494	01bbd0acbb96d528
@@ -41,6 +46,7 @@ alloc/text_convert	pass		584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	pass		18fa78c0f6cb0a90	f32aa76af764d16f
 alloc/vec	pass		952292521875da97	66c806ba9ed7abb7
 alloc/weak	pass		18fc5a404617096c	1cf087f17df4733f
+core/aligned	pass		663916f107724282	849f14bb80984758
 core/arena_plan	pass		b45b6b17b04ba081	00f5b62bb67ba3a0
 core/ascii	pass		fe83b6df871f7b1b	234456582ac6434e
 core/atomic	pass		61b2d95f840d4917	88f52974c0979573
@@ -117,7 +123,7 @@ core/zorde	pass		b5321401a10fdb19	de6f0187a2717cd8
 core/zset_weights	pass		cf977fbbe7f25413	c178fa1afc6a1ddc
 std/assert	rejected	main.atto:1:1: error: E_GENERIC_BOUND: generic bound 'Eq' on 'T' is not supported; the only bound is Sendable	897f38ce6d7c10ed	7ae871b15a5e3c33
 std/buffer	pass		eedf0feb47f98443	3feb8fadae9d8e82
-std/collections	pass		4095952cd5b8d22f	aed3977fc5d08039
+std/collections	pass		4095952cd5b8d22f	9c972be9a4d5c477
 std/compute	pass		f1f4c6f4701f8d42	305cc7e1292d9655
 std/crypto	pass		f278e656faff2b74	a5c5782d42330e96
 std/crypto_envelope	pass		b0d3e72dc25941c0	59a2d8f662c66a23
