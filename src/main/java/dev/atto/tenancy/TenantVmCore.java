@@ -15,9 +15,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
-/** {@code TenantVmCApi.h}, version 4. */
+/** {@code TenantVmCApi.h}, version 6. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 4;
+    private static final int REQUIRED_API_VERSION = 6;
     private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80; // OresVmCLimits, OresVmCUsage
     private static TenantVmCore current;
 
@@ -27,7 +27,8 @@ final class TenantVmCore {
     private final MethodHandle hostFree, guestFree, vmFree, actorFree;
     private final MethodHandle queueNew, queueFree, queueClose, queueTake, start, turnEndFree;
     private final MethodHandle defaultLimits, usage;
-    private final MethodHandle typesRead, typesFree, toFrame, fromFrame;
+    private final MethodHandle typesRead, typesFree, toFrame, toFrameWith, fromFrame;
+    private final MethodHandle waitIdle, filesNew, filesFree, filesOpen;
 
     /** One process has one core, because the core owns the process's fault handlers. */
     static synchronized TenantVmCore use(Path path) {
@@ -74,7 +75,13 @@ final class TenantVmCore {
         typesRead = bind("types_read", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
         typesFree = bind("types_free", FunctionDescriptor.ofVoid(ADDRESS));
         toFrame = bind("to_frame", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS));
+        toFrameWith = bind("to_frame_with", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS));
         fromFrame = bind("from_frame", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS));
+        waitIdle = bind("wait_idle", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        filesNew = bind("files_new", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT));
+        filesFree = bind("files_free", FunctionDescriptor.ofVoid(ADDRESS));
+        filesOpen = bind("files_open", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
     }
 
     private MethodHandle bind(String name, FunctionDescriptor type) {
@@ -293,6 +300,68 @@ final class TenantVmCore {
             throw unexpected(thrown);
         } finally {
             types.release();
+        }
+    }
+
+    /** The same, and the JSON can name these actors. */
+    byte[] toFrame(Handle types, int kind, String type, byte[] json, Handle[] actors) {
+        types.acquire();
+        int held = 0;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment from = copy(json, arena), name = type == null ? MemorySegment.NULL : arena.allocateFrom(type);
+            MemorySegment list = arena.allocate(ADDRESS, Math.max(1, actors.length));
+            for (; held < actors.length; ++held) list.setAtIndex(ADDRESS, held, actors[held].acquire().raw);
+            return output(arena, (to, capacity, length) -> (int) toFrameWith.invokeExact(
+                    types.raw, kind, name, from, (long) json.length, list, actors.length, to, capacity, length));
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            while (held > 0) actors[--held].release();
+            types.release();
+        }
+    }
+
+    boolean waitIdle(Handle vm, int timeoutMs) {
+        vm.acquire();
+        try {
+            return TenantVmStatus.of((int) waitIdle.invokeExact(vm.host(), vm.raw, timeoutMs)) == TenantVmStatus.OK;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            vm.release();
+        }
+    }
+
+    Handle filesNew(Handle host, int threads) {
+        host.acquire(); // for the service
+        try {
+            return own((MemorySegment) filesNew.invokeExact(host.raw, threads), host, filesFree);
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    /** {@code texts} are those of {@code OresVmCFileGrant}, in its order, and a null is a NULL. */
+    Handle filesOpen(Handle files, Handle vm, int kind, Handle types, String[] texts, long maxWrittenBytes, TenantVmStatus[] status) {
+        final int whyCapacity = 512;
+        files.acquire();
+        types.acquire();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment code = arena.allocate(JAVA_INT), why = arena.allocate(whyCapacity);
+            MemorySegment grant = arena.allocate(8 * (texts.length + 1), 8);
+            for (int i = 0; i < texts.length; ++i) if (texts[i] != null) grant.setAtIndex(ADDRESS, i, arena.allocateFrom(texts[i]));
+            grant.setAtIndex(JAVA_LONG, texts.length, maxWrittenBytes);
+            vm.acquire(); // for the new actor
+            Handle actor = own((MemorySegment) filesOpen.invokeExact(files.raw, vm.raw, kind, types.raw, grant, code, why, whyCapacity), vm, actorFree);
+            status[0] = TenantVmStatus.of(code.get(JAVA_INT, 0));
+            String reason = why.getString(0);
+            if (actor == null && !reason.isEmpty()) throw new ValueRefusedException(reason);
+            return actor;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            types.release();
+            files.release();
         }
     }
 
