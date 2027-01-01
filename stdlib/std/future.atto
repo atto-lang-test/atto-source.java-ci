@@ -1,0 +1,96 @@
+// std/future: combining Futures that are already running.
+//
+// Contract: atto-spec language/std-async-composition-v1.md. Both operations only
+// observe. They never cancel or restart an input, and cancelling their result
+// leaves the inputs running.
+//
+// An input that fails or is cancelled has an outcome. A panic does not: it fails
+// the whole operation as soon as it is seen.
+//
+// A backend must supply task, channels, defer, Future.all, Future.settle and
+// flat_map, and must accept `T: Sendable`.
+define module future as
+  // Every input's own outcome, in input order: Ok(value), Err(error) or
+  // Err(#cancelled).
+  pub fnc all_settled<T>(List<Future<T>> inputs): Future<List<Result<T, Error>>> {
+    let mut List<Future<T>> rest = reversed<Future<T>>(take! inputs);
+    let mut List<Future<Result<T, Error>>> outcomes = [];
+    while (rest.length > 0) { outcomes.push(Future.settle(rest.pop().unwrap())); }
+    // Settling fails only if the input panicked, so this waits for all of them,
+    // or ends at the first panic.
+    return Future.all(outcomes);
+  }
+
+  // The first input to succeed. Cancelled if every input was cancelled, and
+  // fails if none succeeded for any other reason.
+  pub fnc any<T: Sendable>(List<Future<T>> inputs): Future<T> {
+    val int count = inputs.length;
+    if count == 0; do throw new Error("future.any requires at least one Future"); fi
+    // One slot per input, so a watcher never waits to report.
+    val Channel<T> won = Channel.new<T>(count);
+    let mut List<Future<T>> rest = reversed<Future<T>>(take! inputs);
+    let mut List<Future<int>> watchers = [];
+    while (rest.length > 0) { watchers.push(watch<T>(rest.pop().unwrap(), won)); }
+    val Future<int> cancelled = count_cancelled<T>(take! watchers, won);
+    // None means that every input was cancelled.
+    val Future<Option<T>> winner = task {
+      val Future<T> success = nb readch won;
+      val Result<T, Error> first = trap await success;
+      if first.is_ok(); do return Some(first.unwrap()); fi
+      // Nobody succeeded. Waiting here raises a panic if that is why.
+      val int gone = await cancelled;
+      if gone == count; do return None; fi
+      val int failed = count - gone;
+      throw new Error("future.any: none of " + count.to_string() + " inputs succeeded (" + failed.to_string()
+        + " failed, " + gone.to_string() + " cancelled)");
+    };
+    return winner.flat_map(|Option<T> value| : Future<T> -> {
+      if value.is_some(); do return ready<T>(value.unwrap()); fi
+      return cancelled_future<T>();
+    });
+  }
+
+  // Sends a success on. Returns 1 for a cancelled input and 0 for any other.
+  fnc watch<T: Sendable>(Future<T> input, Channel<T> won): Future<int> {
+    return task {
+      val Result<T, Error> outcome = await Future.settle(input);
+      if outcome.is_ok(); do
+        writech won, outcome.unwrap();
+        return 0;
+      fi
+      if outcome == Err(#cancelled); do return 1; fi
+      return 0;
+    };
+  }
+
+  // Closes `won` once every watcher is done, or one has panicked.
+  fnc count_cancelled<T: Sendable>(List<Future<int>> watchers, Channel<T> won): Future<int> {
+    return task {
+      defer won.close();
+      let mut int total = 0;
+      val List<int> counts = await Future.all(watchers);
+      for (const one of counts) { set total <- total + one; }
+      return total;
+    };
+  }
+
+  fnc ready<T: Sendable>(T value): Future<T> {
+    return task { return value; };
+  }
+
+  // The read never completes, so the task can only end by being cancelled.
+  fnc cancelled_future<T: Sendable>(): Future<T> {
+    val Channel<T> never = Channel.new<T>(1);
+    val Future<T> waiting = task { return readch never; };
+    waiting.cancel();
+    return waiting;
+  }
+
+  // pop() is the only way to move a Future out of a list, and it takes the last.
+  fnc reversed<T>(List<T> items): List<T> {
+    let mut List<T> rest = take! items;
+    let mut List<T> out = [];
+    while (rest.length > 0) { out.push(rest.pop().unwrap()); }
+    return out;
+  }
+end
