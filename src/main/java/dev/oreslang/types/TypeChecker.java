@@ -5622,7 +5622,7 @@ public final class TypeChecker {
                 if (fn.suspends()) {
                     throw new IllegalArgumentException(
                             "suspends function '" + fn.name()
-                            + "' cannot be used as a first-class callable until Fnc types encode suspension; "
+                            + "' may wait, so its type is susp fnc(...), which does not fit here; "
                             + "invoke it directly from an async or suspends callable");
                 }
                 if (!fn.genericParameters().isEmpty()) {
@@ -8865,7 +8865,7 @@ public final class TypeChecker {
                     if (moduleFunction.suspends()) {
                         throw new IllegalArgumentException(
                                 "suspends function '" + namespace.name() + "." + member.member()
-                                        + "' cannot be used as a first-class callable until Fnc types encode suspension; "
+                                        + "' may wait, so its type is susp fnc(...), which does not fit here; "
                                         + "invoke it directly from an async or suspends callable");
                     }
                     if (!moduleFunction.genericParameters().isEmpty()) {
@@ -13362,18 +13362,18 @@ public final class TypeChecker {
             return new ContinuationProof().admits(named.arguments().getFirst(), 0);
         }
         if (new ContinuationProof().admits(type, 0)) return true;
-        // A function, and an object that holds one, also stays in the caller's task.
-        boolean previous = functionsStayWithCaller;
-        functionsStayWithCaller = true;
+        // A function, a value of a type parameter and an object that holds one stay in the caller's task.
+        boolean previous = staysWithCaller;
+        staysWithCaller = true;
         try {
             return isSendSafe(type, new LinkedHashSet<>(), Map.of());
         } finally {
-            functionsStayWithCaller = previous;
+            staysWithCaller = previous;
         }
     }
 
-    /** Set while {@link #fitsContinuationFrame} looks at a type: a frame of the same task may hold functions. */
-    private boolean functionsStayWithCaller;
+    /** Set while {@link #fitsContinuationFrame} looks at a type: the value stays in the frames of one task. */
+    private boolean staysWithCaller;
 
     private final class ContinuationProof {
         private final Set<Ast.ClassDecl> visiting = new LinkedHashSet<>();
@@ -13901,7 +13901,7 @@ public final class TypeChecker {
             if (bound == null || bound == type) {
                 // Every call already proved a `T: Sendable` argument safe to move.
                 return new AutoTraitRules.Capabilities(
-                        sendableGenerics.contains(generic.name()), false, false);
+                        staysWithCaller || sendableGenerics.contains(generic.name()), false, false);
             }
             return inferBoundaryAutoTraits(bound, seen, genericBindings);
         }
@@ -13915,7 +13915,7 @@ public final class TypeChecker {
                     || nativeUdp.name().equals("UdpPacket"))) {
             return new AutoTraitRules.Capabilities(false, false, false);
         }
-        if (functionsStayWithCaller && (type instanceof Function || isSuspendingFunction(type))) {
+        if (staysWithCaller && (type instanceof Function || isSuspendingFunction(type))) {
             return new AutoTraitRules.Capabilities(true, false, false);
         }
         // Every argument was proven to hold only copied, task-safe captures.
