@@ -145,9 +145,8 @@ public final class NativeHttp implements AutoCloseable {
     }
 
     /** The actor has finished, its teardown has returned, and no carrier still runs its code. */
-    private boolean physicallyRetired(ActorRuntime.ActorRef<?> actor) {
-        // A drain can finish on an actor or scheduler turn, where awaitTermination is refused.
-        return actor.done().isDone() && actors().httpCarrierQuiescent(actor) && actor.physicallyRetired();
+    boolean physicallyRetired(ActorRuntime.ActorRef<?> actor) {
+        return actor.done().isDone() && actors().httpCarrierQuiescent(actor) && actor.retired();
     }
 
     /** Compiler-only sleep step, revoked by the originating task runner on cancellation/STOP. */

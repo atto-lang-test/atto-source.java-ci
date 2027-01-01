@@ -499,26 +499,6 @@ class NativeHttpTest {
         assertFalse(nestedLock.get());
     }
 
-    @org.junit.jupiter.api.Test
-    @org.junit.jupiter.api.Timeout(30)
-    void anActorTurnCanCheckThatAnotherActorHasRetired() throws Exception {
-        try (ActorRuntime runtime = new ActorRuntime()) {
-            ActorRuntime.ActorRef<String> worker = runtime.spawnShared(() -> (message, context) -> { });
-            assertFalse(worker.physicallyRetired());
-            worker.stop();
-            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
-            var answer = new java.util.concurrent.CompletableFuture<Boolean>();
-            ActorRuntime.ActorRef<String> observer = runtime.spawnShared(() -> (message, context) -> {
-                try {
-                    assertThrows(SecurityException.class, () -> worker.awaitTermination(0, TimeUnit.NANOSECONDS));
-                    answer.complete(worker.physicallyRetired());
-                } catch (Throwable problem) { answer.completeExceptionally(problem); }
-            });
-            observer.send("check");
-            assertTrue(answer.get(5, TimeUnit.SECONDS));
-        }
-    }
-
     @org.junit.jupiter.api.RepeatedTest(5)
     @org.junit.jupiter.api.Timeout(30)
     void pooledActorsReuseMailboxWithoutRetainingExchangeAdmission() throws Exception {
@@ -935,6 +915,23 @@ class NativeHttpTest {
         // persistent actor dies. Do not assert on an async stdout epilogue:
         // Context.eval may return before its final print is captured.
         assertFalse(output.isBlank(), "the listener must have published its port");
+    }
+
+    /** A guest shuts its listener down on a scheduler thread, which may never wait, not even for 0 ns. */
+    @Test
+    void aSchedulerThreadCanAskWhetherAWorkerIsGone() throws Exception {
+        try (var vm = OresVM.create(Runnable::run);
+             var actors = new ActorRuntime(IsolatePolicy.developer());
+             var http = new NativeHttp(actors)) {
+            ActorRuntime.ActorRef<Integer> worker = actors.spawnShared(() -> (message, context) -> { });
+            worker.ready().get(5, TimeUnit.SECONDS);
+            assertFalse(vm.rootScheduler().startSync(() -> http.physicallyRetired(worker)).get(5, TimeUnit.SECONDS));
+            worker.stop();
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!actors.httpCarrierQuiescent(worker) && System.nanoTime() - end < 0) Thread.onSpinWait();
+            assertTrue(vm.rootScheduler().startSync(() -> http.physicallyRetired(worker)).get(5, TimeUnit.SECONDS));
+        }
     }
 
     @org.junit.jupiter.api.RepeatedTest(4)
