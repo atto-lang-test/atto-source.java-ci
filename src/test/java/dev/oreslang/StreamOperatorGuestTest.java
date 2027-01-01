@@ -482,8 +482,7 @@ final class StreamOperatorGuestTest {
     void rejectsFuture() {
         PolyglotException e = assertThrows(PolyglotException.class, () -> run("""
                 fnc later(int x): Future<int> {
-                  let Future<int> t = task { return 1; };
-                  return t;
+                  return Future.completed(x);
                 }
                 pub susp fnc main(): void {
                   val Channel<int> ch = Channel.new<int>(16);
