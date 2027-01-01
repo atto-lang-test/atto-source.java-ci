@@ -430,7 +430,10 @@ public final class TreeShaker {
                 return new Ast.NewExpr(created.type(), arguments);
             }
             if (expression instanceof Ast.AwaitExpr awaited) {
-                return new Ast.AwaitExpr(substitute(awaited.expression(), substitutions, shadowed));
+                Ast.AwaitExpr rebuilt = new Ast.AwaitExpr(
+                        substitute(awaited.expression(), substitutions, shadowed), awaited.coreAdapter());
+                Ast.copyCheckedMetadata(awaited, rebuilt);
+                return rebuilt;
             }
             if (expression instanceof Ast.ListExpr list) {
                 List<Ast.Expr> elements = new ArrayList<>();
@@ -1057,7 +1060,10 @@ public final class TreeShaker {
                 return new Ast.NewExpr(created.type(), arguments);
             }
             if (expression instanceof Ast.AwaitExpr awaited) {
-                return new Ast.AwaitExpr(rewriteExpression(awaited.expression(), module, locals));
+                Ast.AwaitExpr rebuilt = new Ast.AwaitExpr(
+                        rewriteExpression(awaited.expression(), module, locals), awaited.coreAdapter());
+                Ast.copyCheckedMetadata(awaited, rebuilt);
+                return rebuilt;
             }
             if (expression instanceof Ast.TaskExpr task) {
                 return new Ast.TaskExpr(
