@@ -859,9 +859,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
         Provisioner(ActorRuntime.ActorCodeExecutor delegate) { super(delegate); }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
-            var state = delegate.initializeActor(type, context, startup);
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
+            var state = super.begin(type, context, start);
             initial = delegate.snapshotActorState(type, state, context);
             return state;
         }
@@ -878,8 +878,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             this.active = active;
         }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
             byte[] saved = active.state.encodedState();
             try {
                 Conversion conversion = active.conversion;
@@ -888,9 +888,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 if (conversion.downgrade() == null) {
                     state = delegate.migrateActorState(type, conversion.from(), saved, context);
                 } else {
-                    state = delegate.restoreActorState(type, conversion.downgrade().downgradeActorState(
-                            type, delegate.upgradeIdentity(type).stateDescriptor(), saved,
-                            ActorRuntime.underCodeOf(conversion.downgrade(), context)), context);
+                    byte[] restorable = ActorRuntime.underCodeOf(conversion.downgrade(), context, under ->
+                            conversion.downgrade().downgradeActorState(type, delegate.upgradeIdentity(type).stateDescriptor(), saved, under));
+                    state = delegate.restoreActorState(type, restorable, context);
                 }
                 if (active.converting != null) active.nextState = delegate.snapshotActorState(type, state, context);
                 return state;
