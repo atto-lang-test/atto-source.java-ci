@@ -529,12 +529,31 @@ public final class Ast {
      * {@code consuming} marks an explicit owned formal (`take! Foo f` /
      * `f: take! Foo`). Without it, an ordinary non-Copy class formal is an
      * implicit borrow (atto-spec implicit-argument-borrow-v1).
+     *
+     * <p>{@code receives} is the modifier of a parameter that a caller may give a
+     * value with {@code take!}, or null. It does not make the parameter an owner.
      */
-    public record Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming) {
+    public record Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming,
+                        Receives receives) {
+        public enum Receives {
+            REBIND, MUT, REBIND_MUT;
+            public boolean writes() { return this != REBIND; }
+            public boolean rebinds() { return this != MUT; }
+        }
+        public Param(TypeRef type, String name, boolean structural, boolean mutable, boolean consuming) {
+            this(type, name, structural, mutable, consuming, null);
+        }
         public Param(TypeRef type, String name) { this(type, name, false, false, false); }
         public Param(TypeRef type, String name, boolean structural) { this(type, name, structural, false, false); }
         public Param(TypeRef type, String name, boolean structural, boolean mutable) {
             this(type, name, structural, mutable, false);
+        }
+        /** The same parameter with another type. */
+        public Param withType(TypeRef other) {
+            return new Param(other, name, structural, mutable, consuming, receives);
+        }
+        public Param withReceives(Receives marker) {
+            return new Param(type, name, structural, mutable, consuming, marker);
         }
     }
 

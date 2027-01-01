@@ -6758,14 +6758,14 @@ public final class OresEvalRootNode extends RootNode {
                 TaskScope scope,
                 SourceFlow flow,
                 boolean supervise,
-                boolean cancelUnfinished,
+                boolean functionBody,
                 SourceFlowCont continuation) {
             boolean cancellingForUnwind =
-                    cancelUnfinished || flow.kind() == SourceFlowKind.THROW;
+                    functionBody || flow.kind() == SourceFlowKind.THROW;
             SourceFlow pending = flow;
             try {
                 if (cancellingForUnwind) {
-                    scope.cancel(cancelUnfinished
+                    scope.cancel(functionBody
                             ? "source callable task scope exited"
                             : "source structured Task scope unwinding");
                 } else {
@@ -6785,11 +6785,12 @@ public final class OresEvalRootNode extends RootNode {
                     drained.join();
                     continuation.accept(
                             task,
-                            mergeStructuredChildOutcome(
-                                    pendingFlow,
-                                    scope,
-                                    cleanupCancellation,
-                                    supervise));
+                            functionBody ? mergeUntakenFailure(pendingFlow, scope)
+                                    : mergeStructuredChildOutcome(
+                                            pendingFlow,
+                                            scope,
+                                            cleanupCancellation,
+                                            supervise));
                 } catch (RuntimeException | Error failure) {
                     continuation.accept(
                             task,
@@ -6811,12 +6812,19 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         continuation.accept(
                                 resumed,
-                                mergeStructuredChildOutcome(
-                                        pendingFlow,
-                                        scope,
-                                        cleanupCancellation,
-                                        supervise));
+                                functionBody ? mergeUntakenFailure(pendingFlow, scope)
+                                        : mergeStructuredChildOutcome(
+                                                pendingFlow,
+                                                scope,
+                                                cleanupCancellation,
+                                                supervise));
                     });
+        }
+
+        /** The end of a function body: a failure that the program already took is not reported again. */
+        private SourceFlow mergeUntakenFailure(SourceFlow flow, TaskScope scope) {
+            Throwable failure = scope.untakenFailure();
+            return failure == null ? flow : mergeCleanupFailure(flow, failure);
         }
 
         private SourceFlow mergeStructuredChildOutcome(
@@ -6834,10 +6842,7 @@ public final class OresEvalRootNode extends RootNode {
                 // supervise: an ordinary child failure is the owner's to
                 // inspect via get_done(). A panic or failed cleanup still
                 // escapes: neither may be silently absorbed.
-                if (supervise
-                        && !(failed.failure() instanceof dev.oreslang.runtime.UntrappableTaskFailure)
-                        && !(failed.failure() instanceof dev.oreslang.runtime.TaskOwnedLeases.CleanupFailure)
-                        && !(failed.failure() instanceof OresScheduler.CleanupIncompleteError)) {
+                if (supervise && !TaskScope.mustEscape(failed.failure())) {
                     return flow;
                 }
                 return mergeCleanupFailure(flow, failed.failure());
@@ -19786,7 +19791,9 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (scope == null) {
                 scope = OresScheduler.requireCurrent().newTaskScope();
-                scope.cancelSiblingsOnFailure(true);
+                // Only a written `task scope` is fail-fast. In a function body the
+                // failure goes to whoever takes the result: await, all_settled, any.
+                scope.reportOnlyUntakenFailures();
             }
             return scope;
         }
