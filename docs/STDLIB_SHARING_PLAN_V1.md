@@ -29,26 +29,26 @@ left out of the count.
 
 | Compiler | Shared | Files pinned |
 | --- | ---: | ---: |
-| wasm | 95% | 56 |
+| wasm | 96% | 57 |
 | cranelift | 95% | 53 |
 | js | 93% | 42 |
-| forge | 93% | 50 |
+| forge | 94% | 51 |
 | hdl | 91% | 36 |
 | rs | 86% | 63 |
-| llvm | 76% | 82 |
-| net | 72% | 59 |
-| java | 71% | 88 |
-| graal | 71% | 88 |
+| llvm | 84% | 84 |
+| net | 73% | 60 |
+| java | 72% | 89 |
+| graal | 72% | 89 |
 
 Every compiler is well above the 50% floor, and CI refuses a change that lowers
 a compiler's share (`compare_base`). The largest parts that are still local:
 
 | What | Where | What it needs |
 | --- | --- | --- |
-| `telemetry` | Java, .NET, LLVM, Forge, Wasm | the five versions have different functions; one has to be chosen |
+| `telemetry` (the rest) | Java, Graal, .NET | the rules are shared; the span classes and the header check are still local, and each differs |
 | `db_pool`, `actor_event_sourcing`, `actor_persistence`, `testing`, `tensor`, `data_pool` | Java, Graal | review, then move the portable part |
 | `bigint`, `decimal`, `path` | .NET | review, then move the portable part |
-| `map`, `string`, `num`, `cell` | LLVM | its copies have other function names, and tests use them |
+| `cell` | LLVM | its copy has other function names, and tests use them |
 | `option`, `result` | all but Java and Graal | generic enums with methods on every compiler |
 | `iter` | Rust, .NET, LLVM | functions as parameters in imported modules |
 | `slice` | LLVM | its sealed profile refuses a module in which any function uses arrays or `Option`, even when nothing calls that function |
