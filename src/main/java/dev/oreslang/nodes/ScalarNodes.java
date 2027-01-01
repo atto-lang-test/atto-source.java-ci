@@ -198,26 +198,32 @@ final class ScalarNodes {
         private final String operator;
         private final boolean checked;
         final boolean floats;
+        final boolean divides;
 
         Arithmetic(Semantics semantics, String operator, boolean checked) {
             this.semantics = semantics;
             this.operator = operator;
             this.checked = checked;
+            this.divides = operator.equals("/");
             this.floats = switch (operator) {
                 case "+", "-", "*", "/", "%" -> true;
                 default -> false;
             };
         }
 
-        @Specialization(rewriteOn = SlowPath.class)
+        @Specialization(guards = "divides")
+        double quotients(long left, long right) { return quotient(left, right); }
+
+        @Specialization(guards = "!divides", rewriteOn = SlowPath.class)
         long longs(long left, long right) throws SlowPath { return integer(operator, checked, left, right); }
 
         @Specialization(guards = "floats")
         double doubles(double left, double right) { return floating(operator, left, right); }
 
-        @Specialization(replaces = {"longs", "doubles"})
+        @Specialization(replaces = {"quotients", "longs", "doubles"})
         Object any(Object left, Object right) {
             if (left instanceof Long a && right instanceof Long b) {
+                if (divides) return quotient(a, b);
                 try {
                     return integer(operator, checked, a, b);
                 } catch (SlowPath evaluatorRule) {
@@ -231,7 +237,10 @@ final class ScalarNodes {
         }
     }
 
-    /** Integer operators and two-argument {@code Integer} operations; the evaluator decides the rest. */
+    /** {@code /} on two integers is a double: 1 / 0 is infinity and 0 / 0 is NaN. */
+    static double quotient(long left, long right) { return (double) left / (double) right; }
+
+    /** Integer operators except {@code /}, and two-argument {@code Integer} operations; the evaluator decides the rest. */
     static long integer(String operator, boolean checked, long left, long right) throws SlowPath {
         switch (operator) {
             case "+": {
@@ -249,9 +258,6 @@ final class ScalarNodes {
                 if (checked && Math.multiplyHigh(left, right) != product >> 63) throw SlowPath.INSTANCE;
                 return product;
             }
-            case "/":
-                if (!checked || right == 0 || (left == Long.MIN_VALUE && right == -1)) throw SlowPath.INSTANCE;
-                return left / right;
             case "%":
                 if (right == 0) throw SlowPath.INSTANCE;
                 return left % right;

@@ -1,6 +1,7 @@
 package dev.oreslang.ast;
 
 import java.util.List;
+import java.util.Map;
 import java.util.HashSet;
 
 public final class Ast {
@@ -246,7 +247,15 @@ public final class Ast {
     public record ExternalActorMethodDecl(
             String actorName, String receiverName, String name,
             Visibility visibility, List<Param> parameters,
-            TypeRef returnType, List<Stmt> body) implements Decl {
+            TypeRef returnType, List<Stmt> body,
+            boolean runtimeExternal) implements Decl {
+        // Compatibility constructor: unmarked methods are NOT runtime ingress.
+        public ExternalActorMethodDecl(
+                String actorName, String receiverName, String name,
+                Visibility visibility, List<Param> parameters,
+                TypeRef returnType, List<Stmt> body) {
+            this(actorName, receiverName, name, visibility, parameters, returnType, body, false);
+        }
         public ExternalActorMethodDecl {
             if (actorName == null || actorName.isBlank()
                     || receiverName == null || receiverName.isBlank()
@@ -581,6 +590,23 @@ public final class Ast {
         }
     }
 
+    /** Compile-time region constraints of a named-lifetime callable. */
+    public record NamedLifetimeContract(List<String> binders, Map<String, String> parameterLifetimes,
+                                        String resultLifetime) {
+        public NamedLifetimeContract {
+            binders = List.copyOf(binders);
+            parameterLifetimes = Map.copyOf(parameterLifetimes);
+            java.util.Objects.requireNonNull(resultLifetime, "result lifetime");
+            if (binders.isEmpty() || new HashSet<>(binders).size() != binders.size()
+                    || binders.stream().anyMatch(name -> !name.matches("[A-Za-z_][A-Za-z0-9_]*")
+                            || name.equals("_") || name.equals("static"))
+                    || !binders.contains(resultLifetime)
+                    || !binders.containsAll(parameterLifetimes.values())) {
+                throw new IllegalArgumentException("E_LIFETIME: invalid or unbound lifetime contract");
+            }
+        }
+    }
+
     public record FunctionDecl(
             String name,
             CallableKind kind,
@@ -598,7 +624,19 @@ public final class Ast {
             List<Annotation> annotations,
             List<Stmt> body,
             List<GenericParameter> genericSpecs,
-            EffectSpec effects) implements Decl {
+            EffectSpec effects,
+            NamedLifetimeContract namedLifetimes) implements Decl {
+        public FunctionDecl(String name, CallableKind kind, Visibility visibility, boolean async,
+                            boolean suspends, boolean generator, boolean structural,
+                            boolean nonLexical, boolean trapped, ActorKind actorKind,
+                            List<String> genericParameters, List<Param> parameters,
+                            TypeRef returnType, List<Annotation> annotations,
+                            List<Stmt> body, List<GenericParameter> genericSpecs, EffectSpec effects) {
+            this(name, kind, visibility, async, suspends, generator, structural, nonLexical,
+                    trapped, actorKind, genericParameters, parameters, returnType, annotations,
+                    body, genericSpecs, effects, null);
+        }
+
         /** Keep the existing generic-default-aware AST constructor ABI. */
         public FunctionDecl(String name, CallableKind kind, Visibility visibility, boolean async,
                             boolean suspends, boolean generator, boolean structural,
@@ -739,15 +777,19 @@ public final class Ast {
 
     /**
      * Explicit actor application-message contracts. Null means the clause was
-     * omitted, NOT that it permits arbitrary messages. Supervisor CONTROL
-     * messages are outside both contracts.
+     * omitted, NOT that it permits arbitrary messages. Pipeline output events
+     * are distinct from ordinary sends. Supervisor CONTROL messages are outside
+     * all three contracts.
      */
-    public record ActorMessageContract(TypeRef receives, TypeRef sends, List<String> initInts) {
+    public record ActorMessageContract(TypeRef receives, TypeRef emits, TypeRef sends, List<String> initInts) {
         public ActorMessageContract {
             initInts = List.copyOf(initInts);
         }
         public ActorMessageContract(TypeRef receives, TypeRef sends) {
-            this(receives, sends, List.of());
+            this(receives, null, sends);
+        }
+        public ActorMessageContract(TypeRef receives, TypeRef emits, TypeRef sends) {
+            this(receives, emits, sends, List.of());
         }
         /** First slice admits a single unconditional immutable take at startup entry. */
         public static BindingStmt startupBinding(MethodDecl method) {
@@ -765,9 +807,9 @@ public final class Ast {
             return binding;
         }
         public static ActorMessageContract unspecified() {
-            return new ActorMessageContract(null, null);
+            return new ActorMessageContract(null, null, null);
         }
-        public boolean declared() { return receives != null || sends != null; }
+        public boolean declared() { return receives != null || emits != null || sends != null; }
     }
 
     public record ClassDecl(
@@ -794,7 +836,7 @@ public final class Ast {
             annotations = List.copyOf(annotations);
             actorMessageContract = java.util.Objects.requireNonNull(actorMessageContract);
             if (actorKind == ActorKind.NONE && actorMessageContract.declared())
-                throw new IllegalArgumentException("ordinary classes cannot declare receives/sends");
+                throw new IllegalArgumentException("ordinary classes cannot declare receives/emits/sends");
             if (actorKind == ActorKind.NONE && actorConcurrency.transport() != ActorTransport.GENERIC)
                 throw new IllegalArgumentException("ordinary classes cannot carry actor transport policy");
             genericParameters = List.copyOf(genericParameters);
@@ -1048,12 +1090,26 @@ public final class Ast {
             TypeRef type,
             List<Annotation> annotations,
             Expr initializer,
-            boolean mutableReferent) implements Decl {
+            boolean mutableReferent,
+            boolean finalDeclaration,
+            boolean compileTimeRequired) implements Decl {
         public FieldDecl { annotations = List.copyOf(annotations); }
+        /** Keep explicit-final metadata separate from legacy val bindings. */
+        public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type,
+                         List<Annotation> annotations, Expr initializer,
+                         boolean mutableReferent, boolean finalDeclaration) {
+            this(name, visibility, bindingKind, type, annotations, initializer,
+                    mutableReferent, finalDeclaration, false);
+        }
+        /** Legacy val is fixed, but only the explicit final spelling seals inheritance. */
+        public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type,
+                         List<Annotation> annotations, Expr initializer, boolean mutableReferent) {
+            this(name, visibility, bindingKind, type, annotations, initializer, mutableReferent, false, false);
+        }
         public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type,
                          List<Annotation> annotations, Expr initializer) {
             this(name, visibility, bindingKind, type, annotations, initializer,
-                    bindingKind == BindingKind.VAL);
+                    bindingKind == BindingKind.VAL, false, false);
         }
         public FieldDecl(String name, Visibility visibility, BindingKind bindingKind, TypeRef type, Expr initializer) {
             this(name, visibility, bindingKind, type, List.of(), initializer);
@@ -1321,7 +1377,8 @@ public final class Ast {
         }
     }
 
-    public record BlockStmt(List<Stmt> body) implements Stmt {
+    public record BlockStmt(List<Stmt> body, boolean localStreamTerminal) implements Stmt {
+        public BlockStmt(List<Stmt> body) { this(body, false); }
         public BlockStmt { body = List.copyOf(body); }
     }
 
@@ -1726,17 +1783,18 @@ public final class Ast {
 
 
     /**
-     * Value-producing static select (atto-spec ch. 6):
-     * {@code select { when readch a: val x -> x + 1, ... }} suspends until one
-     * arm commits and evaluates to that arm's value ({@code T});
-     * {@code nb select { ... }} registers the arms and returns a
-     * {@code Future<T>} immediately; {@code try select { ... }} probes once
-     * and yields {@code Option<T>}. The procedural statement form
-     * {@code do select { ... }} produces no value. {@code armValues} is
-     * parallel to {@code select.arms()}; arm bodies are empty.
+     * A bare static select registers eagerly and yields a Future. A directly
+     * awaited select evaluates the winning arm in place. A try select probes once.
+     * The optional resultType is the payload T in select&lt;T&gt;, independent
+     * of event bindings, arm annotations and the mode's outer carrier.
      */
     public record SelectExpr(SelectStmt select, List<Expr> armValues,
-            List<java.util.Optional<TypeRef>> armResultTypes) implements Expr {
+            List<java.util.Optional<TypeRef>> armResultTypes, TypeRef resultType) implements Expr {
+        public SelectExpr(SelectStmt select, List<Expr> armValues,
+                List<java.util.Optional<TypeRef>> armResultTypes) {
+            this(select, armValues, armResultTypes, null);
+        }
+
         public SelectExpr {
             java.util.Objects.requireNonNull(select, "select");
             armValues = List.copyOf(armValues);
@@ -2098,7 +2156,11 @@ public final class Ast {
         /** The upstream value occupies argument zero: value |> stage(args). */
         VALUE_PIPE_ARGUMENT,
         /** Option/Result namespace combinators use the upstream as receiver. */
-        VALUE_PIPE_RECEIVER
+        VALUE_PIPE_RECEIVER,
+        /** Compiler-fused stream stages retain their typed synchronous callback boundary. */
+        STREAM_FILTER_CALLBACK,
+        STREAM_COPY_MAP_CALLBACK,
+        STREAM_MOVE_MAP_CALLBACK
     }
 
     public record CallExpr(
@@ -2942,8 +3004,14 @@ public final class Ast {
     public record DynamicSelectExpr(
             WaitMode mode,
             SelectPolicy policy,
-            Expr cases) implements Expr {
+            Expr cases,
+            boolean explicitAwait) implements Expr {
+        public DynamicSelectExpr(WaitMode mode, SelectPolicy policy, Expr cases) {
+            this(mode, policy, cases, false);
+        }
         public DynamicSelectExpr {
+            if (explicitAwait && mode != WaitMode.BLOCKING)
+                throw new IllegalArgumentException("awaited dynamic select requires blocking mode");
             if (cases == null) throw new IllegalArgumentException("dynamic select requires a case collection");
         }
     }
