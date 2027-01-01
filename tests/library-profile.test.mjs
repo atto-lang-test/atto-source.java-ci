@@ -28,7 +28,7 @@ test('explicit grants and transitive closure precede lowering',()=>{
   assert.deepEqual(plan('std',[io],['os.stdio']).required,['os.stdio']);
   const buffer='stdlib/std/buffer.atto';
   assert.throws(()=>plan('std',[buffer]),/missing allocator/);
-  assert.deepEqual(plan('std',['stdlib/std/byte_ops.atto']).required,[]);
+  assert.deepEqual(plan('std',['stdlib/core/byte_ops.atto']).required,[]);
   assert.deepEqual(plan('std',[buffer,io],['allocator','os.stdio']).required,['allocator','os.stdio']);
 });
 

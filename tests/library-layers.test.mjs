@@ -79,6 +79,14 @@ test('an import may be renamed only when the unit declares a module of that name
   assert.deepEqual(inspectAtto('import module io as core_io from "atto.core/io";\ndefine module io as end','std'),
     ['stdlib/core/io.atto']);
 });
+test('core may borrow an array from its caller',()=>{
+  for(const src of [
+    'pub fnc sum(Array<int> values): int { return values.get(0); }',
+    'fnc f(int a, Array<int> values, int b): int { return b; }',
+    'fnc fill(mut Array<int> values, int value): void { values.set(0, value); }',
+    'fnc both(Option<int> a, mut Array<bool> left, Array<int> right): void { }',
+  ]) assert.deepEqual(inspectAtto(src,'core'),[]);
+});
 test('forbidden hosted APIs, external hooks, implicit allocation, unsupported imports reject',()=>{
   for(const [layer,src,bad] of [
     ['core','stdio.out << 1;','E_LIBRARY_HOST'],
@@ -91,6 +99,16 @@ test('forbidden hosted APIs, external hooks, implicit allocation, unsupported im
     ['core','Box<int> x','E_LIBRARY_ALLOCATION'],
     ['core','String name;','E_LIBRARY_ALLOCATION'],
     ['core','Array items;','E_LIBRARY_ALLOCATION'],
+    ['core','let Array<int> items = f();','E_LIBRARY_ALLOCATION'],
+    ['core','define class Bag as Array<int> items; end','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(): Array<int> { }','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(rebind Array<int> items): void { }','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(take! Array<int> items): void { }','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(Array<Array<int>> items): void { }','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(Option<Array<int>> items): void { }','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(int a): void { g(Array<int> b); }','E_LIBRARY_ALLOCATION'],
+    ['core','constructor(Array<int> items) { }','E_LIBRARY_ALLOCATION'],
+    ['core','fnc f(List<int> items): void { }','E_LIBRARY_ALLOCATION'],
     ['alloc','std.io.read()','E_LIBRARY_HOST'],
     ['core','std::fs.open()','E_LIBRARY_HOST'],
     ['core','java.lang.System.out','E_LIBRARY_HOST'],

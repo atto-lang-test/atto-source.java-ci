@@ -344,8 +344,9 @@ fn detectable_feature_tags_match_the_source() {
     for (p, m) in &c.modules {
         let found = detected(&read(&root().join(p)));
         for f in DETECTABLE {
-            if f == "int64_exact" && m.requires.contains(f) && !found.contains(f) {
-                // A semantic requirement may exceed the lexical lower bound.
+            if ["int64_exact", "classes"].contains(&f) && m.requires.contains(f) && !found.contains(f) {
+                // A semantic requirement may exceed the lexical lower bound: a unit
+                // whose parameters are interfaces needs classes but declares none.
                 // This is conservative admission, not a claim of guest support.
                 continue;
             }
@@ -529,10 +530,14 @@ fn mini_excludes_specialized_domains() {
         "stdlib/actor/deployment.atto",
         "stdlib/actor/perf_ids.atto",
         "stdlib/actor/policy.atto",
+        "stdlib/alloc/incremental/zset_int.atto",
         "stdlib/core/canary_control.atto",
         "stdlib/core/deploy_receipt.atto",
         "stdlib/core/deploy_route.atto",
         "stdlib/core/fp64_storage.atto",
+        "stdlib/core/incremental/count_delta.atto",
+        "stdlib/core/incremental/preflight.atto",
+        "stdlib/core/incremental/single_key_transaction.atto",
         "stdlib/core/incremental_scalar.atto",
         "stdlib/core/measure-derived-linear.atto",
         "stdlib/core/measure.atto",
@@ -549,14 +554,10 @@ fn mini_excludes_specialized_domains() {
         "stdlib/core/time_index_strided_storage.atto",
         "stdlib/core/time_index_tree_coordinates.atto",
         "stdlib/core/timeseries_bounds.atto",
+        "stdlib/core/zset_weights.atto",
         "stdlib/std/compute.atto",
-        "stdlib/std/incremental/count_delta.atto",
-        "stdlib/std/incremental/preflight.atto",
-        "stdlib/std/incremental/single_key_transaction.atto",
-        "stdlib/std/incremental/zset_int.atto",
-        "stdlib/std/zset_weights.atto",
     ]);
-    for p in ["stdlib/core/num.atto", "stdlib/alloc/stats.atto", "stdlib/std/io.atto", "stdlib/std/net/udp.atto"] {
+    for p in ["stdlib/core/num.atto", "stdlib/alloc/stats.atto", "stdlib/std/io.atto", "stdlib/core/net/udp.atto"] {
         assert!(mini.contains(p), "mini must retain general-purpose module {p}");
     }
     for p in missing {

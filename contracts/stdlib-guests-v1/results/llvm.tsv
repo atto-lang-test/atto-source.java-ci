@@ -13,8 +13,10 @@ alloc/box	rejected	oreslang-llvmc: expected 'as' at byte 721 [file: main.atto]	2
 alloc/dense_index	pass		2d0aa78fa96add50	f34fad4ef1c5f039
 alloc/deque	rejected	oreslang-llvmc: native Array<int> field move requires straight-line ownership CFG at byte 3317 [file: main.atto]	34720b4fb17c9a6a	458074cc323f9043
 alloc/drop	pass		aca493b502a1b26f	a64b85317a31575e
+alloc/incremental/zset_int	rejected	oreslang-llvmc: expected non-keyword identifier at byte 545 [file: main.atto]	7b5e3d707ddf4b83	fbd5f5a69c748ed9
 alloc/layout_policy	pass		d69e0af626a69a2f	65d6fe74f84dcef0
 alloc/linked_list	rejected	oreslang-llvmc: expected '{' at byte 4972 [file: main.atto]	e96b8f8edc8604ef	209f03fd73e98236
+alloc/net/udp_stream_budget	rejected	oreslang-llvmc: E_CONSTRUCTOR_FIELD_INIT: requires a blank scalar int field or a mutable scalar int literal default at byte 734 [file: main.atto]	6f1f4fe3d3d1c445	e6ff510e83d19b77
 alloc/perf_trace_buffer	rejected	oreslang-llvmc: expected ')' at byte 2832 [file: main.atto]	d6509af9dcc740cb	24cee99db5bf1a4f
 alloc/policy/arena_lifecycle	pass		e0b2941ef3158cd3	2ab2beffcbbdf695
 alloc/policy/vec	rejected	oreslang-llvmc: expected 'as' at byte 664 [file: main.atto]	7c182624a62dc494	01bbd0acbb96d528
@@ -54,11 +56,15 @@ core/fp64_storage	pass		36ed62f0d3ba7c5e	56dd80a0eac0b0bc
 core/hash	pass		b0942164f89e277a	6fdc3ffffd6a170a
 core/html_text_width_v1	pass		550a7988bcd69878	4cf1a13928631966
 core/identity	pass		ff71155c2076d2f7	ec6546e173fe0978
+core/incremental/count_delta	pass		4b7b33440282abf8	57ee99ca12e31797
+core/incremental/preflight	pass		ea4ecb29fc5d0086	626cfc32dd88963f
+core/incremental/single_key_transaction	rejected	oreslang-llvmc: native sum class/compound payload requires ownership and lifetime lowering at byte 850 [file: main.atto]	9d3f4708dea27ce7	cb48d6f2976c6f41
 core/incremental_scalar	pass		2a1259726abc7300	6c224f6a83b76f05
 core/index_bounds	pass		78cb50ae2bb52e34	7ac296aa829d535f
 core/integer	pass		60e0235e2bad9da6	943f6546b7218638
 core/math	pass		89d4f17b54183cf5	00a2dcdecd6de2cc
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
+core/net/udp	pass		752c195823018a5b	2ee73c748122a3c0
 core/num	pass		9ae24c59157afca6	13057e3e6e8e722b
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
 core/perf_ids	pass		059e0fdd2c874f44	dbd914f55c74e444
@@ -66,12 +72,14 @@ core/policy/arena_limits	pass		476fac938c9e59d4	d7deba6c440a245a
 core/policy/mem	pass		20d7795a59457437	ba15c80d88240f34
 core/process_policy	pass		d7aae6bdfae9d4f2	3e09596b97ea48ba
 core/ptr	pass		a644acad62cf9a10	a761b337b67b8497
+core/quic	pass		e54bcaec25ad13b9	c7c66e8f9192ce6f
 core/random_philox	pass		1bfdae62200b5f69	756cf2446a3ea8e9
 core/random_range	pass		253a206f96518260	aed4905b9478732d
 core/reactive	pass		f278b0ef9be02432	464455a02874c953
 core/result	pass		a894f48d410a674d	ee288e09a658f1dc
 core/shard_route	pass		a9b2f0023af3bb2a	5dae66b686639e82
 core/size_math	pass		080d21b799b90282	c304b45a6764f211
+core/stream_watermarks	pass		d7bce410be18aedd	0097e6936332f209
 core/strided_ranges	pass		b3a5a2b6f9062fb5	1bd887b18c0446ec
 core/string_growth	pass		51a9d5768a2ef116	bf850ff692ef9bbb
 core/time_index_aligned_layout	pass		f76cfa671cd35613	4fff283806a37678
@@ -89,7 +97,9 @@ core/types	pass		d45fedd72a03b741	c6c185e45e4a2205
 core/u32_endian	pass		2e3760e579c55422	d73548e115b37576
 core/unicode	pass		201ce4f9059cd9a3	86729d15f34958c2
 core/utf8_width_v1	pass		f4f054c5d63628c7	4332cfed900702c6
+core/websocket	pass		1593d8b48bc7ad50	69bf84accca1c94f
 core/zorde	pass		b5321401a10fdb19	de6f0187a2717cd8
+core/zset_weights	pass		4d61b4d3f85e03d0	6af9423ef08cf90e
 std/collections	rejected	oreslang-llvmc: expected non-keyword identifier at byte 589 [file: main.atto]	4095952cd5b8d22f	b3b28b5d9848a1fb
 std/compute	pass		f1f4c6f4701f8d42	305cc7e1292d9655
 std/crypto	pass		f278e656faff2b74	a5c5782d42330e96
@@ -100,10 +110,6 @@ std/fs_path_policy	rejected	oreslang-llvmc: native inferred scalar cannot reinte
 std/fs_text_policy	pass		d9cc2fd27eca7485	eae4691675719223
 std/http_response_policy	pass		3f33c2314c9d4ac1	4acb727291d1b849
 std/http_wire	rejected	oreslang-llvmc: native generic Result<T,E> requires source tagged-value lowering at byte 1665 [file: main.atto]	4250738286f179a6	0e14565bcbb54ca1
-std/incremental/count_delta	pass		4b7b33440282abf8	57ee99ca12e31797
-std/incremental/preflight	pass		ea4ecb29fc5d0086	626cfc32dd88963f
-std/incremental/single_key_transaction	rejected	oreslang-llvmc: native sum class/compound payload requires ownership and lifetime lowering at byte 850 [file: main.atto]	9d3f4708dea27ce7	cb48d6f2976c6f41
-std/incremental/zset_int	rejected	oreslang-llvmc: expected non-keyword identifier at byte 545 [file: main.atto]	7b5e3d707ddf4b83	fbd5f5a69c748ed9
 std/io	pass		85cd97dfdf59342e	691325aec1b6b1df
 std/json	rejected	oreslang-llvmc: expected 'int' at byte 820 [file: main.atto]	15e8ea876b1c8b83	9dc69c0d945ea1ad
 std/log	pass		38cdcd6d69432c19	873564817a4d5b17
@@ -111,19 +117,13 @@ std/metrics	rejected	oreslang-llvmc: native Array<int> field requires mut refere
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
 std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
-std/net/udp	pass		752c195823018a5b	2ee73c748122a3c0
-std/net/udp_stream_budget	rejected	oreslang-llvmc: E_CONSTRUCTOR_FIELD_INIT: requires a blank scalar int field or a mutable scalar int literal default at byte 734 [file: main.atto]	6f1f4fe3d3d1c445	e6ff510e83d19b77
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	rejected	oreslang-llvmc: unsupported native stdio operation at byte 727 [file: main.atto]	8d3179b9ece46b4b	c4f528d47c45d760
 std/policy/io	rejected	oreslang-llvmc: expected 'int' at byte 1247 [file: main.atto]	3188af54aab0fad6	3548284f6b8e3205
-std/quic	pass		e54bcaec25ad13b9	c7c66e8f9192ce6f
 std/reactive	pass		9f22e07d721b4b72	0a6fe048a12e599a
 std/reflect	rejected	oreslang-llvmc: native constructor with a statement body supports int parameters at byte 1104 [file: main.atto]	afbfbfb4c2b2ac91	1bb163c97ee8151b
-std/stream_watermarks	pass		d7bce410be18aedd	0097e6936332f209
 std/test_assert	rejected	oreslang-llvmc: ownership violation: by-value class parameter 'made' requires exclusive borrow or proven move/drop lowering [file: main.atto]	cbe9c5e91053c17b	de8d3de1d5891f7f
 std/thread	pass		90ca9b1ed38f2bd5	9182bb7c3a972b93
 std/time	rejected	oreslang-llvmc: native generic Result<T,E> requires source tagged-value lowering at byte 1096 [file: main.atto]	b88c9194f0264e13	b60ce5253aa9ba99
-std/websocket	pass		1593d8b48bc7ad50	69bf84accca1c94f
 std/zorde	rejected	oreslang-llvmc: native Array<int> field requires mut referent capability at byte 579 [file: main.atto]	2ea54b0645e3967c	15659e07aab7082f
-std/zset_weights	pass		4d61b4d3f85e03d0	6af9423ef08cf90e
