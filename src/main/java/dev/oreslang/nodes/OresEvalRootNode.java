@@ -4058,6 +4058,7 @@ public final class OresEvalRootNode extends RootNode {
 
         /** @param principal whether the returned Future is the handle that controls the task */
         private OresFuture<Object> startSourceTask(SourceTask task, boolean principal) {
+            dev.oreslang.runtime.NativeThreads.refuseOnGuestThread("tasks");
             chargeHeapCallFrame(task);
             OresFuture<Object> future;
             OresFuture<Object> owned = startOwnedCallee(task);
@@ -4756,7 +4757,8 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private static boolean runsInsideSyncLambda() {
-            return SYNC_LAMBDA_DEPTH.get()[0] > 0
+            // A native thread has no scheduler, so all its code runs in place.
+            return dev.oreslang.runtime.NativeThreads.onGuestThread() || SYNC_LAMBDA_DEPTH.get()[0] > 0
                     && (ActorRuntime.inActorExecution() || OresScheduler.current() != null);
         }
 
@@ -14060,6 +14062,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (name.name().equals("process")) return new ProcessFacade(context);
                 if (name.name().equals("int")) return IntNamespace.INSTANCE;
                 if (name.name().equals("actor")) return new ActorFacade(context);
+                if (name.name().equals("thread")) return new ThreadFacade(context);
                 if (name.name().equals("Mutex")) return new MutexFactory(false, context);
                 if (name.name().equals("SharedMutex")) return new MutexFactory(true, context);
                 if (name.name().equals("Atomic")) return AtomicFactory.INSTANCE;
@@ -16024,6 +16027,22 @@ public final class OresEvalRootNode extends RootNode {
                     default -> throw new IllegalArgumentException("unknown process member " + name);
                 };
             }
+            if (receiver instanceof ThreadFacade threads
+                    && (name.equals("create") || name.equals(dev.oreslang.types.ThreadUseChecker.CREATE_WITH))) {
+                return (Invokable) threads::create;
+            }
+            if (receiver instanceof CreatedThread created && name.equals("run")) {
+                return (Invokable) args -> {
+                    requireZero(args, "run");
+                    return created.run(this);
+                };
+            }
+            if (receiver instanceof ThreadHandleValue handle && name.equals("join")) {
+                return (Invokable) args -> {
+                    requireZero(args, "join");
+                    return handle.result();
+                };
+            }
             if (receiver instanceof dev.oreslang.runtime.NativeChildProcesses.Child child) {
                 return switch (name) {
                     case "wait" -> (Invokable) args -> {
@@ -16094,6 +16113,10 @@ public final class OresEvalRootNode extends RootNode {
                             "unknown ProcessOutput member " + name);
                 };
             }
+            // catch binds the failure itself. Its text is bounded like the one that trap! gives.
+            if (receiver instanceof RuntimeException failure && name.equals("message")) return TrapError.of(failure).message();
+            if (receiver instanceof TrapError failure && name.equals("message")) return failure.message();
+            if (receiver instanceof dev.oreslang.runtime.GuestErrorValue failure && name.equals("message")) return failure.message();
             if (receiver instanceof SourceTextTail.IoError failure) {
                 return switch (name) {
                     case "code" -> failure.code();
@@ -20995,7 +21018,9 @@ public final class OresEvalRootNode extends RootNode {
      */
     private record TrapError(String type, String message) {
         private static final int MAX_TEXT = 256;
-        static TrapError of(Throwable failure) {
+        static TrapError of(Throwable thrown) {
+            // A failure that crossed a second await is wrapped.
+            Throwable failure = OresFuture.unwrap(thrown);
             return new TrapError(bounded(failure.getClass().getSimpleName()),
                     bounded(failure.getMessage() == null ? "" : failure.getMessage()));
         }
@@ -21305,6 +21330,31 @@ public final class OresEvalRootNode extends RootNode {
         }
     }
     private record StdFacade(OresContext context) { }
+    /** {@code thread} of atto-spec chapter 30. */
+    private record ThreadFacade(OresContext context) {
+        private Object create(List<Object> args) {
+            if (args.size() != 2 && args.size() != 4 || !(args.getFirst() instanceof Invokable entry))
+                throw new IllegalArgumentException("thread.create takes a function and its one argument");
+            return new CreatedThread(context, entry, args.get(1),
+                    args.size() == 4 && args.get(2) instanceof String name ? name : null,
+                    args.size() == 4 && args.get(3) instanceof Long size ? size : null);
+        }
+    }
+
+    /** Says what a thread will do, and starts nothing. */
+    private record CreatedThread(OresContext context, Invokable entry, Object argument, String name, Long stackSize) {
+        private ThreadHandleValue run(Evaluator evaluator) {
+            return new ThreadHandleValue(context.nativeThreads().start(
+                    () -> evaluator.invokeInPlace(entry, java.util.Collections.singletonList(argument)), name, stackSize,
+                    // Its own failure stays on the thread. Whoever joins learns which kind it was.
+                    failure -> dev.oreslang.runtime.NativeThreads.error("the thread's function " + (failure instanceof GuestRaise ? "raised"
+                            : failure instanceof RuntimeException thrown && evaluator.isTrappableFailure(thrown) ? "threw"
+                            : "panicked"))));
+        }
+    }
+
+    private record ThreadHandleValue(OresFuture<Object> result) { }
+
     private record ProcessFacade(OresContext context) {
         private Object exit(List<Object> args) {
             requireOne(args, "std.process.exit");
