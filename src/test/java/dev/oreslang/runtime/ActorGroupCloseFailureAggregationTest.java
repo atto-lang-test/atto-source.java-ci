@@ -21,7 +21,10 @@ final class ActorGroupCloseFailureAggregationTest {
     void reportsBothChildFailuresOnlyAfterAllWorkersFinalize() throws Exception {
         entered = new CountDownLatch(2);
         release = new CountDownLatch(1);
-        try (ActorRuntime runtime = new ActorRuntime()) {
+        // Both handlers block, so each needs its own private worker. The default
+        // pool has only one on a small machine.
+        try (ActorRuntime runtime = new ActorRuntime(IsolatePolicy.developer(),
+                new ActorRuntime.DispatcherConfig(2, 1, 8, 64))) {
             ActorRuntime.ActorGroup group = runtime.createActorGroup();
             ActorRuntime.ActorRef<Integer> first = group.spawnWorker(
                     ActorRuntime.ActorKind.PRIVATE,
