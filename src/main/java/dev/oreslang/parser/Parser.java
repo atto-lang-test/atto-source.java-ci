@@ -7699,7 +7699,7 @@ public final class Parser {
         List<Ast.SelectArm> arms = new ArrayList<>();
         boolean seenDefault = false;
         while (!(endDelimited ? check(END) : check(RBRACE)) && !check(EOF)) {
-            if (matchContextualKeyword("when", "case")) {
+            if (matchContextualKeyword("when", "case", "upon", "ready")) {
                 if (seenDefault) {
                     throw error(previous(), "select default arm must be last");
                 }
@@ -7809,7 +7809,7 @@ public final class Parser {
                 continue;
             }
 
-            throw error(peek(), "expected when/case/default inside select");
+            throw error(peek(), "expected when/case/upon/ready/default inside select");
         }
 
         if (endDelimited) {
@@ -12420,7 +12420,7 @@ public final class Parser {
             Ast.Expr channel = null;
             Ast.Expr written = null;
             SelectReadBinding binding = null;
-            if (matchContextualKeyword("when", "case")) {
+            if (matchContextualKeyword("when", "case", "upon", "ready")) {
                 if (seenDefault) throw error(previous(), "select default arm must be last");
                 rejectPerArmChannelWaitModifier();
                 if (match(READCH) || match(AWAIT)) {
@@ -12444,7 +12444,7 @@ public final class Parser {
                 consume(COLON, "select default arm requires ':'");
                 operation = Ast.ChannelOperation.DEFAULT;
             } else {
-                throw error(peek(), "expected when/case/default inside select");
+                throw error(peek(), "expected when/case/upon/ready/default inside select");
             }
             if (check(FAT_ARROW)) {
                 throw error(peek(), "select arms use the slim arrow '->'; '=>' is not an arm delimiter");

@@ -87,6 +87,11 @@ public final class OresMain {
 
     private static int runForExitStatus(String[] args) throws Exception {
         if (args.length > 0 && "--machine-v1".equals(args[0])) return MachineV1.run(args);
+        if (args.length > 0 && "--select-arms-v1".equals(args[0])) {
+            int status = SelectArmsCliV1.run(args);
+            if (status < 0) throw new UsageException(SelectArmsCliV1.USAGE);
+            return status;
+        }
         if (java.util.Arrays.asList(args).contains("--venv-compiler-facts-v1")) {
             if (args.length != 1) throw new UsageException("--venv-compiler-facts-v1 must be used alone");
             // JVM properties are diagnostic hints, not authenticated hardware facts.
