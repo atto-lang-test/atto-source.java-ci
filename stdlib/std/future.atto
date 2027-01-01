@@ -8,6 +8,7 @@
 // does not: it fails the whole operation as soon as it is seen.
 //
 // map_limit and parallel_limit take functions and own the work that they start.
+// map_limit works on a list, or from one channel to another.
 // A worker may suspend. It may capture copyable values only, and it must return a
 // value: return 0 from a worker that has no result.
 //
@@ -30,7 +31,7 @@ define module future as
   // fails if none succeeded for any other reason.
   pub fnc any<T: Sendable>(List<Future<T>> inputs): Future<T> {
     val int count = inputs.length;
-    if count == 0; do throw new Error("future.any requires at least one Future"); fi
+    if count == 0; do return refused<T>("future.any requires at least one Future"); fi
     // One slot per input, so a watcher never waits to report.
     val Channel<T> won = Channel.new<T>(count);
     let mut List<Future<T>> rest = reversed<Future<T>>(take! inputs);
@@ -77,6 +78,11 @@ define module future as
       for (const one of counts) { set total <- total + one; }
       return total;
     };
+  }
+
+  // A Future that fails, so that a caller sees the refusal when it awaits.
+  fnc refused<T: Sendable>(string reason): Future<T> {
+    return task { throw new Error(reason); };
   }
 
   fnc ready<T: Sendable>(T value): Future<T> {
@@ -135,6 +141,75 @@ define module future as
       }
       return in_order<U>(finished, count);
     };
+  }
+
+  // A pipeline stage. Runs `worker` on every item read from `input`, at most
+  // `limit` at a time, and writes the results to `output` in input order. Ends
+  // with the number of results written, once `input` is closed and drained.
+  //
+  // An item holds its place until `output` has taken its result, so a slow
+  // consumer slows the producer down. The stage closes `output` when it ends,
+  // however it ends, and only then settles. A failure or cancellation stops
+  // reading, and drops what was read but not yet written.
+  pub fnc map_limit<T: Sendable, U: Sendable>(
+      Channel<T> input, int limit, Sendable<fnc(T) -> U> worker, Channel<U> output): Future<int> {
+    return task {
+      if input == output; do throw new Error("future.map_limit requires two different channels"); fi
+      defer output.close();
+      if limit < 1; do
+        throw new Error("future.map_limit requires a limit of at least 1, got " + limit.to_string());
+      fi
+      // Results are written one after another. Each item waits on the channel
+      // that the item before it fills with the number of results so far.
+      val Channel<int> first = Channel.new<int>(1);
+      writech first, 0;
+      // Holds the channel for the next item. Taking it is the right to read.
+      val Channel<Channel<int>> turn = Channel.new<Channel<int>>(1);
+      writech turn, first;
+      // Written for each item read, and closed when the first lane ends.
+      val Channel<int> busy = Channel.new<int>(1);
+      task scope {
+        let mut int lanes = 0;
+        let mut bool more = true;
+        // One lane waits for an item. Another one joins it when it gets one.
+        while (more && lanes < limit) {
+          val Future<void> lane = task {
+            defer busy.close();
+            while (true) {
+              val Channel<int> before = readch turn;
+              val Option<T> next = read_open<T>(input);
+              if next.is_none(); do
+                writech turn, before;
+                return;
+              fi
+              val told = try writech busy, 1;
+              val Channel<int> after = Channel.new<int>(1);
+              writech turn, after;
+              val U result = worker(next.unwrap());
+              val int written = readch before;
+              writech output, take! result;
+              writech after, written + 1;
+            }
+            return;
+          };
+          set lanes <- lanes + 1;
+          val Option<int> joined = read_open<int>(busy);
+          set more <- joined.is_some();
+        }
+      }
+      val Channel<int> last = readch turn;
+      return readch last;
+    };
+  }
+
+  // The next item, or None once the channel is closed and drained.
+  susp fnc read_open<T: Sendable>(Channel<T> ch): Option<T> {
+    try { return Some(readch ch); }
+    catch (e) {
+      if ch.is_closed(); do return None; fi
+      val Error failure = e;
+      throw failure;
+    }
   }
 
   // Runs every step, at most `limit` at a time, under the rules of map_limit.
