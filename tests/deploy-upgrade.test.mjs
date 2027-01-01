@@ -7,9 +7,12 @@ import {readFileSync, writeFileSync} from 'node:fs';
 import test from 'node:test';
 
 const FILE = new URL('../contracts/v1/hot-deploy/upgrade-vectors-v1.txt', import.meta.url);
+// A file of its own: backends refuse a rule name they do not know.
+const WAIT_FILE = new URL('../contracts/v1/hot-deploy/upgrade-wait-vectors-v1.txt', import.meta.url);
 const CARRY = 0, INITIALIZE = 1, UNSOURCED = 2, REMOVED = 3, RETYPED = 4;
 const REFUSED = 0, KEEP_HEAP = 1, UPGRADE = 2, DOWNGRADE = 3, DERIVED = 4;
-const SWITCH = 0, WAIT = 1, STAY = 2;
+const SWITCH = 0, WAIT = 1, STAY = 2, CANCEL = 3;
+const ADMIT = 0, FULL = 1, CLOSED = 2;
 const BIT = [0, 1];
 
 const first = (rules, otherwise) => rules.find(([hit]) => hit)?.[1] ?? otherwise;
@@ -64,9 +67,28 @@ const HEADER = `# Atto hot-upgrade vectors v1 (stdlib/core/deploy_upgrade.atto).
 # Every Atto backend must match exactly.
 `;
 const rows = Object.entries(inputs).flatMap(([name, list]) => list.map(v => [name, ...v, rules[name](v)]));
-const render = () => HEADER + rows.map(r => r.join(' ')).join('\n') + '\n';
+const text = (header, list) => header + list.map(r => r.join(' ')).join('\n') + '\n';
+const render = () => text(HEADER, rows);
 
-if (process.argv.includes('--write')) writeFileSync(FILE, render());
+const WAIT_HEADER = `# Atto hot-upgrade wait vectors v1 (stdlib/core/deploy_upgrade.atto).
+# Booleans are 0 and 1.
+# wait old_mail running elapsed limit cancel result
+#   result: 0 SWITCH, 1 WAIT, 2 STAY, 3 CANCEL
+# send old_reads new_reads result
+#   result: 0 ADMIT, 1 FULL, 2 CLOSED
+# Every Atto backend must match exactly.
+`;
+const waitRule = ([old, running, elapsed, limit, cancel]) =>
+  first([[Math.min(old, running, elapsed, limit) < 0, STAY], [old + running === 0, SWITCH], [elapsed < limit, WAIT], [cancel, CANCEL]], STAY);
+const sendRule = ([oldReads, newReads]) => [[CLOSED, FULL], [CLOSED, ADMIT]][oldReads][newReads];
+const waitRows = [
+  ...product([-1, 0, 1, 2], [-1, 0, 1, 2], [-1, 0, 1, 4, 5], [-1, 0, 1, 5], BIT).map(v => ['wait', ...v, waitRule(v)]),
+  ...product(BIT, BIT).map(v => ['send', ...v, sendRule(v)])];
+
+if (process.argv.includes('--write')) {
+  writeFileSync(FILE, render());
+  writeFileSync(WAIT_FILE, text(WAIT_HEADER, waitRows));
+}
 
 test('vectors match the rule table and reach every result', () => {
   assert.equal(readFileSync(FILE, 'utf8'), render());
@@ -75,13 +97,23 @@ test('vectors match the rule table and reach every result', () => {
   assert.deepEqual([...reached('old'), ...reached('new')].sort(), [CARRY, CARRY, INITIALIZE, UNSOURCED, REMOVED, RETYPED].sort());
   assert.deepEqual(reached('mail'), [SWITCH, WAIT, STAY]);
   for (const name of ['image', 'seam', 'heap', 'return', 'traffic', 'failure']) assert.deepEqual(reached(name), [0, 1], name);
+  assert.equal(readFileSync(WAIT_FILE, 'utf8'), text(WAIT_HEADER, waitRows));
+  const results = name => [...new Set(waitRows.filter(r => r[0] === name).map(r => r.at(-1)))].sort();
+  assert.deepEqual(results('wait'), [SWITCH, WAIT, STAY, CANCEL]);
+  assert.deepEqual(results('send'), [ADMIT, FULL, CLOSED]);
+});
+
+test('waiting for mail alone under roll back is the mail rule', () => {
+  for (const v of inputs.mail) assert.equal(waitRule([v[0], 0, v[1], v[2], 0]), rules.mail(v));
 });
 
 // The guest walks the same rows in the same order.
 test('the guest expects the checksum of the published results', () => {
-  const sum = rows.reduce((s, r) => (s * 31 + r.at(-1) + 1) % 1000003, 0);
   const guest = readFileSync(new URL('./fixtures/guests/deploy_upgrade.atto', import.meta.url), 'utf8');
-  assert.match(guest, new RegExp(`vectors\\(\\) != ${sum} `), `checksum is ${sum}`);
+  for (const [name, list] of [['vectors', rows], ['wait_vectors', waitRows]]) {
+    const sum = list.reduce((s, r) => (s * 31 + r.at(-1) + 1) % 1000003, 0);
+    assert.match(guest, new RegExp(` ${name}\\(\\) != ${sum} `), `${name} checksum is ${sum}`);
+  }
 });
 
 // Every schema of up to 2 fields from 2 names, 2 types, constant or not.
@@ -147,4 +179,78 @@ test('old mail finishes on the old code, or the old version stays', () => {
     'limit beats an empty queue': v => v[1] >= v[2] ? STAY : rules.mail(v),
   };
   for (const [name, rule] of Object.entries(broken)) assert.notEqual(mailProblem(rule), null, name);
+});
+
+// A whole upgrade, with one send after each step. `o` is readable by the old
+// version only, `n` by the new one only, `b` by both. One invocation is still
+// running for `busy` steps, and needs a step to end once it is cancelled.
+const reads = {o: [1, 0], n: [0, 1], b: [1, 1]};
+function wholeUpgrade({mailbox, sends, busy, limit, cancel}, wait, send) {
+  let queue = [...mailbox], lost = [], at = 0;
+  const accepted = [...mailbox], log = [], answers = [];
+  for (let asked = 0; asked < 40; ++asked) {
+    const step = wait([queue.filter(m => m === 'o').length, Number(busy > 0), at, limit, cancel]);
+    if (step === SWITCH || step === STAY) return {version: step === SWITCH ? 1 : 0, queue, lost, log, accepted, answers, busy};
+    if (step === CANCEL) {
+      lost.push(...queue.filter(m => m === 'o'));
+      queue = queue.filter(m => m !== 'o');
+      busy = Math.min(busy, 1);
+    } else if (queue.includes('o')) log.push(queue.shift());
+    busy = Math.max(0, busy - 1);
+    if (at < sends.length) {
+      const answer = send(reads[sends[at]]);
+      answers.push([sends[at], answer]);
+      if (answer === ADMIT) { queue.push(sends[at]); accepted.push(sends[at]); }
+    }
+    ++at;
+  }
+  return null;
+}
+const upgrades = product(
+  [0, 1, 2, 3].flatMap(n => product(...Array(n).fill(['o', 'b']))), product(['o', 'n', 'b'], ['o', 'n', 'b']), [0, 1, 3], [0, 1, 2, 4], BIT)
+  .map(([mailbox, sends, busy, limit, cancel]) => ({mailbox, sends, busy, limit, cancel}));
+const count = list => String(['o', 'n', 'b'].map(m => list.filter(x => x === m).length));
+function waitProblem(wait, send) {
+  for (const u of upgrades) {
+    const end = wholeUpgrade(u, wait, send);
+    if (!end) return 'never ends';
+    const {version, queue, lost, log, accepted, answers, busy} = end;
+    if (count([...log, ...queue, ...lost]) !== count(accepted)) return 'mail vanished';
+    if (!lost.length && String([...log, ...queue]) !== String(accepted)) return 'reordered';
+    if (lost.length && !u.cancel) return 'roll back lost mail';
+    if (log.some(m => !reads[m][0]) || queue.some(m => !reads[m][version])) return 'mail reached a version that cannot read it';
+    if (version === 1 && busy) return 'both versions ran at once';
+    const inTime = Math.max(u.mailbox.lastIndexOf('o') + 1, u.busy) <= u.limit;
+    if (version !== Number(inTime || u.cancel === 1)) return 'wrong version at the limit';
+    if (inTime && lost.length) return 'cancelled before the limit';
+    for (const [m, answer] of answers) {
+      if (m === 'b' && answer !== ADMIT) return 'refused mail that both can read';
+      if (m !== 'b' && answer === (reads[m][1] ? CLOSED : FULL)) return 'wrong reason';
+    }
+  }
+  return null;
+}
+
+test('a whole upgrade ends, and mail only reaches a version that can read it', () => {
+  assert.equal(waitProblem(waitRule, sendRule), null);
+  const ends = upgrades.map(u => wholeUpgrade(u, waitRule, sendRule));
+  assert.ok(ends.some(e => e.version === 0) && ends.some(e => e.version === 1) && ends.some(e => e.lost.length));
+  const brokenWait = {
+    'ignores running invocations': v => waitRule([v[0], 0, ...v.slice(2)]),
+    'ignores old mail': v => waitRule([0, ...v.slice(1)]),
+    'cancels under roll back': v => waitRule([...v.slice(0, 4), 1]),
+    'never cancels': v => waitRule([...v.slice(0, 4), 0]),
+    'one tick short': ([o, r, e, l, c]) => waitRule([o, r, e + 1, l, c]),
+    'no limit': ([o, r, e, , c]) => waitRule([o, r, e, 99, c]),
+    'limit beats being finished': v => v[2] >= v[3] && !v[4] ? STAY : waitRule(v),
+  };
+  for (const [name, rule] of Object.entries(brokenWait)) assert.notEqual(waitProblem(rule, sendRule), null, name);
+  const brokenSend = {
+    'admits everything': () => ADMIT,
+    'admits what the old version reads': v => v[0] ? ADMIT : sendRule(v),
+    'admits what the new version reads': v => v[1] ? ADMIT : sendRule(v),
+    'refuses everything': v => sendRule(v) || FULL,
+    'reasons swapped': v => [ADMIT, CLOSED, FULL][sendRule(v)],
+  };
+  for (const [name, rule] of Object.entries(brokenSend)) assert.notEqual(waitProblem(waitRule, rule), null, name);
 });
