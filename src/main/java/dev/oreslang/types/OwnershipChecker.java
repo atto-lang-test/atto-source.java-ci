@@ -4050,7 +4050,7 @@ public final class OwnershipChecker {
                     CopyPolicyProjection projected = copyProjectionPolicy(argument, scope);
                     if (projected != null && projected.noCopy()) {
                         throw error(E_COPY_FORBIDDEN, "cannot materialize @NoCopy field '"
-                                + projected.origin() + "' through legacy rt share; use a scoped borrow");
+                                + projected.origin() + "' through share!; use a scoped borrow");
                     }
                     if (isFrozenSharedType(referent)) {
                         // Retaining an existing immutable handle may read a checked field
@@ -4058,7 +4058,7 @@ public final class OwnershipChecker {
                         yield new ValueInfo(referent, ValueKind.MOVE_ONLY, null);
                     }
                     if (isBorrowValue(source) || containsBorrowType(source.type)) {
-                        throw error(E_LIFETIME, "rt share cannot publish a borrowed capability without explicit lifetime proof");
+                        throw error(E_LIFETIME, "share! cannot publish a borrowed capability without explicit lifetime proof");
                     }
                     if (source.kind == ValueKind.MOVE_ONLY && withCopyEligibleClass(referent)) {
                         if (scope.hasLiveMutexGuard()) throw error(E_SHARE_ALIAS, "cannot freeze with a live mutex guard");
@@ -4089,7 +4089,7 @@ public final class OwnershipChecker {
                     if (source.kind != ValueKind.COPY) {
                         throw error(E_SHARE_ALIAS, "share requires a verified immutable payload and unique owner");
                     }
-                    throw error(E_UNSUPPORTED, "share! (rt share) requires Shared<T>; "
+                    throw error(E_UNSUPPORTED, "share! requires Shared<T>; "
                             + "a shared handle cannot be represented by the original scalar");
                 }
                 case "throw", "raise", "panic", "$caught_rethrow" -> {
