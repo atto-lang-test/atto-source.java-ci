@@ -92,5 +92,17 @@ the core refuses a guest whose messages or state have another form.
 java --enable-native-access=ALL-UNNAMED -cp classes UpgradeSuite core/libtenantvm.so GUESTS
 ```
 
+## `atto deploy` for tenants
+
+`TenantDeploy` lets an operator do the same from outside, with the `atto-deploy` command: some tenants first, all of them
+later, and back if the new code fails. Offer each program once, open its tenants through the `TenantDeploy`, and keep a
+thread in `TenantDeploy.poll`. `docs/ATTO_DEPLOY_CONTROL_V1.md` in `atto-source.llvm` describes the commands.
+
+`DeploySuite.java` checks it with the same guests as `UpgradeSuite.java`, and is the operator itself:
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp classes DeploySuite core/libtenantvm.so GUESTS
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
