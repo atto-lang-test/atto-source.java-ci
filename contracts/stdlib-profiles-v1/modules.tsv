@@ -40,6 +40,7 @@ stdlib/alloc/small_ascii_builder.atto	alloc	classes,mutable_receivers,module_imp
 stdlib/alloc/stats.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/string.atto	alloc	classes,mutable_receivers,int64_exact,collections_closures	general
 stdlib/alloc/string_builder.atto	alloc	classes,mutable_receivers,module_imports,int64_exact,collections_closures	general
+stdlib/alloc/string_methods.atto	alloc	extension_methods	general
 stdlib/alloc/task.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/text_convert.atto	alloc	int64_exact	general
 stdlib/alloc/text_fmt.atto	alloc	int64_exact,collections_closures	general
@@ -77,6 +78,7 @@ stdlib/core/incremental/preflight.atto	core	int64_exact	advanced_compute
 stdlib/core/incremental/single_key_transaction.atto	core	int64_exact	advanced_compute
 stdlib/core/incremental_scalar.atto	core	int64_exact	advanced_compute
 stdlib/core/index_bounds.atto	core	int64_exact	general
+stdlib/core/int_methods.atto	core	extension_methods	general
 stdlib/core/integer.atto	core	int64_exact	general
 stdlib/core/io.atto	core	mutable_receivers	general
 stdlib/core/iter.atto	core	module_imports,function_values	general
