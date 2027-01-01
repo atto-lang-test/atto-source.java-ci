@@ -19,7 +19,7 @@ pub fnc main(): int {
   if h.contains(rt borrow shadow_b) || shadow.contains(rt borrow b) ||
      h.write(rt borrow shadow_b, 0, 42) || shadow.release(rt borrow b); do return 7; fi
   let actor_heap.HeapHandle fabricated = new actor_heap.HeapHandle(
-      new actor_heap.OwnerToken(), 19, b.block_index, b.generation);
+      share! new actor_heap.OwnerToken(), 19, b.block_index, b.generation);
   if h.contains(rt borrow fabricated) || h.read(rt borrow fabricated, 0).is_ok() ||
      shadow.contains(rt borrow fabricated); do return 8; fi
   if !shadow.contains(rt borrow shadow_a) || !h.contains(rt borrow c); do return 9; fi
