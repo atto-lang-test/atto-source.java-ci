@@ -31,7 +31,7 @@ final class AttoSealedStateCells implements AutoCloseable {
     private final ActorNativeArena.Region cells;
     private final ActorNativeArena.Region[] text;
 
-    /** Each value is a Long, Boolean or String. Leaves nothing charged if it throws. */
+    /** Each value is a Long, Boolean, String or byte[]. Leaves nothing charged if it throws. */
     AttoSealedStateCells(ActorNativeArena heap, Object[] initial) {
         this(heap, initial, MAX_TEXT_CHARS);
     }
@@ -55,6 +55,13 @@ final class AttoSealedStateCells implements AutoCloseable {
     boolean readBool(int field) { return readInt(field) != 0; }
     /** One int or bool field, without the staging that text needs. */
     void writeInt(int field, long value) { cells.writeLong(field * Long.BYTES, value); }
+
+    /** What {@link #store} kept for a {@code byte[]}. */
+    byte[] readBytes(int field) {
+        byte[] bytes = new byte[Math.toIntExact(readInt(field) >>> 1)];
+        if (bytes.length != 0) text[field].readBytes(0, bytes);
+        return bytes;
+    }
 
     String readText(int field) {
         long cell = readInt(field);
@@ -82,6 +89,11 @@ final class AttoSealedStateCells implements AutoCloseable {
                 switch (values[i]) {
                     case Long number -> words[i] = number;
                     case Boolean flag -> words[i] = flag ? 1 : 0;
+                    case byte[] raw -> {
+                        encoded[i] = raw;
+                        words[i] = (long) raw.length << 1;
+                        grown[i] = grownFor(raw.length, fields[i]);
+                    }
                     case String string -> {
                         if (string.length() > maxTextChars) {
                             throw new IllegalArgumentException("actor state String exceeds its field bound");
@@ -91,10 +103,7 @@ final class AttoSealedStateCells implements AutoCloseable {
                         boolean wide = !new String(narrow, StandardCharsets.ISO_8859_1).equals(string);
                         encoded[i] = wide ? twoBytesEach(string) : narrow;
                         words[i] = ((long) encoded[i].length << 1) | (wide ? 1 : 0);
-                        ActorNativeArena.Region current = text[fields[i]];
-                        if (encoded[i].length > (current == null ? 0 : current.capacity())) {
-                            grown[i] = heap.region(capacityFor(encoded[i].length));
-                        }
+                        grown[i] = grownFor(encoded[i].length, fields[i]);
                     }
                     default -> throw new IllegalArgumentException("sealed state holds only int, bool or String");
                 }
@@ -114,6 +123,12 @@ final class AttoSealedStateCells implements AutoCloseable {
         }
         // Only the outgrown regions are left here; closing one wipes it.
         for (ActorNativeArena.Region outgrown : grown) if (outgrown != null) outgrown.close();
+    }
+
+    /** A larger region for the field, or null when its current one is large enough. */
+    private ActorNativeArena.Region grownFor(int bytes, int field) {
+        ActorNativeArena.Region current = text[field];
+        return bytes > (current == null ? 0 : current.capacity()) ? heap.region(capacityFor(bytes)) : null;
     }
 
     private static byte[] twoBytesEach(String value) {
