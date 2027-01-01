@@ -25,6 +25,30 @@ select keys (actors), not individual messages, so 1% of keys need not be 1%
 of requests. `bucket-vectors-v1.txt` is normative: every backend runtime and
 every compiled `deploy_route.atto` guest must reproduce it exactly.
 
+### Which actors move together
+
+By default an actor's key is its own address, so each actor is chosen by itself.
+An operator can name one argument of the actor's constructor instead, such as a
+customer, when the version is staged. Actors with equal values then always run
+the same version during a canary.
+
+- **The value is the one from the first start.** A restart and an upgrade keep
+  it. State would not do: it changes, and a key must not.
+- **`int`:** the key is the value itself, as 64 bits in two's complement
+  (`deploy_int_key_hi`, `deploy_int_key_lo`).
+- **`String`:** the key is the first 8 bytes of the SHA-256 of its UTF-8 bytes,
+  most significant first. Nothing is normalized. No other type can be a key.
+- **Same salt, same customers.** If the salt comes from the version, every
+  process chooses the same customers. So do all actor types in that version, if
+  each is given the same share and the same kind of key.
+- **No arguments yet:** an actor whose mailbox is open but which has not started
+  runs the candidate only at 10000. It is placed by its key when it starts.
+- A share is a share of customers, not of actors or messages. One customer with
+  many actors moves all of them at once.
+
+`key-vectors-v1.txt` is normative for the keys. How the operator names the
+argument belongs to each host; the language needs no new syntax for it.
+
 ## Supervisor / actor seam
 
 A code swap keeps the incarnation (ID, mailbox, heap, parent link), so the
