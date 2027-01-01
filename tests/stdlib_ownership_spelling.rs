@@ -183,7 +183,10 @@ fn signatures_have_no_ownership_operators() {
         })
         .filter(|(_, count)| *count > 0)
         .collect();
-    assert!(found.is_empty(), "ownership operators in signatures: {found:?}");
+    assert!(
+        found.is_empty(),
+        "ownership operators in signatures: {found:?}"
+    );
 
     for (line, count) in [
         ("pub contains(borrow! Handle handle): bool {", 1),
