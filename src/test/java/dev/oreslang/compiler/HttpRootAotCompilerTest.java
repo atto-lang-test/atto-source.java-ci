@@ -201,6 +201,87 @@ final class HttpRootAotCompilerTest {
     }
 
     @Test @Timeout(40)
+    void actorsUseCurrentEqualityAssignmentAndOwnershipForms() throws Exception {
+        Files.writeString(root.resolve("replies.atto"), """
+                define pub module replies as
+                  pub fnc reply(mut HttpExchange exchange, int status, String body): Future<void> {
+                    return exchange.respond(status, "text/plain", body);
+                  }
+                end
+                """);
+        Path entry = Files.writeString(root.resolve("forms.atto"), """
+                import module replies from "./replies.atto";
+                define pub class Entry as
+                  let int seen = 0;
+                  val HttpHandler handler;
+                  pub constructor() { self.handler = http.handler("Counter").pooled(1); }
+                  pub send(mut HttpExchange exchange): void {
+                    set self.seen <- self.seen + 1;
+                    self.handler.dispatch(exchange);
+                    return;
+                  }
+                  pub count(): int { return self.seen; }
+                end
+                define actor Counter as
+                  state { let int count = 0; let int half = 0; }
+                  susp receive(ActorMail<String> mail): void using state.write {
+                    val half = self.handle_state(critical-write |s| -> {
+                      set s.count <- s.count + 1;
+                      if s.count != 1 do set s.half <- Integer.div_trunc(s.count, 2); fi
+                      return s.half;
+                    });
+                    val request = http.claim(mail.value);
+                    if half == 0 do
+                      val Future<void> first = replies.reply(take! request, 200, "zero");
+                      await first;
+                    elif half != 1 do
+                      val Future<void> later = replies.reply(take! request, 200, "more");
+                      await later;
+                    else
+                      val Future<void> one = replies.reply(take! request, 200, "one");
+                      await one;
+                    fi
+                    return;
+                  }
+                end
+                pub susp fnc main(): void {
+                  val entry = new Entry();
+                  val server = http.listen("127.0.0.1", 0, 16, 1024, 10000);
+                  stdio.println(server.port);
+                  loop {
+                    val request = await server.accept();
+                    if request.target == "/__stop" do
+                      await request.respond(200, "text/plain", "stop");
+                      break;
+                    fi
+                    entry.send(take! request);
+                  }
+                  await server.shutdown(1000);
+                  stdio.println(entry.count());
+                  return;
+                }
+                """);
+        Path output = root.resolve("forms-classes");
+        var generated = HttpRootAotCompiler.compile(entry, Map.of(), output);
+        Process process = launch(generated, output, "--allow-net-listen=127.0.0.1:0");
+        try (var stdout = new BufferedReader(new InputStreamReader(process.getInputStream()));
+             var client = HttpClient.newHttpClient()) {
+            String line = stdout.readLine();
+            assertNotNull(line, () -> readError(process));
+            int port = Integer.parseInt(line);
+            for (String expected : List.of("zero", "one", "one", "more"))
+                assertEquals(expected, client.send(request(port, "/", ""), HttpResponse.BodyHandlers.ofString()).body());
+            assertEquals("stop", client.send(request(port, "/__stop", ""), HttpResponse.BodyHandlers.ofString()).body());
+            assertEquals("4", stdout.readLine());
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), () -> readError(process));
+            assertEquals("", readError(process));
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
+    @Test @Timeout(40)
     void compiledConditionalActorsRetireBranchLocalsAndStreamThroughLoop() throws Exception {
         Path entry = Files.writeString(root.resolve("conditional.atto"), """
                 define isolated actor Worker as
