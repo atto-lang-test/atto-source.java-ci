@@ -1,0 +1,135 @@
+import dev.atto.tenancy.GuestTrust;
+import dev.atto.tenancy.TenantActor;
+import dev.atto.tenancy.TenantGuest;
+import dev.atto.tenancy.TenantVm;
+import dev.atto.tenancy.TenantVmHost;
+import dev.atto.tenancy.TenantVmStatus;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** The shared suite of compiled .atto actors (tests/tenant-vm/atto-suite in atto-source.llvm), run from a JVM. */
+public final class AttoSuite {
+    private static final int TENANTS = 20;
+
+    private record Case(String name, TenantGuest guest, int kind, Duration deadline, List<byte[]> messages, List<String> answers, String end) {}
+
+    private final TenantVmHost host;
+    private final AtomicInteger failures = new AtomicInteger();
+
+    private AttoSuite(TenantVmHost host) {
+        this.host = host;
+    }
+
+    private TenantGuest load(Path folder, String name) throws IOException {
+        Path guest = folder.resolve("atto_" + name);
+        String manifest = Files.readString(guest.resolve("manifest.json"));
+        return host.loadGuest(guest.resolve(field(manifest, "library")), field(manifest, "sha256"), GuestTrust.REVIEWED);
+    }
+    private static String field(String manifest, String name) {
+        Matcher found = Pattern.compile("\"" + name + "\": \"([^\"]+)\"").matcher(manifest);
+        if (!found.find()) throw new IllegalArgumentException("no " + name + " in the manifest");
+        return found.group(1);
+    }
+
+    private static byte[] message(String text) {
+        if (text.equals("empty")) return new byte[0];
+        if (text.startsWith("bytes:")) return new byte[Integer.parseInt(text.substring(6))];
+        return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(Long.parseLong(text)).array();
+    }
+
+    /** The table writes {@code GuestError} where Java writes {@code GUEST_ERROR}. */
+    private static String upper(String name) {
+        return name.replaceAll("(?<=[a-z])(?=[A-Z])", "_").toUpperCase(Locale.ROOT);
+    }
+
+    private List<Case> readCases(Path folder, String path) throws IOException {
+        List<Case> cases = new ArrayList<>();
+        for (String line : Files.readAllLines(Path.of(path))) {
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String[] c = line.split("\t", -1);
+            if (c.length != 7) throw new IllegalArgumentException("bad case: " + line);
+            List<byte[]> messages = List.of(c[4].split(" ", -1)).stream().map(AttoSuite::message).toList();
+            List<String> answers = List.of(c[5].split(" ", -1)).stream().map(AttoSuite::upper).toList();
+            if (messages.size() != answers.size()) throw new IllegalArgumentException("not one answer for each message: " + line);
+            cases.add(new Case(c[0], load(folder, c[1]), Integer.parseInt(c[2]), Duration.ofMillis(Long.parseLong(c[3])), messages, answers, upper(c[6])));
+        }
+        if (cases.isEmpty()) throw new IllegalArgumentException("no cases");
+        return cases;
+    }
+
+    private boolean check(String what, String got, String want) {
+        if (got.equals(want)) return true;
+        System.err.println("  FAIL " + what + " is " + got + ", want " + want);
+        failures.incrementAndGet();
+        return false;
+    }
+
+    private static String describe(TenantActor.Turn turn) {
+        if (turn.status() != TenantVmStatus.OK) return turn.status().name();
+        if (turn.reply().length != 8) return turn.reply().length + " bytes";
+        return Long.toString(ByteBuffer.wrap(turn.reply()).order(ByteOrder.LITTLE_ENDIAN).getLong());
+    }
+
+    private boolean runCase(Case c, int number, boolean async) {
+        try (TenantVm vm = host.open(c.name + "." + number, c.guest, c.deadline); TenantActor actor = vm.spawn(c.kind)) {
+            List<TenantActor.Turn> got;
+            if (async) {
+                List<CompletableFuture<TenantActor.Turn>> started = c.messages.stream().map(actor::callAsync).toList();
+                got = started.stream().map(CompletableFuture::join).toList();
+            } else {
+                got = c.messages.stream().map(message -> actor.call(message, 8)).toList();
+            }
+            boolean ok = true;
+            for (int i = 0; i < got.size(); ++i) ok &= check(c.name + ": answer " + (i + 1), describe(got.get(i)), c.answers.get(i));
+            vm.beginShutdown();
+            return ok & check(c.name + ": the end", vm.waitClosed().name(), c.end);
+        }
+    }
+
+    private int run(Path folder, String casesPath) throws Exception {
+        List<Case> cases = readCases(folder, casesPath);
+        for (Case c : cases) System.out.printf("  %-28s %s%n", c.name, runCase(c, 0, false) ? "ok" : "FAILED");
+        List<Thread> threads = new ArrayList<>();
+        for (Case c : cases)
+            for (int i = 0; i < TENANTS; ++i) {
+                int number = i;
+                threads.add(new Thread(() -> {
+                    try {
+                        runCase(c, number, false);
+                        if (c.answers.stream().allMatch(answer -> answer.matches("-?\\d+"))) runCase(c, number + TENANTS, true);
+                    } catch (Throwable thrown) {
+                        check(c.name, thrown.toString(), "an answer");
+                    }
+                }));
+            }
+        threads.forEach(Thread::start);
+        for (Thread thread : threads) thread.join();
+        cases.forEach(c -> c.guest.close());
+        System.out.println(failures.get() == 0 ? "ATTO_SUITE_PASS: " + cases.size() + " cases, then " + threads.size() + " tenants at once"
+                : "ATTO_SUITE_FAIL: " + failures);
+        return failures.get() == 0 ? 0 : 1;
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 3) {
+            System.err.println("usage: LIBTENANTVM GUESTS_FOLDER CASES_TSV");
+            System.exit(2);
+        }
+        int result;
+        try (TenantVmHost host = new TenantVmHost(Path.of(args[0]).toAbsolutePath(), 8, 1000)) {
+            result = new AttoSuite(host).run(Path.of(args[1]), args[2]);
+        }
+        System.exit(result);
+    }
+}

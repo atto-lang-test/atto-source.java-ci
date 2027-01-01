@@ -22,5 +22,13 @@ For a Graal native image, `reachability-metadata.json` lists the native calls:
 native-image -cp classes -H:ConfigurationFileDirectories=$PWD --enable-native-access=ALL-UNNAMED HostileSuite
 ```
 
+`AttoSuite.java` runs the compiled `.atto` actors of `tests/tenant-vm/atto-suite` in the same way, and has to get the answers in
+its `cases.tsv`. GUESTS is the folder that holds `atto_counter` and the others:
+
+```sh
+javac -d classes ../../src/main/java/dev/atto/tenancy/*.java AttoSuite.java
+java --enable-native-access=ALL-UNNAMED -cp classes AttoSuite core/libtenantvm.so GUESTS ATTO_CASES_TSV
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
