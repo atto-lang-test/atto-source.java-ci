@@ -127,6 +127,39 @@ final class AttoCohortDeployGuestTest {
 
     private int onCandidate() { return Integer.parseInt(operator.field("on_candidate")); }
 
+    @Test void newActorsStartOnWhatAnEarlierProcessPromoted() throws Exception {
+        Path store = Files.createDirectory(root.resolve("store"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        for (int process = 0; process < 2; process++) {
+            AttoActorCohortV1 kept = host.open(host.link("v1.atto", V1));
+            Path socket = root.resolve("kept");
+            try (var second = AttoDeployEndpointV1.open(socket)) {
+                second.keepPromoted(store, "one", 60_000, line -> fail(line));
+                assertTrue(second.add("kept", "Counter", new AttoCohortDeployTargetV1(kept, this::load, null)));
+                var ended = new java.util.concurrent.atomic.AtomicBoolean();
+                Thread polls = Thread.ofPlatform().start(() -> {
+                    try { while (!ended.get()) second.poll(20); } catch (IOException broken) { failure = broken; }
+                });
+                try {
+                    host.add(kept, 1);
+                    assertEquals(OK, kept.send(1, 1L));
+                    assertEquals(process == 0 ? 1 : 2, nextOutput(kept.member(1).ref()), "the new version counts double");
+                    var it = new AttoDeployOperator(socket, "kept");
+                    Path v2 = root.resolve("v2.atto");
+                    assertEquals(process == 0 ? "host" : sha(v2), it.field("stable"));
+                    if (process == 1) continue;
+                    it.operate(0, "stage", "--image", v2.toString(), "--sha256", sha(v2));
+                    it.operate(0, "traffic", "--percent", "100");
+                    await("the actor has switched", () -> it.field("candidate_unhealthy").equals("0"));
+                    it.operate(0, "promote");
+                    assertEquals(sha(v2), it.field("after_restart"));
+                } finally {
+                    ended.set(true);
+                    polls.join();
+                }
+            }
+        }
+    }
+
     @Test void trafficMovesActorsAndBackWithTheirState() throws Exception {
         assertEquals(0, round());
         assertTrue(stage(1, "other").contains("INCOMPATIBLE"));

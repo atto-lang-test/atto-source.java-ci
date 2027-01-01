@@ -96,7 +96,8 @@ public final class TaskScope implements AutoCloseable {
     public boolean followsFromFailure(Throwable failure) {
         Throwable cause = OresFuture.unwrap(failure);
         return failed && (cause instanceof SealedAdmissionException
-                || cause instanceof java.util.concurrent.CancellationException);
+                || cause instanceof java.util.concurrent.CancellationException
+                || OresScheduler.isTaskCancelled(cause));
     }
 
     /** Runs {@code action} when a child of a fail-fast scope fails, on the child's thread. */
@@ -111,6 +112,11 @@ public final class TaskScope implements AutoCloseable {
 
     TaskScope(OresScheduler scheduler) {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
+    }
+
+    /** Children run on the scheduler that made the scope, which for an actor is its own. */
+    boolean runsOn(OresScheduler candidate) {
+        return scheduler == candidate;
     }
 
     /** Atomically reserve a child slot or reject a sealed scope. */
