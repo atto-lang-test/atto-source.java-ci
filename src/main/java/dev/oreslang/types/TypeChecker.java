@@ -2032,9 +2032,11 @@ public final class TypeChecker {
                     "async actor callables require mailbox continuation lowering; use an ordinary async fnc or a mailbox actor");
         }
         boolean asyncGeneratorProtocol = fn.generator() && (fn.async() || fn.suspends());
-        if ((fn.async() || asyncGeneratorProtocol) && !fn.genericParameters().isEmpty()) {
+        sendableGenerics = Ast.GenericParameter.sendableNames(fn.genericSpecs());
+        if ((fn.async() || asyncGeneratorProtocol) && !sendableGenerics.containsAll(fn.genericParameters())) {
             throw new IllegalArgumentException(
-                    "generic continuation-backed callables require an explicit task-safe/sendable generic bound, which is not available yet");
+                    "generic continuation-backed callable '" + fn.name()
+                            + "' must bound every generic parameter, as in <T: Sendable>");
         }
 
         Set<String> generics = uniqueGenerics(
@@ -2129,6 +2131,7 @@ public final class TypeChecker {
         try {
             checkBlock(fn.body(), env, generics, returns, null);
         } finally {
+            sendableGenerics = Set.of();
             currentGenericCaller = null;
             currentFunction = previousFunction;
             strictCallableReturnSource = previousStrictReturnSource;
@@ -2463,7 +2466,32 @@ public final class TypeChecker {
         }
     }
 
+    /** The state types of an actor with migration blocks, which the parser knows only by name. */
+    private void checkMigratedTypes(Ast.ClassDecl klass) {
+        if (klass.migrations().isEmpty()) return;
+        List<dev.oreslang.ast.ActorMigration.Field> fields = new ArrayList<>(
+                dev.oreslang.ast.ActorMigration.fields(klass.fields(), klass.sealedStateFields()));
+        for (var block : klass.migrations()) fields.addAll(block.header());
+        for (var field : fields) {
+            if (!Set.of("int", "bool", "String").contains(field.type())
+                    && (nominalEnums == null || !nominalEnums.enums().containsKey(field.type()))) {
+                throw new IllegalArgumentException("actor field '" + field.name()
+                        + "': a migration block moves only int, bool, String and enum fields");
+            }
+        }
+    }
+
+    /** {@code Name.member} in a migration block is an enum value, never a call or a static field. */
+    private void requireEnumCases(Ast.MethodDecl function) {
+        for (String name : dev.oreslang.ast.ActorMigration.enumNames(function)) {
+            if (nominalEnums == null || !nominalEnums.enums().containsKey(name)) {
+                throw new IllegalArgumentException("E_UPGRADE_MIGRATE_IMPURE: '" + name + "' is not an enum");
+            }
+        }
+    }
+
     private void checkClassDeclaration(String module, Ast.ClassDecl klass) {
+        checkMigratedTypes(klass);
         // State metadata must NEVER be typechecked as ordinary actor fields.
         // Only a compiler-issued, turn/incarnation-bound physical state region
         // and verified non-suspending critical loan may lower these fields.
@@ -3400,6 +3428,7 @@ public final class TypeChecker {
                 try {
                     String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
                     try {
+                        if (migrated != null) requireEnumCases(method);
                         checkBlock(body, env, generics, returns, callableSelf);
                     } catch (IllegalArgumentException refused) {
                         if (migrated == null) throw refused;
@@ -3663,20 +3692,38 @@ public final class TypeChecker {
 
         if (nominalEnums != null
                 && nominalEnums.enums().containsKey(name)) {
-            // An exact, directly declared receives family is an explicit
-            // type-only protocol dependency. It grants no access to sibling
-            // functions, classes, type aliases, state, or unrelated enums.
-            Ast.TypeRef receives = lexicalClassOrigin.actorMessageContract().receives();
-            if (receives != null && name.equals(receives.name())
-                    && receives.arguments().isEmpty() && !receives.inferArguments()
-                    && !receives.isBorrow()
-                    && isLocalScalarEnumFamily(nominalEnums.requireEnum(name))
+            // An enum of plain data is only a type (atto-spec S-73). It gives the
+            // actor no function, state or authority. Mail is checked separately.
+            if (isPlainDataEnum(name)
                     && lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file nominal enum '" + name
                             + "'; move the enum to another source unit and import it explicitly");
         }
+    }
+
+    private boolean isPlainDataEnum(String name) {
+        return nominalEnums != null && nominalEnums.enums().containsKey(name)
+                && isPlainDataEnum(name, new java.util.HashSet<>());
+    }
+
+    /** Every payload is an int, bool, String, another such enum, or a record of these. */
+    private boolean isPlainDataEnum(String name, Set<String> visited) {
+        // One visit per enum: layers of enums can name each other exponentially often.
+        if (!visited.add(name)) return true;
+        for (NominalEnumRegistry.Case variant : nominalEnums.requireEnum(name).cases()) {
+            Ast.TypeRef payload = variant.payload();
+            if (payload == null) continue;
+            for (Ast.TypeRef part : payload.isRecordType()
+                    ? payload.recordMembers().values() : List.of(payload)) {
+                if (part.isBorrow() || part.inferArguments() || !part.arguments().isEmpty()) return false;
+                if (Set.of("int", "bool", "String", "string").contains(part.name())) continue;
+                if (!nominalEnums.enums().containsKey(part.name())
+                        || !isPlainDataEnum(part.name(), visited)) return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -5624,9 +5671,9 @@ public final class TypeChecker {
                 }
                 case "copy!!" -> {
                     if (operand != Primitive.INT && operand != Primitive.BOOL
-                            && !(operand instanceof Types.BoolLiteral)) {
+                            && !isStringLike(operand) && !(operand instanceof Types.BoolLiteral)) {
                         throw new IllegalArgumentException(
-                                "E_COPY_GRAPH_UNPROVEN: copy!! requires an int or bool value");
+                                "E_COPY_GRAPH_UNPROVEN: copy!! requires an int, bool or immutable string");
                     }
                     yield operand;
                 }
@@ -12184,6 +12231,9 @@ public final class TypeChecker {
         }
     }
 
+    /** Generic parameters of the function being checked that are bounded by Sendable. */
+    private Set<String> sendableGenerics = Set.of();
+
     private boolean isSendSafe(
             Type type,
             Set<Ast.ClassDecl> seen,
@@ -12198,7 +12248,9 @@ public final class TypeChecker {
         if (type instanceof Generic generic) {
             Type bound = genericBindings.get(generic.name());
             if (bound == null || bound == type) {
-                return new AutoTraitRules.Capabilities(false, false, false);
+                // Every call already proved a `T: Sendable` argument safe to move.
+                return new AutoTraitRules.Capabilities(
+                        sendableGenerics.contains(generic.name()), false, false);
             }
             return inferBoundaryAutoTraits(bound, seen, genericBindings);
         }
@@ -12236,8 +12288,11 @@ public final class TypeChecker {
 
         // A recursive nominal edge does not introduce a new unsafe capability
         // by itself; the outer traversal still checks every concrete field.
+        // Its type arguments may: Node<T> can hold a Node<Mutex<T>>.
         if (!seen.add(klass)) {
-            return new AutoTraitRules.Capabilities(true, false, false);
+            return new AutoTraitRules.Capabilities(named.arguments().stream()
+                    .allMatch(argument -> inferBoundaryAutoTraits(argument, seen, genericBindings).send()),
+                    false, false);
         }
 
         try {
@@ -12245,13 +12300,13 @@ public final class TypeChecker {
                 return new AutoTraitRules.Capabilities(false, false, false);
             }
 
-            Map<String, Type> classBindings = new HashMap<>(genericBindings);
+            // Substitute the class's own parameters once. Its fields are then in
+            // the caller's scope, where a parameter may have the same name.
+            Map<String, Type> classBindings = new HashMap<>();
             for (int i = 0; i < klass.genericParameters().size(); i++) {
                 classBindings.put(
                         klass.genericParameters().get(i),
-                        resolveSharedGeneric(
-                                named.arguments().get(i),
-                                genericBindings));
+                        named.arguments().get(i));
             }
 
             Type nominal = nominalClassType(klass);
@@ -12259,11 +12314,11 @@ public final class TypeChecker {
             boolean send = true;
 
             for (Ast.FieldDecl field : klass.fields()) {
-                Type fieldType = resolveSharedGeneric(
+                Type fieldType = substituteGenerics(
                         resolve(field.type(), classGenerics, nominal),
                         classBindings);
                 if (!inferBoundaryAutoTraits(
-                        fieldType, seen, classBindings).send()) {
+                        fieldType, seen, genericBindings).send()) {
                     send = false;
                     break;
                 }
@@ -12275,11 +12330,11 @@ public final class TypeChecker {
                             || parentRef.name().equals("List")) {
                         continue;
                     }
-                    Type parentType = resolveSharedGeneric(
+                    Type parentType = substituteGenerics(
                             resolve(parentRef, classGenerics, nominal),
                             classBindings);
                     if (!inferBoundaryAutoTraits(
-                            parentType, seen, classBindings).send()) {
+                            parentType, seen, genericBindings).send()) {
                         send = false;
                         break;
                     }
@@ -12613,14 +12668,7 @@ public final class TypeChecker {
                 }
                 // Copyable scalar-only field projection prevents a match from
                 // moving resources, manufacturing a loan, or reading sealed state.
-                boolean safeScalar = fieldType == Primitive.INT
-                        || fieldType == Primitive.BOOL
-                        || fieldType == Primitive.STRING
-                        || fieldType instanceof StringLiteral
-                        || fieldType instanceof Named symbol
-                        && symbol.name().equals("$builtin$Symbol")
-                        && symbol.arguments().isEmpty();
-                if (!safeScalar) {
+                if (!isCopyableRecordField(fieldType)) {
                     throw new IllegalArgumentException(
                             "record pattern field '" + field.name()
                                     + "' is not a proven copyable scalar");
@@ -13174,11 +13222,7 @@ public final class TypeChecker {
             // Literal, nested, hidden and move-only fields cannot prove coverage.
             return fields.fields().stream().allMatch(field -> {
                 Type type = record.members().get(field.name());
-                boolean copyScalar = type == Primitive.INT || type == Primitive.BOOL
-                        || type == Primitive.STRING || type instanceof StringLiteral
-                        || type instanceof Named symbol && symbol.name().equals("$builtin$Symbol")
-                        && symbol.arguments().isEmpty();
-                return copyScalar && (field.value() instanceof Ast.BindingPattern
+                return isCopyableRecordField(type) && (field.value() instanceof Ast.BindingPattern
                         || field.value() instanceof Ast.WildcardPattern);
             });
         }
@@ -13187,6 +13231,14 @@ public final class TypeChecker {
                 payload,
                 generics,
                 self);
+    }
+
+    /** A record pattern may copy an immutable scalar or an enum of plain data out of the record. */
+    private boolean isCopyableRecordField(Type type) {
+        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING
+                || type instanceof StringLiteral
+                || type instanceof Named named && named.arguments().isEmpty()
+                && (named.name().equals("$builtin$Symbol") || isPlainDataEnum(named.name()));
     }
 
     private boolean patternCoversType(
@@ -16977,6 +17029,13 @@ public final class TypeChecker {
                 type -> containsGenericNamed(type, unique),
                 label);
         GenericCallArguments.requireBound(genericNames, bindings, label);
+        for (Ast.GenericParameter spec : genericSpecs) {
+            if (spec.sendable() && !isSendSafe(bindings.get(spec.name()), new LinkedHashSet<>(), Map.of())) {
+                throw new IllegalArgumentException("E_GENERIC_BOUND: " + label + " requires generic '"
+                        + spec.name() + "' to be Sendable; '" + bindings.get(spec.name())
+                        + "' cannot be handed to a task");
+            }
+        }
         Set<String> unbound = new HashSet<>(unique);
         unbound.removeAll(bindings.keySet());
 
