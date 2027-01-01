@@ -6057,6 +6057,10 @@ public final class TypeChecker {
                 return Primitive.INT;
             }
             if (runtime.operation().equals("spawn")) {
+                // The runtime gives an untrusted actor no ACTOR_SPAWN right.
+                if (currentActorKind == Ast.ActorKind.UNTRUSTED) {
+                    throw new IllegalArgumentException("untrusted actors cannot spawn actors");
+                }
                 var selection = dev.oreslang.runtime.ActorStartupProfile.selection(runtime);
                 if (selection.workers() && (env.lookup("workers") != null
                         || currentActorKind != Ast.ActorKind.NONE))
@@ -7395,7 +7399,8 @@ public final class TypeChecker {
                     throw new IllegalArgumentException(
                             factory.name() + "<T> requires owned data; borrowed values cannot become mutex state");
                 }
-                if (factory.name().equals("SharedMutex") && !isSharedMutexPayloadSafe(element, new LinkedHashSet<>(), Map.of())) {
+                if (factory.name().equals("SharedMutex")
+                        && (!isThreadSend(element) || !isSharedMutexPayloadSafe(element, new LinkedHashSet<>(), Map.of()))) {
                     throw new IllegalArgumentException(
                             "SharedMutex<T> requires shared-safe owned data; borrows, Mutex, MutexGuard, Future, closures, and unresolved generic/dynamic values are not shareable");
                 }
@@ -7946,6 +7951,9 @@ public final class TypeChecker {
                                     new Named("RequestError", List.of())))));
                         }
                         case "send", "try_send", "send_async" -> {
+                            if (currentActorKind == Ast.ActorKind.UNTRUSTED) {
+                                throw new IllegalArgumentException("untrusted actors cannot send actor messages through ActorRef");
+                            }
                             if (call.arguments().size() != 1) {
                                 throw new IllegalArgumentException(
                                         "ActorRef." + member.member()
@@ -12572,7 +12580,7 @@ public final class TypeChecker {
     }
 
     private Ast.ClassDecl actorClassForRef(Named actorRef) {
-        if (!actorRef.name().equals("ActorRef") || actorRef.arguments().size() != 1) {
+        if (!"ActorRef".equals(actorRef.name()) || actorRef.arguments().size() != 1) {
             throw new IllegalArgumentException(
                     "ActorRef requires exactly one actor type argument");
         }
@@ -12580,6 +12588,9 @@ public final class TypeChecker {
         if (!(target instanceof Named namedTarget)) {
             throw new IllegalArgumentException(
                     "ActorRef target must be a concrete actor class; got " + target);
+        }
+        if (hasMalformedNominalName(namedTarget)) {
+            throw new IllegalArgumentException("ActorRef target must have a nonblank actor class name");
         }
         Ast.ClassDecl actorClass = findClass(namedTarget.name());
         if (actorClass == null || actorClass.actorKind() == Ast.ActorKind.NONE) {
@@ -13151,24 +13162,67 @@ public final class TypeChecker {
         }
     }
 
+    private static boolean hasMalformedNominalName(Named named) {
+        return named.name() == null || named.name().isBlank();
+    }
+
+    /** A Send proof is necessary but not sufficient for an async/task boundary. */
+    private boolean isThreadSend(Type type) {
+        return ThreadSafetyTraits.has(type, ThreadSafetyTraits.Trait.SEND,
+                (nominal, trait) -> trait == ThreadSafetyTraits.Trait.SEND
+                        && isSendSafe(nominal, new LinkedHashSet<>(), Map.of()));
+    }
+
     private void validateAsyncBoundaryType(
             Type type,
             boolean returnPosition,
             String where) {
-        if (returnPosition && type == Primitive.VOID) return;
-        // A typed channel handle is an Ores-owned synchronized transport, not
-        // an actor/mailbox capability. Async tasks may receive the handle when
-        // its payload is concrete, owned and task-safe. Actor boundaries retain
-        // their stricter rule and continue to reject Channel<T> entirely.
-        if (type instanceof Named named && named.name().equals("Channel")
-                && named.arguments().size() == 1
-                && isSendSafe(named.arguments().getFirst(), new LinkedHashSet<>(), Map.of())) {
-            return;
+        if (!ThreadSafetyTraits.isStructurallyWellFormed(type)) {
+            throw new IllegalArgumentException(where + " contains malformed type metadata");
         }
+        if (returnPosition && type == Primitive.VOID) return;
+        // A task stays in its execution domain. Use the canonical task
+        // auto-traits here (including Channel payloads and RwLock), not
+        // the separate, more restrictive native thread admission query.
         if (type == Primitive.VOID
                 || !isSendSafe(type, new LinkedHashSet<>(), Map.of())) {
             throw new IllegalArgumentException(
                     where + " must be concrete owned task-safe data; borrows, futures, mutexes, functions, actor values, host capabilities, and unresolved generics cannot cross an async task boundary");
+        }
+    }
+
+    /**
+     * Actor callable completions use ActorRuntime.freeze(), not the separate
+     * capability-aware mailbox transport. In particular, a live ActorRef or
+     * SharedMutex may be deliberately transported by a mailbox, but cannot
+     * masquerade as an ordinary frozen actor-callable result.
+     */
+    private void rejectLiveActorCallableResult(Type type, String where, int depth, int[] budget) {
+        if (depth > 256 || --budget[0] < 0) {
+            throw new IllegalArgumentException(where + " exceeds actor result type nesting budget (depth or proof work)");
+        }
+        if (type instanceof Named named) {
+            if (hasMalformedNominalName(named)) {
+                throw new IllegalArgumentException(where + " contains malformed nominal type");
+            }
+            if (named.name().equals("ActorRef") || named.name().equals("SharedMutex")) {
+                throw new IllegalArgumentException(
+                        where + " cannot return live " + named.name()
+                                + " through data-only actor completion; use explicit mailbox transport");
+            }
+            for (Type argument : named.arguments()) {
+                rejectLiveActorCallableResult(argument, where, depth + 1, budget);
+            }
+        } else if (type instanceof ListType list) {
+            rejectLiveActorCallableResult(list.element(), where, depth + 1, budget);
+        } else if (type instanceof Tuple tuple) {
+            for (Type item : tuple.elements()) rejectLiveActorCallableResult(item, where, depth + 1, budget);
+        } else if (type instanceof Union union) {
+            for (Type item : union.options()) rejectLiveActorCallableResult(item, where, depth + 1, budget);
+        } else if (type instanceof Record record) {
+            for (Type item : record.members().values()) {
+                rejectLiveActorCallableResult(item, where, depth + 1, budget);
+            }
         }
     }
 
@@ -13177,7 +13231,24 @@ public final class TypeChecker {
             Ast.ActorKind actorKind,
             boolean returnPosition,
             String where) {
+        if (!ThreadSafetyTraits.isStructurallyWellFormed(type)) {
+            throw new IllegalArgumentException(where + " contains malformed type metadata");
+        }
+        validateActorCallableBoundaryType(type, actorKind, returnPosition, where, 0, new int[] {100_000});
+    }
+
+    private void validateActorCallableBoundaryType(
+            Type type,
+            Ast.ActorKind actorKind,
+            boolean returnPosition,
+            String where,
+            int depth,
+            int[] budget) {
+        if (depth > 256 || --budget[0] < 0) {
+            throw new IllegalArgumentException(where + " exceeds actor transport type nesting budget (depth or proof work)");
+        }
         if (returnPosition && type == Primitive.VOID) return;
+        if (returnPosition) rejectLiveActorCallableResult(type, where, 0, budget);
         if (type == Primitive.VOID) {
             throw new IllegalArgumentException(where + " cannot be void");
         }
@@ -13186,31 +13257,35 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     where + " must be a concrete owned/sendable data type; borrows, functions, and unresolved types cannot cross an actor boundary");
         }
-        if (type instanceof Primitive || type instanceof StringLiteral) return;
+        if (type instanceof Primitive || type instanceof StringLiteral
+                || type instanceof Types.BoolLiteral) return;
         if (type instanceof ListType list) {
-            validateActorCallableBoundaryType(list.element(), actorKind, false, where + " element");
+            validateActorCallableBoundaryType(list.element(), actorKind, false, where + " element", depth + 1, budget);
             return;
         }
         if (type instanceof Tuple tuple) {
             for (int i = 0; i < tuple.elements().size(); i++) {
-                validateActorCallableBoundaryType(tuple.elements().get(i), actorKind, false, where + " tuple element " + i);
+                validateActorCallableBoundaryType(tuple.elements().get(i), actorKind, false, where + " tuple element " + i, depth + 1, budget);
             }
             return;
         }
         if (type instanceof Union union) {
             for (Type option : union.options()) {
-                validateActorCallableBoundaryType(option, actorKind, false, where + " union member");
+                validateActorCallableBoundaryType(option, actorKind, false, where + " union member", depth + 1, budget);
             }
             return;
         }
         if (type instanceof Record record) {
             for (Map.Entry<String, Type> member : record.members().entrySet()) {
-                validateActorCallableBoundaryType(member.getValue(), actorKind, false, where + " field '" + member.getKey() + "'");
+                validateActorCallableBoundaryType(member.getValue(), actorKind, false, where + " field '" + member.getKey() + "'", depth + 1, budget);
             }
             return;
         }
         if (!(type instanceof Named named)) {
             throw new IllegalArgumentException(where + " is not actor-boundary sendable: " + type);
+        }
+        if (hasMalformedNominalName(named)) {
+            throw new IllegalArgumentException(where + " contains malformed nominal type");
         }
         if (named.name().equals("Map")) {
             throw new IllegalArgumentException(
@@ -13244,6 +13319,18 @@ public final class TypeChecker {
                             + " across an actor boundary; actor communication uses ActorRef/mailbox transport");
         }
         if (named.name().equals("ActorRef")) {
+            // The runtime's rejectUntrustedInboundCapabilities rejects live
+            // ActorRef values before accepting UNTRUSTED mailbox messages.
+            // Enforce the same rule statically, including nested containers.
+            if (actorKind == Ast.ActorKind.UNTRUSTED) {
+                throw new IllegalArgumentException(
+                        where + " cannot transport ActorRef to an untrusted actor; untrusted mailboxes are data-only");
+            }
+            // ActorRef is a sealed, generation-bound routing capability, not
+            // an ordinary nominal object or an automatically Send/Sync value.
+            // Runtime transport enforces actor-runtime ownership and epoch.
+            // Only a concrete, declared actor target may be carried; nested
+            // mailbox payloads are checked by this method recursively.
             actorClassForRef(named);
             return;
         }
@@ -13252,8 +13339,17 @@ public final class TypeChecker {
                 throw new IllegalArgumentException(
                         where + " cannot use SharedMutex<T> with isoactor/private actors");
             }
+            // A private/untrusted sender cannot grant a live shared-memory
+            // capability even when the destination actor is SHARED. Match
+            // ActorRuntime.requireMutexTransport's sender-domain check.
+            if (currentActorKind == Ast.ActorKind.PRIVATE
+                    || currentActorKind == Ast.ActorKind.UNTRUSTED) {
+                throw new IllegalArgumentException(
+                        where + " cannot send SharedMutex<T> from a private/untrusted actor");
+            }
             if (named.arguments().size() != 1
-                    || !isSharedMutexPayloadSafe(named.arguments().getFirst(), new LinkedHashSet<>(), Map.of())) {
+                    || !isSharedMutexPayloadSafe(named.arguments().getFirst(), new LinkedHashSet<>(), Map.of())
+                    || !isThreadSend(named.arguments().getFirst())) {
                 throw new IllegalArgumentException(
                         where + " requires SharedMutex<T> to contain shared-safe owned data");
             }
@@ -13261,7 +13357,7 @@ public final class TypeChecker {
         }
 
         for (Type argument : named.arguments()) {
-            validateActorCallableBoundaryType(argument, actorKind, false, where + " type argument");
+            validateActorCallableBoundaryType(argument, actorKind, false, where + " type argument", depth + 1, budget);
         }
 
         // A declared enum is not an opaque runtime capability. Only closed
@@ -13293,18 +13389,33 @@ public final class TypeChecker {
             }
         }
 
-        // Built-in sum/container values are data-only when their arguments pass.
-        if (named.name().equals("Option") || named.name().equals("Result")
-                || named.name().equals("OptionUnwrapError")) {
+        // Built-in sum/container values are data-only with their
+        // canonical generic arities. A forged Named type must not acquire an
+        // actor transport contract merely by using a built-in's spelling.
+        int expectedDataArity = switch (named.name()) {
+            case "Option" -> 1;
+            case "Result" -> 2;
+            case "OptionUnwrapError" -> 0;
+            default -> -1;
+        };
+        if (expectedDataArity >= 0) {
+            if (named.arguments().size() != expectedDataArity) {
+                throw new IllegalArgumentException(
+                        where + " requires " + named.name() + " to have "
+                                + expectedDataArity + " type arguments");
+            }
             return;
         }
 
         Ast.ClassDecl klass = findClass(named.name());
         if (klass == null) {
-            // Runtime capability types (for example ActorId/ActorRef) are
-            // validated again by transport. Do not silently admit known
-            // mutable/suspending primitives above, but avoid rejecting opaque
-            // capability types solely because they have no source class body.
+            if (Set.of("ActorMail", "ActorOutput", "ActorOutputStream").contains(named.name())) {
+                throw new IllegalArgumentException(where + " cannot transport " + named.name()
+                        + "; send the value it holds");
+            }
+            // Runtime capability types (for example ActorId) are validated again
+            // by transport. So is a type imported from another source file: this
+            // file is checked before it is linked to that one.
             return;
         }
         if (klass.actorKind() != Ast.ActorKind.NONE) {
