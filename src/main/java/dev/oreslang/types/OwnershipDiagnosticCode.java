@@ -46,6 +46,8 @@ public enum OwnershipDiagnosticCode {
     E_SHARED_MUTATION(false),
     /** A caller must explicitly loan an owned place to a writable parameter. */
     E_BORROW_MUT_REQUIRED(false),
+    /** A callable keeps its parameter, so the caller must give the value up with `take!`. */
+    E_OWNERSHIP(false),
     /** No checked owner for a projected call argument. */
     E_BORROW_AMBIGUOUS(false),
 
