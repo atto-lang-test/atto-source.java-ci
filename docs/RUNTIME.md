@@ -248,8 +248,9 @@ A task that an actor starts runs in the pool of that actor, one at a time with i
 - **`task scope`** works in shared, serial and isolated actors. If a child fails or the deadline passes, the other children are cancelled and have cleaned up before the scope ends. The scope of an actor that stops is cancelled too. Untrusted actors have no scope yet.
 - **A function, method or receive** cancels the tasks it leaves behind when it returns, and waits for their cleanup.
 - **An awaited method** belongs to its caller. If the caller is stopped, the method is cancelled, and the caller goes on once the method has cleaned up. This also holds outside actors.
+- **Awaiting a cancelled task** gives an error, "the task was cancelled", that `trap!` and `catch` can take. Uncaught, it cancels the awaiting task too. A task cannot catch its own cancellation, only clean up in `finally`.
 
-A graceful stop waits for every admitted receive, also for those that wait in an `await`. Then `tear_down` runs.
+A graceful stop waits for every admitted receive, also for those that wait in an `await`. Then `tear_down` runs. `on_start` and `tear_down` may call functions and loop, but not wait.
 
 ### Native threads
 

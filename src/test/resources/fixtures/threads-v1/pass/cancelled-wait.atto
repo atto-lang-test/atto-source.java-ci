@@ -10,6 +10,8 @@ pub susp fnc main(): int {
     val waiting = task<int> { return await thread.create(spin, 400000).run().join(); };
     await process.sleep_async(Integer.rem(i, 3));
     waiting.cancel_task();
+    val result = trap! await waiting.get_ready();
+    if !result.is_err() do return 2; fi
   }
   return 42;
 }
