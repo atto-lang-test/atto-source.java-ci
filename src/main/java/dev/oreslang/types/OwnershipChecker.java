@@ -1588,26 +1588,48 @@ public final class OwnershipChecker {
         return false;
     }
 
-    /** Whether {@code body} returns {@code name} or moves it with {@code take!}. */
-    public static boolean givesAway(Object body, String name) {
+    private static final Set<String> HTTP_RESPONSES = Set.of("respond", "respond_bytes", "respond_response");
+
+    /**
+     * Whether {@code body} returns {@code param} or moves it with {@code take!}. An HTTP
+     * response holds its exchange until it is sent, so using its Future counts too.
+     */
+    public static boolean givesAway(Object body, Ast.Param param) {
+        Ast.TypeRef type = param.type().isBorrow() ? param.type().borrowedTarget() : param.type();
+        return givesAway(body, param.name(), type.equals(Ast.TypeRef.simple("HttpExchange")));
+    }
+
+    private static boolean givesAway(Object body, String name, boolean exchange) {
+        if (exchange) {
+            // As its own statement, the call stages the response and drops the Future.
+            if (body instanceof Ast.ExprStmt statement && respondsOn(statement.expression(), name)) {
+                return givesAway(((Ast.CallExpr) statement.expression()).arguments(), name, true);
+            }
+            if (respondsOn(body, name)) return true;
+        }
         if (body instanceof Ast.RuntimeCallExpr runtime && runtime.operation().equals("take")
                 && runtime.arguments().size() == 1 && isName(runtime.arguments().getFirst(), name)) return true;
         if (body instanceof Ast.ReturnStmt returned && isName(returned.value(), name)) return true;
         if (body instanceof Ast.LambdaExpr) return false;
         if (body instanceof java.util.Collection<?> items) {
-            return items.stream().anyMatch(item -> givesAway(item, name));
+            return items.stream().anyMatch(item -> givesAway(item, name, exchange));
         }
         if (!(body instanceof Record)) return false;
         for (java.lang.reflect.RecordComponent component : body.getClass().getRecordComponents()) {
             Class<?> type = component.getType();
             if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
             try {
-                if (givesAway(component.getAccessor().invoke(body), name)) return true;
+                if (givesAway(component.getAccessor().invoke(body), name, exchange)) return true;
             } catch (ReflectiveOperationException ignored) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean respondsOn(Object expression, String name) {
+        return expression instanceof Ast.CallExpr call && call.callee() instanceof Ast.MemberExpr member
+                && HTTP_RESPONSES.contains(member.member()) && isName(member.receiver(), name);
     }
 
     private static boolean isName(Object expression, String name) {
@@ -8224,7 +8246,7 @@ public final class OwnershipChecker {
                                                  Ast.TypeRef concrete, Scope scope) {
         if (concrete == null || !concrete.equals(Ast.TypeRef.simple("HttpExchange"))
                 || findClass("HttpExchange") != null || hasLocalTypeAliasNamed("HttpExchange")
-                || !Set.of("respond", "respond_bytes", "respond_response").contains(member.member())) {
+                || !HTTP_RESPONSES.contains(member.member())) {
             return false;
         }
         if (isBorrowValue(receiver)) return true;
