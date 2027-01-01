@@ -15,6 +15,36 @@ fnc cancelled_input(): Future<int> {
 
 fnc word(string text): Future<string> { return task { return text; }; }
 
+fnc note(Channel<int> log, int change): void { val kept = try writech log, change; return; }
+
+// Logs 1 when it starts and -1 when it ends, however it ends.
+susp fnc timed(Channel<int> log, int ms): int {
+  note(log, 1);
+  defer note(log, -1);
+  await sleep(ms);
+  if ms == 13; do throw! new Error("unlucky"); fi
+  return ms * 2;
+}
+
+// The most that ran at once, times 100, plus how many started. -1 if one is still running.
+fnc busiest(Channel<int> log): int {
+  let mut int now = 0;
+  let mut int most = 0;
+  let mut int started = 0;
+  while (true) {
+    val Option<int> change = try readch log;
+    if change.is_none(); do break; fi
+    val int step = change.unwrap();
+    set now <- now + step;
+    if step == 1; do set started <- started + 1; fi
+    if now > most; do set most <- now; fi
+  }
+  if now != 0; do return -1; fi
+  return most * 100 + started;
+}
+
+susp fnc late_two(): int { await sleep(9); return 2; }
+
 pub susp fnc main(): int {
   // Results follow the inputs, not the order in which they finish.
   val ends = await future.all_settled<int>([ok_after(60, 7), bad_after(1), ok_after(5, 9), cancelled_input()]);
@@ -41,5 +71,33 @@ pub susp fnc main(): int {
   val List<Future<int>> no_inputs = [];
   val refused = await Future.settle(future.any<int>(take! no_inputs));
   if refused.is_ok() || refused == Err(#cancelled); do return 13; fi
+
+  // map_limit: results follow the items, and no more than the limit run at once.
+  val Channel<int> log = Channel.new<int>(100);
+  val doubled = await future.map_limit([25, 1, 20, 2, 9, 1], 2, susp |int ms| -> timed(log, ms));
+  if doubled.length != 6 || doubled[0] != 50 || doubled[2] != 40 || doubled[5] != 2; do return 14; fi
+  if busiest(log) != 206; do return 15; fi
+  // The first failure starts nothing more and waits for the others to clean up.
+  val failed = await Future.settle(future.map_limit([60000, 13, 1, 1], 2, susp |int ms| -> timed(log, ms)));
+  if failed.is_ok() || failed == Err(#cancelled); do return 16; fi
+  if busiest(log) != 202; do return 17; fi
+  // So does cancelling the result.
+  val Future<List<int>> stopped = future.map_limit([60000, 60000, 1], 2, susp |int ms| -> timed(log, ms));
+  note(log, readch log);
+  stopped.cancel();
+  if await Future.settle(stopped) != Err(#cancelled); do return 18; fi
+  if busiest(log) < 0; do return 19; fi
+  val too_low = await Future.settle(future.map_limit([1], 0, susp |int ms| -> timed(log, ms)));
+  if too_low.is_ok() || busiest(log) != 0; do return 20; fi
+  val List<int> no_items = [];
+  val nothing_mapped = await future.map_limit(take! no_items, 3, |int x| -> x + 1);
+  if nothing_mapped.length != 0; do return 21; fi
+  val string prefix = "p-";
+  val named = await future.map_limit(["a", "b"], 5, |string text| -> prefix + text);
+  if named[1] != "p-b"; do return 22; fi
+
+  val int three = 3;
+  val steps = await future.parallel_limit([late_two, || -> three], 2);
+  if steps.length != 2 || steps[0] != 2 || steps[1] != 3; do return 23; fi
   return 42;
 }

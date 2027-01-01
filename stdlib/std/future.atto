@@ -1,14 +1,19 @@
-// std/future: combining Futures that are already running.
+// std/future: combining Futures, and running functions with a limit.
 //
-// Contract: atto-spec language/std-async-composition-v1.md. Both operations only
-// observe. They never cancel or restart an input, and cancelling their result
-// leaves the inputs running.
+// Contract: atto-spec language/std-async-composition-v1.md.
 //
-// An input that fails or is cancelled has an outcome. A panic does not: it fails
-// the whole operation as soon as it is seen.
+// all_settled and any take Futures that are already running, and only observe
+// them. They never cancel or restart an input, and cancelling their result leaves
+// the inputs running. An input that fails or is cancelled has an outcome. A panic
+// does not: it fails the whole operation as soon as it is seen.
 //
-// A backend must supply task, channels, defer, Future.all, Future.settle and
-// flat_map, and must accept `T: Sendable`.
+// map_limit and parallel_limit take functions and own the work that they start.
+// A worker may suspend. It may capture copyable values only, and it must return a
+// value: return 0 from a worker that has no result.
+//
+// A backend must supply task, task scope, channels, defer, Future.all,
+// Future.settle and flat_map, and must accept `T: Sendable` and
+// `Sendable<fnc(...) -> U>`.
 define module future as
   // Every input's own outcome, in input order: Ok(value), Err(error) or
   // Err(#cancelled).
@@ -91,6 +96,63 @@ define module future as
     let mut List<T> rest = take! items;
     let mut List<T> out = [];
     while (rest.length > 0) { out.push(rest.pop().unwrap()); }
+    return out;
+  }
+  // Runs `worker` on every item, at most `limit` at a time. Results are in input
+  // order. The first failure starts nothing more, cancels the workers that are
+  // still running, waits for them to end, and then fails the result. Cancelling
+  // the result does the same.
+  pub fnc map_limit<T: Sendable, U: Sendable>(
+      List<T> items, int limit, Sendable<fnc(T) -> U> worker): Future<List<U>> {
+    return task {
+      if limit < 1; do
+        throw new Error("future.map_limit requires a limit of at least 1, got " + limit.to_string());
+      fi
+      val int count = items.length;
+      // Every item is queued before the first lane starts, and there is room for
+      // every result, so a lane waits only for its worker.
+      val Channel<(int, T)> queue = Channel.new<(int, T)>(count + 1);
+      val Channel<(int, U)> finished = Channel.new<(int, U)>(count + 1);
+      let mut List<T> rest = reversed<T>(take! items);
+      while (rest.length > 0) {
+        val queued = try writech queue, (count - rest.length, rest.pop().unwrap());
+      }
+      task scope {
+        let mut int lanes = 0;
+        while (lanes < limit && lanes < count) {
+          val Future<void> lane = task {
+            while (true) {
+              val Option<(int, T)> next = try readch queue;
+              if next.is_none(); do return; fi
+              val (at, item) = next.unwrap();
+              val U result = worker(item);
+              val kept = try writech finished, (at, result);
+            }
+            return;
+          };
+          set lanes <- lanes + 1;
+        }
+      }
+      return in_order<U>(finished, count);
+    };
+  }
+
+  // Runs every step, at most `limit` at a time, under the rules of map_limit.
+  pub fnc parallel_limit<U: Sendable>(List<Sendable<fnc() -> U>> steps, int limit): Future<List<U>> {
+    return map_limit<Sendable<fnc() -> U>, U>(take! steps, limit, susp |Sendable<fnc() -> U> step| : U -> step());
+  }
+
+  fnc in_order<U>(Channel<(int, U)> finished, int count): List<U> {
+    let mut List<Option<U>> slots = [];
+    while (slots.length < count) { slots.push(None); }
+    while (true) {
+      val Option<(int, U)> next = try readch finished;
+      if next.is_none(); do break; fi
+      val (at, result) = next.unwrap();
+      slots[count - 1 - at] = Some(result);
+    }
+    let mut List<U> out = [];
+    while (slots.length > 0) { out.push(slots.pop().unwrap().unwrap()); }
     return out;
   }
 end
