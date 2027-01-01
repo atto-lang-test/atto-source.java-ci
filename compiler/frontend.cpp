@@ -2,6 +2,7 @@
 #include "compiler/with_source_gate.hpp"
 #include "compiler/topic_publish_source_gate.hpp"
 #include "compiler/frontend.hpp"
+#include "compiler/module_names.hpp"
 #include "compiler/quoted_source_syntax.hpp"
 #include "compiler/raw_fence_v1.hpp"
 #include "compiler/pipe_template_segments_v1.hpp"
@@ -60,7 +61,7 @@ struct Function {
 
 class Parser {
  public:
-  explicit Parser(std::string_view text,bool runtime_entry=false): source_(text),runtime_entry_(runtime_entry) { next(); }
+  explicit Parser(std::string_view text,bool runtime_entry=false): source_(text),edits_(module_names::flatten(text)),runtime_entry_(runtime_entry) { next(); }
   // Closed scalar replacement: a fresh, nonescaping instance, no identity
   // observation, no constructor effects and one checked public getter.
   Program grouped_getter(bool value) {
@@ -167,6 +168,7 @@ class Parser {
   }
  private:
   std::string_view source_;
+  module_names::Edits edits_;
   bool runtime_entry_ = false;
   bool static_bool_ = false;
   std::unordered_map<std::string,std::int64_t> literal_int_locals_;
@@ -236,6 +238,12 @@ class Parser {
     }
     const auto start=at_;
     if (at_==source_.size()) { tok_={Kind::End,{},start}; return; }
+    if (const auto edit=edits_.find(start); edit!=edits_.end()) {
+      at_=edit->second.end;
+      if (edit->second.name.empty()) return next(class_header);
+      tok_={Kind::Word,edit->second.name,start};
+      return;
+    }
     auto c=static_cast<unsigned char>(source_[at_]);
     // Admit raw fences only in narrow value-start contexts. Stage-0 cannot
     // lower String values, so never reinterpret an admitted raw fence as operators.
