@@ -22,7 +22,7 @@ alloc/incremental/zset_int	pass		a2993c4d521efe0c	3ed2eeff1dc35379
 alloc/io_copy	pass		548704c3d7541934	f82d1a447a33d256
 alloc/layout_policy	pass		d69e0af626a69a2f	65d6fe74f84dcef0
 alloc/linked_list	pass		c5e953149689f4a6	bb42d8c9964eec2f
-alloc/map	pass		367c0dec9124d258	42a60964aa3f66bb
+alloc/map	pass		85d87a503ec93d7a	d32f07008dd1f03b
 alloc/net/http	pass		d26c28c21d4fe014	58ef81782bef4084
 alloc/net/udp_stream_budget	pass		f49b16b3793eb26b	fc07f919cd1f98e3
 alloc/option_with	pass		7286405cbcc65d69	6bcd7c70a84ba731
@@ -142,7 +142,7 @@ std/metrics	pass		91bafbc51405372a	1856f5595643aba3
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
 std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
-std/observable	pass		703285b1c264395f	f3f47180514ddf61
+std/observable	pass		e7f3184030cb0261	f3f47180514ddf61
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	pass		8d3179b9ece46b4b	c4f528d47c45d760
@@ -154,5 +154,5 @@ std/string_builder	pass		e3f38191f6fc9ac8	0b61d0dc854e9f4e
 std/test_assert	pass		cbe9c5e91053c17b	de8d3de1d5891f7f
 std/thread	pass		076b13b3f7fb4a8b	e4f04602646aaba5
 std/time	pass		cfe8c09216fcdba5	b60ce5253aa9ba99
-std/timer	pass		af8c6fa3e557fb79	3779f25e0b03fd85
+std/timer	pass		6ffb2d3f8db6b02e	3779f25e0b03fd85
 std/zorde	pass		4938363f0d0e8ef7	02c6683437c43fd8
