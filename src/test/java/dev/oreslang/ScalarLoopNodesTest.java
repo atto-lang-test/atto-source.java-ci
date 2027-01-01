@@ -43,6 +43,25 @@ final class ScalarLoopNodesTest {
         assertEquals("3000|0", run(program, Mode.EVALUATOR).output());
     }
 
+    /** Startup waits for init() while holding the evaluator; translating must not need the same lock. */
+    @Test
+    @org.junit.jupiter.api.Timeout(30)
+    void initMayRunATranslatedLoop() throws Exception {
+        assertEquals("45|1", run("""
+                fnc init(): void {
+                  let int t = 0;
+                  for (let int i = 0; i < 10; i = i + 1) { t = t + i; }
+                  stdio.stdout.write(t);
+                  return;
+                }
+                pub fnc main(): void {
+                  stdio.stdout.write("|");
+                  stdio.stdout.write(process.descriptor.scalar_loop_chunks);
+                  return;
+                }
+                """, Mode.NODES).output());
+    }
+
     @Test
     void theSchedulerStillInterruptsALongLoop() throws Exception {
         String output = run("""

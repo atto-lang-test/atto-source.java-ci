@@ -64,6 +64,21 @@ final class SourceCodeTest {
     }
 
     /** A pause inside a called function must pause, and later resume, its callers too. */
+    /** Startup waits for init() while holding the evaluator; translating must not need the same lock. */
+    @Test
+    @Timeout(30)
+    void initMayRunTranslatedFunctions() throws Exception {
+        assertEquals("45#1", run("""
+                fnc sum(int n): int {
+                  let int t = 0;
+                  for (let int i = 0; i < n; i = i + 1) { t = t + i; }
+                  return t;
+                }
+                fnc init(): void { stdio.stdout.write(sum(10)); return; }
+                pub fnc main(): void {
+                """ + COUNT + "return; }\n", Mode.BYTECODE).output());
+    }
+
     @Test
     void longWorkPausesInsideACalledFunction() throws Exception {
         String output = run("""
@@ -312,7 +327,8 @@ final class SourceCodeTest {
         System.setProperty("ores.compiledFunctions", mode == Mode.EVALUATOR ? "off" : "on");
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         String failure = "";
-        Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output);
+        Context.Builder builder = Context.newBuilder(OresLanguage.ID).out(output).err(output)
+                .option("engine.WarnInterpreterOnly", "false"); // it would be read as program output
         if (mode == Mode.COMPILED) {
             builder.allowExperimentalOptions(true)
                     .option("engine.CompileImmediately", "true")

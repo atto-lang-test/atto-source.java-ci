@@ -4144,6 +4144,8 @@ public final class OresEvalRootNode extends RootNode {
         private static final int MAX_SCALAR_CHUNK_MISSES = 16;
 
         private OresLanguage language;
+        /** Not this evaluator's monitor: startup holds that while it waits for init(), whose worker translates. */
+        private final Object translationLock = new Object();
         private ScalarLoopCompiler scalarLoopCompiler;
         private final java.util.concurrent.ConcurrentHashMap<NodeId, ScalarLoop> scalarLoops =
                 new java.util.concurrent.ConcurrentHashMap<>();
@@ -4226,7 +4228,13 @@ public final class OresEvalRootNode extends RootNode {
             });
         }
 
-        private synchronized ScalarLoop translateScalarLoop(Ast.Stmt loop, Env env) {
+        private ScalarLoop translateScalarLoop(Ast.Stmt loop, Env env) {
+            synchronized (translationLock) {
+                return translateScalarLoopLocked(loop, env);
+            }
+        }
+
+        private ScalarLoop translateScalarLoopLocked(Ast.Stmt loop, Env env) {
             NodeId key = new NodeId(loop);
             ScalarLoop known = scalarLoops.get(key);
             if (known != null) return known;
@@ -4274,7 +4282,13 @@ public final class OresEvalRootNode extends RootNode {
                     || !dev.oreslang.runtime.LogicalStackQuota.hasHeadroom(code.callDepth) ? null : code;
         }
 
-        private synchronized java.util.Optional<SourceCode.Callable> translateFunction(Ast.FunctionDecl function) {
+        private java.util.Optional<SourceCode.Callable> translateFunction(Ast.FunctionDecl function) {
+            synchronized (translationLock) {
+                return translateFunctionLocked(function);
+            }
+        }
+
+        private java.util.Optional<SourceCode.Callable> translateFunctionLocked(Ast.FunctionDecl function) {
             NodeId key = new NodeId(function);
             var known = compiledFunctions.get(key);
             if (known != null) return known;
