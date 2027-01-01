@@ -13050,13 +13050,40 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     /**
+     * A stopped actor whose source task was suspended needs more turns to unwind
+     * it. A closed runtime admits none, which would leave the actor unable to
+     * retire. Give unwinding already under way one bounded chance to finish.
+     */
+    private void awaitSourceCleanups() {
+        if (closed.get() || finalizingActor.get() != null) return;
+        final List<ActorCell<?>> snapshot;
+        synchronized (runtimeLifecycleLock) {
+            snapshot = List.copyOf(actors.values());
+        }
+        long deadline = System.nanoTime() + CLOSE_WAIT_NANOS;
+        for (ActorCell<?> cell : snapshot) {
+            if (!cell.sourceCleanupUnderWay()) continue;
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) return;
+            try {
+                cell.awaitFinalized(remaining);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    /**
      * Phase one of context shutdown. Reject actor creation, new messages and
      * child spawns without executing cancellation callbacks or waiting for
      * worker/guest cleanup. Every live ActorCell is pre-sealed before I/O
      * transport wakeup begins. Subsequent close() still owns carrier teardown.
+     * The one wait is {@link #awaitSourceCleanups()}, which is short and bounded.
      */
     void sealShutdownAdmission() {
         requireSupervisorContext("seal ActorRuntime admission");
+        awaitSourceCleanups();
         final List<ActorCell<?>> snapshot;
         synchronized (runtimeLifecycleLock) {
             closed.set(true);
@@ -13949,8 +13976,8 @@ public final class ActorRuntime implements AutoCloseable {
             ActorCodeExecutor current = codeExecutor;
             if ((current != null) != (plan.sourceCandidate != null)) {
                 throw new IllegalArgumentException(current != null
-                        ? "compiled source actors upgrade only through ActorUpgrade.sourceCheckpoint"
-                        : "ActorUpgrade.sourceCheckpoint applies only to compiled source actors");
+                        ? "compiled source actors upgrade only through ActorUpgrade.source_checkpoint"
+                        : "ActorUpgrade.source_checkpoint applies only to compiled source actors");
             }
             boolean sameMessages = current != null && requireCompatibleSourceCandidate(current, plan.sourceCandidate)
                     .messageAbiSha256().equals(current.upgradeIdentity(codeActorType).messageAbiSha256());
@@ -13971,7 +13998,7 @@ public final class ActorRuntime implements AutoCloseable {
                 pendingUpgrade = pending;
             }
             pending.deadline = ActorUpgrade.TIMERS.schedule(() -> expireUpgrade(pending),
-                    plan.drainDeadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
+                    plan.drain_deadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
             schedule();
             return pending.result;
         }
@@ -13997,7 +14024,7 @@ public final class ActorRuntime implements AutoCloseable {
             }
             if (toCancel != null) {
                 pending.deadline = ActorUpgrade.TIMERS.schedule(() -> expireUpgrade(pending),
-                        pending.plan.drainDeadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
+                        pending.plan.drain_deadline.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
                 for (OresFuture<?> future : toCancel) future.cancel(false);
                 schedule();
                 return;
@@ -14134,7 +14161,7 @@ public final class ActorRuntime implements AutoCloseable {
                     pending.heapMigrated = false;
                     pending.generation = codeGeneration;
                     upgradeFilterRemaining = queued;
-                    installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
+                    installedReads = pending.plan.handOff ? null : pending.plan.admits_queued;
                     settleNow = queued == 0;
                     filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14216,7 +14243,7 @@ public final class ActorRuntime implements AutoCloseable {
                 pending.heapMigrated = fresh != null;
                 pending.generation = codeGeneration;
                 upgradeFilterRemaining = queued;
-                installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
+                installedReads = pending.plan.handOff ? null : pending.plan.admits_queued;
                 settleNow = queued == 0;
                 filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14247,7 +14274,7 @@ public final class ActorRuntime implements AutoCloseable {
         /** Whether generation N+1 reads this queued message. */
         @SuppressWarnings("unchecked")
         private boolean readByNext(PendingUpgrade<M> upgrade, MessageEnvelope mail) {
-            if (!upgrade.plan.admitsQueued.test((M) mail.value())) return false;
+            if (!upgrade.plan.admits_queued.test((M) mail.value())) return false;
             if (upgrade.plan.sourceCandidate == null || upgrade.sameMessages) return true;
             // Only an enum value says which type its sender meant. For any other, the types decide.
             return mail.sourceReply() == null && mail.value() instanceof NominalEnumValue
@@ -14265,7 +14292,7 @@ public final class ActorRuntime implements AutoCloseable {
             boolean readNow = request != null
                     || (installedReads == null || installedReads.test((M) message)) && reads(codeExecutor, message);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
-            if (plan != null && (!plan.admitsQueued.test((M) message) || !reads(plan.sourceCandidate, message)
+            if (plan != null && (!plan.admits_queued.test((M) message) || !reads(plan.sourceCandidate, message)
                     || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
                 throw new ActorMessageClosedException(ref.id());
             if (readNow) return;
@@ -15406,6 +15433,13 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean finalized() {
             synchronized (lifecycleLock) {
                 return finalized;
+            }
+        }
+
+        private boolean sourceCleanupUnderWay() {
+            synchronized (lifecycleLock) {
+                return stopped.get() && !finalized && !forceKillFenced && !sourceStopCleanupAborted
+                        && (sourceStopCleanupPending || sourceStopCleanupActive);
             }
         }
 
@@ -16638,11 +16672,12 @@ public final class ActorRuntime implements AutoCloseable {
                 // Captured here: a force-kill lifts its fence once this returns,
                 // while a child's STOP may still be queued.
                 guestRevoked |= !guestMayRunLocked(cause, ending);
-                revoked = guestRevoked && !closed.get(); // close stops every actor itself
+                revoked = guestRevoked;
             }
             // Also when this actor is already ending: its children may be too.
-            if (revoked) revokeGuestCodeBelow();
+            if (revoked && !closed.get()) revokeGuestCodeBelow(); // close stops every actor itself
             requestTermination(cause, ending);
+            // An actor that was already ending may have lost the turn it waited for.
             if (revoked) {
                 synchronized (lifecycleLock) {
                     if (stopped.get()) finalizeStopLocked();
