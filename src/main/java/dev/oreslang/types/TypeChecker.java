@@ -18947,8 +18947,9 @@ public final class TypeChecker {
     }
 
     /**
-     * An explicit {@code rt [mut] borrow x} written directly as an argument to
-     * a plain formal is checked against its referent. OwnershipChecker decides
+     * An explicit {@code rt [mut] borrow x}, or the plain name of a loan such as a
+     * {@code mut} formal, written directly as an argument to a plain formal is
+     * checked against its referent. OwnershipChecker decides
      * whether that formal is an inferred loan, and refuses a loan passed to an
      * owned formal. Every other borrowed value stays a type mismatch here.
      */
@@ -18965,7 +18966,7 @@ public final class TypeChecker {
                 ? runtime.operation().equals("borrow")
                 : argument instanceof Ast.UnaryExpr unary
                         && (unary.operator().equals("&") || unary.operator().equals("&mut"));
-        return explicit && actual instanceof Borrow loan && !(expected instanceof Borrow)
+        return (explicit || argument instanceof Ast.NameExpr) && actual instanceof Borrow loan && !(expected instanceof Borrow)
                 && assignable(loan.target(), expected) ? loan.target() : actual;
     }
 

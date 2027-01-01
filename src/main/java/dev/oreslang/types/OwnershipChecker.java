@@ -6545,6 +6545,12 @@ public final class OwnershipChecker {
                 if (mutable && state.kind != ValueKind.MUT_BORROW) {
                     throw error(E_BORROW, callable + " argument " + position + " requires a mutable borrowed value");
                 }
+                // The formal is written plain, so nothing at either end says that
+                // the call lends for writing.
+                if (mutable && isImplicitBorrowParam(param)) {
+                    throw error(E_BORROW_MUT_REQUIRED, callable + " argument " + position
+                            + " requires an explicit mutable borrow (borrow! " + name.name() + ")");
+                }
                 if (!mutable && state.kind != ValueKind.IMM_BORROW && state.kind != ValueKind.MUT_BORROW) {
                     throw error(E_BORROW, callable + " argument " + position + " requires borrowed value; pass rt borrow " + name.name());
                 }
