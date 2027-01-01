@@ -163,7 +163,7 @@ export function inspectAtto(source,layer){
       FAIL('E_LIBRARY_HOST','foreign/host entrypoint in portable source');
     if(layer!=='std' && isWord){
       if(w==='using'&&next==='io')FAIL('E_LIBRARY_HOST','host I/O effect in freestanding layer');
-      if(['stdio','process','filesystem','socket','thread','net','os','std','wasi','libc','java','dotnet'].includes(w)
+      if(['stdio','stdin','stdout','stderr','env','fs','process','filesystem','socket','thread','net','os','std','wasi','libc','java','dotnet'].includes(w)
          && (next==='.' || (next===':' && at(t,i+2)===':')))FAIL('E_LIBRARY_HOST','host namespace '+w);
       if(w==='std'&&next==='.' )FAIL('E_LIBRARY_HOST','std reference');
       if(w==='System'&&next==='.')FAIL('E_LIBRARY_HOST','host system reference');

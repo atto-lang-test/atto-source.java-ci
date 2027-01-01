@@ -81,11 +81,12 @@
       "execution": "NOT_EXECUTED"
     },
     {
-      "path": "stdlib/alloc/env.atto",
-      "layer": "alloc",
+      "path": "stdlib/std/env.atto",
+      "layer": "std",
       "imports": [],
       "capabilities": [
-        "allocator"
+        "allocator",
+        "os.process"
       ],
       "execution": "NOT_EXECUTED"
     },
