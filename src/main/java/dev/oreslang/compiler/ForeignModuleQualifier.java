@@ -213,7 +213,9 @@ final class ForeignModuleQualifier {
                 type,
                 node.annotations(),
                 node.initializer(),
-                node.mutableReferent());
+                node.mutableReferent(),
+                node.finalDeclaration(),
+                node.compileTimeRequired());
     }
 
     private Ast.ConstructorDecl rewriteConstructorDecl(Ast.ConstructorDecl node, Set<String> scope) {

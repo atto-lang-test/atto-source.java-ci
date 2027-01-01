@@ -3876,7 +3876,7 @@ public final class ActorRuntime implements AutoCloseable {
         try {
             if (currentActor.get() != null && currentActor.get().ref == ref)
                 throw new IllegalStateException("serial self-request cannot complete");
-            sendWithHotRoutePermit(ref, packet, null, receipt);
+            sendRouted(ref, packet, null, null, receipt);
         } catch (RuntimeException failure) {
             receipt.failSend("Request admission failed");
         }
@@ -5241,7 +5241,9 @@ public final class ActorRuntime implements AutoCloseable {
         if (!accepted) {
             // Cancellation callbacks can reenter actor control: always settle
             // outside lifecycleLock, including capacity-denial failures.
-            if (!future.isDone()) future.cancel(false);
+            // A refused continuation (it names a generation) never took the
+            // Future over: its producer may still have another consumer.
+            if (expectedGeneration == 0L && !future.isDone()) future.cancel(false);
             return false;
         }
 
@@ -5307,9 +5309,16 @@ public final class ActorRuntime implements AutoCloseable {
         ActorCell<?> cell = target.currentCell();
         if (cell == null || !ownFuture(cell, future, false, target.codeGeneration)) return;
 
-        future.whenCompleteRuntime(
-                (value, failure) ->
-                        target.enqueue(() -> continuation.accept(value, failure)));
+        future.whenCompleteRuntime((value, failure) -> {
+            try {
+                target.enqueue(() -> continuation.accept(value, failure));
+            } catch (RuntimeException | Error admissionFailure) {
+                // OresFuture isolates waiter exceptions, so throwing here would
+                // lose the continuation silently. A broken mailbox invariant is
+                // fatal to the actor; its callback never runs on this thread.
+                cell.fail(admissionFailure);
+            }
+        });
     }
 
     /**
@@ -5660,6 +5669,11 @@ public final class ActorRuntime implements AutoCloseable {
         // Failed turns can retire physically; failed cleanup must not mint proof.
         private final AtomicBoolean cleanupFailureRecorded = new AtomicBoolean();
         private volatile boolean physicalLeafRetirementComplete;
+        // Outlives ActorCell registry retirement and doneFuture publication.
+        // An HTTP shutdown observer must not treat a removed ActorCell as
+        // physically absent while its TurnExecutor wrapper still owns the
+        // RuntimeBlockingGuard/ACTOR_CARRIER exit boundary.
+        private final AtomicBoolean physicalCarrierExitPending = new AtomicBoolean();
         private volatile ActorOutputStream<Object> outputStream;
 
         private ActorRef(ActorId id, ActorKind kind, long generation,
@@ -5932,7 +5946,7 @@ public final class ActorRuntime implements AutoCloseable {
                         "managed physical route dispatch requires the exact coordinator completion receipt");
             }
             receipt.claimPhysicalAdmission(this);
-            sendWithHotRoutePermit(ref, message, permit);
+            sendRouted(ref, message, permit, null, null);
         }
 
         OresFuture<Void> processedDrain() {
@@ -8814,6 +8828,81 @@ public final class ActorRuntime implements AutoCloseable {
         requireSupervisorContext(operation);
     }
 
+    /**
+     * Sealed pipeline routing admission requires a currently executing user
+     * DATA receive, not merely an actor identity from on_start, cleanup,
+     * timer or a deferred callback. Compiler lowering must use this same
+     * scheduler-owned active-mail fence.
+     */
+    void requireCurrentPipelineReceiveTurn() {
+        requireCallerRuntimeAffinity("route a pipeline message");
+        ActorCell<?> cell = currentActor.get();
+        if (cell == null) {
+            throw new SecurityException(
+                    "pipeline routing requires the current actor receive turn");
+        }
+        synchronized (cell.lifecycleLock) {
+            // STOP clears the active mail, so it is reported first.
+            if (cell.stopped.get() || cell.finalized || cell.endRequested
+                    || cell.forceKillFenced || closed.get()) {
+                throw new IllegalStateException(
+                        "pipeline routing is fenced by actor termination");
+            }
+            if (cell.activeMail == null) {
+                throw new SecurityException(
+                        "pipeline routing requires an admitted DATA receive");
+            }
+        }
+    }
+
+    ActorPipelineRouteSession.MailFrame currentPipelineRouteFrame() {
+        requireCurrentPipelineReceiveTurn();
+        if (currentActorKind() != ActorKind.SHARED) {
+            throw new SecurityException(
+                    "correlated host actor routing requires a SHARED actor receive");
+        }
+        ActorCell<?> cell = currentActor.get();
+        synchronized (cell.lifecycleLock) {
+            var frame = cell.activeMail == null || cell.pipelineFrames == null ? null
+                    : cell.pipelineFrames.get(cell.activeMail.sequence());
+            if (frame == null) {
+                throw new SecurityException(
+                        "current DATA receive has no authenticated pipeline route frame");
+            }
+            return frame;
+        }
+    }
+
+    /**
+     * A narrow host-only grant used to register the immutable graph-to-actor
+     * bindings. Never expose an equivalent guest or ActorGroup capability.
+     * It also denies force-cancellation hook reentry and closed runtimes.
+     */
+    void requirePipelineRegistrationHostAuthority() {
+        requireSupervisorContext("register actor pipeline routing");
+        if (OresScheduler.current() != null) {
+            throw new SecurityException(
+                    "actor pipeline registration cannot occur on scheduler continuations");
+        }
+        if (closed.get()) {
+            throw new IllegalStateException("actor runtime is closed");
+        }
+    }
+
+    /** Correlated host frames must never enter a PRIVATE/UNTRUSTED isolate.
+     * Reject that binding before the supervisor publishes a graph. */
+    void requireSharedPipelineBinding(ActorRef<?> ref) {
+        requirePipelineRegistrationHostAuthority();
+        Objects.requireNonNull(ref, "pipeline actor");
+        if (!ref.ownedBy(this))
+            throw new ActorInvalidReferenceException(
+                    "pipeline actor belongs to a different runtime");
+        ActorCell<?> cell = actors.get(ref.id());
+        if (cell == null || cell.kind != ActorKind.SHARED || cell.stopped.get()
+                || cell.finalized)
+            throw new IllegalArgumentException(
+                    "correlated host routing requires a live SHARED actor binding");
+    }
     private void requireBlockingHostContext(String operation) {
         if (inActorExecution()
                 || inActorGroupMailmanExecution()
@@ -10716,6 +10805,55 @@ public final class ActorRuntime implements AutoCloseable {
         return cell.drainAcceptedMessages();
     }
 
+    /**
+     * Host-only, point-in-time HTTP carrier quiescence observation.
+     * This is NOT an actor termination receipt or a future admission seal:
+     * NativeHttp must stop this listener's dispatches and retain its own
+     * accepted-exchange/worker tracking before sampling. The observation
+     * cannot be made by a guest actor or for a foreign-runtime ActorRef.
+     *
+     * The per-actor lifecycle lock makes the mailbox watermark and physical
+     * TurnExecutor exit check atomic with the actor scheduler. It never runs
+     * guest code, parks an actor, or publishes callbacks under that lock.
+     */
+    boolean httpCarrierQuiescent(ActorRef<?> ref) {
+        requireCallerRuntimeAffinity("observe HTTP actor carrier quiescence");
+        Objects.requireNonNull(ref, "ref");
+        if (!ref.ownedBy(this)) {
+            throw new ActorInvalidReferenceException(
+                    "ActorRef belongs to a different ActorRuntime");
+        }
+        if (currentActor.get() != null) {
+            throw new IllegalStateException(
+                    "HTTP carrier quiescence can only be inspected from host context");
+        }
+        // ActorCell may already be removed, and doneFuture may have been
+        // published under finalizeStopLocked before the carrier wrapper has
+        // cleared its ThreadLocal execution authority.
+        if (ref.physicalCarrierExitPending.get()) return false;
+        ActorCell<?> cell = actors.get(ref.id());
+        if (cell == null || cell.ref != ref) {
+            return !ref.physicalCarrierExitPending.get();
+        }
+        synchronized (cell.lifecycleLock) {
+            if (ref.physicalCarrierExitPending.get()) return false;
+            if (cell.finalized) return true;
+            // A stopped actor may still own source cleanup or child leases
+            // even when no guest turn is currently executing.
+            if (cell.stopped.get()) return false;
+            return !cell.carrierActive
+                    && cell.carrierOwnerThread == null
+                    && cell.activeTurns == 0
+                    && !cell.scheduled.get()
+                    && !cell.hasQueuedWorkLocked()
+                    && !cell.sourceReceiveSuspended
+                    && cell.activeAsyncSendAdmissions == 0
+                    && cell.pendingOperations.isEmpty()
+                    && cell.lastProcessedUserMessageSequence
+                            >= cell.nextUserMessageSequence - 1L;
+        }
+    }
+
     /** Graceful stop seals new mail, drains prior admissions, then terminates.
      * Never blocks a carrier: done is resolved after physical finalization. */
     public OresFuture<Void> gracefulStop(ActorRef<?> ref) {
@@ -10778,7 +10916,15 @@ public final class ActorRuntime implements AutoCloseable {
 
     @SuppressWarnings("unchecked")
     public <M> void send(ActorRef<M> ref, M message) {
-        sendWithHotRoutePermit(ref, message, null);
+        sendRouted(ref, message, null, null, null);
+    }
+
+    /** Package-owned metadata lane: route frames never enter guest payloads.
+     * Only a validated host graph may install a frame on an actual mailbox. */
+    <M> void sendWithPipelineFrame(
+            ActorRef<M> ref, M message,
+            ActorPipelineRouteSession.MailFrame pipelineFrame) {
+        sendRouted(ref, message, null, pipelineFrame, null);
     }
 
     // Host calls have no actor kind. A private endpoint in either direction
@@ -10803,15 +10949,11 @@ public final class ActorRuntime implements AutoCloseable {
     }
 
     @SuppressWarnings("unchecked")
-    private <M> void sendWithHotRoutePermit(
+    private <M> void sendRouted(
             ActorRef<M> ref, M message,
-            ActorPhysicalHotRouteIngressFence.Permit routePermit) {
-        sendWithHotRoutePermit(ref, message, routePermit, null);
-    }
-
-    @SuppressWarnings("unchecked")
-    private <M> void sendWithHotRoutePermit(ActorRef<M> ref, M message,
-            ActorPhysicalHotRouteIngressFence.Permit routePermit, SourceReplyReceipt sourceReply) {
+            ActorPhysicalHotRouteIngressFence.Permit routePermit,
+            ActorPipelineRouteSession.MailFrame pipelineFrame,
+            SourceReplyReceipt sourceReply) {
         requireCallerRuntimeAffinity("send messages");
         if (currentActorKind() == ActorKind.UNTRUSTED) {
             throw new SecurityException("untrusted actors cannot send actor messages");
@@ -10824,6 +10966,14 @@ public final class ActorRuntime implements AutoCloseable {
         }
         ActorCell<M> cell = (ActorCell<M>) actors.get(ref.id());
         if (cell == null || cell.ref != ref || cell.stopped.get()) throw terminated(ref);
+        if (pipelineFrame != null) {
+            // Independent of the high-level router: no internal caller may
+            // attach a valid frame to the wrong mailbox or to a private heap.
+            if (cell.kind != ActorKind.SHARED)
+                throw new SecurityException(
+                        "correlated actor DATA requires a SHARED receiver");
+            ActorPipelineRouteSession.verifyMailboxRecipient(pipelineFrame, ref.id());
+        }
         synchronized (cell.lifecycleLock) {
             if (sourceReply != null && (cell.kind != ActorKind.SHARED || cell.codeExecutor == null
                     || cell.reentrantSourceReceives))
@@ -10947,6 +11097,7 @@ public final class ActorRuntime implements AutoCloseable {
                                 "actor mailbox credit/capacity invariant violated for " + ref.id());
                     }
                     cell.nextUserMessageSequence = nextSequence;
+                    if (pipelineFrame != null) cell.recordPipelineFrameLocked(sequence, pipelineFrame);
                     mailboxSlotTransferred = true;
                     admitted = true;
                     commitSharedMutexBindings(sharedMutexReservations);
@@ -10959,7 +11110,20 @@ public final class ActorRuntime implements AutoCloseable {
                 else release.run();
             }
         }
-        cell.schedule();
+        try {
+            cell.schedule();
+        } catch (RejectedExecutionException postPublicationFailure) {
+            if (pipelineFrame == null || !mailboxSlotTransferred) {
+                // Preserve ordinary ActorRuntime.send failure behavior.
+                throw postPublicationFailure;
+            }
+            // The routed DATA envelope was ALREADY published before
+            // dispatch failed. ActorCell.schedule() seals/stops the actor
+            // on rejection, and mailbox cleanup retires its VM-owned
+            // correlation frame. Reporting a failed *admission* here would
+            // let a supervisor retry and duplicate an already accepted
+            // branch. Admission does not promise eventual processing.
+        }
         } finally {
             if (!mailboxSlotTransferred) cell.releaseMailboxSlot(false);
         }
@@ -11006,7 +11170,7 @@ public final class ActorRuntime implements AutoCloseable {
     private <M> OresFuture<Void> sendAsyncWithPermit(ActorRef<M> ref, M message,
             ActorPhysicalHotRouteIngressFence.Permit routePermit) {
         try {
-            sendWithHotRoutePermit(ref, message, routePermit);
+            sendRouted(ref, message, routePermit, null, null);
             return OresFuture.completed(null);
         } catch (ActorMailboxFullException full) {
             // Full is the only synchronous send failure converted into
@@ -13412,6 +13576,13 @@ public final class ActorRuntime implements AutoCloseable {
         private static final int MAX_PENDING_DRAIN_WAITERS = 1_024;
         private final ArrayList<DrainWaiter> pendingDrains = new ArrayList<>();
         private ActorInboxMail<M> activeMail;
+        /**
+         * Route frames of accepted pipeline mail by mailbox sequence; null until
+         * the first. A frame leaves when its receive is complete, or when this
+         * actor has ended. Retirement takes the route session's lock, which is
+         * held while that session sends, so it never runs under lifecycleLock.
+         */
+        private HashMap<Long, ActorPipelineRouteSession.MailFrame> pipelineFrames;
         /** Receive-only permit persists across logical source suspension. */
         private ActorReceiveAdmission receiveAdmission;
         /** One live permit in the currently single-writer physical scheduler. */
@@ -14230,7 +14401,29 @@ public final class ActorRuntime implements AutoCloseable {
             markMessageProcessed(sequence);
         }
 
+        private void recordPipelineFrameLocked(long sequence, ActorPipelineRouteSession.MailFrame frame) {
+            if (pipelineFrames == null) pipelineFrames = new HashMap<>();
+            pipelineFrames.put(sequence, frame);
+        }
+
+        private void retirePipelineFrames() {
+            final List<ActorPipelineRouteSession.MailFrame> frames;
+            synchronized (lifecycleLock) {
+                if (pipelineFrames == null) return;
+                frames = List.copyOf(pipelineFrames.values());
+                pipelineFrames = null;
+            }
+            for (var frame : frames) ActorPipelineRouteSession.retireDelivered(frame);
+        }
+
         private void markMessageProcessed(long sequence) {
+            if (pipelineFrames != null) {
+                final ActorPipelineRouteSession.MailFrame frame;
+                synchronized (lifecycleLock) {
+                    frame = pipelineFrames == null ? null : pipelineFrames.remove(sequence);
+                }
+                ActorPipelineRouteSession.retireDelivered(frame);
+            }
             List<OresFuture<Void>> completed = new ArrayList<>();
             synchronized (lifecycleLock) {
                 if (sequence != lastProcessedUserMessageSequence + 1L) {
@@ -14718,6 +14911,7 @@ public final class ActorRuntime implements AutoCloseable {
             ActorCell<?> previous = finalizingActor.get();
             finalizingActor.set(this);
             try {
+                retirePipelineFrames();
                 publishFinalizationOutsideLock(state, leases, snapshots);
             } finally {
                 if (previous == null) finalizingActor.remove();
@@ -15233,6 +15427,12 @@ public final class ActorRuntime implements AutoCloseable {
                     }
                     carrierOwnerThread = Thread.currentThread();
                     carrierActive = true;
+                    // Publish before entering Truffle/TurnExecutor, and retain
+                    // across ActorCell removal/done Future callbacks.
+                    if (!ref.physicalCarrierExitPending.compareAndSet(false, true)) {
+                        throw new IllegalStateException(
+                                "actor physical exit receipt already outstanding for " + ref.id());
+                    }
                     carrierEntered = true;
                 }
 
@@ -15331,6 +15531,10 @@ public final class ActorRuntime implements AutoCloseable {
                         RuntimeBlockingGuard.exitActorCarrier();
                         if (previousCarrier) ACTOR_CARRIER.set(Boolean.TRUE);
                         else ACTOR_CARRIER.remove();
+                        // This is intentionally AFTER the guest carrier has
+                        // fully returned and its thread-local authority has
+                        // been retired. A failed exit never clears the receipt.
+                        ref.physicalCarrierExitPending.set(false);
                     }
                 }
                 completeFinalizationOutsideLock();

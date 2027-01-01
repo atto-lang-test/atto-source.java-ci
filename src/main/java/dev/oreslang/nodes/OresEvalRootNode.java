@@ -1575,7 +1575,7 @@ public final class OresEvalRootNode extends RootNode {
                     initializerEnv.define("self", object, Ast.BindingKind.VAL, fieldOwner);
                     fields.put(
                             field.name(),
-                            eval(field.initializer(), initializerEnv));
+                            evaluateClassFieldInitializer(field, initializerEnv));
                 }
 
                 Ast.MethodDecl startup = init != null ? init : findMethod(
@@ -6051,7 +6051,7 @@ public final class OresEvalRootNode extends RootNode {
                                     } else {
                                         matchedCase = false;
                                         for (Ast.Expr constant : arm.constants()) {
-                                            if (Objects.equals(subject, eval(constant, env))) {
+                                            if (valueEquals(subject, eval(constant, env))) {
                                                 matchedCase = true;
                                                 break;
                                             }
@@ -10225,6 +10225,23 @@ public final class OresEvalRootNode extends RootNode {
             };
         }
 
+        /** Runtime defense in depth for both synchronous and suspended
+         * guest method dispatch. The type checker already seals these names,
+         * but a dynamic/aliased member must never become an ordinary callable
+         * actor field or method while typed pipeline lowering is disabled. */
+        private void requireCompiledPipelineRouting(OresObject object, String member) {
+            if (object.klass.actorKind() == Ast.ActorKind.NONE) return;
+            switch (member) {
+                case "forward", "forward_all", "forward_round_robin",
+                     "forward_to", "forward_by_key", "backward", "reply" ->
+                        throw new IllegalArgumentException(
+                                "self." + member
+                                        + " requires compiled typed pipeline actor routing and "
+                                        + "scheduler-owned admission; source lowering is not enabled");
+                default -> { }
+            }
+        }
+
         private Invocation prepareInvocationEvaluated(
                 Ast.CallExpr call,
                 Object receiver,
@@ -10248,6 +10265,7 @@ public final class OresEvalRootNode extends RootNode {
             }
 
             if (receiver instanceof OresObject object) {
+                requireCompiledPipelineRouting(object, member.member());
                 if (object.klass.actorKind() != Ast.ActorKind.NONE
                         && member.member().equals("end")) {
                     if (!args.isEmpty()) {
@@ -13123,6 +13141,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (receiver instanceof OresObject object) {
+                    requireCompiledPipelineRouting(object, methodCall.member());
                     if (object.klass.actorKind() != Ast.ActorKind.NONE
                             && methodCall.member().equals("end")) {
                         if (!args.isEmpty()) {
@@ -14855,6 +14874,7 @@ public final class OresEvalRootNode extends RootNode {
             // Keep ordinary guest fields and methods out of the large host dispatch.
             // OresObject is final and cannot match any of the facade types below.
             if (receiver instanceof OresObject object) {
+                requireCompiledPipelineRouting(object, name);
                 if (object.fields.containsKey(name)) {
                     OwnedField ownedField = object.owner.findField(
                             object.klass, name, classVisitSet());
@@ -17962,6 +17982,18 @@ public final class OresEvalRootNode extends RootNode {
             throw new IllegalArgumentException("code unit '" + codeUnitId + "' does not export '" + name + "'");
         }
 
+        /**
+         * A final-const class field is evaluated only by the closed, pure
+         * constant evaluator, never through general guest expression execution.
+         * This also fails closed if an unchecked AST reaches the runtime.
+         */
+        private Object evaluateClassFieldInitializer(Ast.FieldDecl field, Env initializerEnv) {
+            if (field.compileTimeRequired()) {
+                return dev.oreslang.types.CompileTimeConstantEvaluator.evaluate(field.initializer());
+            }
+            return eval(field.initializer(), initializerEnv);
+        }
+
         private OresObject instantiate(
                 Ast.ClassDecl klass,
                 List<Object> args,
@@ -17989,6 +18021,11 @@ public final class OresEvalRootNode extends RootNode {
                 OresObject object = new OresObject(this, klass, fields);
                 for (int i = 0; i < classFields.size(); i++) {
                     Ast.FieldDecl field = classFields.get(i);
+                    if (i < args.size() && field.finalDeclaration() && field.initializer() != null) {
+                        throw new IllegalArgumentException(
+                                "constructor for " + klass.name() + " cannot replace initialized final field '"
+                                        + field.name() + "'");
+                    }
                     Object value;
                     if (i < args.size()) {
                         // Runtime defense in depth: reject fixed-slot injection
@@ -18009,7 +18046,7 @@ public final class OresEvalRootNode extends RootNode {
                         // self in field initializer scope; the runtime must
                         // enforce that same boundary for linked/unchecked code.
                         Env initializerEnv = new Env(null, false, fieldOwner);
-                        value = eval(field.initializer(), initializerEnv);
+                        value = evaluateClassFieldInitializer(field, initializerEnv);
                     } else {
                         throw new IllegalArgumentException(
                                 "missing constructor field " + klass.name() + "." + field.name());
@@ -18083,7 +18120,7 @@ public final class OresEvalRootNode extends RootNode {
                 Env initializerEnv = new Env(
                         fieldOwner == klass ? scalarInitializerArgs : null,
                         false, fieldOwner, null);
-                fields.put(field.name(), eval(field.initializer(), initializerEnv));
+                fields.put(field.name(), evaluateClassFieldInitializer(field, initializerEnv));
             }
 
             try {

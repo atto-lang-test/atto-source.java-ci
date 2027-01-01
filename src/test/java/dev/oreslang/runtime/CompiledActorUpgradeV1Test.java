@@ -143,10 +143,12 @@ final class CompiledActorUpgradeV1Test {
         }
 
         /** One request through the pool, as "status version". */
-        String answer(NativeHttp.Handler pool) throws Exception {
+        String answer(NativeHttp.Handler pool) throws Exception { return answer(server, pool); }
+
+        String answer(NativeHttp.Server listener, NativeHttp.Handler pool) throws Exception {
             var pending = client.sendAsync(HttpRequest.newBuilder(
-                    URI.create("http://127.0.0.1:" + server.port() + "/")).build(), HttpResponse.BodyHandlers.ofString());
-            pool.dispatch((NativeHttp.Exchange) server.accept().get(5, TimeUnit.SECONDS));
+                    URI.create("http://127.0.0.1:" + listener.port() + "/")).build(), HttpResponse.BodyHandlers.ofString());
+            pool.dispatch((NativeHttp.Exchange) listener.accept().get(5, TimeUnit.SECONDS));
             var response = pending.get(5, TimeUnit.SECONDS);
             return response.statusCode() + " " + response.headers().firstValue("X-Version").orElse("none");
         }
@@ -355,6 +357,51 @@ final class CompiledActorUpgradeV1Test {
             assertEquals(new NativeHttp.PoolUpgrade(1, null), retry.get(10, TimeUnit.SECONDS));
             assertEquals(java.util.Set.of("211 v2", "241 v2"),
                     java.util.Set.of(host.answer(pool), host.answer(pool)));
+        }
+    }
+
+    /** Each listener has its own workers; one upgrade covers all of them. */
+    @Test @Timeout(60)
+    void poolUpgradeReachesTheWorkersOfEveryListener() throws Exception {
+        try (var host = new Host()) {
+            var v1 = host.compile(V1, "Counter");
+            var v2 = host.compile(V2, "Counter");
+            var second = host.http.listen("127.0.0.1", 0, 4, 1024, 10000);
+            var pool = host.http.handler(v1, "Counter", ActorRuntime.ActorKind.SHARED).pooled(1);
+            assertEquals("201 v1", host.answer(pool));
+            assertEquals("202 v1", host.answer(pool));
+            assertEquals("201 v1", host.answer(second, pool));
+            assertEquals(new NativeHttp.PoolUpgrade(2, null), pool.upgrade(v2, DRAIN).get(10, TimeUnit.SECONDS));
+            assertEquals("212 v2", host.answer(pool));
+            assertEquals("211 v2", host.answer(second, pool));
+            assertEquals(2, pool.created(), "no worker was replaced");
+        }
+    }
+
+    /** A worker its listener is stopping must neither fail the upgrade nor hang the shutdown. */
+    @Test @Timeout(60)
+    void listenerCanShutDownWhileItsWorkerIsSwitching() throws Exception {
+        try (var host = new Host()) {
+            var v1 = host.compile(SLOW_V1, "Counter");
+            var v2 = host.compile(V2, "Counter");
+            var second = host.http.listen("127.0.0.1", 0, 4, 1024, 10000);
+            var pool = host.http.handler(v1, "Counter", ActorRuntime.ActorKind.SHARED).pooled(1);
+            assertEquals("201 v1", host.answer(pool));
+            try (var slow = new java.net.Socket("127.0.0.1", second.port())) {
+                sendHeaders(slow);
+                pool.dispatch((NativeHttp.Exchange) second.accept().get(5, TimeUnit.SECONDS));
+                while (host.http.unclaimedTransfers() > 0) Thread.onSpinWait();
+                var upgrade = pool.upgrade(v2, java.time.Duration.ofSeconds(10));
+                var stopped = second.shutdown(5000);
+                assertFalse(stopped.isDone(), "the shutdown waits for the request in progress");
+                String reply = finish(slow);
+                assertTrue(reply.startsWith("HTTP/1.1 201"), reply);
+                stopped.get(10, TimeUnit.SECONDS);
+                var result = upgrade.get(10, TimeUnit.SECONDS);
+                assertNull(result.failure(), () -> "" + result.failure());
+                assertTrue(result.upgraded() >= 1, "the other listener's worker switched");
+            }
+            assertEquals("211 v2", host.answer(pool));
         }
     }
 

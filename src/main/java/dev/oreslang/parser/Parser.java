@@ -3062,7 +3062,7 @@ public final class Parser {
             }
             // Type-first fields accept ':' canonically and '=' for compatibility.
             // 'final' is contextual, so final(...) remains an ordinary method.
-            if ((isContextualIdentifier("final") && (checkNext(IDENT) || checkNext(MUT)))
+            if ((isContextualIdentifier("final") && (checkNext(IDENT) || checkNext(MUT) || checkNext(CONST)))
                     || looksLikeTypeFirstClassField()) {
                 validateClassFieldModifiers(mods);
                 Ast.FieldDecl field = parseTypeFirstClassField(annotations, mods.visibility);
@@ -4652,14 +4652,21 @@ public final class Parser {
         rejectNonCallableReturnAnnotation(annotations, "fields");
         rejectCallableStructuralAnnotation(annotations, "fields");
         boolean isFinal = matchContextualIdentifier("final");
+        boolean compileTimeOnly = isFinal && match(CONST);
         boolean mutableReferent = match(MUT);
+        if (compileTimeOnly && mutableReferent) {
+            throw error(previous(), "'final const' fields cannot request a mutable referent");
+        }
         Ast.TypeRef type = applyTypeMetadataAnnotations(parseEnclosedTypeRef(), annotations, false);
         String name = consume(IDENT, "expected class field name after type").lexeme();
         // `T name;` defers initialization to the constructor (definite assignment
         // is checked there); `final` fields keep immutable val storage.
         if (match(SEMICOLON)) {
+            if (compileTimeOnly) {
+                throw error(previous(), "'final const' field '" + name + "' requires a constant initializer");
+            }
             return new Ast.FieldDecl(name, visibility, isFinal ? Ast.BindingKind.VAL : Ast.BindingKind.LET,
-                    type, annotations, null, mutableReferent);
+                    type, annotations, null, mutableReferent, isFinal, false);
         }
         if (!match(COLON, EQUAL)) {
             throw error(peek(), "class field initializer requires ':' or '='");
@@ -4674,7 +4681,8 @@ public final class Parser {
         // remains intentionally unchanged until an explicit migration.
         Ast.BindingKind kind = isFinal || canonicalAttoSource
                 ? Ast.BindingKind.VAL : Ast.BindingKind.LET;
-        return new Ast.FieldDecl(name, visibility, kind, type, annotations, initializer, mutableReferent);
+        return new Ast.FieldDecl(name, visibility, kind, type, annotations, initializer,
+                mutableReferent, isFinal, compileTimeOnly);
     }
 
     private Ast.FieldDecl parseColonField(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
@@ -4701,7 +4709,7 @@ public final class Parser {
         Ast.Expr initializer = match(EQUAL) ? parseExpression() : null;
         consumeExpressionClassFieldTerminator(initializer, "final actor field should end with ';'");
         return new Ast.FieldDecl(name, visibility, Ast.BindingKind.CONST,
-                type, annotations, initializer, false);
+                type, annotations, initializer, false, true, false);
     }
 
     private Ast.FieldDecl parseModuleBinding(List<Ast.Annotation> annotations, Ast.Visibility visibility) {
@@ -15602,7 +15610,7 @@ public final class Parser {
                     || isReservedCallableName(following)
                     || isContextualStatementCallableName(following)
                     || following == TRUE || following == FALSE);
-        return markedMethod
+        return markedMethod || (word.equals("final") && checkNext(CONST))
                 || ((word.equals("suspend") || word.equals("method") || word.equals("mtd")
                         || word.equals("final") || word.equals("critical"))
                     && (checkNext(IDENT) || checkNext(MUT) || checkNext(FNC) || checkNext(LPAREN)))

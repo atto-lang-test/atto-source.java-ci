@@ -3307,12 +3307,15 @@ public final class OwnershipChecker {
                         || binding.mutableReferent()
                         || binding.declaredType() == null
                         || !binding.declaredType().name().equals(shortAlias)
-                        || !(binding.initializer() instanceof Ast.ObjectExpr object
-                             && object.inferredAggregate()))) {
+                        || !((binding.initializer() instanceof Ast.ObjectExpr object
+                              && object.inferredAggregate())
+                             || (binding.initializer() instanceof Ast.TupleExpr tuple
+                                 && !tuple.elements().isEmpty())))) {
                 throw error(E_UNSUPPORTED, "invalid validated short inferred type alias");
             }
             if (value.type.name().equals("$infer$")
-                    || shortAlias != null && !value.type.isClosedAggregateType()) {
+                    || shortAlias != null && !(value.type.isClosedAggregateType()
+                            || value.type.isTupleType())) {
                 throw error(E_UNSUPPORTED, "cannot bind inferred alias '" + inferredAlias
                         + "' to an unknown or non-aggregate ownership type");
             }
@@ -4457,7 +4460,7 @@ public final class OwnershipChecker {
                 throw error(E_ACTOR_LOAN_ESCAPE, "cannot move actor-owned indexed state out of its mailbox turn");
             }
             rejectBorrowedProjectionConsumption(indexed.receiver(), receiver, elementKind, consuming, scope);
-            // Known Array/List elements and nominal fields remain in their
+            // Known Array/List/tuple/record elements and nominal fields remain in their
             // source slots after an indexed read. Do not treat that read as
             // a transfer of a move-only element. Unknown aggregate shapes
             // retain their existing separately checked admission policy.
@@ -4465,6 +4468,10 @@ public final class OwnershipChecker {
                     ? receiver.type.borrowedTarget() : receiver.type;
             boolean knownIndexedOwner = ((container.name().equals("Array")
                     || container.name().equals("List")) && container.arguments().size() == 1)
+                    // arguments[i] stands for the formal itself, which has its own move rule.
+                    || (container.isTupleType() || container.isClosedAggregateType())
+                            && !(indexed.receiver() instanceof Ast.NameExpr name
+                                    && name.name().equals("arguments"))
                     || findClass(container.name()) != null;
             if (consuming && knownIndexedOwner && elementKind == ValueKind.MOVE_ONLY
                     && !elementType.name().equals("$infer$")) {
