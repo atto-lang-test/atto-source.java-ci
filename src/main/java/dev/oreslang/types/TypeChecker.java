@@ -2895,10 +2895,18 @@ public final class TypeChecker {
                 dev.oreslang.ast.ActorMigration.fields(klass.fields(), klass.sealedStateFields()));
         for (var block : klass.migrations()) fields.addAll(block.header());
         for (var field : fields) {
+            String actor = dev.oreslang.ast.ActorMigration.referenced(field.type());
+            if (actor != null) {
+                Ast.ClassDecl target = findClass(actor);
+                if (target == null || target.actorKind() == Ast.ActorKind.NONE) {
+                    throw new IllegalArgumentException("actor field '" + field.name() + "': '" + actor + "' is not an actor");
+                }
+                continue;
+            }
             if (!Set.of("int", "bool", "String").contains(field.type())
                     && (nominalEnums == null || !nominalEnums.enums().containsKey(field.type()))) {
                 throw new IllegalArgumentException("actor field '" + field.name()
-                        + "': a migration block moves only int, bool, String and enum fields");
+                        + "': a migration block moves only int, bool, String, enum and ActorRef fields");
             }
         }
     }
@@ -6454,7 +6462,7 @@ public final class TypeChecker {
                     // A readonly structural view may still alias a writable owner.
                     if (runtime.operation().equals("share")
                             && operand instanceof Record record && record.readOnly()) {
-                        throw new IllegalArgumentException("rt share cannot publish a readonly record view");
+                        throw new IllegalArgumentException("share! cannot publish a readonly record view");
                     }
                     if (containsUnprovenAtomicCell(operand, 0)) {
                         throw new IllegalArgumentException(

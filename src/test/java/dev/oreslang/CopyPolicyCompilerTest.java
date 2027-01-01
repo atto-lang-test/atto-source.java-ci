@@ -170,7 +170,7 @@ final class CopyPolicyCompilerTest {
     void legacyShareCannotBypassNoCopyFieldPolicy() {
         String source = HEADER + """
                 fnc bad(Vault vault): int {
-                  return rt share vault.token;
+                  return share! vault.token;
                 }
                 """;
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,

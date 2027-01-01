@@ -152,7 +152,7 @@ final class PointerlessFncOwnershipTest {
 
                         fnc bad(): void {
                           let Box box = new Box();
-                          val alias = rt share box;
+                          val alias = share! box;
                           stdio.println(alias.value);
                           return;
                         }
