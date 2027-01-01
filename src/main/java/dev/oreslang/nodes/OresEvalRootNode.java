@@ -1421,19 +1421,20 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ClassDecl klass, ActorRuntime.ActorContext<?> actorContext) {
             List<String> names = new ArrayList<>();
             List<dev.oreslang.runtime.AttoActorStateFields.Kind> kinds = new ArrayList<>();
-            boolean words = true;
             for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
                 names.add(field.name());
                 Ast.TypeRef type = field.type();
                 String name = type == null || !type.arguments().isEmpty() ? "" : type.name();
-                switch (name) {
-                    case "int" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.INT);
-                    case "bool", "boolean" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL);
-                    default -> words = false;
-                }
+                kinds.add(switch (name) {
+                    case "int" -> dev.oreslang.runtime.AttoActorStateFields.Kind.INT;
+                    case "bool" -> dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL;
+                    case "float", "f64" -> dev.oreslang.runtime.AttoActorStateFields.Kind.FLOAT;
+                    case "string", "String" -> dev.oreslang.runtime.AttoActorStateFields.Kind.TEXT;
+                    default -> dev.oreslang.runtime.AttoActorStateFields.Kind.OBJECT;
+                });
             }
             return dev.oreslang.runtime.AttoActorStateFields.create(
-                    actorContext, names, words ? kinds : null, UNINITIALIZED_FIELD);
+                    actorContext, names, kinds, UNINITIALIZED_FIELD);
         }
 
         /** How a state descriptor spells a field's type. An enum changes with its definition. */
