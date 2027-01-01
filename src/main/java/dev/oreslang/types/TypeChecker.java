@@ -11615,7 +11615,8 @@ public final class TypeChecker {
                 && (method.explicitReceiverType() == null || !method.explicitReceiverType().mutableBorrow())
                 && OwnershipChecker.readonlyDispatcherReceiver(method)
                 && method.parameters().size() == 1
-                && method.parameters().getFirst().consuming() && !method.parameters().getFirst().structural()
+                && (method.parameters().getFirst().consuming() || method.parameters().getFirst().receives() != null)
+                && !method.parameters().getFirst().structural()
                 && method.parameters().getFirst().type().equals(Ast.TypeRef.simple("HttpExchange"))
                 && method.returnType().equals(Ast.TypeRef.simple("void"));
     }

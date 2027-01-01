@@ -145,10 +145,7 @@ final class ForeignModuleQualifier {
         if (node == null) return null;
         Ast.TypeRef type = qualifyType(node.type(), scope);
         if (type == node.type()) return node;
-        return new Ast.Param(type,
-                node.name(),
-                node.structural(),
-                node.mutable());
+        return node.withType(type);
     }
 
     private Ast.GenericParameter rewriteGenericParameter(Ast.GenericParameter node, Set<String> scope) {
