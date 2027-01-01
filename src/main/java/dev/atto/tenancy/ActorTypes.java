@@ -10,8 +10,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * The types of a guest's messages, from the {@code actors.json} next to its library. Turns JSON into messages and replies
  * into JSON. The core does this, so a value looks the same from every host language.
  *
- * <p>An {@code Option} is {@code null} or its value, an enum {@code "Case"} or <code>{"Case": {its fields}}</code>, and a class
- * an object with all its fields. An {@code int} can be longer than what a {@code double} holds.
+ * <p>An enum is {@code "Case"} or <code>{"Case": {its fields}}</code>, an {@code Option} {@code "None"} or
+ * <code>{"Some": value}</code>, and a class an object with all its fields. An {@code int} can be longer than what a
+ * {@code double} holds. An {@code ActorRef} has no JSON.
  */
 public final class ActorTypes implements AutoCloseable {
     private final TenantVmCore core;
