@@ -144,7 +144,7 @@ final class ActorReliabilityKernelTest {
         var budget = new ActorReliabilityKernel.RestartBudget(
                 4, 100, 50, now::get);
         assertTrue(budget.tryAcquire(3).admitted());
-        assertEquals(3, budget.tryAcquire(0 + 1).restartsInWindow());
+        assertEquals(4, budget.tryAcquire(1).restartsInWindow());
 
         now.set(110);
         var deniedAtCutoff = budget.tryAcquire();

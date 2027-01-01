@@ -11,6 +11,8 @@ on:
       - 'src/test/java/dev/oreslang/NamespaceActorReceiverSecurityTest.java'
       - 'src/test/java/dev/oreslang/ActorReceiverBinderTest.java'
       - 'src/test/java/dev/oreslang/ExternalActorReceiverAstAdmissionTest.java'
+      - 'src/test/java/dev/oreslang/ActorExternalEntrypointTest.java'
+      - 'contracts/actor-external-entrypoints-v1/**'
       - 'contracts/cross-file-actor-mtd-v1/**'
       - '.github/workflows/cross-file-actor-mtd-junit.yml'
   workflow_dispatch:
@@ -69,7 +71,7 @@ jobs:
           set -euo pipefail
           java -version
           mvn -version
-          mvn -B -ntp -Dtest=NamespaceActorHeaderAdmissionTest,CrossFileActorReceiverBindingTest,NamespaceActorReceiverSecurityTest,ActorReceiverBinderTest,ExternalActorReceiverAstAdmissionTest -DfailIfNoTests=true test
+          mvn -B -ntp -Dtest=NamespaceActorHeaderAdmissionTest,CrossFileActorReceiverBindingTest,NamespaceActorReceiverSecurityTest,ActorReceiverBinderTest,ExternalActorReceiverAstAdmissionTest,ActorExternalEntrypointTest -DfailIfNoTests=true test
 
       - name: Verify real unskipped Surefire evidence
         shell: bash
@@ -80,7 +82,8 @@ jobs:
               CrossFileActorReceiverBindingTest \
               NamespaceActorReceiverSecurityTest \
               ActorReceiverBinderTest \
-              ExternalActorReceiverAstAdmissionTest; do
+              ExternalActorReceiverAstAdmissionTest \
+              ActorExternalEntrypointTest; do
             report="target/surefire-reports/TEST-dev.oreslang.${suite}.xml"
             test -s "$report"
             grep -q '<testcase ' "$report"

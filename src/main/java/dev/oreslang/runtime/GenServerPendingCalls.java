@@ -481,6 +481,12 @@ final class GenServerPendingCalls<R> implements AutoCloseable {
         return toFail.size();
     }
 
+    /** Names the failure type only. Messages may hold host details. */
+    private static String boundedDiagnosticType(Throwable failure) {
+        String type = failure.getClass().getName();
+        return type.length() <= 128 ? type : type.substring(0, 128);
+    }
+
     @Override
     public void close() {
         closePending(new IllegalStateException("GenServer pending calls closed"));

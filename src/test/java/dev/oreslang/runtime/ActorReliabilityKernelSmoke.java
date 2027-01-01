@@ -11,7 +11,7 @@ public final class ActorReliabilityKernelSmoke {
         if (!b) throw new AssertionError(message);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         var clock = new AtomicLong(100);
         var kernel = new ActorReliabilityKernel(4, clock::get);
         var actor = new ActorReliabilityKernel.ActorKey(

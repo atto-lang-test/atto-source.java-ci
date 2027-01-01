@@ -74,7 +74,7 @@ final class GenServerPendingCallsTest {
                 new IllegalStateException("secret runtime shutdown details");
         assertEquals(2, calls.closePending(shutdown));
         assertEquals(0, calls.closePending(shutdown));
-        assertEquals("done", assertDoesNotThrow(replied.future()::get));
+        assertEquals("done", assertDoesNotThrow(() -> replied.future().get()));
         for (var call : java.util.List.of(pendingA, pendingB)) {
             ExecutionException failure = assertThrows(
                     ExecutionException.class, call.future()::get);

@@ -80,9 +80,7 @@ final class ActorReliabilityKernel {
             long droppedObserverEvents,
             long clockRegressions,
             List<Event> recentEvents,
-            Map<EventKind, Long> counters,
-            long clockRegressions,
-            long saturatedSequenceDrops) {
+            Map<EventKind, Long> counters) {
         Snapshot {
             recentEvents = List.copyOf(recentEvents);
             counters = Map.copyOf(counters);
@@ -152,7 +150,7 @@ final class ActorReliabilityKernel {
                 recent.removeFirst();
                 overwritten = saturatingIncrement(overwritten);
             }
-            recent.addLast(new Event(sequence, monotonicElapsed, kind, actor, fault, value));
+            recent.addLast(new Event(sequence, now, kind, actor, fault, value));
         }
     }
 
@@ -167,9 +165,7 @@ final class ActorReliabilityKernel {
                     droppedObserverEvents,
                     clockRegressions,
                     new ArrayList<>(recent),
-                    counts,
-                    clockRegressions,
-                    saturatedSequenceDrops);
+                    counts);
         }
     }
 
@@ -367,9 +363,5 @@ final class ActorReliabilityKernel {
             z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
             return z ^ (z >>> 31);
         }
-    }
-
-    private static long saturatingIncrement(long value) {
-        return value == Long.MAX_VALUE ? Long.MAX_VALUE : value + 1L;
     }
 }
