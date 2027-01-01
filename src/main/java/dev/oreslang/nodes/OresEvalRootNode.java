@@ -15523,6 +15523,21 @@ public final class OresEvalRootNode extends RootNode {
             if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
                 return switch (name) {
                     case "value" -> mail.value();
+                    case "respond_with" -> (Invokable) args -> {
+                        requireOne(args, "ActorMail.respond_with");
+                        if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request))
+                            throw new IllegalArgumentException("E_TYPED_REQUEST: reply layout mismatch");
+                        RequestLayout reply = request.owner.requestLayout(sourceRequestReplyType(request.klass), new LinkedHashSet<>());
+                        boolean staged;
+                        try {
+                            Object packet = transformRequestData(reply, args.getFirst(), true, new RequestWireBudget(), 0);
+                            staged = context.actors().stageSourceReply(mail, packet);
+                        } catch (RequestWireQuotaException quota) {
+                            return new ResultValue(false, new ActorRuntime.SourceRequestError(false, quota.getMessage()));
+                        }
+                        return new ResultValue(staged, staged ? null : new ActorRuntime.SourceRequestError(false,
+                                "Reply already staged or unavailable"));
+                    };
                     case "recipient" -> mail.recipient();
                     case "sender" -> mail.sender().isPresent()
                             ? new OptionValue(true, mail.sender().orElseThrow())
@@ -17183,33 +17198,6 @@ public final class OresEvalRootNode extends RootNode {
                     case "value" -> output.value();
                     default -> throw new IllegalArgumentException(
                             "unknown ActorOutput member " + name);
-                };
-            }
-            if (receiver instanceof ActorRuntime.ActorInboxMail<?> mail) {
-                return switch (name) {
-                    case "value" -> mail.value();
-                    case "respond_with" -> (Invokable) args -> {
-                        requireOne(args, "ActorMail.respond_with");
-                        if (mail.sourceReply() == null || !(mail.value() instanceof OresObject request))
-                            throw new IllegalArgumentException("E_TYPED_REQUEST: reply layout mismatch");
-                        RequestLayout reply = request.owner.requestLayout(sourceRequestReplyType(request.klass), new LinkedHashSet<>());
-                        boolean staged;
-                        try {
-                            Object packet = transformRequestData(reply, args.getFirst(), true, new RequestWireBudget(), 0);
-                            staged = context.actors().stageSourceReply(mail, packet);
-                        } catch (RequestWireQuotaException quota) {
-                            return new ResultValue(false, new ActorRuntime.SourceRequestError(false, quota.getMessage()));
-                        }
-                        return new ResultValue(staged, staged ? null : new ActorRuntime.SourceRequestError(false,
-                                "Reply already staged or unavailable"));
-                    };
-                    case "recipient" -> mail.recipient();
-                    case "sender" -> mail.sender().isPresent()
-                            ? new OptionValue(true, mail.sender().orElseThrow())
-                            : new OptionValue(false, null);
-                    case "sequence" -> mail.sequence();
-                    default -> throw new IllegalArgumentException(
-                            "unknown ActorMail member " + name);
                 };
             }
             return futureAndCollectionMember(receiver, name, env);
