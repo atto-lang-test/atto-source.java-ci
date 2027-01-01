@@ -4737,7 +4737,9 @@ public final class OresEvalRootNode extends RootNode {
         private static boolean waitsDirectly(Object node) {
             if (node instanceof Ast.AwaitExpr || node instanceof Ast.SelectStmt
                     || node instanceof Ast.SelectExpr || node instanceof Ast.DynamicSelectExpr
-                    || node instanceof Ast.ChannelOpExpr || node instanceof Ast.TaskScopeStmt
+                    || node instanceof Ast.TaskScopeStmt
+                    // `try` and `nb` channel operations return at once.
+                    || node instanceof Ast.ChannelOpExpr channel && channel.mode() == Ast.WaitMode.BLOCKING
                     || node instanceof Ast.RuntimeCallExpr runtime
                         && runtime.operation().equals("cooperate")) return true;
             if (node instanceof Ast.LambdaExpr) return false; // waits, if at all, when it is called

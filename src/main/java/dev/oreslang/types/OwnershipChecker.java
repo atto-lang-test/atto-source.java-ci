@@ -132,6 +132,7 @@ public final class OwnershipChecker {
     /** Only this exact expression may discard a freshly staged response receipt. */
     private Ast.Expr discardedExpression;
     private int lambdaBodyDepth;
+    private boolean inSuspendingLambda;
     // Conservative stand-in only for unproved call targets in the staged typed lane.
     private final Object unresolvedParkingTarget = new Object();
     // Check-only provenance from the exact expanded/type-checked AST; null for legacy passes.
@@ -3147,7 +3148,8 @@ public final class OwnershipChecker {
     }
 
     private void recordRuntimeParkingCall(Object target, Scope scope, String label) {
-        runtimeParking.edge(currentParkingCallable, target,
+        // What a suspending lambda calls makes the lambda wait, not the callable that creates it.
+        runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, target,
                 suspensionLoanViolation(scope, "call potentially runtime-parking " + label));
     }
 
@@ -8754,10 +8756,13 @@ public final class OwnershipChecker {
             Ast.TypeRef expectedCallback,
             boolean immediatePipelineStage) {
         lambdaBodyDepth++;
+        boolean enclosing = inSuspendingLambda;
+        inSuspendingLambda |= lambda.suspends() && !(lambda.expressionBody() instanceof Ast.TaskExpr);
         try {
             return checkLambdaBody(lambda, outer, recursiveBinding, allowActorSelfCapture,
                     deferredCleanup, expectedCallback, immediatePipelineStage);
         } finally {
+            inSuspendingLambda = enclosing;
             lambdaBodyDepth--;
         }
     }

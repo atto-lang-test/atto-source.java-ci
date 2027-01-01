@@ -38,7 +38,7 @@ final class SuspendingFunctionValueTest {
               pub susp fnc later(): int { sleep(1); return self.n; }
               pub susp fnc grow_later(mut self)(): void { sleep(1); set self.n = self.n + 1; return; }
             end
-            susp fnc slow(int n): int { sleep(1); return n + 1; }
+            susp fnc slow(int n): int { await sleep(1); return n + 1; }
             fnc quick(int n): int { return n + 1; }
             susp fnc run((susp fnc(int) => int) f): int { return await f(1); }
             fnc call((fnc(int) => int) f): int { return f(1); }
@@ -49,7 +49,7 @@ final class SuspendingFunctionValueTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"suspending_lambdas", "suspending_streams", "lambdas_keep_objects"})
+    @ValueSource(strings = {"suspending_lambdas", "suspending_streams", "lambdas_keep_objects", "probes_in_lambdas"})
     void programsRun(String name) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         LinkedProgramRunner.run(PROGRAMS.resolve(name + ".atto"), IsolatePolicy.developer(),
@@ -70,6 +70,10 @@ final class SuspendingFunctionValueTest {
             "fnc make(): susp fnc() => int { return susp || -> 7; } # val f = make(); return await f();",
             // A suspending method may wait while its object is only read.
             " # val b = new Box(1); return await b.later() + b.get();",
+            // Making a suspending lambda does not wait, so a borrow may be live meanwhile.
+            "fnc make(int k): susp fnc(int) => int { return susp |int n| : int -> { val m = await slow(n); return m + k; }; } "
+                    + "fnc adds(Box b): susp fnc(int) => int { return make(b.n); } "
+                    + "# val b = new Box(5); val f = adds(b); return await f(1);",
             // A suspending function may take and return any function.
             "susp fnc twice((fnc(int) => int) f): int { sleep(1); return f(f(1)); } # return await twice(quick);",
             "susp fnc both<T: Sendable>((susp fnc(T) => T) f, T v): T { return await f(v); } # return await both<int>(slow, 1);",
