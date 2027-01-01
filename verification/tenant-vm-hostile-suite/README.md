@@ -30,5 +30,15 @@ javac -d classes ../../src/main/java/dev/atto/tenancy/*.java AttoSuite.java
 java --enable-native-access=ALL-UNNAMED -cp classes AttoSuite core/libtenantvm.so GUESTS ATTO_CASES_TSV
 ```
 
+## One command
+
+`dev.atto.tenancy.TenantRun` compiles an `.atto` file, starts one of its actors in a tenant VM inside its own process, sends
+it the messages and prints the answers. It needs `atto-lower-guest` and `oreslang-llvmc` from `atto-source.llvm`, and wabt
+and clang, in `PATH`. `check-run-command.sh` in the same folder as the cases tests it:
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp classes dev.atto.tenancy.TenantRun --core core/libtenantvm.so counter.atto 5 7 -2
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.

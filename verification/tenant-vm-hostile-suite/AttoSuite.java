@@ -1,6 +1,7 @@
 import dev.atto.tenancy.GuestTrust;
 import dev.atto.tenancy.TenantActor;
 import dev.atto.tenancy.TenantGuest;
+import dev.atto.tenancy.TenantUsage;
 import dev.atto.tenancy.TenantVm;
 import dev.atto.tenancy.TenantVmHost;
 import dev.atto.tenancy.TenantVmStatus;
@@ -93,7 +94,12 @@ public final class AttoSuite {
             boolean ok = true;
             for (int i = 0; i < got.size(); ++i) ok &= check(c.name + ": answer " + (i + 1), describe(got.get(i)), c.answers.get(i));
             vm.beginShutdown();
-            return ok & check(c.name + ": the end", vm.waitClosed().name(), c.end);
+            ok &= check(c.name + ": the end", vm.waitClosed().name(), c.end);
+            TenantUsage usage = vm.usage();
+            // An actor that no case asks about can have restarted too.
+            boolean counted = usage.actorRestarts() >= c.answers.stream().filter("ACTOR_RESTARTED"::equals).count()
+                    && usage.actorsTerminated() == (c.answers.contains("ACTOR_TERMINATED") ? 1 : 0) && usage.liveActors() == 0;
+            return ok & check(c.name + ": the usage", counted ? "right" : usage.toString(), "right");
         }
     }
 
