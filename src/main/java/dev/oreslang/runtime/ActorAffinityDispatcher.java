@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 
@@ -44,6 +46,8 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
     private final AtomicIntegerArray runningByLane;
     /** Steal probes queued or waiting on a lane; at most one per lane. */
     private final AtomicIntegerArray probesByLane;
+    /** The carrier waiting out a probe's grace on each lane, or null. */
+    private final AtomicReferenceArray<Thread> probeWaiters;
     /**
      * How long a turn queued behind a busy lane waits for its home carrier
      * before an idle soft lane may take it; negative disables idle stealing.
@@ -108,6 +112,7 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         // Hard CPU binding is a placement constraint that stealing must not bypass.
         this.stealGraceNanos = cpus.length == 0 ? stealGraceNanos : -1L;
         this.probesByLane = new AtomicIntegerArray(parallelism * PAD);
+        this.probeWaiters = new AtomicReferenceArray<>(parallelism);
         this.cpus = cpus.clone();
         for (int cpu : cpus) NativeCarrierExecutor.requireAllowedCpu(cpu);
         // Pinned lanes are strict placement; demand growth would move actors.
@@ -204,7 +209,7 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             if (next >= lanes.size() || closed.get()) return -1;
             try {
                 startLaneCarrier(lanes.get(next));
-            } catch (IllegalStateException | RejectedExecutionException startFailure) {
+            } catch (IllegalStateException | RejectedExecutionException | OutOfMemoryError startFailure) {
                 // Out of OS threads: keep serving on the lanes we already have.
                 laneStartFailures.incrementAndGet();
                 return -1;
@@ -301,6 +306,10 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             if (closed.get()) throw new RejectedExecutionException("actor lanes closed");
             lanes.get(target).execute(task);
             if (target != lane) spills.incrementAndGet();
+            // A lane's own work ends its probe's wait instead of sitting it out.
+            if (probesByLane.get(target * PAD) != 0) {
+                LockSupport.unpark(probeWaiters.get(target)); // null is a no-op
+            }
             // Checked only after the turn is in the lane's queue: a lane that
             // goes idle first looks there (see offerWaitingTurnTo), so either
             // this thread sees that lane idle or that lane sees this turn.
@@ -334,23 +343,29 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
      * the turn's claim, so it runs exactly once; the ActorCell lease still
      * serializes the actor itself. At most one probe waits on any lane.
      *
-     * <p>When every sampled lane is busy the turn is not forgotten: each lane
+     * <p>When every lane is busy the turn is not forgotten: each lane
      * looks for such turns as it goes idle, in {@link #offerWaitingTurnTo}.</p>
      */
     private void offerToIdleLane(QueuedTurn task, int home, long failedStarts) {
-        int span = demandGrowth ? startedLanes : lanes.size();
-        if (offerToStartedLane(task, home, span) || span == lanes.size()) return;
-        // Two submitters can pick the same idle lane, leaving one turn behind
-        // the other while a further lane has never been started. If starting
-        // one failed during this dispatch, do not ask the OS again at once.
-        if (laneStartFailures.get() != failedStarts) return;
-        int grown = tryGrow();
-        if (grown >= 0) offerProbe(task, grown);
+        while (task.pending()) {
+            int span = demandGrowth ? startedLanes : lanes.size();
+            if (offerToStartedLane(task, home, span) || span == lanes.size()) return;
+            // Two submitters can pick the same idle lane, leaving one turn
+            // behind the other while a further lane has never been started. If
+            // starting one failed during this dispatch, do not ask again at once.
+            if (laneStartFailures.get() != failedStarts) return;
+            // The new lane is offered the turn on the next pass. Another
+            // submitter may take that lane first, so keep going until a lane
+            // accepts or none is left to start.
+            if (tryGrow() < 0 && startedLanes == span) return;
+        }
     }
 
     private boolean offerToStartedLane(QueuedTurn task, int home, int span) {
         if (span < 2) return false;
-        int limit = Math.min(span - 1, SoftLaneSelector.MAX_PROBES - 1);
+        // Every other lane, not a sample: an idle lane that is skipped here has
+        // already looked for waiting turns and will not look again by itself.
+        int limit = span - 1;
         CarrierTopologyPlan plan = localityPlan;
         if (plan != null && plan.workerCount() == span) {
             boolean global = (stealProbeSeed.getAndIncrement() & 3) == 3;
@@ -384,13 +399,15 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
     }
 
     /**
-     * Called on {@code idle}'s own carrier after each entry it finishes. A
+     * Called on {@code idle}'s own carrier after each entry it finishes, and by
+     * a thief that removed an entry the lane would otherwise have finished. A
      * turn is offered to an idle lane when it is submitted; if there was none,
      * or the chosen lane then got work of its own, this is what keeps the turn
      * from waiting for as long as the turn ahead of it runs.
      */
     private void offerWaitingTurnTo(int idle) {
-        if (stealGraceNanos < 0 || closed.get() || laneBusy(idle)) return;
+        if (stealGraceNanos < 0 || closed.get() || laneBusy(idle)
+                || probesByLane.get(idle * PAD) != 0) return;
         int span = demandGrowth ? startedLanes : lanes.size();
         for (int step = 1; step < span; step++) {
             int home = (idle + step) % span;
@@ -413,6 +430,11 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
             if (entry instanceof QueuedTurn turn && turn.pending()) return turn;
         }
         return null;
+    }
+
+    private static boolean removeQueued(ExecutorService lane, QueuedTurn turn) {
+        if (lane instanceof NativeCarrierExecutor nativeLane) return nativeLane.remove(turn);
+        return lane instanceof ThreadPoolExecutor pool && pool.remove(turn);
     }
 
     private boolean offerProbe(QueuedTurn task, int lane) {
@@ -439,18 +461,25 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
 
         @Override public void run() {
             try {
+                probeWaiters.set(thief, Thread.currentThread());
                 try {
                     long remaining = stealGraceNanos - (System.nanoTime() - task.queuedAtNanos);
                     while (remaining > 0 && task.pending() && queuedByLane.get(thief * PAD) == 0
                             && !closed.get()) {
-                        java.util.concurrent.locks.LockSupport.parkNanos(this, remaining);
+                        LockSupport.parkNanos(this, remaining);
                         remaining = stealGraceNanos - (System.nanoTime() - task.queuedAtNanos);
                     }
                 } finally {
+                    probeWaiters.set(thief, null);
                     probesByLane.set(thief * PAD, 0);
                 }
                 if (task.runOn(thief, true)) steals.incrementAndGet();
             } finally {
+                // This lane left the turn for work of its own. Another lane may
+                // be idle, and would not look again by itself.
+                if (task.pending() && !closed.get() && hasTurnBehindOtherWork(task.assignedLane)) {
+                    offerToIdleLane(task, task.assignedLane, laneStartFailures.get());
+                }
                 offerWaitingTurnTo(thief);
             }
         }
@@ -461,7 +490,6 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         private final Runnable legacyCommand;
         private final int assignedLane;
         private final long queuedAtNanos = System.nanoTime();
-        private final AtomicBoolean released = new AtomicBoolean();
         // 0=pending, 1=entered, 2=rejected. The task itself is the lock:
         // no additional per-dispatch claim allocation in the actor hot path.
         private int claim;
@@ -473,11 +501,10 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         private synchronized boolean pending() {
             return claim == 0;
         }
+        /** Only for whoever settled the claim, so exactly once per turn. */
         private void releaseSlot() {
-            if (released.compareAndSet(false, true)) {
-                queuedByLane.decrementAndGet(assignedLane * PAD);
-                queueSlots.release();
-            }
+            queuedByLane.decrementAndGet(assignedLane * PAD);
+            queueSlots.release();
         }
         private boolean rejectAdmission() {
             synchronized (this) {
@@ -496,6 +523,23 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
         }
 
         /**
+         * A stolen turn must not keep a place in its home lane's bounded queue:
+         * a long-blocked lane would fill with finished entries and reject valid
+         * turns. The permit is returned only once that place is free.
+         */
+        private void leaveHomeQueue(int lane) {
+            boolean removed;
+            try {
+                removed = lane != assignedLane && removeQueued(lanes.get(assignedLane), this);
+            } finally {
+                queueSlots.release();
+            }
+            // The home lane would have looked for waiting turns after this
+            // entry, so do it on its behalf.
+            if (removed) offerWaitingTurnTo(assignedLane);
+        }
+
+        /**
          * Runs the turn on {@code lane} if nobody claimed it first. With
          * {@code onlyIfIdle}, a lane that has been given work of its own
          * leaves the turn queued and runs its own work first.
@@ -511,11 +555,16 @@ final class ActorAffinityDispatcher extends AbstractExecutorService {
                 synchronized (this) {
                     if (claim != 0) return false;
                     claim = 1;
-                    // Released with the claim: a carrier that finds the turn
+                    // Uncounted with the claim: a carrier that finds the turn
                     // claimed must not still see it counted on its own lane.
-                    releaseSlot();
+                    queuedByLane.decrementAndGet(assignedLane * PAD);
                 }
-                command.accept(lane);
+                try {
+                    leaveHomeQueue(lane);
+                } finally {
+                    // Already claimed, so no other carrier would run it.
+                    command.accept(lane);
+                }
                 return true;
             } finally {
                 runningByLane.decrementAndGet(slot);

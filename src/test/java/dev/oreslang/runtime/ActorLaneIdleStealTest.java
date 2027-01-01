@@ -256,6 +256,135 @@ final class ActorLaneIdleStealTest {
         }
     }
 
+    @Test
+    void aTurnDroppedByOneLanesProbeIsOfferedToAnotherIdleLane() throws Exception {
+        List<Thread> threads = new ArrayList<>();
+        // The long grace keeps lane 1 or 2 waiting on its probe while it is
+        // given a second blocker, so the turn must go to the remaining lane.
+        ActorAffinityDispatcher lanes = lanes(3, TimeUnit.MILLISECONDS.toNanos(200), threads);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            lanes.executeOnLane(0, blocker(entered, release));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            for (int probed = 1; probed <= 2; probed++) {
+                // Whichever lane holds the probe, one of these two rounds hits it.
+                CountDownLatch ran = new CountDownLatch(1);
+                CountDownLatch ownEntered = new CountDownLatch(1);
+                CountDownLatch ownRelease = new CountDownLatch(1);
+                lanes.executeOnLane(0, ran::countDown);
+                lanes.executeOnLane(probed, blocker(ownEntered, ownRelease));
+                try {
+                    assertTrue(ran.await(5, TimeUnit.SECONDS),
+                            "turn stranded with a lane idle, second blocker on lane " + probed);
+                } finally {
+                    ownRelease.countDown();
+                }
+            }
+            assertEquals(1, release.getCount(), "lane 0 is still blocked");
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
+    @Test
+    void stolenTurnsLeaveNoEntriesBehindInABlockedLanesBoundedQueue() throws Exception {
+        final int capacity = 8;
+        ActorAffinityDispatcher lanes = new ActorAffinityDispatcher(2, capacity, new int[0],
+                lane -> new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.ArrayBlockingQueue<>(capacity),
+                        r -> Thread.ofPlatform().daemon(true).unstarted(r)),
+                false, TimeUnit.MICROSECONDS.toNanos(20));
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            lanes.executeOnLane(0, blocker(entered, release));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            for (int i = 0; i < capacity * 5; i++) {
+                CountDownLatch ran = new CountDownLatch(1);
+                lanes.executeOnLane(0, ran::countDown); // a full queue would reject this
+                assertTrue(ran.await(5, TimeUnit.SECONDS), "turn " + i + " stranded");
+            }
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
+    @Test
+    void aStolenTurnsPermitIsReturnedOnlyOnceItsQueuePlaceIsFree() throws Exception {
+        // Lane 1 has a second place for its steal probe, as in ActorRuntime.
+        // Lane 0 stays blocked, so it never gets one.
+        ActorAffinityDispatcher lanes = new ActorAffinityDispatcher(2, 1, new int[0],
+                lane -> new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.ArrayBlockingQueue<>(lane + 1),
+                        r -> Thread.ofPlatform().daemon(true).unstarted(r)),
+                false, 0L);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            lanes.executeOnLane(0, blocker(entered, release));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            AtomicInteger ran = new AtomicInteger();
+            long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+            while (System.nanoTime() < until) {
+                try {
+                    lanes.executeOnLane(0, ran::incrementAndGet);
+                } catch (java.util.concurrent.RejectedExecutionException full) {
+                    // Without a permit is right; with one, the lane must have room.
+                    assertEquals("actor lane queue unavailable", full.getMessage());
+                }
+            }
+            assertTrue(ran.get() > 0);
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
+    @Test
+    void aLanesOwnWorkDoesNotWaitOutItsProbesGrace() throws Exception {
+        ActorAffinityDispatcher lanes = lanes(2, TimeUnit.SECONDS.toNanos(10), new ArrayList<>());
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            lanes.executeOnLane(0, blocker(entered, release));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            lanes.executeOnLane(0, () -> { }); // lane 1 now waits on a probe for this
+            Thread.sleep(50);
+            CountDownLatch own = new CountDownLatch(1);
+            lanes.executeOnLane(1, own::countDown);
+            assertTrue(own.await(5, TimeUnit.SECONDS), "own work waited for the probe");
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
+    @Test
+    void anIdleLaneBeyondTheFirstSixtyFourTakesAWaitingTurn() throws Exception {
+        final int parallelism = 100;
+        ActorAffinityDispatcher lanes = lanes(parallelism, TimeUnit.MICROSECONDS.toNanos(20),
+                new ArrayList<>());
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CountDownLatch entered = new CountDownLatch(parallelism - 1);
+            for (int lane = 0; lane < parallelism - 1; lane++) {
+                lanes.executeOnLane(lane, blocker(entered, release));
+            }
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            for (int i = 0; i < parallelism; i++) {
+                CountDownLatch ran = new CountDownLatch(1);
+                lanes.executeOnLane(0, ran::countDown);
+                assertTrue(ran.await(5, TimeUnit.SECONDS), "turn " + i + " stranded");
+            }
+        } finally {
+            release.countDown();
+            close(lanes);
+        }
+    }
+
     @ParameterizedTest(name = "seed {0}")
     @ValueSource(longs = {1L, 8L, 64L, 2_048L, 99_991L})
     void everyTurnRunsExactlyOnceAndAccountingReturnsToZero(long seed) throws Exception {
