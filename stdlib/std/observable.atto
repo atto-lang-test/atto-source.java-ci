@@ -87,11 +87,11 @@ define module observable as
       fi
       if pulling; do throw! new Error("E_CONCURRENT_PULL: await the outstanding next_signal() first"); fi
       set pulling <- true;
-      return Future.all_settled([source.next()])
-          .map(|List<Result<stream.Step<T>, Error>> settled| : Result<Option<T>, Option<Error>> -> {
+      return Future.settle(source.next())
+          .map(|Result<stream.Step<T>, Error> settled| : Result<Option<T>, Option<Error>> -> {
             set pulling <- false;
             if state != 0; do return terminal_signal<T>(state, reason); fi
-            match settled.get(0) over
+            match settled over
               on Ok(step) -> {
                 match step.item over
                   on Some(v) -> { return Ok(Some(v)); }
@@ -278,7 +278,7 @@ define module observable as
     pub fnc emit(mut self)(T value): Future<int> {
       self.claim_turn();
       let mut Array<Slot<T>> live = new Array<Slot<T>>();
-      let mut Array<Future<void>> pending = new Array<Future<void>>();
+      let mut Array<Future<Result<void, Error>>> pending = new Array<Future<Result<void, Error>>>();
       let mut bool sent = false;
       let mut int waits = 0;
       let mut int dropped = 0;
@@ -293,7 +293,7 @@ define module observable as
                 on Accepted -> { }
                 on Full(rejected) -> {
                   if slot.policy == 0; do
-                    pending.add(nb writech slot.values, take! rejected);
+                    pending.add(Future.settle(nb writech slot.values, take! rejected));
                     set waits <- waits + 1;
                   else
                     set dropped <- dropped + 1;
@@ -315,7 +315,7 @@ define module observable as
         release_turn(self.turn);
         return stream.ready<int>(dropped);
       fi
-      return settle_emit(self.turn, Future.all_settled(pending), dropped);
+      return settle_emit(self.turn, Future.all(pending), dropped);
     }
 
     // End every subscription after the values already accepted.
