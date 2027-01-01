@@ -24,7 +24,7 @@ const BACKENDS: [&str; 14] = [
     "atto", "cranelift", "forge", "hdl", "java", "js", "llvm", "mini", "net", "realtime", "rs",
     "rust", "wasm", "wasmtime",
 ];
-const FEATURES: [&str; 10] = [
+const FEATURES: [&str; 11] = [
     "classes",
     "mutable_receivers",
     "exceptions",
@@ -33,6 +33,7 @@ const FEATURES: [&str; 10] = [
     "refinement_types",
     "int64_exact",
     "collections_closures",
+    "extension_methods",
     "hot_code_loading",
     "actor_runtime",
 ];
@@ -214,6 +215,9 @@ fn detected(src: &str) -> BTreeSet<&'static str> {
     if code.contains("where self") {
         d.insert("refinement_types");
     }
+    if code.contains("extension mtd (") {
+        d.insert("extension_methods");
+    }
     // Above 2^53 a double-backed integer is no longer exact.
     // Literal scanning cannot infer the range of arithmetic expressions.
     if max_int_literal(&code) > (1u128 << 53) {
@@ -222,7 +226,8 @@ fn detected(src: &str) -> BTreeSet<&'static str> {
     d
 }
 
-const DETECTABLE: [&str; 7] = [
+const DETECTABLE: [&str; 8] = [
+    "extension_methods",
     "classes",
     "mutable_receivers",
     "exceptions",
@@ -531,6 +536,7 @@ fn mini_excludes_specialized_domains() {
         "stdlib/actor/perf_ids.atto",
         "stdlib/actor/policy.atto",
         "stdlib/alloc/incremental/zset_int.atto",
+        "stdlib/alloc/string_methods.atto",
         "stdlib/core/canary_control.atto",
         "stdlib/core/deploy_receipt.atto",
         "stdlib/core/deploy_route.atto",
@@ -540,6 +546,7 @@ fn mini_excludes_specialized_domains() {
         "stdlib/core/incremental/preflight.atto",
         "stdlib/core/incremental/single_key_transaction.atto",
         "stdlib/core/incremental_scalar.atto",
+        "stdlib/core/int_methods.atto",
         "stdlib/core/measure-derived-linear.atto",
         "stdlib/core/measure.atto",
         "stdlib/core/shard_route.atto",
@@ -609,6 +616,14 @@ fn detector_ignores_comments_and_strings() {
     assert!(!d.contains("int64_exact"), "2^53 itself is still exact");
     let d = detected("fnc u32_x() -> int { return 1; }\n");
     assert!(d.is_empty(), "digits inside identifiers are not literals");
+}
+
+#[test]
+fn detector_recognizes_extension_methods() {
+    let d = detected("pub extension mtd (int self) is_even(): bool { return true; }\n");
+    assert!(d.contains("extension_methods"));
+    let d = detected("// extension mtd (int self)\npub mtd (Box self) get(): int { return 1; }\n");
+    assert!(d.is_empty(), "{d:?}");
 }
 
 #[test]
@@ -765,7 +780,7 @@ fn declared_functions(source: &str) -> BTreeSet<String> {
             !hidden
         })
         .filter_map(|line| line.trim_start().strip_prefix("pub "))
-        .filter_map(|rest| match rest.strip_prefix("mtd (") {
+        .filter_map(|rest| match rest.trim_start_matches("extension ").strip_prefix("mtd (") {
             Some(method) => method.split_once(')').map(|(_, name)| name),
             None => Some(rest.trim_start_matches("static ").trim_start_matches("fnc ")),
         })

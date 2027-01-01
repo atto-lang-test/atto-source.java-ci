@@ -21,7 +21,7 @@ backends whose concurrency is `actors` (and that have a heap), so `mini` and
 - a stdlib file missing from, or extra in, `modules.tsv`;
 - a layer that disagrees with `contracts/library-layers-v1.json`;
 - a feature that the source uses but the tags omit, or the reverse. This
-  covers classes, `mtd (mut self ...)` receivers, `throws`, imports,
+  covers classes, `mtd (mut self ...)` receivers, `extension mtd`, `throws`, imports,
   quantity declarations, refinement aliases, and integer literals above
   2^53 (`int64_exact`, which matters for double-backed JS numbers);
 - a backend list that is not exactly the 14 compiler repositories;
@@ -33,7 +33,7 @@ backends whose concurrency is `actors` (and that have a heap), so `mini` and
 
 Features: `classes`, `mutable_receivers`, `exceptions`, `module_imports`,
 `quantity_declarations`, `refinement_types`, `int64_exact`,
-`collections_closures`, `hot_code_loading`, `actor_runtime`.
+`collections_closures`, `extension_methods`, `hot_code_loading`, `actor_runtime`.
 
 Every `outcome` is `NOT_EXECUTED`. The rows declare intent. They are not
 compile or guest evidence, which comes from each compiler's own gates and

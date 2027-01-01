@@ -1201,6 +1201,15 @@
       "execution": "NOT_EXECUTED"
     },
     {
+      "path": "stdlib/alloc/string_methods.atto",
+      "layer": "alloc",
+      "imports": [],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
       "path": "stdlib/alloc/allocator.atto",
       "layer": "alloc",
       "imports": [],
@@ -1376,6 +1385,15 @@
     },
     {
       "path": "stdlib/core/integer.atto",
+      "layer": "core",
+      "imports": [],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/core/int_methods.atto",
       "layer": "core",
       "imports": [],
       "capabilities": [
