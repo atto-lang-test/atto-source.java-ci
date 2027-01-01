@@ -151,4 +151,106 @@ final class ImplicitCallableTaskScopeTest {
                 """));
         assertTrue(failure.getMessage().contains("E_EFFECT"), failure::getMessage);
     }
+
+    @Test void aCaughtTaskFailureIsNotReportedAgain() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                pub susp fnc main(): int {
+                  let Future<int> a = task { return bad("boom"); };
+                  try { val int v = await a; } catch (e) { stdio.stdout.write("caught;"); }
+                  stdio.stdout.write("end;");
+                  return 42;
+                }
+                """, "caught;end;");
+    }
+
+    @Test void aFailedTaskLeavesItsSiblingsRunning() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                pub susp fnc main(): int {
+                  let Future<int> a = task { return bad("boom"); };
+                  let Future<int> b = task { return slow(); };
+                  try { val int v = await a; } catch (e) { stdio.stdout.write("caught;"); }
+                  return await b;
+                }
+                """, "caught;");
+    }
+
+    @Test void allSettledSeesEveryResultWhenOneTaskFails() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                pub susp fnc main(): int {
+                  let Future<int> a = task { return bad("boom"); };
+                  let Future<int> b = task { return slow(); };
+                  stdio.stdout.write(await Future.all_settled([a, b]));
+                  return 42;
+                }
+                """, "[Err(Error{message=boom}), Ok(42)]");
+    }
+
+    @Test void anyWaitsForASuccessAfterAFailure() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                pub susp fnc main(): int {
+                  let Future<int> a = task { return bad("boom"); };
+                  let Future<int> b = task { return slow(); };
+                  return await Future.any([a, b]);
+                }
+                """, "");
+    }
+
+    @Test void aLoopMayCatchManyFailedTasks() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                pub susp fnc main(): int {
+                  let int caught = 0;
+                  for (let int i = 0; i < 100; i = i + 1) {
+                    let Future<int> a = task { return bad("boom"); };
+                    try { val int v = await a; } catch (e) { caught = caught + 1; }
+                  }
+                  stdio.stdout.write(caught);
+                  return 42;
+                }
+                """, "100");
+    }
+
+    @Test void aFailureThatNobodyTookIsReportedByTheFunction() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                susp fnc drops(): int {
+                  let Future<int> a = task { return bad("first"); };
+                  let Future<int> b = task { return bad("second"); };
+                  try { val int v = await a; } catch (e) { stdio.stdout.write("first;"); }
+                  await process.sleep_async(200);
+                  return 1;
+                }
+                pub susp fnc main(): int {
+                  try { val int v = await drops(); } catch (e) { stdio.stdout.write(e.message); }
+                  return 42;
+                }
+                """, "first;second");
+    }
+
+    @Test void aWrittenTaskScopeStillStopsTheSiblings() throws Exception {
+        runGuest("""
+                susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
+                susp fnc slow(): int { await process.sleep_async(200); return 42; }
+                pub susp fnc main(): int {
+                  try {
+                    task scope {
+                      let Future<int> a = task { return bad("boom"); };
+                      let Future<int> b = task { defer stdio.stdout.write("stopped;"); await process.sleep_async(10000); return 1; };
+                      val int v = await b;
+                    }
+                  } catch (e) { stdio.stdout.write(e.message); }
+                  return 42;
+                }
+                """, "stopped;boom");
+    }
 }
