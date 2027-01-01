@@ -448,6 +448,58 @@ final class AttoDurableKeyedActorsGuestTest {
         open.clear();
     }
 
+    /** Adds up in an enum's payload. */
+    private static final String LEVEL = """
+            define enum Level { Low, High { by: int } }
+            define actor Counter as
+              let Level level = Level.Low;
+
+              receive(ActorMail<int> mail): void {
+                val int add = mail.value;
+                val before = self.handle_state(critical-read |s| -> s.level);
+                val sum = add + (match before over on Level.Low -> 0, on Level.High { by } -> by end);
+                val next = Level.High { by: sum };
+                self.handle_state(critical-write |s| -> { s.level = next; });
+                self.send(sum);
+                return;
+              }
+            end
+
+            pub routine main(): void {
+              return;
+            }
+            """;
+
+    @Test void anEnumInTheStateIsSavedButNotYetConverted() throws Exception {
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m1", 5L);
+            h.awaitOut("x", "m1/0=5");
+        }
+        open.clear();
+        var same = check(LEVEL, null);
+        assertTrue(same.ok(), same.toString());
+        try (Host h = new Host(LEVEL, 8)) {
+            h.tell("x", "m2", 6L);
+            h.awaitOut("x", "m2/0=11");
+        }
+        open.clear();
+        String more = LEVEL.replace("= Level.Low;", "= Level.Low; let int extra = 1;");
+        var states = check(more, null).states();
+        assertEquals(1, states.size());
+        assertTrue(states.getFirst().problem().contains("field level is an enum"), states.toString());
+        try (Host h = new Host(more, 8)) {
+            h.tell("x", "m3", 1L);
+            assertTrue(h.awaitStopped("x").reason().contains("field level is an enum"), h.status("x").toString());
+        }
+        open.clear();
+        try (Host h = new Host(LEVEL, 8)) {
+            h.awaitOut("x");
+            assertEquals(Status.OK, h.tell("x", "m4", 2L));
+            h.awaitOut("x", "m3/0=12", "m4/0=14");
+        }
+        open.clear();
+    }
+
     @Test void newFieldsStartFromTheirLiteralsWithoutABlock() throws Exception {
         String more = COUNTER.replace("let int count = 0; }", "let String label = \"b\"; let int count = 0; let bool armed = true; }")
                 .replace("s.count) +", "if s.armed then (if s.label eq \"b\" then s.count else 0 - 1 fi) else 0 - 1 fi) +");
@@ -593,6 +645,116 @@ final class AttoDurableKeyedActorsGuestTest {
         String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
         String mail = assertThrows(IllegalArgumentException.class, () -> new Host(COUNTER, text, 8, null)).getMessage();
         assertTrue(mail.contains("message ABI"), mail);
+    }
+
+    private static AttoDurableCanaryV1.Policy policy(long minSaved, java.util.function.BooleanSupplier healthy) {
+        return new AttoDurableCanaryV1.Policy(List.of(1000, 5000, 10_000), minSaved, 10, 0, healthy);
+    }
+
+    private static long shardsOn(Host h, String node) {
+        return java.util.stream.IntStream.range(0, 8).filter(s -> h.table.placement(s).owner().equals(node)).count();
+    }
+
+    /** One key for each of the 8 shards. */
+    private static List<String> aKeyPerShard(Host h) {
+        List<String> keys = new ArrayList<>();
+        for (int shard = 0; shard < 8; shard++) {
+            int wanted = shard;
+            keys.add(LongStream.range(0, 10_000).mapToObj(i -> "k" + i).filter(k -> h.table.shardOf(k) == wanted).findFirst().orElseThrow());
+        }
+        return keys;
+    }
+
+    private static void awaitRolledBack(AttoDurableCanaryV1 canary, long now) throws Exception {
+        await(() -> canary.tick(now).phase() == AttoDurableCanaryV1.Phase.ROLLED_BACK);
+    }
+
+    @Test void aGoodVersionIsRolledOutInSteps() throws Exception {
+        try (Host h = new Host(version("v1"), version("v2"), 8, null)) {
+            List<String> keys = aKeyPerShard(h);
+            for (String key : keys) h.tell(key, "m1", 4L);
+            await(() -> h.outputs.size() == 8);
+            var canary = new AttoDurableCanaryV1(h.table, List.of("b"), policy(1, null), 100);
+            assertThrows(IllegalArgumentException.class, () -> new AttoDurableCanaryV1(h.table, List.of("a"), policy(1, null), 100));
+            long[] shards = {1, 4, 8};
+            for (int step = 0; step < 3; step++) {
+                long on = shards[step], now = 101 + step;
+                await(() -> shardsOn(h, "b") == on);
+                var waiting = canary.tick(now);
+                assertEquals(new AttoDurableCanaryV1.Report(AttoDurableCanaryV1.Phase.RUNNING, step, (int) on, 0, 0, ""), waiting);
+                h.tell(keys.get(step == 0 ? 0 : step == 1 ? 3 : 7), "s" + step, 2L);   // only a shard of this step has it
+                await(() -> h.table.stats("b").saved() == canary.savedInTotal() && canary.savedInTotal() == waiting.step() + 1);
+                canary.tick(now);
+            }
+            assertEquals(AttoDurableCanaryV1.Phase.PROMOTED, canary.tick(104).phase());
+            assertEquals(AttoDurableCanaryV1.Phase.PROMOTED, canary.cancel().phase());
+            assertEquals(8, shardsOn(h, "b"));
+            h.awaitOut(keys.get(7), "m1/0=4017", "s2/0=6024");
+            assertEquals(new AttoDurableKeyedActorsV1.NodeStats(3, 0, 3), h.table.stats("b"));
+        }
+        open.clear();
+    }
+
+    @Test void aVersionThatCrashesIsTakenBackAndItsMessagesRunOnTheOldOne() throws Exception {
+        String crashesOn7 = COUNTER.replace("Integer.div_trunc(0, add)", "Integer.div_trunc(0, add - 7)");
+        Host h = new Host(COUNTER, crashesOn7, 8, null);
+        List<String> keys = aKeyPerShard(h);
+        h.tell(keys.get(5), "poison", 0L);      // stopped by the old version: not the new one's fault, and not retried
+        h.awaitStopped(keys.get(5));
+        var canary = new AttoDurableCanaryV1(h.table, List.of("b"), policy(1000, null), 1);
+        await(() -> shardsOn(h, "b") == 1);
+        for (String key : keys) h.tell(key, "m1", 1L);
+        h.awaitOut(keys.get(0), "m1/0=1");
+        assertEquals(AttoDurableCanaryV1.Phase.RUNNING, canary.tick(2).phase());
+        h.tell(keys.get(0), "m2", 7L);
+        h.awaitStopped(keys.get(0));
+        h.tell(keys.get(0), "m3", 1L);
+        var report = canary.tick(3);
+        assertEquals("1 failures", report.reason());
+        awaitRolledBack(canary, 4);
+        assertEquals(8, shardsOn(h, "a"));
+        h.awaitOut(keys.get(0), "m1/0=1", "m2/0=8", "m3/0=9");
+        assertEquals(KeyState.STOPPED, h.status(keys.get(5)).state());
+        assertEquals(1, h.table.stats("a").stopped());
+    }
+
+    @Test void aVersionThatHangsOrShowsNoHealthIsTakenBack() throws Exception {
+        String hangsOn7 = COUNTER.replace("let int i = 0 - add;", "let int i = if add eq 7 then 20000000000 else 0 - add fi;");
+        Host h = new Host(COUNTER, hangsOn7, 8, null);
+        List<String> keys = aKeyPerShard(h);
+        var hangs = new AttoDurableCanaryV1(h.table, List.of("b"), policy(2, null), 1);
+        await(() -> shardsOn(h, "b") == 1);
+        h.tell(keys.get(0), "m1", 7L);
+        assertEquals(AttoDurableCanaryV1.Phase.RUNNING, hangs.tick(10).phase());
+        assertEquals("step 0 took too long", hangs.tick(11).reason());
+        awaitRolledBack(hangs, 12);
+        h.awaitOut(keys.get(0), "m1/0=7");
+
+        var unhealthy = new AttoDurableCanaryV1(h.table, List.of("b"), policy(1, () -> { throw new IllegalStateException("no answer"); }), 1);
+        assertEquals("1 failures", unhealthy.tick(2).reason());
+        awaitRolledBack(unhealthy, 3);
+
+        // The old version is busy, so the shard never gets to the new one.
+        h.tell(keys.get(0), "slow", -20_000_000_000L);
+        var waits = new AttoDurableCanaryV1(h.table, List.of("b"), policy(1, null), 1);
+        assertEquals(AttoDurableCanaryV1.Phase.RUNNING, waits.tick(2).phase());
+        waits.cancel();
+        awaitRolledBack(waits, 3);
+        assertEquals(8, shardsOn(h, "a"));
+        h.tell(keys.get(1), "m1", 2L);
+        h.awaitOut(keys.get(1), "m1/0=2");
+    }
+
+    /** Cancelled before the lanes have run the moves, a shard may not end up on the new version afterwards. */
+    @Test void aRolloutCancelledAtOnceLeavesNoShardBehind() throws Exception {
+        Host h = new Host(COUNTER, RENAMED, 8, null);
+        var all = new AttoDurableCanaryV1.Policy(List.of(10_000), 1, 10, 0, null);
+        for (int round = 0; round < Integer.getInteger("atto.durable.cancels", 500); round++) {
+            var canary = new AttoDurableCanaryV1(h.table, List.of("b"), all, 1);
+            canary.cancel();
+            awaitRolledBack(canary, 2);
+            assertEquals(8, shardsOn(h, "a"), "round " + round);
+        }
     }
 
     /** Calls convertIdle to the end, in small steps. Returns how many it converted and which keys have stopped. */
