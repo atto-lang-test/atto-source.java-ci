@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -237,6 +238,48 @@ final class AttoActorOldMailTest {
             // An enum inside a message is compared whole.
             assertEquals(ActorUpgrade.Outcome.COMMITTED, other.upgrade(to(moved)).get(30, TimeUnit.SECONDS).outcome());
             assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> other.send(list));
+        }
+    }
+
+    /** A rolling upgrade: one actor has switched, others still run the old code or started on the new one. */
+    @Test
+    void actorsOnDifferentVersionsReadEachOthersMessages() throws Exception {
+        try (var host = new AttoActorCohortGuestTest.Host()) {
+            var one = host.link("v1.atto", V1);
+            var two = host.link("v2.atto", V2);
+            var switched = spawn(host, one);
+            var waiting = spawn(host, one);
+            assertEquals(ActorUpgrade.Outcome.COMMITTED, switched.upgrade(to(two)).get(30, TimeUnit.SECONDS).outcome());
+            waiting.send(v2("Add", 5L));
+            assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> waiting.send(v2("Note", "n")));
+            assertEquals(List.of("v1 add5 1"), answers(waiting, 1));
+            var fresh = spawn(host, two);
+            fresh.send(v1("Add", 5L));
+            assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> fresh.send(v1("Old", "late")));
+            assertEquals(List.of("v2 add5 1"), answers(fresh, 1));
+        }
+    }
+
+    /** A queued record that has lost a field in the new version is old mail, although the new code could read the rest. */
+    @Test
+    void aQueuedRecordWithARemovedFieldIsOldMail() throws Exception {
+        try (var host = new AttoActorCohortGuestTest.Host()) {
+            var one = host.link("one.atto", counter("record{id: int, text: String}", "\"old\" + to_string(mail.value.id)")
+                    .replace("  receive(", "  async receive(")
+                    .replace("    self.send(", "    if mail.value.id > 9 do self.send(\"waiting\"); await process.sleep_async(mail.value.id); fi\n    self.send("));
+            var two = host.link("two.atto", counter("record{id: int}", "\"new\" + to_string(mail.value.id)"));
+            var ref = spawn(host, one);
+            ref.send(Map.of("id", 1000L, "text", "a"));
+            assertEquals(List.of("waiting"), answers(ref, 1));
+            ref.send(Map.of("id", 1L, "text", "b"));
+            var upgrade = ref.upgrade(to(two));
+            assertThrows(ActorRuntime.ActorMessageClosedException.class, () -> ref.send(Map.of("id", 2L, "text", "c")));
+            assertEquals(List.of("old1000", "old1"), answers(ref, 2));
+            assertEquals(ActorUpgrade.Outcome.COMMITTED, upgrade.get(30, TimeUnit.SECONDS).outcome());
+            // Atto lets a sender pass a record with more fields than the receiver declares.
+            ref.send(Map.of("id", 3L, "text", "d"));
+            ref.send(Map.of("id", 4L));
+            assertEquals(List.of("new3", "new4"), answers(ref, 2));
         }
     }
 }

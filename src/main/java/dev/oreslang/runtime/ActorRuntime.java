@@ -14152,12 +14152,10 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean readByNext(PendingUpgrade<M> upgrade, MessageEnvelope mail) {
             if (!upgrade.plan.admitsQueued.test((M) mail.value())) return false;
             if (upgrade.plan.sourceCandidate == null || upgrade.sameMessages) return true;
-            // A plain value does not say which type its sender meant, so here the types decide.
-            return mail.sourceReply() == null && !isPlain(mail.value())
+            // Only an enum value says which type its sender meant. For any other, the types decide.
+            return mail.sourceReply() == null && mail.value() instanceof NominalEnumValue
                     && upgrade.plan.sourceCandidate.messageFor(codeActorType, mail.value()) != null;
         }
-
-        private static boolean isPlain(Object value) { return isScalar(value) && !(value instanceof NominalEnumValue); }
 
         /**
          * A sender learns at once that no version will read its message (spec
@@ -14170,7 +14168,7 @@ public final class ActorRuntime implements AutoCloseable {
             boolean readNow = request != null || reads(codeExecutor, message);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
             if (plan != null && (!plan.admitsQueued.test((M) message) || !reads(plan.sourceCandidate, message)
-                    || !sameType && readNow && (request != null || isPlain(message))))
+                    || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
                 throw new ActorMessageClosedException(ref.id());
             if (readNow) return;
             if (plan == null) throw new ActorMessageClosedException(ref.id());

@@ -50,6 +50,10 @@ counts: the enum, the case and the payload need the same names and types, and th
 position of the case does not matter. An enum inside another message is compared
 whole.
 
+A record, list or number does not say which type its sender meant. So if the type
+of such a message changes in any way, every queued message is old mail. After the
+switch, the new code takes each message that fits its type, as with any other send.
+
 Every accepted message is handled. The actor stays on its old code up to and
 including the last queued message that the new code cannot read, and then it
 switches. This time is part of the drain deadline. If it runs out, the actor
@@ -74,6 +78,8 @@ Limits:
 - The two types must be comparable. `Object`, interfaces and an unresolved
   import can only stay as they are.
 - Directly compiled actors cannot change their message type.
+- Saved actors (`AttoDurableKeyedActorsV1`) cannot change their message type while
+  two versions share a table. Stored messages move with their shard.
 - Only messages to an actor are translated. An enum that an upgraded actor
   sends to its own `outputs` belongs to its new version, and a reader on the old
   version does not match it.
