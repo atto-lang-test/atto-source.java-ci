@@ -251,6 +251,17 @@ A task that an actor starts runs in the pool of that actor, one at a time with i
 
 A graceful stop waits for every admitted receive, also for those that wait in an `await`. Then `tear_down` runs.
 
+### Native threads
+
+`thread.create(f, x)` with an optional `with { name = …; stack_size = …; }` describes a thread, `run()` starts it, and `await handle.join()` gives the result ([atto-spec chapter 30](https://github.com/atto-lang/atto-spec/blob/main/spec/30-native-threads.md)). Each is an operating system thread of its own and no carrier, so a long computation there holds up no actor or task.
+
+- **Limit.** `--threads=N` or `ATTO_THREADS` says how many may run at once: 0 by default, up to 1024. At the limit, `run` fails with an error that `trap!` can take. An embedder must also grant `THREAD_CREATE`. Untrusted actors and adversarial contexts never get threads.
+- **What may cross.** The function and its one argument, and the result: `int`, `bool`, strings, and owned values built from them. An actor names a function that it imports from another file, as for its calls.
+- **On the thread** all code runs in place, because there is no scheduler. It cannot start tasks or actors.
+- **Joining.** The compiler refuses a thread that is not run, or a handle that is not joined on every path. If the function fails, `join` fails with "the thread's function threw", "raised" or "panicked".
+- **The end.** A program that ends by itself waits for its threads. A signal, or a host that cancels the context, does not.
+- **Stack.** The interpreter needs more host stack for a call than compiled code, so one call counts as 512 bytes of `stack_size` (256 KiB to 1 GiB, 8 MiB by default), with at most 131,072 nested calls.
+
 ## Shared actor memory
 
 Shared actors keep ordinary mutable fields actor-owned and mailbox-serialized. Cross-actor mutable memory is exceptional and represented by `SyncCell<T>`.

@@ -9786,6 +9786,7 @@ public final class ActorRuntime implements AutoCloseable {
             SharedCodeImageStore.CodeImage codeImage, ActorCodeExecutor codeExecutor,
             String codeActorType, SupervisorStrategy.SourceSlot directorSourceSlot, StartupArguments startup,
             boolean dedicatedPool) {
+        NativeThreads.refuseOnGuestThread("actors");
         checkTenantEntry();
         if (tenantLease != null && kind != ActorKind.UNTRUSTED) {
             throw new SecurityException("tenant runtime requires untrusted actor placement");
