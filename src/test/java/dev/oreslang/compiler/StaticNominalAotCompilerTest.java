@@ -367,4 +367,34 @@ final class StaticNominalAotCompilerTest {
                 () -> run("deadunsupported", "pub fnc main(): int { return 1; 1 + 2; }"));
         assertTrue(refusal.getMessage().contains("discarded value"), refusal::toString);
     }
+
+    @Test
+    void failedIntegerArithmeticIsCaughtLikeAnyGuestError() throws Exception {
+        String min = "-9223372036854775807 - 1", max = "9223372036854775807";
+        String[][] cases = {
+            {"a + b", "1, 2", max + ", 1", "3"},
+            {"a + b", "-1, 2", min + ", -1", "1"},
+            {"a - b", "5, 2", min + ", 1", "3"},
+            {"a - b", "5, -2", "0, " + min, "7"},
+            {"a * b", "5, 2", max + ", 2", "10"},
+            {"-a", "-3, 0", min + ", 0", "3"},
+        };
+        for (int i = 0; i < cases.length; i++) {
+            String[] c = cases[i];
+            assertEquals(Long.parseLong(c[3]) + 40, run("arithmetic" + i, """
+                    fnc f(int a, int b): int { try { return %s; } catch (Error e) { return 40; } }
+                    pub fnc main(): int { return f(%s) + f(%s); }
+                    """.formatted(c[0], c[1], c[2])), c[0] + " with " + c[2]);
+        }
+    }
+
+    @Test
+    void uncaughtIntegerFailureLeavesTheProgramAsAGuestError() {
+        var failure = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> run("uncaught", """
+                fnc f(int n): int { return 9223372036854775807 + n; }
+                pub fnc main(): int { return f(1); }
+                """));
+        var thrown = assertInstanceOf(dev.oreslang.runtime.GuestOrdinaryThrow.class, failure.getCause());
+        assertEquals(dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow().nominalType(), thrown.error().nominalType());
+    }
 }

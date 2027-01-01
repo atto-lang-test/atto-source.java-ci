@@ -23,6 +23,8 @@ import java.util.StringJoiner;
  */
 public final class StaticNominalAotCompiler {
     private static final String GENERATED_PACKAGE = "dev.oreslang.generated";
+    /** Failures are guest errors, which generated catch blocks see. */
+    private static final String ARITHMETIC = "dev.oreslang.runtime.GuestIntegerArithmetic.";
     private static final int MAX_CALLABLES = 128, MAX_CLASSES = 64, MAX_DEPTH = 64, MAX_STATEMENTS = 4096;
 
     public record ScalarAccessor(String javaName, String kind) { }
@@ -1072,7 +1074,7 @@ public final class StaticNominalAotCompiler {
                 Value value = expression(unary.operand(), false, depth + 1);
                 return switch (unary.operator()) {
                     case "!" -> { require(BOOL, value.type); yield copy(BOOL, "!(" + value.code + ")"); }
-                    case "-" -> { require(INT, value.type); yield copy(INT, "Math.negateExact(" + value.code + ")"); }
+                    case "-" -> { require(INT, value.type); yield copy(INT, ARITHMETIC + "negate(" + value.code + ")"); }
                     default -> throw unsupported("unsupported unary operator");
                 };
             }
@@ -1183,13 +1185,13 @@ public final class StaticNominalAotCompiler {
                 }
                 case "+" -> {
                     if (left.type == TEXT) yield copy(TEXT, "(" + l + " + " + r + ")");
-                    require(INT, left.type); yield copy(INT, "Math.addExact(" + l + ", " + r + ")");
+                    require(INT, left.type); yield copy(INT, ARITHMETIC + "add(" + l + ", " + r + ")");
                 }
                 case "/" -> throw unsupported("int / int gives a double, which this compiler does not lower");
                 case "-", "*" -> {
                     require(INT, left.type);
-                    String operation = b.operator().equals("-") ? "subtractExact" : "multiplyExact";
-                    yield copy(INT, "Math." + operation + "(" + l + ", " + r + ")");
+                    String operation = b.operator().equals("-") ? "subtract" : "multiply";
+                    yield copy(INT, ARITHMETIC + operation + "(" + l + ", " + r + ")");
                 }
                 case "<", "<=", ">", ">=" -> { require(INT, left.type); yield copy(BOOL, "(" + l + " " + b.operator() + " " + r + ")"); }
                 case "&&", "||" -> { require(BOOL, left.type); yield copy(BOOL, "(" + l + " " + b.operator() + " " + r + ")"); }
