@@ -59,6 +59,7 @@ stdlib/core/collection.atto	core	mutable_receivers,module_imports	general
 stdlib/core/convert.atto	core	int64_exact	general
 stdlib/core/deploy_receipt.atto	core	int64_exact	hot_deployment
 stdlib/core/deploy_route.atto	core	int64_exact	hot_deployment
+stdlib/core/deploy_upgrade.atto	core	-	hot_deployment
 stdlib/core/error.atto	core	-	general
 stdlib/core/fmt.atto	core	-	general
 stdlib/core/fp64_storage.atto	core	int64_exact	scientific
