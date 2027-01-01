@@ -6220,10 +6220,26 @@ public final class Parser {
         Token token = input.get(at);
         if (token.type() != IDENT || !spelling.equals(token.lexeme())) return false;
         Token.Type next = input.get(at + 1).type();
+        // `rebind (fnc(A) => B) f`, `rebind fnc(A) => B f` and `rebind (A) => B f`.
+        if (spelling.equals("rebind") && (next == FNC || next == LPAREN && namesAfterType(input, at + 1))) return true;
         // Preserve nominal types named byval/rebind and name-first parameters.
         if (next != IDENT && next != MUT) return false;
         Token.Type after = input.get(at + 2).type();
         return after != COMMA && after != RPAREN;
+    }
+
+    /** Whether the brackets that open at {@code open} are a parameter's type, so its name or an arrow follows. */
+    private static boolean namesAfterType(List<Token> input, int open) {
+        int depth = 0;
+        for (int i = open; i + 1 < input.size(); i++) {
+            Token.Type type = input.get(i).type();
+            if (type == LPAREN) depth++;
+            else if (type == RPAREN && --depth == 0) {
+                Token.Type next = input.get(i + 1).type();
+                return next == IDENT || next == MUT || next == FAT_ARROW || next == DOT;
+            }
+        }
+        return false;
     }
 
     static LoanFormal readLoanFormal(List<Token> input, int start) {
