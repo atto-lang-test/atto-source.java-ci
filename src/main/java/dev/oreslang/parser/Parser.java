@@ -6435,12 +6435,13 @@ public final class Parser {
 
     /**
      * `mut T x` is an exclusive loan unless the body gives the value away with
-     * `return x` or `take! x`. Then the parameter owns it, and calls must give it up.
+     * `return x` or `take! x`, or keeps an HTTP exchange through its response. Then
+     * the parameter owns it, and calls must give it up.
      */
     private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
         if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
         return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
-                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p.name())
+                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p)
                 ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
     }
 
