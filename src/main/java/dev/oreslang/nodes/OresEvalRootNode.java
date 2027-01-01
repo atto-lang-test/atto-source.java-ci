@@ -1196,7 +1196,7 @@ public final class OresEvalRootNode extends RootNode {
                     boolean starts = !block.computed().contains(name) && (block.dropped().contains(name)
                             || !ActorMigration.fieldType(field.type()).equals(old.get(name)));
                     values.put(name, starts
-                            ? eval(field.initializer(), new Env(null, false, klass, null))
+                            ? evalInitializer(field.initializer(), new Env(null, false, klass, null))
                             : migratedField(klass, block, name, oldValues));
                 }
                 return restoredState(actorTypeName, klass, values, actorContext);
@@ -1214,7 +1214,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (result.carried().containsKey(name)) {
                     values.put(name, result.carried().get(name));
                 } else if (result.initialize().contains(name)) {
-                    values.put(name, eval(field.initializer(), new Env(null, false, klass, null)));
+                    values.put(name, evalInitializer(field.initializer(), new Env(null, false, klass, null)));
                 } else {
                     throw new IllegalStateException("migration left field " + name + " unset");
                 }
@@ -4321,9 +4321,10 @@ public final class OresEvalRootNode extends RootNode {
 
         /**
          * A callable that only loops or recurses normally runs as a resumable
-         * SourceTask. When a synchronous lambda body calls it, it runs in place:
-         * otherwise the lambda would compute with the task's Future. Callables
-         * that wait themselves still go to the scheduler.
+         * SourceTask. When a synchronous lambda body, a constructor or a
+         * field initializer calls it, it runs in place: otherwise the caller would
+         * compute with the task's Future. Callables that wait themselves still go
+         * to the scheduler.
          */
         private boolean runsAsSourceTask(Ast.FunctionDecl fn) {
             return functionContainsPotentialSuspension(fn)
@@ -9748,10 +9749,20 @@ public final class OresEvalRootNode extends RootNode {
          * called anywhere else in a synchronous lambda body.
          */
         private Object invokeInPlace(Invokable callback, List<Object> values) {
+            return inPlace(() -> invoke(invokableInvocation(callback, values)));
+        }
+
+        /** The initial value of a module or class field, which is needed at once. */
+        private Object evalInitializer(Ast.Expr initializer, Env env) {
+            return inPlace(() -> eval(initializer, env));
+        }
+
+        /** Runs {@code body} where a callee that only loops must deliver its value, not a Future. */
+        private static <T> T inPlace(java.util.function.Supplier<T> body) {
             int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
             syncDepth[0]++;
             try {
-                return invoke(invokableInvocation(callback, values));
+                return body.get();
             } finally {
                 syncDepth[0]--;
             }
@@ -16259,7 +16270,7 @@ public final class OresEvalRootNode extends RootNode {
                             && field.visibility() == Ast.Visibility.PUBLIC
                             && field.name().equals(name)) {
                         if (field.initializer() == null) throw new IllegalArgumentException("exported binding has no initializer: " + name);
-                        return eval(field.initializer(), new Env(null));
+                        return evalInitializer(field.initializer(), new Env(null));
                     }
                 }
             }
@@ -16275,10 +16286,22 @@ public final class OresEvalRootNode extends RootNode {
             if (field.compileTimeRequired()) {
                 return dev.oreslang.types.CompileTimeConstantEvaluator.evaluate(field.initializer());
             }
-            return eval(field.initializer(), initializerEnv);
+            return evalInitializer(field.initializer(), initializerEnv);
         }
 
+        /**
+         * Construction never suspends. A callable that only loops or recurses
+         * runs in place when a constructor calls it, as in a synchronous lambda
+         * body: otherwise the constructor would compute with the task's Future.
+         */
         private OresObject instantiate(
+                Ast.ClassDecl klass,
+                List<Object> args,
+                boolean externalConstruction) {
+            return inPlace(() -> construct(klass, args, externalConstruction));
+        }
+
+        private OresObject construct(
                 Ast.ClassDecl klass,
                 List<Object> args,
                 boolean externalConstruction) {
@@ -16468,7 +16491,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 if (decl instanceof Ast.FieldDecl field && field.name().equals(name) && field.visibility() == Ast.Visibility.PUBLIC) {
                     if (field.initializer() == null) throw new IllegalArgumentException("module field has no initializer: " + module.name() + "." + name);
-                    return eval(field.initializer(), new Env(null));
+                    return evalInitializer(field.initializer(), new Env(null));
                 }
             }
             throw new IllegalArgumentException("module '" + module.name() + "' does not export '" + name + "'");
