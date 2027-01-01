@@ -76,8 +76,8 @@ been tested with it.
 
 - Messages and outputs are `int`, `double`, `bool` or `String`.
 - State is what a hot-upgrade checkpoint supports: `int`, `bool` and `String`
-  fields. Actors whose methods declare `using state.read` or `using state.write`
-  cannot be checkpointed on Java yet.
+  fields, whether or not the actor's methods declare `using state.read` or
+  `using state.write`.
 - State saved under another state schema stops the key. It is not migrated.
 - Output from `on_start` is refused.
 - Mail an actor sends straight to another actor is neither held back nor saved.

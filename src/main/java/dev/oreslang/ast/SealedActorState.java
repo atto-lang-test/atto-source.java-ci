@@ -379,6 +379,11 @@ public final class SealedActorState {
                 && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals("self")) {
             fields.add(sourceName(member.member()));
         }
+        if (node instanceof Ast.RuntimeCallExpr guard
+                && guard.operation().equals(dev.oreslang.runtime.SealedScalarState.WRITE)
+                && guard.arguments().getFirst() instanceof Ast.LambdaExpr body) {
+            collectGuardWrites(body, body.parameters().getFirst().name(), fields);
+        }
         if (node instanceof Ast.CallExpr call) {
             String name = call.callee() instanceof Ast.MemberExpr member ? member.member()
                     : call.callee() instanceof Ast.NameExpr direct ? direct.name() : null;
@@ -389,6 +394,15 @@ public final class SealedActorState {
             }
         }
         for (Object child : children(node)) collectAssigned(child, own, seen, fields);
+    }
+
+    /** Fields a guard over the leased state region assigns, as {@code s.field}. */
+    private static void collectGuardWrites(Object node, String binder, Set<String> fields) {
+        if (node instanceof Ast.AssignExpr assign && assign.target() instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals(binder)) {
+            fields.add(member.member());
+        }
+        for (Object child : children(node)) collectGuardWrites(child, binder, fields);
     }
 
     private static List<?> children(Object node) {
