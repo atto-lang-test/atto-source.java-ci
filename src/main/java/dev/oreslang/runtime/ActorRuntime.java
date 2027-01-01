@@ -46,6 +46,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -13615,6 +13616,8 @@ public final class ActorRuntime implements AutoCloseable {
         /** Guarded by lifecycleLock: a committed upgrade still filtering mail queued under N. */
         private PendingUpgrade<M> filteringUpgrade;
         private long upgradeFilterRemaining;
+        /** What the installed code reads, as its upgrade declared it; null before the first. Guarded by lifecycleLock. */
+        private Predicate<? super M> installedReads;
         private final Set<ActorShardLease> shardLeases = ConcurrentHashMap.newKeySet();
         private final Set<ActorShardSnapshotLease> shardSnapshotLeases = ConcurrentHashMap.newKeySet();
         /** Guarded by lifecycleLock; private and shared shard bytes both counted. */
@@ -14050,6 +14053,7 @@ public final class ActorRuntime implements AutoCloseable {
                     pending.heapMigrated = false;
                     pending.generation = codeGeneration;
                     upgradeFilterRemaining = queued;
+                    installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
                     settleNow = queued == 0;
                     filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14134,6 +14138,7 @@ public final class ActorRuntime implements AutoCloseable {
                 pending.heapMigrated = fresh != null;
                 pending.generation = codeGeneration;
                 upgradeFilterRemaining = queued;
+                installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
                 settleNow = queued == 0;
                 filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14168,7 +14173,8 @@ public final class ActorRuntime implements AutoCloseable {
         private void requireReadable(Object message, SourceReplyReceipt request) {
             PendingUpgrade<M> next = pendingUpgrade != null ? pendingUpgrade : runningUpgrade;
             ActorUpgrade<M> plan = next == null || next.plan.handOff ? null : next.plan;
-            boolean readNow = request != null || reads(codeExecutor, message);
+            boolean readNow = request != null
+                    || (installedReads == null || installedReads.test((M) message)) && reads(codeExecutor, message);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
             if (plan != null && (!plan.admitsQueued.test((M) message) || !reads(plan.sourceCandidate, message)
                     || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
