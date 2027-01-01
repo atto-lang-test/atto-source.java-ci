@@ -58,12 +58,6 @@
         ]
       },
       {
-        "returnType": "void*",
-        "parameterTypes": [
-          "int"
-        ]
-      },
-      {
         "returnType": "void",
         "parameterTypes": [
           "void*"
