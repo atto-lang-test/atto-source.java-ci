@@ -5805,8 +5805,9 @@ public final class Parser {
             if (name.equals("_") || !declared.add(name)) {
                 throw error(previous(), "invalid or duplicate generic parameter '" + name + "'");
             }
+            String bound = match(COLON) ? consume(IDENT, "expected a generic bound after ':'").lexeme() : null;
             Ast.TypeRef defaultType = match(EQUAL) ? parseTypeRef() : null;
-            specs.add(new Ast.GenericParameter(name, defaultType));
+            specs.add(new Ast.GenericParameter(name, defaultType, bound));
         } while (match(COMMA));
         consume(GT, "expected '>' after generic parameters");
         return List.copyOf(specs);
@@ -5828,6 +5829,9 @@ public final class Parser {
             }
             if (!seen.add(name)) {
                 throw error(previous(), "duplicate generic parameter name '" + name + "'");
+            }
+            if (check(COLON)) {
+                throw error(peek(), "E_GENERIC_BOUND: generic bounds are supported only on fnc declarations");
             }
             names.add(name);
         } while (match(COMMA));

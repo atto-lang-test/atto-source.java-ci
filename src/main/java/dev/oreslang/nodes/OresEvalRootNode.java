@@ -3912,6 +3912,7 @@ public final class OresEvalRootNode extends RootNode {
             return startFutureChainTask(new OresScheduler.Task<>() {
                 private int pc;
                 private Object sourceValue;
+                private OresFuture<?> awaited = source;
 
                 @Override
                 public OresScheduler.Step<Object> resume(
@@ -3927,7 +3928,7 @@ public final class OresEvalRootNode extends RootNode {
 
                     if (pc == 1) {
                         if (resume.failure() != null) {
-                            throw sourceFailure(resume.failure());
+                            throw awaitedFailure(resume.failure());
                         }
                         Object value = resume.value();
                         // Future<void> resolves with a null payload. List.of(null)
@@ -3948,21 +3949,22 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         if (implicit) {
                             pc = 4;
-                            return OresScheduler.await((OresFuture<?>) mapped);
+                            awaited = (OresFuture<?>) mapped;
+                            return OresScheduler.await(awaited);
                         }
                         return finish(mapped);
                     }
 
                     if (pc == 4) {
                         if (resume.failure() != null) {
-                            throw sourceFailure(resume.failure());
+                            throw awaitedFailure(resume.failure());
                         }
                         return finish(resume.value());
                     }
 
                     if (pc == 2) {
                         if (resume.failure() != null) {
-                            throw sourceFailure(resume.failure());
+                            throw awaitedFailure(resume.failure());
                         }
                         pc = 3;
                         return OresScheduler.done(resume.value());
@@ -3970,6 +3972,11 @@ public final class OresEvalRootNode extends RootNode {
 
                     throw new IllegalStateException(
                             "Future chain resumed after completion");
+                }
+
+                private RuntimeException awaitedFailure(Throwable failure) {
+                    return awaited.isCancelled()
+                            ? OresScheduler.awaitedCancellation(awaited) : sourceFailure(failure);
                 }
 
                 private OresScheduler.Step<Object> finish(Object mapped) {
@@ -3992,6 +3999,7 @@ public final class OresEvalRootNode extends RootNode {
                                 "Future.compose/flat_map callback must return Future<T>");
                     }
                     pc = 2;
+                    awaited = nested;
                     return OresScheduler.await(nested);
                 }
             });
@@ -14974,6 +14982,17 @@ public final class OresEvalRootNode extends RootNode {
                                 asSequence(args.getFirst()),
                                 this::escapesSettlement,
                                 this::settledResult);
+                    };
+                    // std.async: the same view of ONE input. Library combinators build on it.
+                    case "settle" -> (Invokable) args -> {
+                        requireOne(args, "Future.settle");
+                        if (!(args.getFirst() instanceof OresFuture<?> input)) {
+                            throw new IllegalArgumentException("Future.settle expects one Future value");
+                        }
+                        @SuppressWarnings("unchecked")
+                        OresFuture<Object> observed = (OresFuture<Object>) input;
+                        return OresFutures.<Object, Object>settleOne(
+                                observed, this::escapesSettlement, this::settledResult);
                     };
                     // std.async: first success wins; ordinary failures are skipped.
                     case "any" -> (Invokable) args -> {

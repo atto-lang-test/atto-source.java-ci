@@ -673,9 +673,11 @@ public final class OwnershipChecker {
         currentAsyncGenerator = fn.generator() && (fn.async() || fn.suspends());
         Object previousParkingCallable = currentParkingCallable;
         currentParkingCallable = fn;
+        sendableGenerics = Ast.GenericParameter.sendableNames(fn.genericSpecs());
         try {
             checkBlock(fn.body(), scope, fn.returnType());
         } finally {
+            sendableGenerics = Set.of();
             currentAsyncGenerator = previousAsyncGenerator;
             currentParkingCallable = previousParkingCallable;
             scope.close();
@@ -2260,8 +2262,9 @@ public final class OwnershipChecker {
                 if (trackFixed) joinedFixed.addAll(constructorFixedFieldWrites);
                 branchScope.close();
                 conditionScope.close();
-                // Current main excludes definitely-returning arms from the join.
-                if (!definitelyReturns(branch.body())) exits.add(stateSnapshot(scope));
+                // An arm that leaves does not reach the code after the if. A
+                // break or continue has recorded its own state for the loop.
+                if (!leaves(branch.body())) exits.add(stateSnapshot(scope));
                 falsePath = nextFalsePath;
             }
 
@@ -2269,7 +2272,7 @@ public final class OwnershipChecker {
             if (trackFixed) constructorFixedFieldWrites = new HashSet<>(entryFixed);
             if (!conditional.elseBody().isEmpty()) {
                 checkBlock(conditional.elseBody(), scope, returnType);
-                if (!definitelyReturns(conditional.elseBody())) exits.add(stateSnapshot(scope));
+                if (!leaves(conditional.elseBody())) exits.add(stateSnapshot(scope));
             } else {
                 exits.add(falsePath); // condition may be false with no else
             }
@@ -2316,6 +2319,7 @@ public final class OwnershipChecker {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
             }
+            exits.add(nextArm); // no arm may match
             mergeBranchState(base, exits);
             return;
         }
@@ -2549,7 +2553,7 @@ public final class OwnershipChecker {
                 openLoops.pop();
             }
             loopScope.close();
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             keepMoved(movedBefore(before));
             return;
         }
@@ -2584,7 +2588,7 @@ public final class OwnershipChecker {
                 openLoops.pop();
             }
             loopScope.close();
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             keepMoved(movedBefore(before));
             return;
         }
@@ -2608,7 +2612,7 @@ public final class OwnershipChecker {
                 openLoops.pop();
                 repeatedConstructorExpressionDepth--;
             }
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             // With a condition the body may never run. Without one, only a
             // break leaves the loop.
             if (loop.condition() != null) keepMoved(movedBefore(before));
@@ -2632,7 +2636,7 @@ public final class OwnershipChecker {
             } finally {
                 repeatedConstructorExpressionDepth--;
             }
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             keepMoved(moves.atBreak);
             return;
         }
@@ -2645,7 +2649,7 @@ public final class OwnershipChecker {
             } finally {
                 openLoops.pop();
             }
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             moves.leaveOnlyAtBreak();
         }
     }
@@ -2655,12 +2659,14 @@ public final class OwnershipChecker {
      * but not on every way out: it may never run, or jump before that point.
      */
     private static final class LoopMoves {
+        private final Map<VarState,Boolean> entry;
         private final Set<VarState> before;
         private boolean breaks;
         private final Set<VarState> atBreak = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<VarState> atContinue = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
         LoopMoves(Map<VarState,Boolean> snapshot) {
+            entry = snapshot;
             before = movedBefore(snapshot);
         }
 
@@ -2689,6 +2695,7 @@ public final class OwnershipChecker {
         LoopMoves loop = openLoops.peek();
         if (loop == null) return;
         loop.breaks |= leaves;
+        rejectLoopMoves(loop.entry);
         for (VarState owner : loop.before) {
             if (owner.moved) (leaves ? loop.atBreak : loop.atContinue).add(owner);
         }
@@ -3037,7 +3044,7 @@ public final class OwnershipChecker {
             bodyScope.define(generator.binder(), new VarState(element, false, false,
                     kindOfType(element), Origin.LOCAL));
             ValueInfo result = checkListClause(body, index + 1, bodyScope);
-            rejectLoopMoves(before, scope);
+            rejectLoopMoves(before);
             return result;
         } finally {
             bodyScope.close();
@@ -3096,6 +3103,7 @@ public final class OwnershipChecker {
                     nextArm = joinGuardFalsePathMoves(nextArm, afterGuard);
                 }
             }
+            exits.add(nextArm); // no arm may match
             mergeBranchState(base, exits);
             return result;
         }
@@ -8417,6 +8425,12 @@ public final class OwnershipChecker {
         return plain ? fn : null;
     }
 
+    /** The declared result of calling one ordinary function, or the inference marker. */
+    private Ast.TypeRef plainCallResult(Ast.CallExpr call, Scope scope) {
+        Ast.FunctionDecl callee = selectedPlainFunction(call.callee(), scope);
+        return callee == null || callee.returnType() == null ? Ast.TypeRef.inferred() : callee.returnType();
+    }
+
     private Ast.TypeRef namedCallableType(Ast.Expr expression, Scope scope) {
         Ast.FunctionDecl fn = selectedPlainFunction(expression, scope);
         if (fn == null || fn.returnType() == null) return Ast.TypeRef.inferred();
@@ -8449,8 +8463,7 @@ public final class OwnershipChecker {
         if (result == null && lambda.expressionBody() != null) {
             result = syntacticType(lambda.expressionBody(), body);
             if (result.name().equals("$infer$") && lambda.expressionBody() instanceof Ast.CallExpr inner) {
-                Ast.FunctionDecl callee = selectedPlainFunction(inner.callee(), body);
-                if (callee != null && callee.returnType() != null) result = callee.returnType();
+                result = plainCallResult(inner, body);
             }
         }
         if (result != null) {
@@ -8494,8 +8507,19 @@ public final class OwnershipChecker {
                 && call.arguments().stream().noneMatch(Ast.SpreadExpr.class::isInstance);
         for (int i = 0; i < Math.min(parameters.size(), actualTypes.size()); i++) {
             Ast.TypeRef actual = actualTypes.get(i);
-            if (positional && actual.name().equals("$infer$")) {
-                actual = namedCallableType(call.arguments().get(i), scope);
+            if (positional) {
+                Ast.Expr argument = call.arguments().get(i);
+                Ast.TypeRef formal = parameters.get(i).type();
+                if (argument instanceof Ast.ListExpr list && !list.elements().isEmpty()
+                        && Set.of("Array", "List").contains(formal.name())) {
+                    // A literal is whichever list type its parameter names.
+                    Ast.Expr first = list.elements().getFirst();
+                    actual = new Ast.TypeRef(formal.name(), List.of(first instanceof Ast.CallExpr inner
+                            ? plainCallResult(inner, scope) : syntacticType(first, scope)), false);
+                } else if (actual.name().equals("$infer$")) {
+                    actual = argument instanceof Ast.CallExpr inner
+                            ? plainCallResult(inner, scope) : namedCallableType(argument, scope);
+                }
             }
             inferGenericBindings(parameters.get(i).type(), actual, genericNames, bindings, fixed);
         }
@@ -8856,13 +8880,30 @@ public final class OwnershipChecker {
         return false;
     }
 
+    /** Does every path through the body return, or jump with break or continue? */
+    private static boolean leaves(List<Ast.Stmt> body) {
+        if (definitelyReturns(body)) return true;
+        if (body.isEmpty()) return false;
+        Ast.Stmt last = body.get(body.size() - 1);
+        if (last instanceof Ast.BreakStmt || last instanceof Ast.ContinueStmt) return true;
+        return last instanceof Ast.IfStmt conditional
+                && conditional.branches().stream().allMatch(branch -> leaves(branch.body()))
+                && leaves(conditional.elseBody());
+    }
+
+    /**
+     * Joins the paths that reach the code after a branch. `exits` must hold all
+     * of them, also the one on which no arm ran: an owner that was moved before
+     * the branch is live again if every path gave it a new value. Without exits
+     * the code after the branch cannot run, and the state before it is kept.
+     */
     private void mergeBranchState(Map<VarState, StateSnapshot> base, List<Map<VarState, StateSnapshot>> exits) {
         restoreState(base);
+        if (exits.isEmpty()) return;
         for (VarState state : base.keySet()) {
-            boolean movedOnAnyPath = base.get(state).moved();
+            boolean movedOnAnyPath = false;
             for (Map<VarState, StateSnapshot> exit : exits) {
-                StateSnapshot saved = exit.get(state);
-                if (saved != null) movedOnAnyPath |= saved.moved();
+                movedOnAnyPath |= exit.getOrDefault(state, base.get(state)).moved();
             }
             state.moved = movedOnAnyPath;
         }
@@ -8901,7 +8942,7 @@ public final class OwnershipChecker {
         return result;
     }
 
-    private void rejectLoopMoves(Map<VarState,Boolean> before, Scope after) {
+    private void rejectLoopMoves(Map<VarState,Boolean> before) {
         for (Map.Entry<VarState,Boolean> entry : before.entrySet()) {
             if (!entry.getValue() && entry.getKey().moved && entry.getKey().kind != ValueKind.COPY) {
                 throw error(E_MOVED, "cannot move outer value '" + entry.getKey().debugName + "' from a repeating loop; borrow it or move it before entering the loop");
@@ -8995,6 +9036,9 @@ public final class OwnershipChecker {
      * the await graph is VM-wide, and Future is affine so Task capture uses
      * MOVE rather than duplicating cancellation/consumer authority.
      */
+    /** Generic parameters of the function being checked that are bounded by Sendable. */
+    private Set<String> sendableGenerics = Set.of();
+
     private boolean forbiddenTaskCapability(Ast.TypeRef type) {
         // TraceContext is safe to inherit; the mutable lexical span HANDLE is
         // not a Send capability even when its underlying IDs are immutable.
@@ -9119,6 +9163,11 @@ public final class OwnershipChecker {
         }
 
         String name = type.name();
+        // A `T: Sendable` parameter shadows any class or alias called T. It
+        // may move, and nothing more is known about it.
+        if (type.arguments().isEmpty() && sendableGenerics.contains(name)) {
+            return new AutoTraitRules.Capabilities(true, false, false);
+        }
         if (hasLocalTypeAliasNamed(name)) return none;
         Ast.ClassDecl declaredClass = findClass(name);
         if (declaredClass != null && java.util.Set.of(
