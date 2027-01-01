@@ -18,6 +18,9 @@ native-image -cp classes -H:+UnlockExperimentalVMOptions -H:ConfigurationFileDir
 ./isolatesuite 6 core/libtenantvm.so GUEST SHA256 CASES_TSV GUESTS_FOLDER ATTO_CASES_TSV
 ```
 
+ATTO_CASES_TSV can also be the table of AttoAssembly programs, if their guest is in GUESTS_FOLDER too. That format is experimental
+and only for reviewed code.
+
 What an isolate adds is a separate Java heap for each tenant. It does not confine the guest. The core does that, with
 its own memory cage, deadlines and kill.
 
