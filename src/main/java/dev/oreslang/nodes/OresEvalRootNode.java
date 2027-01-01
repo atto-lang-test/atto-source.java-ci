@@ -1349,11 +1349,27 @@ public final class OresEvalRootNode extends RootNode {
                     case "bool" -> dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL;
                     case "float", "f64" -> dev.oreslang.runtime.AttoActorStateFields.Kind.FLOAT;
                     case "string", "String" -> dev.oreslang.runtime.AttoActorStateFields.Kind.TEXT;
-                    default -> dev.oreslang.runtime.AttoActorStateFields.Kind.OBJECT;
+                    default -> mayHoldPlainValue(type)
+                            ? dev.oreslang.runtime.AttoActorStateFields.Kind.VALUE
+                            : dev.oreslang.runtime.AttoActorStateFields.Kind.OBJECT;
                 });
             }
             return dev.oreslang.runtime.AttoActorStateFields.create(
-                    actorContext, names, kinds, UNINITIALIZED_FIELD);
+                    actorContext, names, kinds, UNINITIALIZED_FIELD, new ActorStateValueCodec());
+        }
+
+        /** Types whose values always have identity or are mutable. */
+        private static final java.util.Set<String> OBJECT_FIELD_TYPES = java.util.Set.of(
+                "ActorRef", "Array", "Vector", "List", "Map", "Set", "Box", "Channel", "Future", "Fnc", "bytes");
+
+        /**
+         * Whether values of this type may be plain data: then the actor tries to
+         * keep their bytes, and {@link ActorStateValueCodec} decides for each
+         * value. A wrong yes costs one word; an imported type is always a yes.
+         */
+        private boolean mayHoldPlainValue(Ast.TypeRef type) {
+            return type != null && !OBJECT_FIELD_TYPES.contains(type.name())
+                    && findClass(type.name()) == null && findInterface(type.name()) == null;
         }
 
         /** How a state descriptor spells a field's type. An enum changes with its definition. */
@@ -20508,6 +20524,154 @@ public final class OresEvalRootNode extends RootNode {
         TupleList(List<?> elements) { this.elements = java.util.Collections.unmodifiableList(new ArrayList<>(elements)); }
         @Override public Object get(int index) { return elements.get(index); }
         @Override public int size() { return elements.size(); }
+    }
+
+    /**
+     * Writes an actor's enums, tuples, options, results and records of scalars
+     * as bytes for its private heap. Only that actor reads them, in the same
+     * process and for one code version, so the names of an enum case or of a
+     * record's fields are kept once per actor and the bytes hold their number.
+     *
+     * <p>Anything else inside, such as a class instance, an array or an actor
+     * reference, has identity or is mutable: {@link #encode} refuses the whole
+     * value. It also refuses very large graphs, which would be copied at each
+     * read. Not synchronized: the actor's state lock covers it.</p>
+     */
+    static final class ActorStateValueCodec
+            implements dev.oreslang.runtime.AttoActorStateFields.ValueCodec {
+        private static final int MAX_DEPTH = 64, MAX_PARTS = 1024, MAX_SHAPES = 4096;
+        private static final byte NULL = 0, LONG = 1, INTEGER = 2, FALSE = 3, TRUE = 4, DOUBLE = 5, NARROW_TEXT = 6,
+                WIDE_TEXT = 7, NONE = 8, SOME = 9, ERR = 10, OK = 11, TUPLE = 12, RECORD = 13, ENUM = 14, COMPLEX = 15;
+
+        private record EnumCase(String unit, String name, String variant, int tag) { }
+
+        /** EnumCase, or the field names of a record as a List. */
+        private final List<Object> shapes = new ArrayList<>();
+        private final Map<Object, Integer> shapeNumbers = new java.util.HashMap<>();
+        private java.nio.ByteBuffer out;
+        private int parts;
+
+        @Override public byte[] encode(Object value) {
+            out = java.nio.ByteBuffer.allocate(64);
+            parts = 0;
+            try {
+                return write(value, 0) ? java.util.Arrays.copyOf(out.array(), out.position()) : null;
+            } finally {
+                out = null;
+            }
+        }
+
+        @Override public Object decode(byte[] bytes) { return read(java.nio.ByteBuffer.wrap(bytes)); }
+
+        private java.nio.ByteBuffer room(int bytes) {
+            if (out.remaining() < bytes) {
+                int size = Math.max(Math.addExact(out.position(), bytes), (int) Math.min(out.capacity() * 2L, 1 << 30));
+                out = java.nio.ByteBuffer.allocate(size).put(out.flip());
+            }
+            return out;
+        }
+
+        private boolean write(Object value, int depth) {
+            if (depth > MAX_DEPTH || ++parts > MAX_PARTS) return false;
+            switch (value) {
+                case null -> room(1).put(NULL);
+                case Long number -> room(9).put(LONG).putLong(number);
+                case Integer number -> room(5).put(INTEGER).putInt(number);
+                case Boolean flag -> room(1).put(flag ? TRUE : FALSE);
+                case Double number -> room(9).put(DOUBLE).putLong(Double.doubleToRawLongBits(number));
+                case Complex number -> room(17).put(COMPLEX)
+                        .putDouble(number.real()).putDouble(number.imaginary());
+                case String text -> writeText(text);
+                case OptionValue option -> {
+                    room(1).put(option.present() ? SOME : NONE);
+                    return !option.present() || write(option.value(), depth + 1);
+                }
+                case ResultValue result -> {
+                    room(1).put(result.ok() ? OK : ERR);
+                    return write(result.value(), depth + 1);
+                }
+                case TupleList tuple -> {
+                    room(5).put(TUPLE).putInt(tuple.size());
+                    for (Object element : tuple) if (!write(element, depth + 1)) return false;
+                }
+                case ReadonlyRecordValue entry -> {
+                    if (!writeShape(RECORD, List.copyOf(entry.fields.keySet()))) return false;
+                    for (Object field : entry.fields.values()) if (!write(field, depth + 1)) return false;
+                }
+                case NominalEnumValue each -> {
+                    return writeShape(ENUM, new EnumCase(
+                                    each.ownerUnitId(), each.enumName(), each.variant(), each.tag()))
+                            && write(each.payload(), depth + 1);
+                }
+                default -> { return false; }
+            }
+            return true;
+        }
+
+        private boolean writeShape(byte tag, Object shape) {
+            Integer number = shapeNumbers.get(shape);
+            if (number == null) {
+                if (shapes.size() == MAX_SHAPES) return false;
+                number = shapes.size();
+                shapes.add(shape);
+                shapeNumbers.put(shape, number);
+            }
+            room(5).put(tag).putInt(number);
+            return true;
+        }
+
+        private void writeText(String text) {
+            byte[] narrow = text.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            if (new String(narrow, java.nio.charset.StandardCharsets.ISO_8859_1).equals(text)) {
+                room(Math.addExact(5, narrow.length)).put(NARROW_TEXT).putInt(narrow.length).put(narrow);
+                return;
+            }
+            // Not a charset: that would replace an unpaired surrogate.
+            room(Math.addExact(5, Math.multiplyExact(text.length(), 2))).put(WIDE_TEXT).putInt(text.length());
+            for (int i = 0; i < text.length(); i++) out.putChar(text.charAt(i));
+        }
+
+        private Object read(java.nio.ByteBuffer in) {
+            byte tag = in.get();
+            return switch (tag) {
+                case NULL -> null;
+                case LONG -> in.getLong();
+                case INTEGER -> in.getInt();
+                case FALSE -> false;
+                case TRUE -> true;
+                case DOUBLE -> Double.longBitsToDouble(in.getLong());
+                case COMPLEX -> new Complex(in.getDouble(), in.getDouble());
+                case NARROW_TEXT -> {
+                    byte[] bytes = new byte[in.getInt()];
+                    in.get(bytes);
+                    yield new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1);
+                }
+                case WIDE_TEXT -> {
+                    char[] chars = new char[in.getInt()];
+                    for (int i = 0; i < chars.length; i++) chars[i] = in.getChar();
+                    yield new String(chars);
+                }
+                case NONE -> new OptionValue(false, null);
+                case SOME -> new OptionValue(true, read(in));
+                case ERR -> new ResultValue(false, read(in));
+                case OK -> new ResultValue(true, read(in));
+                case TUPLE -> {
+                    Object[] elements = new Object[in.getInt()];
+                    for (int i = 0; i < elements.length; i++) elements[i] = read(in);
+                    yield new TupleList(java.util.Arrays.asList(elements));
+                }
+                case RECORD -> {
+                    LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
+                    for (Object name : (List<?>) shapes.get(in.getInt())) fields.put((String) name, read(in));
+                    yield new ReadonlyRecordValue(fields);
+                }
+                case ENUM -> {
+                    EnumCase each = (EnumCase) shapes.get(in.getInt());
+                    yield new NominalEnumValue(each.unit(), each.name(), each.variant(), each.tag(), read(in));
+                }
+                default -> throw new IllegalStateException("unknown actor state value tag " + tag);
+            };
+        }
     }
 
     /** Identity-aware bounded diagnostic rendering; not a serializer. */
