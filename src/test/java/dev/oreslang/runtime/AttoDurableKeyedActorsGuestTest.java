@@ -220,6 +220,12 @@ final class AttoDurableKeyedActorsGuestTest {
         assertInstanceOf(IllegalArgumentException.class, reused.getCause());
     }
 
+    @Test void anActorThatHoldsAReferenceCannotBeStored() throws Exception {
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> new Host(AttoActorMigrationBlockTest.LOGS_TO + "\npub routine main(): void { return; }\n", 8));
+        assertEquals("actor Counter cannot be saved: field 'log' holds an ActorRef", refused.getMessage());
+    }
+
     @Test void messagesSentTogetherToANewKeyKeepTheirOrder() throws Exception {
         Host h = new Host();
         List<CompletableFuture<Status>> accepted = new ArrayList<>();
@@ -587,6 +593,9 @@ final class AttoDurableKeyedActorsGuestTest {
             var noWay = check(COUNTER.replace("count", "total"), null);
             assertFalse(noWay.ok());
             assertTrue(noWay.states().getFirst().problem().contains("removed field count"), noWay.toString());
+
+            var unsavable = check(AttoActorMigrationBlockTest.LOGS_TO + "\npub routine main(): void { return; }\n", null);
+            assertEquals("actor Counter cannot be saved: field 'log' holds an ActorRef", unsavable.states().getFirst().problem());
 
             var otherMail = check(text, null);
             assertNull(otherMail.states().getFirst().problem());
