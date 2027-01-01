@@ -42,18 +42,28 @@ const sourceInputs = Object.fromEntries(backendNames.map(name =>
 const sourceBlobs = Object.fromEntries(backendNames.map(name =>
   [name, blob(sourceInputs[name].bytes)]));
 
+// Functions of the shared source that the 134 vectors do not cover. Their guest in
+// atto-common-source checks them.
+const SHARED_ADDITIONS = { sync: ["waiter_cancel_admissible"] };
+
 // Restrict the source model to expressions and straight-line early-return
 // conditions only; reject any statement that the tiny model would silently drop.
 function compilePureModule(input, api, moduleName) {
-  const withoutComments = input.replace(/\/\/[^\n]*/g, "");
+  const code = input.replace(/\/\/[^\n]*/g, "");
+  // Shared sources wrap their functions in one module and indent them.
+  const wrapped = new RegExp("^\\s*define module " + moduleName + " as\\n([\\s\\S]*)^end\\s*$", "m").exec(code);
+  const withoutComments = wrapped ? wrapped[1].replace(/^  /gm, "") : code;
   assert.doesNotMatch(withoutComments, /\b(?:import|new|await|throw|rt|ffi|asm|class)\b|java:|csharp:|do-java/,
     "no host or privileged authority in " + moduleName);
   const pattern = /^pub fnc ([a-z_][a-z0-9_]*)\(([\s\S]*?)\): (int|bool) \{([\s\S]*?)^\}/gm;
   const matches = [...withoutComments.matchAll(pattern)];
   assert.equal(withoutComments.replace(pattern, "").trim(), "",
     moduleName + " must be entirely parsed as plain native Atto function definitions");
-  assert.deepEqual(matches.map(m => m[1]).sort(),
-    Object.keys(api).sort(), moduleName + " missing/duplicate/unexpected APIs");
+  const declared = matches.map(m => m[1]);
+  assert.equal(new Set(declared).size, declared.length, moduleName + " duplicate APIs");
+  const extra = SHARED_ADDITIONS[moduleName] ?? [];
+  assert.deepEqual(declared.filter(name => !extra.includes(name)).sort(),
+    Object.keys(api).sort(), moduleName + " missing/unexpected APIs");
   const compiled = [];
   for (const match of matches) {
     const [_, name, rawArgs, returns, rawBody] = match;
@@ -62,13 +72,13 @@ function compilePureModule(input, api, moduleName) {
       assert.ok(typed, "unsupported typed formal " + name + " " + a);
       return { type: typed[1], name: typed[2] };
     });
-    assert.deepEqual([...params.map(p => p.type), returns], api[name],
+    if (!extra.includes(name)) assert.deepEqual([...params.map(p => p.type), returns], api[name],
       moduleName + "." + name + " public signature drift");
-    const body = rawBody.replace(/if\s+([\s\S]*?)\s+then\s+return\s+([^;]+);\s*fi/g,
+    const body = rawBody.replace(/if\s+([\s\S]*?)\s+(?:then|do)\s+return\s+([^;]+);\s*fi/g,
       (_, condition, result) => "if (" + condition.trim() + ") return " + result.trim() + ";");
     assert.doesNotMatch(body, /\b(?:then|fi|while|for|do|function|let|const)\b|[{}]/,
       name + " outside supported source-only interpreter subset");
-    const validNames = new Set(["if", "return", "true", "false", ...params.map(p => p.name)]);
+    const validNames = new Set(["if", "return", "true", "false", ...declared, ...params.map(p => p.name)]);
     for (const identifier of body.matchAll(/[a-z_][a-z0-9_]*/g))
       assert.ok(validNames.has(identifier[0]),
         name + " uses unknown token " + identifier[0]);
