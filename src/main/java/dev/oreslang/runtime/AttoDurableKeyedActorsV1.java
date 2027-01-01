@@ -897,9 +897,20 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     private Moved refusal(Shard s, AttoKeyedActorShardsV1.Node to, long expectedEpoch) {
         long epoch = s.placement.epoch();
-        node(to.name()); // it may have been removed since
+        if (isLeaving(to)) return new Moved(Status.BUSY, epoch);
         return expectedEpoch != epoch ? new Moved(Status.STALE_EPOCH, epoch)
-                : s.move != null || leaving.contains(to.name()) ? new Moved(Status.BUSY, epoch) : null;
+                : s.move != null ? new Moved(Status.BUSY, epoch) : null;
+    }
+
+    /**
+     * Whether the node is being removed. Refuses one that is gone. In this order:
+     * a removal ends by forgetting the node and then the mark, so the other way
+     * round could find the node, and then no mark any more.
+     */
+    private boolean isLeaving(AttoKeyedActorShardsV1.Node node) {
+        if (leaving.contains(node.name())) return true;
+        if (nodes.get(node.name()) != node) throw new IllegalArgumentException("unknown node " + node.name());
+        return false;
     }
 
     private void finishMoveIfQuiet(Shard s) {
@@ -918,10 +929,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         AttoKeyedActorShardsV1.Node to = node(target);
         Shard s = shards[shard];
         return onLane(s, new Moved(Status.CLOSED, 0), () -> {
-            node(target);
+            if (isLeaving(to)) return CompletableFuture.completedFuture(new Moved(Status.BUSY, s.placement.epoch()));
             if (expectedEpoch != s.placement.epoch())
                 return CompletableFuture.completedFuture(new Moved(Status.STALE_EPOCH, s.placement.epoch()));
-            if (leaving.contains(target)) return CompletableFuture.completedFuture(new Moved(Status.BUSY, s.placement.epoch()));
             CompletableFuture<Moved> move = s.move;
             s.move = null;
             long epoch = changeOwner(s, to);
