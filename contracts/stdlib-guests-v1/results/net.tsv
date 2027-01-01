@@ -1,4 +1,4 @@
-# compiler revision: 6d147e17f2b9c989055dd748b29861cc055260a7
+# compiler revision: fb93708b6e0061a7d1cf0474ed52036d1e579244
 unit	status	detail	source	guest
 actor/actor_heap	pass		f84a49dc0116d1d8	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -92,7 +92,7 @@ core/reactive	pass		f278b0ef9be02432	464455a02874c953
 core/result	pass		a894f48d410a674d	ee288e09a658f1dc
 core/shard_route	pass		a9b2f0023af3bb2a	5dae66b686639e82
 core/size_math	pass		080d21b799b90282	c304b45a6764f211
-core/slice	rejected	oresnet: NET_NOMINAL_OWNERSHIP: 0/main.atto: consuming operation requires an unborrowed owning receiver at offset 5718	7825330861447049	b2f551408abd3a60
+core/slice	pass		7825330861447049	b2f551408abd3a60
 core/slice_edit	pass		f08b390af87bf3c7	2a35984be1f9dc73
 core/stream_watermarks	pass		3c99393f2977fb08	401d8d1d1767db01
 core/strided_ranges	pass		b3a5a2b6f9062fb5	1bd887b18c0446ec
@@ -115,7 +115,7 @@ core/utf8_width_v1	pass		f4f054c5d63628c7	4332cfed900702c6
 core/websocket	pass		41ffd2af62befdfe	3ff66bb5627594cd
 core/zorde	pass		b5321401a10fdb19	de6f0187a2717cd8
 core/zset_weights	pass		cf977fbbe7f25413	c178fa1afc6a1ddc
-std/assert	rejected	oresnet: NET_NOMINAL_SYNTAX: 0/main.atto#assert: expected '>', found ':' at offset 951	9275ec604d59fa7e	7ae871b15a5e3c33
+std/assert	pass		897f38ce6d7c10ed	7ae871b15a5e3c33
 std/buffer	pass		eedf0feb47f98443	3feb8fadae9d8e82
 std/collections	pass		4095952cd5b8d22f	aed3977fc5d08039
 std/compute	pass		f1f4c6f4701f8d42	305cc7e1292d9655
