@@ -11,12 +11,13 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
-/** {@code TenantVmCApi.h}, version 3. */
+/** {@code TenantVmCApi.h}, version 4. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 3;
+    private static final int REQUIRED_API_VERSION = 4;
     private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80; // OresVmCLimits, OresVmCUsage
     private static TenantVmCore current;
 
@@ -26,6 +27,7 @@ final class TenantVmCore {
     private final MethodHandle hostFree, guestFree, vmFree, actorFree;
     private final MethodHandle queueNew, queueFree, queueClose, queueTake, start, turnEndFree;
     private final MethodHandle defaultLimits, usage;
+    private final MethodHandle typesRead, typesFree, toFrame, fromFrame;
 
     /** One process has one core, because the core owns the process's fault handlers. */
     static synchronized TenantVmCore use(Path path) {
@@ -69,6 +71,10 @@ final class TenantVmCore {
         queueTake = bind("queue_take", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
         start = bind("start", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, JAVA_LONG));
         turnEndFree = bind("turn_end_free", FunctionDescriptor.ofVoid(ADDRESS));
+        typesRead = bind("types_read", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
+        typesFree = bind("types_free", FunctionDescriptor.ofVoid(ADDRESS));
+        toFrame = bind("to_frame", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS));
+        fromFrame = bind("from_frame", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS));
     }
 
     private MethodHandle bind(String name, FunctionDescriptor type) {
@@ -237,6 +243,69 @@ final class TenantVmCore {
             throw unexpected(thrown);
         } finally {
             actor.release();
+        }
+    }
+
+    /** One of the functions that write text or bytes, or a reason. */
+    private interface Translation {
+        int run(MemorySegment output, long capacity, MemorySegment length) throws Throwable;
+    }
+
+    // Calls the core, with more room if its output did not fit.
+    private static byte[] output(Arena arena, Translation translation) throws Throwable {
+        final int ok = 0, tooLong = 2;
+        MemorySegment length = arena.allocate(JAVA_LONG);
+        for (long capacity = 1024;; capacity = length.get(JAVA_LONG, 0)) {
+            MemorySegment to = arena.allocate(capacity);
+            int result = translation.run(to, capacity, length);
+            if (result == tooLong) continue;
+            byte[] made = to.asSlice(0, length.get(JAVA_LONG, 0)).toArray(JAVA_BYTE);
+            if (result == ok) return made;
+            throw new ValueRefusedException(new String(made, StandardCharsets.UTF_8));
+        }
+    }
+
+    private static MemorySegment copy(byte[] input, Arena arena) {
+        MemorySegment to = arena.allocate(Math.max(1, input.length));
+        MemorySegment.copy(input, 0, to, JAVA_BYTE, 0, input.length);
+        return to;
+    }
+
+    Handle typesRead(byte[] actorsJson, String sha256) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment from = copy(actorsJson, arena), digest = arena.allocateFrom(sha256), types = arena.allocate(ADDRESS);
+            output(arena, (to, capacity, length) ->
+                    (int) typesRead.invokeExact(from, (long) actorsJson.length, digest, types, to, capacity, length));
+            return own(types.get(ADDRESS, 0), null, typesFree);
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    /** {@code type} is null if the value says enough. */
+    byte[] toFrame(Handle types, int kind, String type, byte[] json) {
+        types.acquire();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment from = copy(json, arena), name = type == null ? MemorySegment.NULL : arena.allocateFrom(type);
+            return output(arena, (to, capacity, length) ->
+                    (int) toFrame.invokeExact(types.raw, kind, name, from, (long) json.length, to, capacity, length));
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            types.release();
+        }
+    }
+
+    byte[] fromFrame(Handle types, int kind, byte[] frame) {
+        types.acquire();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment from = copy(frame, arena);
+            return output(arena, (to, capacity, length) ->
+                    (int) fromFrame.invokeExact(types.raw, kind, from, (long) frame.length, to, capacity, length));
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            types.release();
         }
     }
 

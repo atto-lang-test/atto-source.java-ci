@@ -1,3 +1,4 @@
+import dev.atto.tenancy.ActorTypes;
 import dev.atto.tenancy.GuestTrust;
 import dev.atto.tenancy.TenantActor;
 import dev.atto.tenancy.TenantGuest;
@@ -5,6 +6,7 @@ import dev.atto.tenancy.TenantUsage;
 import dev.atto.tenancy.TenantVm;
 import dev.atto.tenancy.TenantVmHost;
 import dev.atto.tenancy.TenantVmStatus;
+import dev.atto.tenancy.ValueRefusedException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -12,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -23,7 +26,9 @@ import java.util.regex.Pattern;
 public final class AttoSuite {
     private static final int TENANTS = 20;
 
-    private record Case(String name, TenantGuest guest, int kind, Duration deadline, List<byte[]> messages, List<String> answers, String end) {}
+    /** {@code types} is null if the actors take plain integers. */
+    private record Guest(TenantGuest loaded, ActorTypes types) {}
+    private record Case(String name, Guest guest, int kind, Duration deadline, List<byte[]> messages, List<String> answers, String end) {}
 
     private final TenantVmHost host;
     private final AtomicInteger failures = new AtomicInteger();
@@ -32,10 +37,13 @@ public final class AttoSuite {
         this.host = host;
     }
 
-    private TenantGuest load(Path folder, String name) throws IOException {
+    private Guest load(Path folder, String name) throws IOException {
         Path guest = folder.resolve("atto_" + name);
         String manifest = Files.readString(guest.resolve("manifest.json"));
-        return host.loadGuest(guest.resolve(field(manifest, "library")), field(manifest, "sha256"), GuestTrust.REVIEWED);
+        String sha256 = field(manifest, "sha256");
+        TenantGuest loaded = host.loadGuest(guest.resolve(field(manifest, "library")), sha256, GuestTrust.REVIEWED);
+        Path actors = guest.resolve("actors.json");
+        return new Guest(loaded, Files.exists(actors) ? host.readActorTypes(Files.readString(actors), sha256) : null);
     }
     private static String field(String manifest, String name) {
         Matcher found = Pattern.compile("\"" + name + "\": \"([^\"]+)\"").matcher(manifest);
@@ -43,15 +51,17 @@ public final class AttoSuite {
         return found.group(1);
     }
 
-    private static byte[] message(String text) {
+    private static byte[] message(ActorTypes types, int kind, String text) {
         if (text.equals("empty")) return new byte[0];
         if (text.startsWith("bytes:")) return new byte[Integer.parseInt(text.substring(6))];
+        if (text.startsWith("hex:")) return HexFormat.of().parseHex(text, 4, text.length());
+        if (types != null) return text.startsWith("init:") ? types.arguments(kind, text.substring(5)) : types.message(kind, text);
         return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(Long.parseLong(text)).array();
     }
 
-    /** The table writes {@code GuestError} where Java writes {@code GUEST_ERROR}. */
+    /** The table writes {@code GuestError} where Java writes {@code GUEST_ERROR}. A value is no such name. */
     private static String upper(String name) {
-        return name.replaceAll("(?<=[a-z])(?=[A-Z])", "_").toUpperCase(Locale.ROOT);
+        return !isStatus(name) ? name : name.replaceAll("(?<=[a-z])(?=[A-Z])", "_").toUpperCase(Locale.ROOT);
     }
 
     private List<Case> readCases(Path folder, String path) throws IOException {
@@ -60,10 +70,12 @@ public final class AttoSuite {
             if (line.isEmpty() || line.startsWith("#")) continue;
             String[] c = line.split("\t", -1);
             if (c.length != 7) throw new IllegalArgumentException("bad case: " + line);
-            List<byte[]> messages = List.of(c[4].split(" ", -1)).stream().map(AttoSuite::message).toList();
+            Guest guest = load(folder, c[1]);
+            int kind = Integer.parseInt(c[2]);
+            List<byte[]> messages = List.of(c[4].split(" ", -1)).stream().map(text -> message(guest.types, kind, text)).toList();
             List<String> answers = List.of(c[5].split(" ", -1)).stream().map(AttoSuite::upper).toList();
             if (messages.size() != answers.size()) throw new IllegalArgumentException("not one answer for each message: " + line);
-            cases.add(new Case(c[0], load(folder, c[1]), Integer.parseInt(c[2]), Duration.ofMillis(Long.parseLong(c[3])), messages, answers, upper(c[6])));
+            cases.add(new Case(c[0], guest, kind, Duration.ofMillis(Long.parseLong(c[3])), messages, answers, upper(c[6])));
         }
         if (cases.isEmpty()) throw new IllegalArgumentException("no cases");
         return cases;
@@ -76,23 +88,38 @@ public final class AttoSuite {
         return false;
     }
 
-    private static String describe(TenantActor.Turn turn) {
+    private static boolean isStatus(String answer) {
+        return Character.isUpperCase(answer.charAt(0));
+    }
+
+    /** {@code want} says in which form. */
+    private static String describe(Case c, TenantActor.Turn turn, String want) {
         if (turn.status() != TenantVmStatus.OK) return turn.status().name();
+        if (want.startsWith("hex:")) return "hex:" + HexFormat.of().formatHex(turn.reply());
+        if (c.guest.types != null) {
+            if (turn.reply().length == 0) return "empty";
+            try {
+                return c.guest.types.reply(c.kind, turn.reply());
+            } catch (ValueRefusedException refused) {
+                return refused.getMessage();
+            }
+        }
         if (turn.reply().length != 8) return turn.reply().length + " bytes";
         return Long.toString(ByteBuffer.wrap(turn.reply()).order(ByteOrder.LITTLE_ENDIAN).getLong());
     }
 
     private boolean runCase(Case c, int number, boolean async) {
-        try (TenantVm vm = host.open(c.name + "." + number, c.guest, c.deadline); TenantActor actor = vm.spawn(c.kind)) {
+        try (TenantVm vm = host.open(c.name + "." + number, c.guest.loaded, c.deadline); TenantActor actor = vm.spawn(c.kind)) {
             List<TenantActor.Turn> got;
             if (async) {
                 List<CompletableFuture<TenantActor.Turn>> started = c.messages.stream().map(actor::callAsync).toList();
                 got = started.stream().map(CompletableFuture::join).toList();
             } else {
-                got = c.messages.stream().map(message -> actor.call(message, 8)).toList();
+                got = c.messages.stream().map(message -> actor.call(message, 4096)).toList();
             }
             boolean ok = true;
-            for (int i = 0; i < got.size(); ++i) ok &= check(c.name + ": answer " + (i + 1), describe(got.get(i)), c.answers.get(i));
+            for (int i = 0; i < got.size(); ++i)
+                ok &= check(c.name + ": answer " + (i + 1), describe(c, got.get(i), c.answers.get(i)), c.answers.get(i));
             vm.beginShutdown();
             ok &= check(c.name + ": the end", vm.waitClosed().name(), c.end);
             TenantUsage usage = vm.usage();
@@ -113,7 +140,7 @@ public final class AttoSuite {
                 threads.add(new Thread(() -> {
                     try {
                         runCase(c, number, false);
-                        if (c.answers.stream().allMatch(answer -> answer.matches("-?\\d+"))) runCase(c, number + TENANTS, true);
+                        if (c.answers.stream().noneMatch(AttoSuite::isStatus)) runCase(c, number + TENANTS, true);
                     } catch (Throwable thrown) {
                         check(c.name, thrown.toString(), "an answer");
                     }
@@ -121,7 +148,10 @@ public final class AttoSuite {
             }
         threads.forEach(Thread::start);
         for (Thread thread : threads) thread.join();
-        cases.forEach(c -> c.guest.close());
+        for (Case c : cases) {
+            if (c.guest.types != null) c.guest.types.close();
+            c.guest.loaded.close();
+        }
         System.out.println(failures.get() == 0 ? "ATTO_SUITE_PASS: " + cases.size() + " cases, then " + threads.size() + " tenants at once"
                 : "ATTO_SUITE_FAIL: " + failures);
         return failures.get() == 0 ? 0 : 1;

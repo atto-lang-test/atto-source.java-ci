@@ -23,7 +23,8 @@ public final class TenantRun {
             Compiles FILE.atto, starts one of its actors in a tenant VM and sends it the messages in order. Prints one line for
             each answer and then how the tenant ended. Only for code that you have reviewed: untrusted tenants are not allowed yet.
 
-              MESSAGE             an integer, or empty, or bytes:N for N zero bytes
+              MESSAGE             an integer, or empty, or bytes:N for N zero bytes. JSON if the actor takes typed messages, and
+                                  init:[...] for the actor's arguments, which come first
               --core FILE         libtenantvm, built from tools/tenant-vm in atto-source.llvm (required)
               --kind N            which actor, in source order from 0 (0); the program's main comes after its actors
               --deadline-ms N     CPU time for one message (1000)
@@ -36,7 +37,7 @@ public final class TenantRun {
     private String lowerGuest = "atto-lower-guest";
     private int kind;
     private Duration deadline = Duration.ofSeconds(1);
-    private final List<byte[]> messages = new ArrayList<>();
+    private final List<String> messages = new ArrayList<>();
     private List<String> lowerOptions = List.of();
 
     private TenantRun(String[] args) {
@@ -48,7 +49,7 @@ public final class TenantRun {
             }
             if (!argument.startsWith("--")) {
                 if (file == null) file = argument;
-                else messages.add(message(argument));
+                else messages.add(argument);
                 continue;
             }
             if (++i == args.length) throw new IllegalArgumentException(argument + " needs a value");
@@ -75,19 +76,32 @@ public final class TenantRun {
         throw new IllegalArgumentException("bad number for " + name + ": " + value);
     }
 
-    private static byte[] message(String text) {
+    /** A message that the actor does not take. */
+    private static final class WrongMessage extends RuntimeException {
+        private static final long serialVersionUID = 1;
+
+        WrongMessage(String reason) {
+            super("not a message: " + reason);
+        }
+    }
+
+    private byte[] message(ActorTypes types, String text) {
         if (text.equals("empty")) return new byte[0];
         try {
             if (text.startsWith("bytes:")) {
                 int length = Integer.parseInt(text.substring(6));
                 if (length >= 0 && length <= 65535) return new byte[length];
+            } else if (types != null) {
+                return text.startsWith("init:") ? types.arguments(kind, text.substring(5)) : types.message(kind, text);
             } else {
                 return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(Long.parseLong(text)).array();
             }
         } catch (NumberFormatException notANumber) {
             // Reported below.
+        } catch (ValueRefusedException refused) {
+            throw new WrongMessage(text + "\n" + refused.getMessage());
         }
-        throw new IllegalArgumentException("not a message: " + text);
+        throw new WrongMessage(text);
     }
 
     /** {@code GuestError} for {@code GUEST_ERROR}, as the other compilers print it. */
@@ -95,8 +109,16 @@ public final class TenantRun {
         return Pattern.compile("([A-Z])([A-Z]*)_?").matcher(value.name()).replaceAll(word -> word.group(1) + word.group(2).toLowerCase(Locale.ROOT));
     }
 
-    private static String describe(TenantActor.Turn turn) {
+    private String describe(ActorTypes types, TenantActor.Turn turn) {
         if (turn.status() != TenantVmStatus.OK) return name(turn.status());
+        if (types != null) {
+            if (turn.reply().length == 0) return "empty";
+            try {
+                return types.reply(kind, turn.reply());
+            } catch (ValueRefusedException refused) {
+                return turn.reply().length + " bytes: " + refused.getMessage();
+            }
+        }
         if (turn.reply().length != 8) return turn.reply().length + " bytes";
         return Long.toString(ByteBuffer.wrap(turn.reply()).order(ByteOrder.LITTLE_ENDIAN).getLong());
     }
@@ -118,6 +140,17 @@ public final class TenantRun {
         return found.group(1);
     }
 
+    /** Null if the actors take plain integers. */
+    private static ActorTypes types(TenantVmHost host, Path folder, String sha256) throws IOException {
+        Path actors = folder.resolve("actors.json");
+        if (!Files.exists(actors)) return null;
+        try {
+            return host.readActorTypes(Files.readString(actors), sha256);
+        } catch (ValueRefusedException refused) {
+            throw new IOException("actors.json: " + refused.getMessage(), refused);
+        }
+    }
+
     /** Returns whether every message was answered. */
     private boolean run() throws IOException, InterruptedException {
         Path folder = Files.createTempDirectory("atto-tenant-run-"); // only this user can enter it
@@ -125,13 +158,14 @@ public final class TenantRun {
             String manifest = build(folder);
             try (TenantVmHost host = new TenantVmHost(core, 1, 1);
                     TenantGuest guest = host.loadGuest(folder.resolve(field(manifest, "library")), field(manifest, "sha256"), GuestTrust.REVIEWED);
+                    ActorTypes types = types(host, folder, field(manifest, "sha256"));
                     TenantVm vm = host.open("run", guest, deadline);
                     TenantActor actor = vm.spawn(kind)) {
                 boolean answered = true;
-                for (byte[] message : messages) {
+                for (byte[] message : messages.stream().map(text -> message(types, text)).toList()) {
                     TenantActor.Turn turn = actor.callAsync(message).join();
                     answered &= turn.status() == TenantVmStatus.OK;
-                    System.out.println(describe(turn));
+                    System.out.println(describe(types, turn));
                 }
                 vm.beginShutdown();
                 TenantVmEnd end = vm.waitClosed();
@@ -158,6 +192,9 @@ public final class TenantRun {
         int status;
         try {
             status = run.run() ? 0 : 1;
+        } catch (WrongMessage wrong) {
+            System.err.println(wrong.getMessage() + "\n" + USAGE);
+            status = 2;
         } catch (IOException | InterruptedException | RuntimeException refused) {
             System.err.println("REFUSED: " + refused.getMessage());
             status = 3;

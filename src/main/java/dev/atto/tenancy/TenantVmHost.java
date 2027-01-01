@@ -46,6 +46,18 @@ public final class TenantVmHost implements AutoCloseable {
         return new TenantGuest(guest);
     }
 
+    /**
+     * Reads the types of a guest whose actors take typed messages. They stay valid without the host and the guest.
+     *
+     * @param actorsJson the text of {@code actors.json}, which is next to the guest's library
+     * @param sha256 the digest that the library was loaded with. The file of another build is refused.
+     * @throws ValueRefusedException that says what does not fit
+     */
+    public ActorTypes readActorTypes(String actorsJson, String sha256) {
+        checkOpen();
+        return new ActorTypes(core, actorsJson, checkText(sha256));
+    }
+
     /** The core's own defaults. */
     public TenantLimits defaultLimits() {
         return core.defaultLimits();

@@ -40,5 +40,12 @@ and clang, in `PATH`. `check-run-command.sh` in the same folder as the cases tes
 java --enable-native-access=ALL-UNNAMED -cp classes dev.atto.tenancy.TenantRun --core core/libtenantvm.so counter.atto 5 7 -2
 ```
 
+If the actor takes typed messages, they are JSON, and `init:` comes before the actor's arguments. These guests need
+`atto-nominal-wasm` from `atto-source.rs`. `AttoSuite` runs their `typed-cases.tsv` too:
+
+```sh
+TenantRun --core core/libtenantvm.so shop.atto 'init:[10]' '{"item":"tea","count":2}' -- --typed-compiler atto-nominal-wasm
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
