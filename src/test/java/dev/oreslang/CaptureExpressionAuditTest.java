@@ -139,7 +139,7 @@ final class CaptureExpressionAuditTest {
                 fnc ready(borrow Box value):bool{return true;}
                 fnc consume(Box value):void{stdio.stdout.write("ok");return;}
                 pub fnc main():void {
-                  if ready(rt borrow (new Box() as let value)) {consume(take! value);fi
+                  if ready(rt borrow (new Box() as let value)) {consume(value);fi
                   return;
                 }
                 """));
@@ -154,7 +154,7 @@ final class CaptureExpressionAuditTest {
                 pub fnc main():void {
                   val Box owner=new Box();
                   if ready((rt borrow owner) as let view) {ready(view);fi
-                  consume(take! owner);
+                  consume(owner);
                   return;
                 }
                 """));
@@ -229,7 +229,7 @@ final class CaptureExpressionAuditTest {
         assertEquals("123", run("""
                 async fnc ready(int n):bool{return n>0;}
                 pub async fnc main():void {
-                  if let Some(n)=Some(1) && await ready(take! n) {stdio.stdout.write(n);fi
+                  if let Some(n)=Some(1) && await ready(n) {stdio.stdout.write(n);fi
                   let n=2;
                   while let Some(value)=(n<4 ? Some(n) : None) {
                     stdio.stdout.write(value);n=n+1;
@@ -242,9 +242,9 @@ final class CaptureExpressionAuditTest {
     @Test
     void falseConditionsDoNotRestoreMovedOwnersInLaterBranches() {
         String prefix="define class Box as end fnc ready(Box v):bool{return false;} ";
-        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;} else {ready(take! owner);fi}");
-        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;} elif ready(take! owner) {return;fi}");
-        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;fi ready(take! owner);}");
+        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;} else {ready(owner);fi}");
+        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;} elif ready(owner) {return;fi}");
+        rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); if ready(owner as let v) {return;fi ready(owner);}");
         rejectOwnership(prefix+"fnc f():void{val Box owner=new Box(); while ready(owner as let v) {return;} return;}");
     }
 
@@ -257,7 +257,7 @@ final class CaptureExpressionAuditTest {
                 fnc consume(int n):void{stdio.stdout.write(n);return;}
                 pub fnc main():void {
                   if ready(produce() as let value) {
-                    if value>0 {consume(take! value);fi
+                    if value>0 {consume(value);fi
                   fi
                   return;
                 }
