@@ -3,7 +3,7 @@ package dev.oreslang.runtime;
 import dev.oreslang.runtime.deploy.AttoCanaryControlV1;
 import dev.oreslang.runtime.deploy.AttoCohortRoutingV1;
 import dev.oreslang.runtime.deploy.AttoDeployRouteV1;
-import dev.oreslang.runtime.deploy.AttoDeployTargetV1;
+import dev.oreslang.runtime.deploy.AttoRestartDeployTargetV1;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -36,10 +36,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * 500. A failure is an answer from 500 on, a crash, or a worker that could not
  * be switched. A request whose client left counts as neither.</p>
  *
- * <p>A promoted version is not stored: a restarted process runs the version it
- * was built with. Only the thread that polls the endpoint may call this.</p>
+ * <p>If the endpoint keeps promoted versions, offer the pool before its first
+ * request. Only the thread that polls the endpoint may call this, once it is
+ * offered.</p>
  */
-public final class AttoPoolDeployTargetV1 implements AttoDeployTargetV1 {
+public final class AttoPoolDeployTargetV1 implements AttoRestartDeployTargetV1 {
     private static final int RETRY_MILLISECONDS = 1000;
     /** For all workers that one call switches, together. An idle worker switches at once. */
     private static final int WAIT_MILLISECONDS = 20;

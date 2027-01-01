@@ -5045,6 +5045,24 @@ public final class ActorRuntime implements AutoCloseable {
      * budgeted source async-call entry.
      */
     public <T> TaskHandle<T> startTrackedActorTask(OresScheduler.Task<T> task) {
+        return startTrackedActorTask(null, task);
+    }
+
+    /**
+     * The same for a child of a task scope that this actor opened. The scope
+     * and the actor both own the child: whichever ends first cancels it.
+     */
+    public <T> TaskHandle<T> startScopedActorTask(TaskScope scope, OresScheduler.Task<T> task) {
+        return startTrackedActorTask(Objects.requireNonNull(scope, "scope"), task);
+    }
+
+    /** The next source task would overflow the running actor's continuation queue. */
+    public boolean currentActorTaskQuotaExhausted() {
+        ActorCell<?> cell = currentActor.get();
+        return cell != null && cell.sourceContinuationQuotaExhausted();
+    }
+
+    private <T> TaskHandle<T> startTrackedActorTask(TaskScope scope, OresScheduler.Task<T> task) {
         Objects.requireNonNull(task, "task");
         ActorCell<?> cell = currentActor.get();
         if (cell == null || !currentThreadOwnsActorExecutionLease()
@@ -5058,7 +5076,10 @@ public final class ActorRuntime implements AutoCloseable {
             throw new SecurityException(
                     "untrusted tracked actor Tasks require actor-cohort quota admission");
         }
-        TaskHandle<T> handle = cell.sourceScheduler().startTracked(task);
+        OresScheduler scheduler = cell.sourceScheduler();
+        if (scope != null && !scope.runsOn(scheduler))
+            throw new SecurityException("a task scope belongs to the actor that opened it");
+        TaskHandle<T> handle = scope == null ? scheduler.startTracked(task) : scope.startTask(task);
         // Task result completion is not physical retirement; the scheduler's
         // STOP/quiescence barrier retains actor resources through the last turn.
         ownCurrentActorFuture(handle.result());
@@ -16341,14 +16362,21 @@ public final class ActorRuntime implements AutoCloseable {
                 if (terminal instanceof Error error) throw error;
                 throw new RuntimeException(terminal);
             }
-            finishReceive(sequence);
+            // finishReceive() may be what a graceful stop waits for. The stop runs
+            // tear_down only if no receive is left, so this one must be gone first.
             synchronized (lifecycleLock) {
-                if (retainedReceives.remove(sequence) != retained) {
+                if (!retainedReceives.remove(sequence, retained)) {
                     throw new IllegalStateException("source DATA settlement replay");
                 }
-                retained.permit().close();
                 sourceReceiveSuspended = !retainedReceives.isEmpty();
-                lifecycleLock.notifyAll();
+            }
+            try {
+                finishReceive(sequence);
+            } finally {
+                synchronized (lifecycleLock) {
+                    retained.permit().close();
+                    lifecycleLock.notifyAll();
+                }
             }
         }
 
