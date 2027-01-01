@@ -670,6 +670,9 @@ final class AttoDurableKeyedActorsGuestTest {
             assertThrows(IllegalArgumentException.class, () -> h.table.addNode(c));
             assertThrows(IllegalArgumentException.class, () -> h.table.startOn(List.of(c, link(h.contexts, "a", v3))));
             assertThrows(IllegalArgumentException.class, () -> h.table.startOn(List.of(c, link(h.contexts, "e", v1))));
+            String text = COUNTER.replace("ActorMail<int>", "ActorMail<String>").replace("mail.value", "if mail.value eq \"x\" then 1 else 2 fi");
+            assertEquals("the version receives other messages", assertThrows(IllegalArgumentException.class,
+                    () -> h.table.startOn(List.of(link(h.contexts, "e", text)))).getMessage());
             assertEquals(Set.of("a", "b"), h.table.nodes());
             assertTrue(h.table.startOn(List.of(c, d)));
             for (int shard = 0; shard < 8; shard++) assertEquals(shard % 2 == 0 ? "c" : "d", h.table.placement(shard).owner());

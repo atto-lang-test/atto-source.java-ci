@@ -316,7 +316,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
      * @param start nodes that all run one version
      * @return false, without any effect, if the table was used before
      * @throws IllegalArgumentException without any effect, if a name is taken, the versions differ, or the
-     *     version cannot save its actors
+     *     version cannot save its actors or receives other messages than the first nodes
      */
     public boolean startOn(List<AttoKeyedActorShardsV1.Node> start) {
         if (start.isEmpty()) throw new IllegalArgumentException("at least one node is required");
@@ -324,6 +324,9 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             if (used || closed) return false;
             ActorRuntime.SourceUpgradeIdentity code = start.getFirst().executor().upgradeIdentity(actorType);
             requireSavable(actorType, code);
+            // The host goes on sending what it was built to send.
+            if (!code.messageAbiSha256().equals(nodes.values().iterator().next().executor().upgradeIdentity(actorType).messageAbiSha256()))
+                throw new IllegalArgumentException("the version receives other messages");
             Set<String> names = new HashSet<>(nodes.keySet());
             for (AttoKeyedActorShardsV1.Node node : start) {
                 if (!names.add(node.name())) throw new IllegalArgumentException("duplicate node " + node.name());
