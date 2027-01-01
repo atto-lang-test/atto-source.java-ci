@@ -11,7 +11,7 @@ executable images, turn-boundary adoption).
 | Layer | Module | Owns |
 | --- | --- | --- |
 | core | `stdlib/core/deploy_route.atto` | keyed bucket (`deploy_bucket_v1`), basis-point routing rule, epoch CAS, non-wrapping generations, code-ABI compatibility (state schema, DATA protocol, parent CONTROL contract, field count) |
-| core | `stdlib/core/canary_control.atto` | automatic canary decisions and message admission |
+| core | `stdlib/core/canary_control.atto` | automatic canary decisions, in one process or several, and message admission |
 | core | `stdlib/core/deploy_receipt.atto` | operation IDs: run once, replay, conflict, expiry |
 | actor | `stdlib/actor/code_lease.atto` | `CodeImageLedger`: leases + cohort references per loaded image; retirement only at zero, never resurrected |
 | actor | `stdlib/actor/deployment.atto` | `CohortRouting`: stage / set_traffic / promote / abort decisions and the restart routing rule |
@@ -87,6 +87,30 @@ applies the decision. `canary-vectors-v1.txt` is normative for `canary_decide`.
   cohort. A member on a fenced candidate, or with a failure of its own, gets
   `10 NO_ELIGIBLE_ROUTE`; the message is never silently sent elsewhere.
   Messages already accepted are not recalled.
+
+## One canary in several processes
+
+A controller can move the canaries of several processes together. Each process
+starts a **held** canary with the same steps. `canary_held_decide` is applied
+to what `canary_decide` says, and `canary-held-vectors-v1.txt` is normative
+for it.
+
+- A step that has passed does not advance. The process reports that it waits,
+  and the controller releases it when every process waits.
+- A release names the routing epoch of the step. Every step has its own, so a
+  late release cannot move a later step (3 `STALE_EPOCH`). A step that does
+  not wait cannot be released (4 `BUSY`).
+- Failures count while the canary waits, and after the release until the step
+  advances.
+- **Without a controller the candidate goes back.** The deadline of the step
+  also ends the wait. No separate lease or heartbeat is needed.
+- **Release and deadline:** both are decided in the process, one after the
+  other. A release that came first advances the step even if the deadline
+  passes before the next check. After the rollback a release is refused, and
+  its receipt says so.
+- The last step can still end differently in two processes: one promotes, and
+  the other fails before its release arrives. The controller must report that.
+  Sending the same operation again repeats its receipt and starts nothing.
 
 ## Operation receipts
 
