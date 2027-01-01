@@ -163,7 +163,7 @@ public final class CoreLibrarySources {
     private static final java.util.Map<Layer, Set<String>> V1_UNITS = java.util.Map.of(
             Layer.CORE, Set.of("num", "cmp", "ordering", "collection", "io", "option", "result", "mem", "range", "cell", "contracts", "utf8_width_v1", "budget_growth_v2", "html_text_width_v1"),
             Layer.ALLOC, Set.of("box", "vec", "string", "arena", "heap", "region", "bitset", "linked_list", "map", "allocator", "arc", "drop", "pool", "set", "weak", "actor_heap", "deque", "slab", "aligned", "secure", "stats", "json", "budget_growth_v2"),
-            Layer.STD, Set.of("io", "path", "html_text_width_v1", "json_text_object"));
+            Layer.STD, Set.of("io", "path", "future", "stream", "timer", "observable", "html_text_width_v1", "json_text_object"));
 
     /** OS family for platform-variant units (std/path). */
     public static boolean targetIsWindows() {
@@ -234,6 +234,12 @@ public final class CoreLibrarySources {
             return false;
         }
         return false;
+    }
+
+    /** True for an {@code atto.std/<x>} module that is compiler-owned .atto source outside the layered registry. */
+    public static boolean isCompilerOwnedAttoStdModule(String importPath) {
+        return importPath.startsWith("atto.std/") && !isLayeredLibraryImport(importPath)
+                && isCompilerOwnedAttoImport(importPath);
     }
 
     /** atto.core/<x> or atto.std/<x> naming an existing legacy module. */

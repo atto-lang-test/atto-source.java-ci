@@ -2,6 +2,7 @@ package dev.atto.tenancy;
 
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One tenant: its own memory, actors and limits. */
@@ -42,6 +43,19 @@ public final class TenantVm implements AutoCloseable {
         }
     }
 
+    /**
+     * Blocks until the tenant has nothing to do, or has ended: no turn runs, no message waits, and no request is open at a
+     * service. False if that takes longer than the timeout.
+     */
+    public boolean waitIdle(Duration timeout) {
+        if (timeout.isNegative() || timeout.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) throw new IllegalArgumentException("bad timeout " + timeout);
+        try {
+            return core.waitIdle(open(), (int) timeout.toMillis());
+        } finally {
+            Reference.reachabilityFence(this); // as in waitClosed
+        }
+    }
+
     /** Ends the tenant now, also in the middle of a turn. Does not wait. */
     public TenantVmStatus kill() {
         return core.kill(open());
@@ -68,7 +82,7 @@ public final class TenantVm implements AutoCloseable {
         cleanable.clean();
     }
 
-    private TenantVmCore.Handle open() {
+    TenantVmCore.Handle open() {
         if (closed.get()) throw new IllegalStateException("the tenant is closed");
         return handle;
     }
