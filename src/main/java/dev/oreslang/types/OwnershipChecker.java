@@ -3280,6 +3280,7 @@ public final class OwnershipChecker {
             // treating borrow<$infer$> as a real owner would lose field checks.
             value = checkLambda(lambda, scope, binding.name(), binding.declaredType());
         } else {
+            localFieldView = binding.initializer();
             value = checkExpr(binding.initializer(), scope, true);
             if (isBorrowValue(value) && binding.initializer() instanceof Ast.CallExpr call) {
                 if (value.borrowSource == null) {
@@ -4437,13 +4438,23 @@ public final class OwnershipChecker {
                             .contains(concreteReceiver.name())) {
                 return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
             }
-            if (concreteReceiver != null && concreteReceiver.isClosedAggregateType()) {
-                Ast.TypeRef valueType = concreteReceiver.aggregateMembers().get(member.member());
+            Ast.TypeRef struct = declaredStruct(concreteReceiver);
+            if (struct != null) {
+                Ast.TypeRef valueType = struct.aggregateMembers().get(member.member());
                 if (valueType == null) {
                     throw error(E_UNKNOWN, "unknown record field '" + member.member() + "'");
                 }
                 ValueKind valueKind = kindOfType(valueType);
                 rejectBorrowedProjectionConsumption(member.receiver(), receiverValue, valueKind, consuming, scope);
+                // A move-only field that leaves this function (an argument, a
+                // result, a message) uses up the whole value, as destructuring
+                // it does. Otherwise the field could leave twice, for example
+                // to two actors. `val x = outer.inner` stays a local view.
+                if (consuming && valueKind == ValueKind.MOVE_ONLY && member != localFieldView
+                        && projectionBase(member.receiver()) instanceof Ast.NameExpr base) {
+                    VarState owner = scope.lookup(base.name());
+                    if (owner != null) move(owner, base.name());
+                }
                 return new ValueInfo(valueType, valueKind, null);
             }
             // Built-in Array/List.size is a computed Copy scalar, not
@@ -5262,7 +5273,7 @@ public final class OwnershipChecker {
             var dispatch = dev.oreslang.ast.CheckedDispatchPlansV1.forProgram(checkedProgram).get(call);
             if (dispatch == null || dispatch.argumentBinding() == null
                     || !(call.callee() instanceof Ast.NameExpr name)
-                    || scope.lookup(name.name()) != null || currentInstanceMethodOwner != null
+                    || scope.lookup(name.name()) != null
                     || findFunction(name.name(), call.arguments().size()) != dispatch.function()) {
                 throw DirectNamedCallV1.unsupported();
             }
@@ -8926,6 +8937,8 @@ public final class OwnershipChecker {
             for (Ast.Expr arg : e.arguments()) scanExpr(arg, locals, outer, recursiveBinding, captures, false);
         } else if (expr instanceof Ast.SpreadExpr e) {
             scanExpr(e.expression(), locals, outer, recursiveBinding, captures, false);
+        } else if (expr instanceof Ast.NamedArgExpr e) {
+            scanExpr(e.value(), locals, outer, recursiveBinding, captures, false);
         } else if (expr instanceof Ast.MemberExpr e) scanExpr(e.receiver(), locals, outer, recursiveBinding, captures, write);
         else if (expr instanceof Ast.IndexExpr e) {
             scanExpr(e.receiver(), locals, outer, recursiveBinding, captures, write);
@@ -11509,6 +11522,29 @@ public final class OwnershipChecker {
      * the identifier is spelled ActorRef. Used identically for the base
      * ownership Copy classifier and the independent Task Send proof.
      */
+    /** The initializer of the local binding being checked. A plain field read there is a view, not a move. */
+    private Ast.Expr localFieldView;
+
+    /** The fields of an inline struct or record type, or of a {@code define struct} that names one; otherwise null. */
+    private Ast.TypeRef declaredStruct(Ast.TypeRef type) {
+        Ast.TypeRef current = type;
+        for (int depth = 0; current != null && depth < 32; depth++) {
+            if (current.isClosedAggregateType()) return current;
+            if (current.isBorrow() || !current.arguments().isEmpty() || findClass(current.name()) != null) return null;
+            Ast.TypeRef target = null;
+            for (Ast.ModuleDecl module : checkedProgram.modules()) {
+                for (Ast.Decl declaration : module.declarations()) {
+                    if (!(declaration instanceof Ast.TypeAliasDecl alias) || !alias.name().equals(current.name())) continue;
+                    // Two modules may use one name; then this lookup cannot tell which is meant.
+                    if (target != null || !alias.genericParameters().isEmpty()) return null;
+                    target = alias.target();
+                }
+            }
+            current = target;
+        }
+        return null;
+    }
+
     private boolean hasLocalTypeAliasNamed(String name) {
         for (Ast.ModuleDecl module : checkedProgram.modules()) {
             for (Ast.Decl declaration : module.declarations()) {
