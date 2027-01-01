@@ -17,7 +17,7 @@ final class GuardedMatchOwnershipFlowTest {
               pub val int id = 7;
             end
 
-            fnc consuming_predicate(take! Resource resource): bool {
+            fnc consuming_predicate(rebind Resource resource): bool {
               return resource.id eq 7;
             }
 
@@ -43,7 +43,7 @@ final class GuardedMatchOwnershipFlowTest {
         rejectsMoved("""
                 fnc bad(Resource resource, int number): int {
                   match number over
-                    on int x when consuming_predicate(resource) -> {
+                    on int x when consuming_predicate(take! resource) -> {
                       return 1;
                     }
                     on _ -> {
@@ -59,7 +59,7 @@ final class GuardedMatchOwnershipFlowTest {
         rejectsMoved("""
                 fnc bad(Resource resource, int number): int {
                   match number over
-                    on int x when consuming_predicate(resource) -> {
+                    on int x when consuming_predicate(take! resource) -> {
                       return 1;
                     }
                     on int y when borrowed_predicate(rt borrow resource) -> {
@@ -78,7 +78,7 @@ final class GuardedMatchOwnershipFlowTest {
         rejectsMoved("""
                 fnc bad(Resource resource, int number): int {
                   return match number over {
-                    on int x when consuming_predicate(resource) { return 1; }
+                    on int x when consuming_predicate(take! resource) { return 1; }
                     on _ { return resource.id; }
                   };
                 }
@@ -122,7 +122,7 @@ final class GuardedMatchOwnershipFlowTest {
         rejectsMoved("""
                 fnc bad(Resource resource, int number): int {
                   match number over
-                    on int x when consuming_predicate(resource) -> {
+                    on int x when consuming_predicate(take! resource) -> {
                       stdio.stdout.write(1);
                     }
                     on _ -> {

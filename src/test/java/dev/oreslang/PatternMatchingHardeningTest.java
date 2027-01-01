@@ -673,14 +673,14 @@ final class PatternMatchingHardeningTest {
                     define class Dog extends Animal as
                     end
 
-                    fnc consume(take! Dog dog): void {
+                    fnc consume(rebind Dog dog): void {
                       return;
                     }
 
-                    fnc bad(take! Animal animal): void {
+                    fnc bad(rebind Animal animal): void {
                       if animal is type Dog dog then
-                        consume(dog);
-                        consume(dog);
+                        consume(take! dog);
+                        consume(take! dog);
                       fi
                       return;
                     }

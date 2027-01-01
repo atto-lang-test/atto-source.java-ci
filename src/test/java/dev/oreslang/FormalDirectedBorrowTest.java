@@ -42,10 +42,10 @@ final class FormalDirectedBorrowTest {
 
     @Test void anImplicitReadEndsBeforeTheFollowingTransfer() throws Exception {
         String program = TYPES + """
-                fnc keep(borrow! LoanCell row, bool matched): bool {
+                fnc keep(LoanCell row, bool matched): bool {
                   return !matched || row.total == 1;
                 }
-                fnc encode(take! LoanCell row): int { return row.total + 41; }
+                fnc encode(rebind LoanCell row): int { return row.total + 41; }
                 pub fnc main(): int {
                   val row = new LoanCell();
                   if keep(row, true) do return encode(take! row); fi
@@ -75,7 +75,7 @@ final class FormalDirectedBorrowTest {
     }
 
     @Test void cannotUpgradeAnIncomingReadLoan() {
-        var text = TYPES + "fnc bad(borrow! LoanCell input): void { bump(borrow! input); return; }";
+        var text = TYPES + "fnc bad(LoanCell input): void { bump(borrow! input); return; }";
         assertNotNull(Parser.parse(text));
         reject(text, "E_BORROW");
     }

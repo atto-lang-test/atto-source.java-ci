@@ -17,7 +17,7 @@ final class IfConditionOwnershipFlowTest {
               pub val int id = 7;
             end
 
-            fnc consuming_predicate(take! Resource resource): bool {
+            fnc consuming_predicate(rebind Resource resource): bool {
               return resource.id eq 7;
             }
 
@@ -41,7 +41,7 @@ final class IfConditionOwnershipFlowTest {
     void consumingPredicatePoisonsItsElseSuccessor() {
         rejectsMoved("""
                 fnc broken(Resource resource): int {
-                  if consuming_predicate(resource) then
+                  if consuming_predicate(take! resource) then
                     return 1;
                   else
                     return resource.id;
@@ -54,7 +54,7 @@ final class IfConditionOwnershipFlowTest {
     void consumingPredicatePoisonsImplicitFalseSuccessor() {
         rejectsMoved("""
                 fnc broken(Resource resource): int {
-                  if consuming_predicate(resource) then
+                  if consuming_predicate(take! resource) then
                     return 1;
                   fi
                   return resource.id;
@@ -66,7 +66,7 @@ final class IfConditionOwnershipFlowTest {
     void consumingPredicateCannotBeRecoveredByNestedElseIf() {
         rejectsMoved("""
                 fnc broken(Resource resource, bool condition): int {
-                  if consuming_predicate(resource) then
+                  if consuming_predicate(take! resource) then
                     return 1;
                   else
                     if condition then
@@ -96,7 +96,7 @@ final class IfConditionOwnershipFlowTest {
         assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck(DEFINITIONS + """
                 fnc safe(Resource resource, bool early): int {
                   if early then
-                    let bool result = consuming_predicate(resource);
+                    let bool result = consuming_predicate(take! resource);
                     return 1;
                   fi
                   return resource.id;
@@ -108,7 +108,7 @@ final class IfConditionOwnershipFlowTest {
     void repeatingForPredicateMayNotConsumeAnOuterOwner() {
         String source = DEFINITIONS + """
                 fnc broken(Resource resource): void {
-                  for (const int counter = 0; consuming_predicate(resource); ) {
+                  for (const int counter = 0; consuming_predicate(take! resource); ) {
                     stdio.println("next iteration");
                   }
                   return;

@@ -80,9 +80,10 @@ final class BareArrayForwardingTest {
     }
 
     @Test void forwardingToAnOwnerStillMoves() {
-        rejectsMove(FORWARD.replace("borrow Array", "take! Array"));
+        rejectsMove(FORWARD.replace("borrow Array", "rebind Array").replace("return size_of(input)", "return size_of(take! input)")
+                .replace("check(b)", "check(take! b)"));
         // size_of has no marker, but it gives the array away, so check() owns it as well.
-        rejectsMove("fnc eat(take! Array<int> xs): int { return xs.size; }\n" + FORWARD
+        rejectsMove("fnc eat(rebind Array<int> xs): int { return xs.size; }\n" + FORWARD
                 .replace("borrow Array", "Array").replace("return xs.size", "return eat(take! xs)"));
         rejectsMove(FORWARD.replace("borrow Array", "Array")
                 .replace("return xs.size", "val Array<int> kept = xs; return kept.size"));

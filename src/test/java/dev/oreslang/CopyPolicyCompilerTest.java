@@ -402,15 +402,15 @@ final class CopyPolicyCompilerTest {
                 define class Holder as
                   pub val Resource resource = new Resource();
                 end
-                fnc consume(take! Resource resource): void { return; }
+                fnc consume(rebind Resource resource): void { return; }
                 fnc bad(Holder holder): void {
-                  consume(holder.resource);
+                  consume(take! holder.resource);
                   return;
                 }
                 """;
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> OresCompiler.parseAndTypeCheck(source));
-        assertTrue(failure.getMessage().contains("E_BORROW"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("E_MUTABILITY"), failure.getMessage());
     }
 
     @Test
