@@ -461,7 +461,7 @@ public final class CapabilityChecker {
             if (referenced != null) checkReferencedFunction(referenced, policy);
         }
         else if (expr instanceof Ast.RuntimeCallExpr runtime) {
-            if (SealedScalarState.isGuard(runtime.operation())) return; // checked scalar-only, no host capabilities
+            if (SealedScalarState.isGuard(runtime.operation())) return; // checked scalar expressions or direct typed slot transfers; no host calls
             if (runtime.operation().equals("spawn")) {
                 // Parser-only encoding for source `spawn Actor()`. There is no
                 // guest-visible `rt spawn` spelling: admission is the actor
@@ -475,6 +475,17 @@ public final class CapabilityChecker {
                 }
                 return;
             }
+            if (runtime.operation().equals("$source_actor_pipe")) {
+                require(policy, IsolatePolicy.Capability.STDIN, "actor pipe input");
+                require(policy, IsolatePolicy.Capability.STDOUT, "actor pipe output");
+                for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);
+                return;
+            }
+            if (runtime.operation().equals("$stdin_flow_subscribe")) {
+                require(policy, IsolatePolicy.Capability.STDIN, "Flow stdin subscription");
+                for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);
+                return;
+            }
             if (runtime.operation().equals("workflow_request")) {
                 require(policy, IsolatePolicy.Capability.WORKFLOW_STORAGE,
                         "rt workflow_request");
@@ -482,6 +493,16 @@ public final class CapabilityChecker {
                     throw new SecurityException("rt workflow_request requires one scalar payload");
                 }
                 for (Ast.Expr argument : runtime.arguments()) checkExpr(argument, policy);
+                return;
+            }
+            if (runtime.operation().equals("$actor_graceful_stop")) {
+                // Only the compiler emits this operation. The runtime checks
+                // the caller's lifecycle authority over the exact incarnation.
+                if (runtime.arguments().size() != 1
+                        || !(runtime.arguments().getFirst() instanceof Ast.NameExpr)
+                        || isZeroAuthorityAdversarial(policy))
+                    throw new SecurityException("unauthorized named actor stop");
+                checkExpr(runtime.arguments().getFirst(), policy);
                 return;
             }
             // Compiler-generated strict caught-binding rethrow. The independent

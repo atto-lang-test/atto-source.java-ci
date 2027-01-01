@@ -64,11 +64,20 @@ final class BareArrayForwardingTest {
         link(units);
     }
 
-    @Test void aBorrowedArrayOfOwnersIsNotIterated() {
-        assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck("""
+    /** The loop lends each element for reading; no element leaves the array. */
+    @Test void aBorrowedArrayOfOwnersLendsItsElements() throws Exception {
+        String boxes = """
                 define class Box as pub let int n = 1; end
+                fnc eat(take! Box b): int { return b.n; }
                 fnc sum(borrow Array<Box> xs): int { let int s = 0; for (const x of xs) { set s <- s + x.n; } return s; }
-                """));
+                """;
+        OresCompiler.parseAndTypeCheck(boxes);
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(boxes.replace("s + x.n", "s + eat(take! x)")));
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(boxes.replace("set s <- s + x.n;", "set x.n <- 2;")));
+        assertThrows(IllegalArgumentException.class,
+                () -> OresCompiler.parseAndTypeCheck(boxes.replace("const x of", "let x of")));
     }
 
     @Test void iteratingDoesNotHideAMoveOrAWrite() {
