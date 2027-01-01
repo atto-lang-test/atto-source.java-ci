@@ -396,9 +396,15 @@ final class AttoDurableKeyedActorsGuestTest {
             h.resume("k", Resume.RETRY);
             h.awaitStopped("k");
             h.resume("k", Resume.DISCARD);      // drops m2; the state stays v1's
+            h.tell("k", "m3", 2L);
+            assertEquals(reason, h.awaitStopped("k").reason());
         }
         open.clear();
-        run(v2, null, "k", 3, 15033, 2);        // average 13 / 1
+        try (Host h = new Host(v2, 8)) {
+            h.resume("k", Resume.RETRY);
+            h.awaitOut("k", "m3/0=15033");      // average 13 / 1
+        }
+        open.clear();
     }
 
     @Test void aVersionWithoutAWayFromTheSavedStateSaysWhy() throws Exception {
@@ -421,7 +427,7 @@ final class AttoDurableKeyedActorsGuestTest {
 
     @Test void newFieldsStartFromTheirLiteralsWithoutABlock() throws Exception {
         String more = COUNTER.replace("let int count = 0; }", "let String label = \"b\"; let int count = 0; let bool armed = true; }")
-                .replace("s.count) +", "if s.armed and s.label eq \"b\" then s.count else 0 - 1 fi) +");
+                .replace("s.count) +", "if s.armed then (if s.label eq \"b\" then s.count else 0 - 1 fi) else 0 - 1 fi) +");
         run(COUNTER, null, "k", 1, 3, 1, 2);
         run(more, null, "k", 3, 6, 3);
         run(more, null, "k", 4, 10, 4);
