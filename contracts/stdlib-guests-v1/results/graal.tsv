@@ -41,6 +41,7 @@ alloc/small_ascii_builder	pass		5ba06223ebc14ebe	e19e70d982e01712
 alloc/stats	pass		ed6e43c08225411b	07d6c184a04be571
 alloc/string	pass		c97976053f6393dc	9d8dfa106fbce942
 alloc/string_builder	pass		9ec6a5f95eb6f822	efb3732a90b621ec
+alloc/string_methods	pass		a2abe20b297a29c3	a2df2a87719266dc
 alloc/task	pass		4edfc9d313a5a953	6bb52d6f9dd309fd
 alloc/text_convert	pass		584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	pass		18fa78c0f6cb0a90	f32aa76af764d16f
@@ -78,6 +79,7 @@ core/incremental/preflight	pass		ea4ecb29fc5d0086	75589f4b603c9c95
 core/incremental/single_key_transaction	pass		39aaca4b278fecda	bd1d92d63cddc0f6
 core/incremental_scalar	pass		2a1259726abc7300	6c224f6a83b76f05
 core/index_bounds	pass		78cb50ae2bb52e34	7ac296aa829d535f
+core/int_methods	pass		29f1ad87effd894d	d46445af712307ef
 core/integer	pass		60e0235e2bad9da6	943f6546b7218638
 core/io	pass		4bac57efd16e3911	84b09fab93fa3876
 core/iter	pass		d8cb2cf2e4fc19d8	7c1af4f13c9c7e20
