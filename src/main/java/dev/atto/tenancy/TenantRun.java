@@ -40,13 +40,13 @@ public final class TenantRun {
                                   {"ActorRef": 0}. Each message is then sent after all work of the one before it is done
               --files-root FOLDER all paths are relative to it, and cannot leave it (.)
               --allow-read[=PATH], --allow-write[=PATH]   this folder or file, or everything
-              --deny-read=PATH, --deny-write=PATH         wins over what is allowed
+              --deny-read[=PATH], --deny-write[=PATH]     wins over what is allowed
 
             Web servers, in the same way:
               --http N            this kind of actor calls them. It is {"ActorRef": 0}, or 1 if there is --files as well
               --allow-net[=LIST]  as in example.com,*.example.org:443, or every public server. Those of this machine or a
                                   private network have to be allowed by address as well, or as localhost
-              --deny-net=LIST     wins over what is allowed
+              --deny-net[=LIST]   wins over what is allowed
               --ca-file FILE      the certificates to trust, in place of the system's
 
             Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 the program was refused""";
@@ -107,7 +107,6 @@ public final class TenantRun {
         int equals = argument.indexOf('=');
         String name = equals < 0 ? argument : argument.substring(0, equals);
         if (!FILES.contains(name) && !NET.contains(name)) return false;
-        if (equals < 0 && !name.startsWith("--allow")) throw new IllegalArgumentException(name + " needs a value, after =");
         String scope = equals < 0 ? "*" : argument.substring(equals + 1);
         if (scope.isEmpty()) throw new IllegalArgumentException(name + "= is empty");
         if (permissions.put(name, scope) != null) throw new IllegalArgumentException(name + " can be given only once");
