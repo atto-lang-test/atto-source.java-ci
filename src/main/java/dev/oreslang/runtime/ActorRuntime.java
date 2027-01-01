@@ -255,9 +255,8 @@ public final class ActorRuntime implements AutoCloseable {
             if (cell.frameArena == null && !cell.stopped.get() && !current.runtime().closed.get()) {
                 cell.frameArena = new ActorFrameArena(current.logical().allocationDomain(),
                         ActorFrameArena.DEFAULT_MAX_FRAMES, ActorFrameArena.DEFAULT_MAX_BYTES,
-                        cell.actorChargeLedger,
-                        n -> current.runtime().reserveSharedRuntimeBytes(n, "actor continuation frames"),
-                        current.runtime()::releaseSharedRuntimeBytes,
+                        // Suspended frames live in the private heap, which charges the actor.
+                        new ActorNativeFrameStorage(() -> cell.heap),
                         INTERNAL_CONTINUATION_SLOTS + 1);
             }
             return cell.frameArena;
