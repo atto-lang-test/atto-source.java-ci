@@ -23,7 +23,7 @@ define module slab as
     }
 
     // Identity must be checked before numeric slot and generation checks.
-    pub matches_owner(borrow! Shared<OwnerToken> expected): bool {
+    pub matches_owner(Shared<OwnerToken> expected): bool {
       return self.owner_token is expected;
     }
   end

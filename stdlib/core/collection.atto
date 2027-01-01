@@ -41,7 +41,7 @@ define pub module collection as
   // The helpers below work on int items. The interfaces themselves are generic.
 
   // The first position of value, or -1.
-  pub fnc index_of(borrow! Indexed<int> items, int value, borrow! ordering.Equality<int> rule): int {
+  pub fnc index_of(Indexed<int> items, int value, ordering.Equality<int> rule): int {
     val int size = items.len();
     for (let int i = 0; i < size; set i <- i + 1) do
       match items.at(i) over
@@ -52,7 +52,7 @@ define pub module collection as
     return -1;
   }
 
-  pub fnc is_sorted(borrow! Indexed<int> items, borrow! ordering.Order<int> rule): bool {
+  pub fnc is_sorted(Indexed<int> items, ordering.Order<int> rule): bool {
     val int size = items.len();
     for (let int i = 1; i < size; set i <- i + 1) do
       match items.at(i - 1) over
@@ -70,7 +70,7 @@ define pub module collection as
 
   // In sorted items: the first position whose item does not come before value,
   // or len() when every item does.
-  pub fnc lower_bound(borrow! Indexed<int> items, int value, borrow! ordering.Order<int> rule): int {
+  pub fnc lower_bound(Indexed<int> items, int value, ordering.Order<int> rule): int {
     let mut int low = 0;
     let mut int high = items.len();
     while low < high do
