@@ -521,4 +521,48 @@ final class AttoDurableDeployGuestTest {
         try (var replaced = AttoDeployEndpointV1.open(dead)) { replaced.poll(0); }
         assertFalse(Files.exists(dead));
     }
+
+    @Test void theProcessesOfAServiceAreFoundByItsName() throws Exception {
+        Path all = base.folder.resolve("services");
+        try (var first = AttoDeployEndpointV1.openService("orders", all); var second = AttoDeployEndpointV1.openService("orders", all)) {
+            long pid = ProcessHandle.current().pid();
+            assertEquals(all.resolve("orders/" + pid + ".sock"), first.path());
+            assertEquals(all.resolve("orders/" + pid + "-1.sock"), second.path());
+            assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(all.resolve("orders")));
+            // One of a process that is gone, one of a live one that does not answer, and a file that is no socket.
+            Process gone = new ProcessBuilder("true").start();
+            gone.waitFor();
+            Path dead = all.resolve("orders/" + gone.pid() + ".sock"), busy = all.resolve("orders/" + pid + "-7.sock");
+            for (Path left : List.of(dead, busy))
+                try (var socket = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) { socket.bind(UnixDomainSocketAddress.of(left)); }
+            Path file = Files.writeString(all.resolve("orders/" + gone.pid() + "-1.sock"), "keep me");
+            try (var third = AttoDeployEndpointV1.openService("orders", all)) {
+                assertEquals(all.resolve("orders/" + pid + "-2.sock"), third.path());
+                assertFalse(Files.exists(dead));
+                assertTrue(Files.exists(busy) && Files.exists(file));
+            }
+            String command = System.getenv("ATTO_DEPLOY");
+            if (command != null && !command.isEmpty()) {
+                Files.delete(busy);
+                Files.delete(file);
+                var ends = new Object() { volatile boolean now; };
+                Thread serving = new Thread(() -> assertDoesNotThrow(() -> { while (!ends.now) { first.poll(10); second.poll(10); } }));
+                serving.start();
+                ProcessBuilder inspect = new ProcessBuilder(command, "inspect", "--service", "orders").redirectErrorStream(true);
+                inspect.environment().put("ATTO_DEPLOY_DIR", all.toString());
+                Process run = inspect.start();
+                String text = new String(run.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertEquals(0, run.waitFor(), text);
+                assertTrue(text.contains(pid + "-1.sock"), text);
+                ends.now = true;
+                serving.join();
+            }
+        }
+        for (String bad : List.of("", "Orders", "../x", "a/b", "-a", "a".repeat(49)))
+            assertThrows(IOException.class, () -> AttoDeployEndpointV1.openService(bad, all), bad);
+        Files.setPosixFilePermissions(all.resolve("orders"), PosixFilePermissions.fromString("rwxr-x---"));
+        assertTrue(assertThrows(IOException.class, () -> AttoDeployEndpointV1.openService("orders", all)).getMessage().contains("others can enter"));
+        Files.createSymbolicLink(all.resolve("link"), Files.createDirectory(base.folder.resolve("elsewhere")));
+        assertThrows(IOException.class, () -> AttoDeployEndpointV1.openService("link", all));
+    }
 }

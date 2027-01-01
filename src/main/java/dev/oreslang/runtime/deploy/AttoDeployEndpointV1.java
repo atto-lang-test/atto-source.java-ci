@@ -16,11 +16,17 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -88,7 +94,8 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         }
     }
 
-    private final Path path, lockPath;
+    private final Path path;
+    /** Ends with the process, or null. */
     private final FileChannel lockFile;
     private final ServerSocketChannel listener;
     private final Selector selector;
@@ -100,10 +107,9 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
     private boolean ticks;
     private long nextTick;
 
-    private AttoDeployEndpointV1(Path path, Path lockPath, FileChannel lockFile, ServerSocketChannel listener, Selector selector, String user)
+    private AttoDeployEndpointV1(Path path, FileChannel lockFile, ServerSocketChannel listener, Selector selector, String user)
             throws IOException {
         this.path = path;
-        this.lockPath = lockPath;
         this.lockFile = lockFile;
         this.listener = listener;
         this.selector = selector;
@@ -121,15 +127,12 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         Path directory = path.getParent();
         if (!path.isAbsolute() || directory == null) throw unusable(path, "not an absolute path");
         if (!Files.isDirectory(directory)) throw unusable(path, "no such directory");
-        if (Files.getPosixFilePermissions(directory).stream().anyMatch(access -> !access.name().startsWith("OWNER_")))
+        if (shared(Files.getPosixFilePermissions(directory)))
             throw unusable(path, "others can enter " + directory);
         // A live socket whose queue is full refuses connections like a dead one. The lock tells them apart.
         Path lockPath = directory.resolve(path.getFileName() + ".lock");
         FileChannel lockFile = FileChannel.open(lockPath, Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-        ServerSocketChannel listener = null;
-        Selector selector = null;
-        boolean bound = false;
         try {
             FileLock lock;
             try { lock = lockFile.tryLock(); } catch (OverlappingFileLockException sameProcess) { lock = null; }
@@ -140,17 +143,107 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
                 if (!dead(path)) throw unusable(path, "it exists");
                 Files.delete(path);
             }
-            listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
-            listener.bind(UnixDomainSocketAddress.of(path), 8);
+            return listen(path, path, lockFile, user);
+        } catch (IOException | RuntimeException failure) {
+            lockFile.close();
+            throw failure;
+        }
+    }
+
+    /**
+     * Create a socket that {@code atto-deploy --service NAME} finds next to those
+     * of the other processes of the service: {@code DIR/NAME/PID.sock}. DIR is
+     * {@code $ATTO_DEPLOY_DIR}, or {@code /tmp/atto-deploy-UID}.
+     *
+     * @param service 1 to 48 of a to z, 0 to 9, dots, dashes and underscores, and a letter or digit first
+     * @throws IOException if the name or the directory cannot be used
+     */
+    public static AttoDeployEndpointV1 openService(String service) throws IOException {
+        String chosen = System.getenv("ATTO_DEPLOY_DIR");
+        return openService(service, chosen == null || chosen.isEmpty() ? null : Path.of(chosen));
+    }
+
+    /** @param chosen DIR, or null for the one in /tmp */
+    public static AttoDeployEndpointV1 openService(String service, Path chosen) throws IOException {
+        if (!service.matches("[a-z0-9][a-z0-9._-]{0,47}")) throw new IOException(
+                "a service name has 1 to 48 of a to z, 0 to 9, '.', '_' and '-', and starts with a letter or digit: " + oneLine(service));
+        Path mine = Files.createTempFile("atto-deploy", null);
+        UserPrincipal owner;
+        Object uid;
+        try {
+            owner = Files.getOwner(mine);
+            uid = Files.getAttribute(mine, "unix:uid");
+        } finally {
+            Files.delete(mine);
+        }
+        Path parent = chosen != null ? chosen : Path.of("/tmp/atto-deploy-" + uid), directory = parent.resolve(service);
+        if (!parent.isAbsolute()) throw unusable(parent, "not an absolute path");
+        // Only a path that the user chose may lead through a symbolic link.
+        makePrivate(parent, owner, chosen != null);
+        makePrivate(directory, owner, false);
+        // Native programs take turns with flock, which Java does not have. So this only removes the
+        // sockets of processes that are gone, and its own appears under its name once it listens.
+        try (DirectoryStream<Path> sockets = Files.newDirectoryStream(directory, "*.sock")) {
+            for (Path socket : sockets) {
+                try {
+                    if (ended(socket.getFileName().toString()) && dead(socket)) Files.deleteIfExists(socket);
+                } catch (NoSuchFileException gone) {
+                    // Another process was faster.
+                }
+            }
+        }
+        long pid = ProcessHandle.current().pid();
+        Path starting = directory.resolve(pid + "-" + Long.toUnsignedString(new SecureRandom().nextLong(), 36) + ".new");
+        for (int at = 0; at < 100; at++) { // containers that share the directory can have equal process IDs
+            Path path = directory.resolve(pid + (at == 0 ? "" : "-" + at) + ".sock");
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return listen(starting, path, null, owner.getName());
+        }
+        throw unusable(directory, "too many sockets of process " + pid);
+    }
+
+    private static void makePrivate(Path directory, UserPrincipal owner, boolean follow) throws IOException {
+        LinkOption[] links = follow ? new LinkOption[0] : new LinkOption[]{LinkOption.NOFOLLOW_LINKS};
+        if (!Files.exists(directory, links)) {
+            try {
+                Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            } catch (FileAlreadyExistsException otherProcess) {
+                // Checked like any other.
+            }
+        }
+        PosixFileAttributes found = Files.readAttributes(directory, PosixFileAttributes.class, links);
+        if (!found.isDirectory()) throw unusable(directory, "not a directory");
+        if (!found.owner().equals(owner)) throw unusable(directory, "it belongs to another user");
+        if (shared(found.permissions())) throw unusable(directory, "others can enter it");
+    }
+
+    private static boolean shared(Set<PosixFilePermission> permissions) {
+        return permissions.stream().anyMatch(access -> !access.name().startsWith("OWNER_"));
+    }
+
+    /** Whether the process that this socket is named after is gone. */
+    private static boolean ended(String name) {
+        int digits = 0;
+        while (digits < name.length() && name.charAt(digits) >= '0' && name.charAt(digits) <= '9') digits++;
+        return digits > 0 && digits < 19 && ProcessHandle.of(Long.parseLong(name.substring(0, digits))).isEmpty();
+    }
+
+    /** Listen under one name, and then take the other. */
+    private static AttoDeployEndpointV1 listen(Path starting, Path path, FileChannel lockFile, String user) throws IOException {
+        ServerSocketChannel listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+        Selector selector = null;
+        boolean bound = false;
+        try {
+            listener.bind(UnixDomainSocketAddress.of(starting), 8);
             bound = true;
             listener.configureBlocking(false);
             selector = Selector.open();
-            return new AttoDeployEndpointV1(path, lockPath, lockFile, listener, selector, user);
+            AttoDeployEndpointV1 endpoint = new AttoDeployEndpointV1(path, lockFile, listener, selector, user);
+            if (!starting.equals(path)) Files.move(starting, path);
+            return endpoint;
         } catch (IOException | RuntimeException failure) {
             if (selector != null) selector.close();
-            if (listener != null) listener.close();
-            if (bound) Files.deleteIfExists(path);
-            lockFile.close();
+            listener.close();
+            if (bound) Files.deleteIfExists(starting);
             throw failure;
         }
     }
@@ -524,6 +617,8 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         return numbers.length == 3 ? new AttoDeployTargetV1.CanaryPolicy(shares, capped(numbers[0]), capped(numbers[1]), capped(numbers[2]), held) : null;
     }
 
+    public Path path() { return path; }
+
     /** Stop serving and remove the socket. Running canaries stop where they are. */
     @Override public void close() throws IOException {
         if (!listener.isOpen()) return;
@@ -531,6 +626,6 @@ public final class AttoDeployEndpointV1 implements AutoCloseable {
         selector.close();
         listener.close();
         Files.deleteIfExists(path);
-        lockFile.close(); // the lock's file stays: removing it could let two processes lock different ones
+        if (lockFile != null) lockFile.close(); // the lock's file stays: removing it could let two processes lock different ones
     }
 }

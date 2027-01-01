@@ -205,7 +205,9 @@ atto-deploy canary --cohort orders --steps 1,10,50,100 --samples 500 --step-time
   `problem()` says why, and it is tried again every 30 seconds.
 - The socket's folder must be private to the user of the process, and only that
   user can connect. Whoever can run programs as that user can deploy.
-- Processes cannot be found by service name yet.
+- `AttoDeployEndpointV1.openService("orders")` makes a socket that
+  `atto-deploy inspect --service orders` finds, next to those of the other
+  processes of the service.
 
 **A restarted process runs the version it was built with.** A promoted version is
 not stored. Before the next restart, build it into the program, or pass it as
