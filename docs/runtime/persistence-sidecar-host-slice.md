@@ -152,4 +152,12 @@ What callers need to know:
 between the steps and at random moments, and recovers in a new process. To repeat
 a random run, pass `-Ddurable.crash.seed=N -Ddurable.crash.kills=N`.
 
-Not covered: power loss, Native Image, and owners on different machines.
+`scripts/test-durable-actor-power-cut.sh` tests power loss on Linux, and needs root.
+The database is on a virtual disk that starts to fail every request at a random
+moment. The disk comes back only after the file system is unmounted, so everything
+that was only buffered is lost. Half of the cuts use a new database, so creating
+the files is tested too. Without `synchronous=FULL` the same test finds lost
+commands at the first cut.
+
+Not covered: a disk that reports a flush but has not done it, other file systems
+than ext4, power loss on macOS, Native Image, and owners on different machines.
