@@ -544,7 +544,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         Provisioner provisioner = new Provisioner(owner(s).executor());
         ActorRuntime.ActorRef<Object> ref;
         try {
-            ref = owner(s).actors().spawnCodeActor(kind, policy, provisioner, actorType);
+            ref = owner(s).actors().spawnKeyedCodeActor(kind, policy, provisioner, actorType);
         } catch (RuntimeException failure) {
             provisioned(s, key, failure);
             return;
@@ -599,7 +599,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             if (foreign)
                 a.conversion = conversion(actorType, a.state.codeGeneration(), a.state.encodedState(), a.node.executor(), versions);
             a.running = converting != null;
-            a.ref = a.node.actors().spawnCodeActor(kind, policy, new Turns(a), actorType);
+            a.ref = a.node.actors().spawnKeyedCodeActor(kind, policy, new Turns(a), actorType);
         } catch (RuntimeException failure) {
             stopKey(s, a, failure.toString());
             return;
