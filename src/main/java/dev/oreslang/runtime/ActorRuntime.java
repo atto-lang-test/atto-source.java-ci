@@ -2452,6 +2452,12 @@ public final class ActorRuntime implements AutoCloseable {
         return cell == null ? Optional.empty() : Optional.ofNullable(cell.codeImage);
     }
 
+    /** The code that the calling actor turn runs, or null outside one. */
+    SharedCodeImageStore.CodeImage currentCodeImage() {
+        ActorCell<?> cell = currentActor.get();
+        return cell == null ? null : cell.codeImage;
+    }
+
     UUID directorInventoryBoot() {
         requireSupervisorContext("read Director inventory identity");
         return runtimeInstanceId;

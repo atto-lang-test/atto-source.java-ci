@@ -98,8 +98,40 @@ runtime.upgrade(ref, ActorUpgrade.sourceCheckpoint(image.code())).get(); // or o
   the authority of the program, so tenant code must not be loaded this way. It
   belongs in its tenant VM.
 
-There is no operator command for this yet; the host program calls the API. A
-Native Image cannot load class files, so this needs a JVM.
+A Native Image cannot load class files, so this needs a JVM.
+
+### From the command line
+
+`atto-deploy` can do this for a worker pool while it serves requests. The host
+program offers the pool on a control socket and polls it from a thread that runs
+no actors:
+
+```java
+var pool = http.handler(code, "Counter", ActorRuntime.ActorKind.SHARED).pooled(8);
+var endpoint = AttoDeployEndpointV1.openService("shop");
+endpoint.add("counters", "Counter", new AttoPoolDeployTargetV1(http, pool, store, Duration.ofSeconds(5)));
+while (running) endpoint.poll(100);
+```
+
+```sh
+atto-deploy stage   --service shop --cohort counters --image counter.image --sha256 HEX
+atto-deploy traffic --service shop --cohort counters --percent 25
+atto-deploy canary  --service shop --cohort counters --steps 25,50,100 --samples 500 --step-timeout 60
+```
+
+- **Share:** each listener gives the new version that share of its workers, at
+  least one if it is above 0. Requests go to the workers in turn.
+- **State:** workers switch one at a time and keep their state. One that is busy
+  for longer than the drain deadline is tried again a second later. On the way
+  back to the old version, what it still waits for is cancelled.
+- **Canary:** a good sample is an answer below 500 from a worker on the new
+  version. A failure is an answer from 500 on, a crash, or a worker that could
+  not switch. Too many failures, or too few samples in time, roll it back. So a
+  pool without requests never promotes a version.
+- **One-way versions:** a version whose state cannot go back to the old one takes
+  all traffic or none, and cannot be a canary.
+- **Afterwards:** the target owns the pool's code, and `Handler.upgrade` is
+  refused. A restarted process runs the version it was built with.
 
 The path has not been run in a Native Image.
 
