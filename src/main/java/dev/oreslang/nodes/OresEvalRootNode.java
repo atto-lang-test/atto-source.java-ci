@@ -4363,6 +4363,17 @@ public final class OresEvalRootNode extends RootNode {
                     : context.vm().rootScheduler()).start(task);
         }
 
+        /** Ends an await: a plain value is the result, anything else may suspend. */
+        private void completeAwait(
+                SourceTask task,
+                Object value,
+                boolean ready,
+                Env env,
+                SourceValueCont continuation) {
+            if (ready) continuation.accept(task, value, null);
+            else suspendOnAwaitable(task, value, env, continuation);
+        }
+
         /**
          * Await a Future produced by a direct call whose source callee tasks
          * this task owns. A cleanup frame cancels them on cancellation and waits
@@ -4373,6 +4384,7 @@ public final class OresEvalRootNode extends RootNode {
                 SourceTask task,
                 List<dev.oreslang.runtime.TaskHandle<Object>> callees,
                 Object awaitable,
+                boolean ready,
                 Env env,
                 SourceValueCont continuation) {
             List<OresFuture<?>> retirements = new ArrayList<>(callees.size());
@@ -4385,7 +4397,7 @@ public final class OresEvalRootNode extends RootNode {
                 owner.suspend(retired, (t, ignored, failure) ->
                         finished.accept(t, SourceFlow.normal()));
             });
-            suspendOnAwaitable(task, awaitable, env, (t, value, failure) -> {
+            completeAwait(task, awaitable, ready, env, (t, value, failure) -> {
                 if (retired.isDone()) {
                     t.disarmSourceCleanup(cleanup);
                     continuation.accept(t, value, failure);
@@ -7660,6 +7672,7 @@ public final class OresEvalRootNode extends RootNode {
                     // before the await completes or the task finishes
                     // unwinding (atto-spec#935). Any other awaited Future stays
                     // borrowed: observed, never cancelled.
+                    final boolean ready = Ast.CheckedReadyAwait.contains(awaited);
                     final ArrayList<dev.oreslang.runtime.TaskHandle<Object>> callees =
                             awaited.expression() instanceof Ast.CallExpr call
                                     && !ActorRuntime.inActorExecution()
@@ -7693,13 +7706,14 @@ public final class OresEvalRootNode extends RootNode {
                                                 null,
                                                 failure);
                                     } else if (callees == null || callees.isEmpty()) {
-                                        suspendOnAwaitable(
+                                        completeAwait(
                                                 t,
                                                 value,
+                                                ready,
                                                 env,
                                                 continuation);
                                     } else {
-                                        awaitOwnedCallees(t, callees, value, env, continuation);
+                                        awaitOwnedCallees(t, callees, value, ready, env, continuation);
                                     }
                                 });
                     } finally {
@@ -10320,7 +10334,7 @@ public final class OresEvalRootNode extends RootNode {
             TaskHandle<?> returned = SourceTaskHandles.lookup(future);
             if (returned != null) callees.add((TaskHandle<Object>) returned);
             if (callees.isEmpty()) suspendOnAwaitable(task, future, env, continuation);
-            else awaitOwnedCallees(task, callees, future, env, continuation);
+            else awaitOwnedCallees(task, callees, future, false, env, continuation);
         }
 
         /**
@@ -10339,7 +10353,7 @@ public final class OresEvalRootNode extends RootNode {
                 t.dispatchImmediateSourceCallback(() -> continuation.accept(t, value, failure));
             };
             if (body.handle() != null) {
-                awaitOwnedCallees(task, List.of(body.handle()), body.result(), env, deliver);
+                awaitOwnedCallees(task, List.of(body.handle()), body.result(), false, env, deliver);
             } else {
                 suspendOnAwaitable(task, body.result(), env, deliver);
             }
@@ -14686,6 +14700,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (expr instanceof Ast.AwaitExpr awaited) {
                 Object value = eval(awaited.expression(), env);
+                if (Ast.CheckedReadyAwait.contains(awaited)) return value;
                 if (value instanceof ActorRuntime.ActorRef<?> actorRef) {
                     AsyncRuntime.await(actorRef.ready());
                     return actorRef;
