@@ -140,7 +140,7 @@ std/stream	pass		958802894848974b	9595a15895dc1e83
 std/stream_watermarks	pass		d7bce410be18aedd	0097e6936332f209
 std/string_builder	pass		e3f38191f6fc9ac8	0b61d0dc854e9f4e
 std/test_assert	pass		cbe9c5e91053c17b	de8d3de1d5891f7f
-std/thread	rejected	main.atto:1:1: error: Oreslang isolate denies capability THREAD_CREATE required by thread.bound_admissible	90ca9b1ed38f2bd5	9182bb7c3a972b93
+std/thread	pass		7545f0885d96ddec	41688333bcd8a9c6
 std/time	pass		cfe8c09216fcdba5	b60ce5253aa9ba99
 std/timer	pass		af8c6fa3e557fb79	3779f25e0b03fd85
 std/websocket	pass		1593d8b48bc7ad50	69bf84accca1c94f
