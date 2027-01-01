@@ -2466,7 +2466,32 @@ public final class TypeChecker {
         }
     }
 
+    /** The state types of an actor with migration blocks, which the parser knows only by name. */
+    private void checkMigratedTypes(Ast.ClassDecl klass) {
+        if (klass.migrations().isEmpty()) return;
+        List<dev.oreslang.ast.ActorMigration.Field> fields = new ArrayList<>(
+                dev.oreslang.ast.ActorMigration.fields(klass.fields(), klass.sealedStateFields()));
+        for (var block : klass.migrations()) fields.addAll(block.header());
+        for (var field : fields) {
+            if (!Set.of("int", "bool", "String").contains(field.type())
+                    && (nominalEnums == null || !nominalEnums.enums().containsKey(field.type()))) {
+                throw new IllegalArgumentException("actor field '" + field.name()
+                        + "': a migration block moves only int, bool, String and enum fields");
+            }
+        }
+    }
+
+    /** {@code Name.member} in a migration block is an enum value, never a call or a static field. */
+    private void requireEnumCases(Ast.MethodDecl function) {
+        for (String name : dev.oreslang.ast.ActorMigration.enumNames(function)) {
+            if (nominalEnums == null || !nominalEnums.enums().containsKey(name)) {
+                throw new IllegalArgumentException("E_UPGRADE_MIGRATE_IMPURE: '" + name + "' is not an enum");
+            }
+        }
+    }
+
     private void checkClassDeclaration(String module, Ast.ClassDecl klass) {
+        checkMigratedTypes(klass);
         // State metadata must NEVER be typechecked as ordinary actor fields.
         // Only a compiler-issued, turn/incarnation-bound physical state region
         // and verified non-suspending critical loan may lower these fields.
@@ -3403,6 +3428,7 @@ public final class TypeChecker {
                 try {
                     String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
                     try {
+                        if (migrated != null) requireEnumCases(method);
                         checkBlock(body, env, generics, returns, callableSelf);
                     } catch (IllegalArgumentException refused) {
                         if (migrated == null) throw refused;
@@ -3666,20 +3692,38 @@ public final class TypeChecker {
 
         if (nominalEnums != null
                 && nominalEnums.enums().containsKey(name)) {
-            // An exact, directly declared receives family is an explicit
-            // type-only protocol dependency. It grants no access to sibling
-            // functions, classes, type aliases, state, or unrelated enums.
-            Ast.TypeRef receives = lexicalClassOrigin.actorMessageContract().receives();
-            if (receives != null && name.equals(receives.name())
-                    && receives.arguments().isEmpty() && !receives.inferArguments()
-                    && !receives.isBorrow()
-                    && isLocalScalarEnumFamily(nominalEnums.requireEnum(name))
+            // An enum of plain data is only a type (atto-spec S-73). It gives the
+            // actor no function, state or authority. Mail is checked separately.
+            if (isPlainDataEnum(name)
                     && lexicalClassOrigin.actorKind() != Ast.ActorKind.UNTRUSTED) return;
             throw new IllegalArgumentException(
                     "actor '" + lexicalClassOrigin.name()
                             + "' cannot use same-file nominal enum '" + name
                             + "'; move the enum to another source unit and import it explicitly");
         }
+    }
+
+    private boolean isPlainDataEnum(String name) {
+        return nominalEnums != null && nominalEnums.enums().containsKey(name)
+                && isPlainDataEnum(name, new java.util.HashSet<>());
+    }
+
+    /** Every payload is an int, bool, String, another such enum, or a record of these. */
+    private boolean isPlainDataEnum(String name, Set<String> visited) {
+        // One visit per enum: layers of enums can name each other exponentially often.
+        if (!visited.add(name)) return true;
+        for (NominalEnumRegistry.Case variant : nominalEnums.requireEnum(name).cases()) {
+            Ast.TypeRef payload = variant.payload();
+            if (payload == null) continue;
+            for (Ast.TypeRef part : payload.isRecordType()
+                    ? payload.recordMembers().values() : List.of(payload)) {
+                if (part.isBorrow() || part.inferArguments() || !part.arguments().isEmpty()) return false;
+                if (Set.of("int", "bool", "String", "string").contains(part.name())) continue;
+                if (!nominalEnums.enums().containsKey(part.name())
+                        || !isPlainDataEnum(part.name(), visited)) return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -12624,14 +12668,7 @@ public final class TypeChecker {
                 }
                 // Copyable scalar-only field projection prevents a match from
                 // moving resources, manufacturing a loan, or reading sealed state.
-                boolean safeScalar = fieldType == Primitive.INT
-                        || fieldType == Primitive.BOOL
-                        || fieldType == Primitive.STRING
-                        || fieldType instanceof StringLiteral
-                        || fieldType instanceof Named symbol
-                        && symbol.name().equals("$builtin$Symbol")
-                        && symbol.arguments().isEmpty();
-                if (!safeScalar) {
+                if (!isCopyableRecordField(fieldType)) {
                     throw new IllegalArgumentException(
                             "record pattern field '" + field.name()
                                     + "' is not a proven copyable scalar");
@@ -13189,11 +13226,7 @@ public final class TypeChecker {
             // Literal, nested, hidden and move-only fields cannot prove coverage.
             return fields.fields().stream().allMatch(field -> {
                 Type type = record.members().get(field.name());
-                boolean copyScalar = type == Primitive.INT || type == Primitive.BOOL
-                        || type == Primitive.STRING || type instanceof StringLiteral
-                        || type instanceof Named symbol && symbol.name().equals("$builtin$Symbol")
-                        && symbol.arguments().isEmpty();
-                return copyScalar && (field.value() instanceof Ast.BindingPattern
+                return isCopyableRecordField(type) && (field.value() instanceof Ast.BindingPattern
                         || field.value() instanceof Ast.WildcardPattern);
             });
         }
@@ -13202,6 +13235,14 @@ public final class TypeChecker {
                 payload,
                 generics,
                 self);
+    }
+
+    /** A record pattern may copy an immutable scalar or an enum of plain data out of the record. */
+    private boolean isCopyableRecordField(Type type) {
+        return type == Primitive.INT || type == Primitive.BOOL || type == Primitive.STRING
+                || type instanceof StringLiteral
+                || type instanceof Named named && named.arguments().isEmpty()
+                && (named.name().equals("$builtin$Symbol") || isPlainDataEnum(named.name()));
     }
 
     private boolean patternCoversType(
