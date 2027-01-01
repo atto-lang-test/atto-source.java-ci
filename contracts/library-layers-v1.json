@@ -308,15 +308,6 @@
       "execution": "NOT_EXECUTED"
     },
     {
-      "path": "stdlib/core/contracts.atto",
-      "layer": "core",
-      "imports": [],
-      "capabilities": [
-        "pure"
-      ],
-      "execution": "NOT_EXECUTED"
-    },
-    {
       "path": "stdlib/core/convert.atto",
       "layer": "core",
       "imports": [],
