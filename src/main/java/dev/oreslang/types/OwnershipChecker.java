@@ -1775,14 +1775,17 @@ public final class OwnershipChecker {
     }
 
     private static final Set<String> HTTP_RESPONSES = Set.of("respond", "respond_bytes", "respond_response");
+    private static final Set<String> SOCKETS = Set.of("NioConnection", "NioReader", "NioWriter");
 
     /**
      * Whether {@code body} returns {@code param} or moves it with {@code take!}. An HTTP
      * response holds its exchange until it is sent, so using its Future counts too.
+     * A socket can only move, so a {@code mut} socket parameter always owns it.
      */
     public static boolean givesAway(Object body, Ast.Param param) {
         if (param.receives() != null && param.receives().rebinds() && keptByLambda(body, param.name())) return true;
         Ast.TypeRef type = param.type().isBorrow() ? param.type().borrowedTarget() : param.type();
+        if (type.arguments().isEmpty() && SOCKETS.contains(type.name())) return true;
         return givesAway(body, param.name(), type.equals(Ast.TypeRef.simple("HttpExchange")));
     }
 
@@ -2129,9 +2132,13 @@ public final class OwnershipChecker {
         boolean mutableOwner = param.structural() ? false : param.mutable();
         if (param.type().isBorrow() && param.type().mutableBorrow()) mutableOwner = false;
         if (param.receives() != null && !param.type().isBorrow()) {
-            return new VarState(param.type(), param.receives().writes(), param.receives().rebinds(), kind, Origin.PARAM);
+            VarState received = new VarState(param.type(), param.receives().writes(), param.receives().rebinds(), kind, Origin.PARAM);
+            received.readOnlyParameter = !param.receives().writes();
+            return received;
         }
-        return new VarState(param.type(), mutableOwner, kind, Origin.PARAM);
+        VarState state = new VarState(param.type(), mutableOwner, kind, Origin.PARAM);
+        state.readOnlyParameter = !mutableOwner && !(param.type().isBorrow() && param.type().mutableBorrow());
+        return state;
     }
 
     private void checkBlock(List<Ast.Stmt> body, Scope parent, Ast.TypeRef returnType) {
@@ -6339,6 +6346,7 @@ public final class OwnershipChecker {
             boolean mutatingCollectionMember = java.util.Set.of(
                     "add", "set", "push", "pop", "reserve", "sort", "sort_desc").contains(member.member());
             Ast.TypeRef memberReceiverType = receiverType(member.receiver(), scope);
+            requireWritableSocket(member, memberReceiverType, scope);
             if (Set.of("sort", "sort_desc").contains(member.member())
                     && memberReceiverType != null) {
                 Ast.TypeRef target = memberReceiverType.isBorrow()
@@ -8377,6 +8385,22 @@ public final class OwnershipChecker {
             }
         }
         ensureMutableReceiver(receiver, scope, "Map indexed/put mutation");
+    }
+
+    /** Reading from or writing to a socket changes it, so a parameter needs {@code mut} (atto-spec chapter 26). */
+    private void requireWritableSocket(Ast.MemberExpr member, Ast.TypeRef receiverType, Scope scope) {
+        if (receiverType == null || !(member.receiver() instanceof Ast.NameExpr name)) return;
+        if (!member.member().startsWith("read_") && !member.member().startsWith("write_")) return;
+        Ast.TypeRef target = receiverType.isBorrow() ? receiverType.borrowedTarget() : receiverType;
+        if (!SOCKETS.contains(target.name()) || findClass(target.name()) != null) {
+            return;
+        }
+        VarState state = scope.lookup(name.name());
+        if (state == null) return;
+        if (state.readOnlyParameter || state.kind == ValueKind.IMM_BORROW) {
+            throw error(E_MUTABILITY, "reading from or writing to the socket '" + name.name()
+                    + "' changes it; declare the parameter `mut`");
+        }
     }
 
     private void ensureMutableReceiver(Ast.Expr receiver, Scope scope, String what) {
@@ -11678,6 +11702,7 @@ public final class OwnershipChecker {
         VarState captured = new VarState(
                 source.type, mutable, rebindable, kind, Origin.CAPTURE);
         captured.computedIndexConstant = source.computedIndexConstant;
+        captured.readOnlyParameter = source.readOnlyParameter;
         return captured;
     }
 
@@ -12763,6 +12788,8 @@ public final class OwnershipChecker {
         private ValueKind kind;
         private final Origin origin;
         private boolean moved;
+        /** A parameter, or a capture of one, whose signature does not let the body change it. */
+        private boolean readOnlyParameter;
         private boolean taskResultTaken;
         private boolean taskResultReceipt;
         private boolean linePlan, lineStdin;
