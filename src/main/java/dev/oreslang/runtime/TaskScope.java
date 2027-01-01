@@ -38,6 +38,30 @@ public final class TaskScope implements AutoCloseable {
     /** Fail-fast: the first failed child cancels its siblings (Kotlin/Loom). */
     private volatile boolean cancelSiblingsOnFailure;
 
+    /** A fail-fast scope has seen a child fail. Set before {@link #onFailure} runs. */
+    private volatile boolean failed;
+    private volatile Runnable onFailure;
+
+    /** True once a child of a fail-fast scope has failed. */
+    public boolean hasFailed() {
+        return failed;
+    }
+
+    /**
+     * True if {@code failure} only follows from a child's failure: the scope
+     * refused a new child, or a sibling was cancelled.
+     */
+    public boolean followsFromFailure(Throwable failure) {
+        Throwable cause = OresFuture.unwrap(failure);
+        return failed && (cause instanceof SealedAdmissionException
+                || cause instanceof java.util.concurrent.CancellationException);
+    }
+
+    /** Runs {@code action} when a child of a fail-fast scope fails, on the child's thread. */
+    public void onFailure(Runnable action) {
+        onFailure = Objects.requireNonNull(action, "action");
+    }
+
     /** Source task scopes are fail-fast unless declared {@code supervise}. */
     public void cancelSiblingsOnFailure(boolean enabled) {
         cancelSiblingsOnFailure = enabled;
@@ -157,6 +181,11 @@ public final class TaskScope implements AutoCloseable {
         // Outside the lock: cancellation hooks may re-enter scope bookkeeping.
         if (cancelSiblingsOnFailure
                 && (observationFailure != null || outcome instanceof TaskHandle.Failed<?>)) {
+            failed = true;
+            // First the body, so that it is not resumed by the cancellation of
+            // a sibling it waits for.
+            Runnable action = onFailure;
+            if (action != null) action.run();
             cancel("sibling task failed");
         }
         // Never deliver arbitrary Future subscribers under the admission lock.

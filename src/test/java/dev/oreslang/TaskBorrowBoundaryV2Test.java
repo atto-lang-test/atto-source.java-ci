@@ -291,37 +291,37 @@ final class TaskBorrowBoundaryV2Test {
     @Test
     void rcAndUnconstrainedGenericCapturesFailSendProof() {
         rejectsRawWith("""
-                pub fnc moveRc(Rc<int> owner): Future<void> {
+                pub susp fnc moveRc(Rc<int> owner): Future<void> {
                   let Future<void> child = task {
                     val grabbed = owner;
                     return;
                   };
                   return child;
                 }
-                """, "non-Send", "capability");
+                """, "concrete owned task-safe data", "non-Send", "capability");
 
         rejectsRawWith("""
-                pub fnc moveGeneric<T>(T owner): Future<void> {
+                pub susp fnc moveGeneric<T>(T owner): Future<void> {
                   let Future<void> child = task {
                     val grabbed = owner;
                     return;
                   };
                   return child;
                 }
-                """, "non-Send", "capability");
+                """, "concrete owned task-safe data", "non-Send", "capability");
 
         rejectsRawWith("""
                 define class Envelope<T> as
                   pub let T value;
                 end
-                pub fnc moveEnvelope(Envelope<Rc<int>> owner): Future<void> {
+                pub susp fnc moveEnvelope(Envelope<Rc<int>> owner): Future<void> {
                   let Future<void> child = task {
                     val grabbed = owner;
                     return;
                   };
                   return child;
                 }
-                """, "non-Send", "capability");
+                """, "concrete owned task-safe data", "non-Send", "capability");
     }
 
     @Test

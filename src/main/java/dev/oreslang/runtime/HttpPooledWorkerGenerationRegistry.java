@@ -1,6 +1,6 @@
 package dev.oreslang.runtime;
 
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -15,7 +15,7 @@ import java.util.Set;
  * A generation is retired only when its physical carrier exit is proven.
  */
 final class HttpPooledWorkerGenerationRegistry<T> {
-    private final Set<T> generations = new HashSet<>();
+    private final Set<T> generations = new LinkedHashSet<>();
     private boolean stopping;
 
     synchronized boolean register(T generation) {
