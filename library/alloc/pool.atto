@@ -65,7 +65,7 @@ define pub class SlotPool as
 
   // Caller MUST finish T's destructor/zeroization and prove no live loans
   // before calling release. This only retires metadata.
-  pub release(mut self)(borrow! PoolLease lease): bool {
+  pub release(mut self)(PoolLease lease): bool {
     if self.closed || !lease.valid() ||
        lease.slot >= self.limit ||
        self.states.get(lease.slot) != 1 ||

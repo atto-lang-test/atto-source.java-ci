@@ -139,7 +139,7 @@ define module actor_heap as
       return Ok(self.words.get(blk.start + index));
     }
 
-    pub write(mut self)(borrow! HeapHandle handle, int index, int value): bool {
+    pub write(mut self)(HeapHandle handle, int index, int value): bool {
       if !self.contains(borrow! handle) do return false; fi
       let Block blk = self.blocks.get(handle.block_index);
       if index < 0 || index >= blk.length() do return false; fi
@@ -149,7 +149,7 @@ define module actor_heap as
 
     // Zeroes all words in the physical extent, refunds once and invalidates
     // the handle. Generation exhaustion permanently quarantines the extent.
-    pub release(mut self)(borrow! HeapHandle handle): bool {
+    pub release(mut self)(HeapHandle handle): bool {
       if !self.contains(borrow! handle) do return false; fi
       let mut Block blk = self.blocks.get(handle.block_index);
       for (let int i = 0; i < blk.extent; set i <- i + 1) {
