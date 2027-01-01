@@ -42,7 +42,7 @@ The experimental reference checker accepts *compiler-supplied* `callback_orderin
 A conventional mutable borrow checker does **not** prove that `on` is installed before `emit`. Add a typestate-style registration obligation:
 
 1. Construct an unarmed event source. Registration produces a tracked listener lease, possibly `Future<ListenerLease>` when registration is asynchronous. The lease must be definitely activated before publication of any callback that can emit.
-2. Treat passing such a closure to unknown, inline or concurrent APIs as an **escape point**. Check the captured emitter's registration state and actor/isolation domain at that point, including aliases, moves, borrows, `rt share`, owner generations and inferred region lifetimes.
+2. Treat passing such a closure to unknown, inline or concurrent APIs as an **escape point**. Check the captured emitter's registration state and actor/isolation domain at that point, including aliases, moves, borrows, `share!`, owner generations and inferred region lifetimes.
 3. An inline callback may re-enter the publishing function. A borrowed mutable emitter held across such an invocation can violate reentrancy unless the API effect and region/access proof allow it; reject only when the usual ownership proof actually fails. Do not globally prohibit legitimate reentrant callbacks.
 4. Bound lease lifetime and detachment; reject use of a stale listener permit after teardown/hot reload. Require cancellation and error paths to preserve or discharge registration obligations.
 5. For strict AOT / tenant profiles, unknown callback timing, ownership or event-subscription reachability yields incomplete-analysis status, not a false pass.

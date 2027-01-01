@@ -1,7 +1,7 @@
 // std/stream: lazy, demand-driven streams.
 //
-// Written in Atto over Channel, Future.all_settled and Future.map/flat_map. A
-// backend that has those needs no other runtime code for this unit.
+// Written in Atto over Channel, Future.all, race, settle and Future.map/flat_map.
+// A backend that has those needs no other runtime code for this unit.
 //
 // Nothing is read and no callback runs until next(). A Stream has one consumer:
 // await each next() before calling it again. Several readers of one channel
@@ -85,8 +85,8 @@ define module stream as
 
   // Read a borrowed channel until it is closed and drained. Never closes it.
   pub fnc from_ch<T>(Channel<T> ch): Stream<T> {
-    return new Stream<T>(|| -> Future.all_settled([nb readch ch])
-        .map(|List<Result<T, Error>> read| -> channel_step<T>(read.get(0))));
+    return new Stream<T>(|| -> Future.settle(nb readch ch)
+        .map(|Result<T, Error> read| -> channel_step<T>(read)));
   }
 
   fnc channel_step<T>(Result<T, Error> read): Step<T> {
@@ -249,8 +249,8 @@ define module stream as
     val round = |bool spent| : Future<Arrival<T>> -> {
       if spent && won == 0; do set left_open <- false; fi
       if spent && won == 1; do set right_open <- false; fi
-      if left_open && (won == 0 || !started); do set from_left = left.next(); fi
-      if right_open && (won == 1 || !started); do set from_right = right.next(); fi
+      if left_open && (won == 0 || !started); do set from_left = rereadable<T>(left.next()); fi
+      if right_open && (won == 1 || !started); do set from_right = rereadable<T>(right.next()); fi
       set started <- true;
       if !left_open && !right_open; do
         return ready<Arrival<T>>(new Arrival<T>(2, true, None));
@@ -277,6 +277,11 @@ define module stream as
       });
     };
     return new Stream<T>(|| -> merge_next<T>(round, false));
+  }
+  // merge waits for one pull in several rounds, but the result of a task can be
+  // read only once. This returns a Future made from it, which has no such limit.
+  fnc rereadable<T>(Future<Step<T>> pull): Future<Step<T>> {
+    return pull.map(|Step<T> step| : Step<T> -> step);
   }
   fnc merge_next<T>((fnc(bool) => Future<Arrival<T>>) round, bool spent): Future<Step<T>> {
     return round(spent).flat_map(|Arrival<T> a| -> merge_step<T>(round, a));

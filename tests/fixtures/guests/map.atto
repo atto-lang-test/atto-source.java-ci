@@ -82,7 +82,17 @@ fnc limits(): int {
   let mut map.IntMap wide = map.new_map(7);
   if put(borrow! wide, low, 1) != -1 || put(borrow! wide, 9223372036854775807, 2) != -1 || put(borrow! wide, -1, 3) != -1 || put(borrow! wide, 0, 4) != -1 do return 13; fi
   if wide.get_or(low, 0) != 1 || wide.get_or(9223372036854775807, 0) != 2 || wide.get_or(-1, 0) != 3 || wide.get_or(0, 0) != 4 do return 14; fi
+  if checked(0) != 0 || checked(-5) != 0 || checked(1048577) != 0 || checked(3) != 3 do return 22; fi
   return 0;
+}
+
+// 0 when the map refuses the capacity with the expected reason, otherwise the
+// capacity of the new map.
+fnc checked(int capacity): int {
+  match map.try_new_map(capacity) over
+    on Ok(made) -> { return made.capacity(); }
+    on Err(reason) -> { return reason == "InvalidCapacity" ? 0 : -1; }
+  end
 }
 
 fnc compare(): int {

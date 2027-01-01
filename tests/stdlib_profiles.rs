@@ -24,7 +24,7 @@ const BACKENDS: [&str; 14] = [
     "atto", "cranelift", "forge", "hdl", "java", "js", "llvm", "mini", "net", "realtime", "rs",
     "rust", "wasm", "wasmtime",
 ];
-const FEATURES: [&str; 11] = [
+const FEATURES: [&str; 12] = [
     "classes",
     "mutable_receivers",
     "exceptions",
@@ -34,6 +34,7 @@ const FEATURES: [&str; 11] = [
     "int64_exact",
     "collections_closures",
     "extension_methods",
+    "function_values",
     "hot_code_loading",
     "actor_runtime",
 ];
@@ -212,6 +213,11 @@ fn detected(src: &str) -> BTreeSet<&'static str> {
     if code.contains("define dimension") || code.contains("define unit") {
         d.insert("quantity_declarations");
     }
+    // A parameter that takes a function. It can be called, but a unit that only
+    // does that keeps nothing, so `core` may have it.
+    if code.contains("(fnc(") || code.contains("Fnc<") {
+        d.insert("function_values");
+    }
     if code.contains("where self") {
         d.insert("refinement_types");
     }
@@ -226,7 +232,7 @@ fn detected(src: &str) -> BTreeSet<&'static str> {
     d
 }
 
-const DETECTABLE: [&str; 8] = [
+const DETECTABLE: [&str; 9] = [
     "extension_methods",
     "classes",
     "mutable_receivers",
@@ -235,6 +241,7 @@ const DETECTABLE: [&str; 8] = [
     "quantity_declarations",
     "refinement_types",
     "int64_exact",
+    "function_values",
 ];
 
 fn stdlib_files(dir: &Path, base: &Path, out: &mut BTreeSet<String>) {

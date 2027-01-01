@@ -22,6 +22,36 @@ not a ceiling to fight against: a backend can go higher. It is roughly where
 legitimate backend-specific code (§3.2) starts to dominate what is left, so
 contorting code to share past that point is not a goal.
 
+### Where each compiler stands (2027-01-01)
+
+Measured with `atto-stdlib ratio` on each compiler's `main`. Test programs are
+left out of the count.
+
+| Compiler | Shared | Files pinned |
+| --- | ---: | ---: |
+| cranelift | 85% | 48 |
+| js | 82% | 41 |
+| forge | 82% | 45 |
+| hdl | 77% | 33 |
+| rs | 76% | 59 |
+| wasm | 74% | 44 |
+| llvm | 71% | 79 |
+| java | 67% | 80 |
+| net | 65% | 56 |
+
+Every compiler is above the 50% floor. The largest parts that are still local:
+
+| What | Where | What it needs |
+| --- | --- | --- |
+| `slice`, `iter` and `cmp` over integer arrays (329 lines) | all but Java, in `core/` or `core/experimental/` | `core/slice` is shared and covers `slice` and `cmp`, and `core/iter` is shared since 2027-01-01; each compiler still has to take it. It needs function values. |
+| `perf_policy`, `tcp_policy`, lock rules, `counter_math` | see [#650](https://github.com/atto-lang/atto-common-source/pull/650) | shared since 2027-01-01; each compiler still has to take them |
+| `option`, `result` | all but Java | generic enums with methods on every compiler |
+| `telemetry` | Java, .NET, LLVM, Forge, Wasm | the five versions have different functions; one has to be chosen |
+| `db_pool`, `actor_event_sourcing`, `actor_persistence`, `testing`, `tensor`, `data_pool` | Java | review, then move the portable part |
+| `bigint`, `decimal`, `path` | .NET | review, then move the portable part |
+| `map`, `region`, `cell`, `heap` | LLVM | its copies have other function names, and tests use them |
+| `arena`, `slice` | .NET | its older module lane does not read plain `match` or array parameters |
+
 ## 2. Layers, as in Rust
 
 Atto follows Rust's `core` / `alloc` / `std` split so that library code can run
@@ -143,7 +173,7 @@ modules go under `policy/`. Total: 3,494 code lines.
 | Shared source | Backends | Code lines | Already identical in |
 | --- | ---: | ---: | --- |
 | `stdlib/alloc/box.atto` | 9 | 48 | cranelift, forge, hdl, java, js, llvm, net, rs, wasm |
-| `stdlib/alloc/env.atto` | 8 | 58 | cranelift, forge, java, js, llvm, net, rs, wasm |
+| `stdlib/std/env.atto` (first in `alloc`) | 8 | 58 | cranelift, forge, java, js, llvm, net, rs, wasm |
 | `stdlib/alloc/perf_trace_buffer.atto` | 6 | 63 | cranelift, forge, js, net, rs, wasm |
 | `stdlib/alloc/policy/arena_lifecycle.atto` | 8 | 19 | cranelift, forge, java, js, llvm, net, rs, wasm |
 | `stdlib/alloc/policy/vec.atto` | 4 | 63 | cranelift, llvm, rs, wasm |
@@ -208,8 +238,11 @@ Not hoisted in wave 1, and why:
 * The integer-array units `core/{slice,iter,cmp}`, 329 lines, were identical in
   8 backends. `core/slice` is shared since 2026-12-31, when D3 was decided: it has
   the functions of the copies, and the range functions of `cmp` as
-  `slice.compare_int` and `slice.is_sorted_int`. Not shared yet: `iter`, whose
-  functions take a function value, which not every compiler accepts.
+  `slice.compare_int` and `slice.is_sorted_int`. `core/iter` is shared since
+  2027-01-01. It has the functions of the copies, except `valid_range` and `nth_int`,
+  which are `slice.valid_range` and `slice.get_int`, and adds `find_last_if_int` and
+  `map_int`. Its functions take a function value, so a compiler without those keeps
+  its copy.
 * Still local in 7 backends: `alloc/string`. The shared source uses in-class
   methods and explicit `borrow!`; the copies use `pub mtd (Utf8String self)`
   receivers. Adopting it needs a guest run on each compiler.
@@ -231,6 +264,11 @@ A compiler that updates its pin changes its imports from `atto.std/quic` to
 `atto.core/quic`, and likewise for the others. Guest results of the other
 compilers were kept under the new names; `atto-guests table` lists them as out of
 date until they run again.
+
+One unit moved the other way on 2027-01-01: `alloc/env` is now `std/env`. It reads the
+environment of the process, which only a hosted target has, and the layer guard did
+not know the name `env`. It now refuses `env`, `fs`, `stdin`, `stdout` and `stderr`
+outside `std`. The compilers already import this unit as `atto.std/env`.
 
 Still in `std` although they need no operating system: `compute` and the three
 HTTP/3 units, whose contracts name their paths; `crypto` and `crypto_envelope`,
@@ -293,43 +331,30 @@ The units need `define module` or namespaces, classes and mutable receivers.
 Several backends do not compile those yet, so only atto-source.java runs these
 units today.
 
-Where atto-source.llvm also has a copy, Java's was chosen, because it passes
-handles by borrow. LLVM keeps its own copies until these compile there,
-because replacing them changes behaviour or names:
+Where atto-source.llvm also had a copy, Java's was chosen, because it passes
+handles by borrow. LLVM took the shared `slab`, `pool`, `deque`, `arc`, `weak`,
+`actor_heap` and `linked_list` on 2027-01-01. Its `region` stays local because its
+public functions have other names (`region_quiescent` against `quiescent`).
 
-- `slab`, `pool`, `deque`, `arc`, `weak`: 13 to 23 token lines differed.
-- `actor_heap`: 71 token lines differed, mostly field names.
-- `linked_list`: same structure, different private names throughout.
-- `region`: different public function names (`region_quiescent` against
-  `quiescent`).
+### Wave 4, second part: one version of the competing copies
 
-Not moved, because the copies compete and one has to be picked first:
+`map`, `bitset`, `heap` and `aligned` had a different version in Java and LLVM.
+Since 2026-12-31 there is one shared version of each:
 
-- `map`: LLVM uses hash buckets; Java scans linearly.
-- `bitset`: Java stores 63 bits per word to avoid shifts.
-- `heap`: different public function names.
-- `aligned`: Java divides by repeated doubling; LLVM uses shifts.
+- `alloc/map`: a hash map with a fixed capacity. Entries of one bucket form a list,
+  and removed entries are reused, so lookups do not slow down after removals.
+- `alloc/bitset`: 63 bits per word, so every word is a nonnegative `int`.
+- `alloc/heap`: an accounting model of a heap with a limit, not an allocator.
+- `core/aligned`: moved to `core`, because it needs no heap.
 
-### Measured effect
+Java uses all four. LLVM uses `bitset` and `aligned`.
 
-Each compiler's `origin/main` tree was given a lock that pins every wave 1 unit
-at its existing path. It was synced from this branch and measured with
-`atto-stdlib ratio`. In every backend, only comment lines changed (0
-non-comment lines), so adoption cannot change compiled behavior.
+### Measured effect of wave 1
 
-| Backend | Shared after wave 1 | Units pinned |
-| --- | ---: | ---: |
-| js | 82.7% | 31 |
-| cranelift | 81.3% | 32 |
-| forge | 81.2% | 36 |
-| wasm | 79.5% | 39 |
-| hdl | 68.3% | 20 |
-| rs | 65.0% | 29 |
-| net | 55.2% | 35 |
-| llvm | 50.2% | 41 |
-| java | 23.7% | 28 |
-
-Wave 1 alone puts eight of nine backends inside or above the 50–80% band.
+In December each compiler's tree was measured with the wave 1 files pinned at their
+existing paths. In every backend only comment lines changed, so adoption could not
+change compiled behavior. That put eight of nine compilers at 50% or more; Java was
+at 24%. Section 1 has the current numbers.
 
 ## 6. Gates and ratchet
 
@@ -349,14 +374,20 @@ In each compiler repository, once it adopts a lock:
 ```sh
 # CI checks out atto-common-source at the commit named in vendor/atto-stdlib/lock.json
 cargo run -q --manifest-path common/tools/atto-stdlib/Cargo.toml -- --compiler . check --upstream common
-cargo run -q --manifest-path common/tools/atto-stdlib/Cargo.toml -- --compiler . ratio --min <floor>
+cargo run -q --manifest-path common/tools/atto-stdlib/Cargo.toml -- --compiler . ratio
 ```
 
-**Ratchet:** a backend's `--min` floor is its last measured ratio, rounded down
-to 0.05. A pull request may raise the floor and may not lower it without a
-written reason in its description, for example a new backend-specific
-adapter. The target is a floor of at least 0.50 for every backend by the end
-of wave 3.
+Both run in the reusable workflow `shared-stdlib-admission.yml`.
+
+**Ratchet:** with the workflow input `compare_base: true`, CI measures the pull
+request and its base with the same tool and refuses a pull request that lowers the
+shared part of `core`, `alloc`, `std` or `actor`. No number has to be kept up to
+date by hand. It is on in Cranelift, Forge, HDL, Java and JS. LLVM, Rust, .NET and
+Wasm turn it on with their next pin update.
+
+**When a compiler refuses a shared file,** fix the compiler, or fix the shared file
+for everyone. Do not edit the pinned copy. If neither is possible yet, keep the old
+file as a variant and give the reason in the lock (`variant_reason`).
 
 Evidence boundary: pinning and the ratio establish **source provenance
 only**. A backend claims a unit only after it compiles, links and runs that

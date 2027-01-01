@@ -81,11 +81,12 @@
       "execution": "NOT_EXECUTED"
     },
     {
-      "path": "stdlib/alloc/env.atto",
-      "layer": "alloc",
+      "path": "stdlib/std/env.atto",
+      "layer": "std",
       "imports": [],
       "capabilities": [
-        "allocator"
+        "allocator",
+        "os.process"
       ],
       "execution": "NOT_EXECUTED"
     },
@@ -317,6 +318,15 @@
       "execution": "NOT_EXECUTED"
     },
     {
+      "path": "stdlib/core/counter_math.atto",
+      "layer": "core",
+      "imports": [],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
       "path": "stdlib/core/deploy_route.atto",
       "layer": "core",
       "imports": [],
@@ -389,6 +399,15 @@
       "execution": "NOT_EXECUTED"
     },
     {
+      "path": "stdlib/core/net/tcp_policy.atto",
+      "layer": "core",
+      "imports": [],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
       "path": "stdlib/core/num.atto",
       "layer": "core",
       "imports": [],
@@ -417,6 +436,24 @@
     },
     {
       "path": "stdlib/core/error.atto",
+      "layer": "core",
+      "imports": [],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/core/perf_policy.atto",
+      "layer": "core",
+      "imports": [],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/core/policy/sync.atto",
       "layer": "core",
       "imports": [],
       "capabilities": [
@@ -1495,6 +1532,17 @@
     },
     {
       "path": "stdlib/core/slice_edit.atto",
+      "layer": "core",
+      "imports": [
+        "stdlib/core/slice.atto"
+      ],
+      "capabilities": [
+        "pure"
+      ],
+      "execution": "NOT_EXECUTED"
+    },
+    {
+      "path": "stdlib/core/iter.atto",
       "layer": "core",
       "imports": [
         "stdlib/core/slice.atto"
