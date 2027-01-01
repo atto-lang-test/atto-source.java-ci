@@ -543,7 +543,7 @@ public final class OresEvalRootNode extends RootNode {
         }
         private static final ThreadLocal<RoutineFrameState> ACTIVE_ROUTINES = new ThreadLocal<>();
         /**
-         * Depth of synchronous lambda bodies on this thread. Such a body has no
+         * Depth of synchronous lambda and constructor bodies on this thread. Such a body has no
          * continuation, so a callee it needs a value from cannot hand back a
          * scheduled Future.
          */
