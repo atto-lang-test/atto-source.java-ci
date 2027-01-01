@@ -499,6 +499,26 @@ class NativeHttpTest {
         assertFalse(nestedLock.get());
     }
 
+    @org.junit.jupiter.api.Test
+    @org.junit.jupiter.api.Timeout(30)
+    void anActorTurnCanCheckThatAnotherActorHasRetired() throws Exception {
+        try (ActorRuntime runtime = new ActorRuntime()) {
+            ActorRuntime.ActorRef<String> worker = runtime.spawnShared(() -> (message, context) -> { });
+            assertFalse(worker.physicallyRetired());
+            worker.stop();
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+            var answer = new java.util.concurrent.CompletableFuture<Boolean>();
+            ActorRuntime.ActorRef<String> observer = runtime.spawnShared(() -> (message, context) -> {
+                try {
+                    assertThrows(SecurityException.class, () -> worker.awaitTermination(0, TimeUnit.NANOSECONDS));
+                    answer.complete(worker.physicallyRetired());
+                } catch (Throwable problem) { answer.completeExceptionally(problem); }
+            });
+            observer.send("check");
+            assertTrue(answer.get(5, TimeUnit.SECONDS));
+        }
+    }
+
     @org.junit.jupiter.api.RepeatedTest(5)
     @org.junit.jupiter.api.Timeout(30)
     void pooledActorsReuseMailboxWithoutRetainingExchangeAdmission() throws Exception {

@@ -5804,6 +5804,9 @@ public final class ActorRuntime implements AutoCloseable {
             return stream;
         }
 
+        /** Whether physical retirement is complete. Never blocks, so any thread may ask. */
+        boolean physicallyRetired() { return retirementBarrier.getCount() == 0; }
+
         public boolean awaitTermination(long timeout, TimeUnit unit)
                 throws InterruptedException {
             requireBlockingHostContext(
