@@ -17,7 +17,7 @@ import org.graalvm.polyglot.Source;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** int/bool source-actor state in the actor's own native heap (atto-spec ch. 27 section 1). */
+/** Source-actor state in the actor's own native heap (atto-spec ch. 27 section 1). */
 @Timeout(120)
 final class AttoActorStateFieldsTest {
     private static final Object UNSET = new Object();
@@ -87,22 +87,32 @@ final class AttoActorStateFieldsTest {
     }
 
     @Test
-    void widestLayoutUsesEveryBitmapBitAndWiderOnesStayManaged() {
+    void manyFieldsUseEveryBitmapBitAndASecondWord() {
         var charged = new AtomicLong();
         try (var arena = arena(4096, new AtomicBoolean(true), charged)) {
-            List<String> names = IntStream.range(0, 65).mapToObj(i -> "f" + i).toList();
-            List<Kind> kinds = names.stream().map(n -> Kind.INT).toList();
-            Map<String, Object> widest = AttoActorStateFields.create(
-                    contextWith(arena), names.subList(0, 64), kinds.subList(0, 64), UNSET);
-            assertInstanceOf(AttoActorStateFields.class, widest);
-            for (int i = 0; i < 64; i += 2) widest.put("f" + i, (long) i);
-            for (int i = 0; i < 64; i++) {
-                assertEquals(i % 2 == 0 ? (Object) (long) i : UNSET, widest.get("f" + i));
+            for (int count : new int[] {1, 63, 64, 65, 129}) {
+                List<String> names = IntStream.range(0, count).mapToObj(i -> "f" + i).toList();
+                var fields = (AttoActorStateFields) AttoActorStateFields.create(
+                        contextWith(arena), names, names.stream().map(n -> Kind.INT).toList(), UNSET);
+                assertEquals(8L * ((count + 63) / 64 + count), charged.get());
+                for (int i = 0; i < count; i += 2) fields.put("f" + i, (long) -i);
+                for (int i = 0; i < count; i++) {
+                    assertEquals(i % 2 == 0 ? (Object) (long) -i : UNSET, fields.get("f" + i), count + "/" + i);
+                }
+                fields.close();
+                assertEquals(0L, charged.get());
             }
+        }
+    }
+
+    @Test
+    void onlyAnActorWithoutHeapFieldsOrHeapKeepsAJavaMap() {
+        var charged = new AtomicLong();
+        try (var arena = arena(4096, new AtomicBoolean(true), charged)) {
+            assertInstanceOf(LinkedHashMap.class, AttoActorStateFields.create(
+                    contextWith(arena), List.of("a", "b"), List.of(Kind.OBJECT, Kind.OBJECT), UNSET));
             assertInstanceOf(LinkedHashMap.class,
-                    AttoActorStateFields.create(contextWith(arena), names, kinds, UNSET));
-            assertInstanceOf(LinkedHashMap.class,
-                    AttoActorStateFields.create(contextWith(arena), List.of("text"), null, UNSET));
+                    AttoActorStateFields.create(contextWith(arena), List.of(), List.of(), UNSET));
         }
         assertInstanceOf(LinkedHashMap.class, AttoActorStateFields.create(
                 contextWith(null), List.of("a"), List.of(Kind.INT), UNSET), "a host without actor heaps");
@@ -112,6 +122,53 @@ final class AttoActorStateFieldsTest {
                     "over the heap budget is refused, never moved to the managed heap");
         }
         assertEquals(0L, charged.get());
+    }
+
+    @Test
+    void textAndFloatsStayInTheHeapNextToAnObjectField() {
+        var charged = new AtomicLong();
+        var ownTurn = new AtomicBoolean(true);
+        try (var arena = arena(1 << 20, ownTurn, charged)) {
+            var fields = (AttoActorStateFields) AttoActorStateFields.create(contextWith(arena),
+                    List.of("name", "items", "ratio", "count"),
+                    List.of(Kind.TEXT, Kind.OBJECT, Kind.FLOAT, Kind.INT), UNSET);
+            assertEquals(32L, charged.get(), "an object field takes no heap word");
+            for (Object value : fields.values()) assertSame(UNSET, value);
+
+            for (String text : List.of("", "plain", "caf\u00e9", "\u4f60\u597d \ud83d\ude00", "\ud800 alone", "x".repeat(100_000), "")) {
+                fields.put("name", text);
+                assertEquals(text, fields.get("name"));
+            }
+            List<String> items = new ArrayList<>(List.of("one"));
+            fields.put("items", items);
+            assertSame(items, fields.get("items"), "an object field keeps its reference");
+            for (double number : new double[] {0.0, -0.0, 1.5, Double.MIN_VALUE, Double.NEGATIVE_INFINITY, Double.NaN}) {
+                fields.put("ratio", number);
+                assertEquals(number, fields.get("ratio"));
+            }
+            fields.put("count", 3L);
+            assertEquals(List.of("name", "items", "ratio", "count"), List.copyOf(fields.keySet()));
+            assertThrows(IllegalStateException.class, () -> fields.put("name", 1L));
+            assertThrows(IllegalStateException.class, () -> fields.put("ratio", 1L));
+            assertThrows(IllegalStateException.class, () -> fields.put("name", null));
+
+            long settled = charged.get();
+            long taken = arena.allocatedBytes();
+            for (int i = 0; i < 100_000; i++) fields.put("name", "message " + i);
+            assertEquals("message 99999", fields.get("name"));
+            assertEquals(settled, charged.get());
+            assertEquals(taken, arena.allocatedBytes(), "a rewritten text takes no new heap offsets");
+
+            assertThrows(IllegalArgumentException.class, () -> fields.put("name", "y".repeat(1 << 20)));
+            assertEquals("message 99999", fields.get("name"), "a refused text changes nothing");
+            ownTurn.set(false);
+            assertThrows(SecurityException.class, () -> fields.get("name"));
+            ownTurn.set(true);
+            fields.close();
+            assertEquals(0L, charged.get());
+            assertThrows(IllegalStateException.class, () -> fields.get("name"));
+            assertThrows(IllegalStateException.class, () -> fields.get("items"));
+        }
     }
 
     private static String counter(String fields, String output, int salt) {
@@ -174,6 +231,50 @@ final class AttoActorStateFieldsTest {
             ref.stop();
             assertTrue(ref.awaitTermination(10, TimeUnit.SECONDS));
             assertEquals(idle, actors.actorMemoryBytes(), "stopping refunds the state");
+        } finally {
+            stopAndClose(ref, context);
+        }
+    }
+
+    /** Text and float fields of a real actor are charged to its heap, and an upgrade carries the text. */
+    @Test
+    void guestTextStateLivesInTheHeapAndSurvivesAnUpgrade() throws Exception {
+        Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
+        ActorRuntime.ActorRef<Object> ref = null;
+        try {
+            String fields = "let int count;\n  let String name = \"caf\u00e9\";";
+            List<ActorRuntime.ActorCodeExecutor> code = new ArrayList<>();
+            ActorRuntime actors = link(context, code, counter(fields, "s.count + s.name.length", 0)
+                            .replace("s.count = s.count + mail.value + 0;",
+                                    "s.count = s.count + mail.value; s.name = s.name + \"!\";"),
+                    counter(fields, "s.count + s.name.length", 100),
+                    counter("let int count;\n  let double ratio = 1.5;\n  let String name = \"ab\";",
+                            "s.ratio == 1.5 && s.name == \"ab\" ? s.count : 0", 0));
+            long idle = actors.actorMemoryBytes();
+            ref = actors.spawnCodeActor(
+                    ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), code.get(0), "Counter");
+            ref.ready().get(10, TimeUnit.SECONDS);
+            assertEquals(idle + 40, actors.actorMemoryBytes(), "bitmap, count and name words, and 16 bytes of text");
+            ref.send(1L);
+            assertEquals(6L + 5, next(ref));
+            ref.send(1L);
+            assertEquals(7L + 6, next(ref));
+            ref.drain().get(10, TimeUnit.SECONDS);
+            upgrade(ref, code.get(1));
+            assertEquals(idle + 40, actors.actorMemoryBytes(), "the old text region is freed");
+            ref.send(1L);
+            assertEquals(108L + 6, next(ref), "the text is carried: caf\u00e9!!");
+            ref.drain().get(10, TimeUnit.SECONDS);
+            ref.stop();
+            assertTrue(ref.awaitTermination(10, TimeUnit.SECONDS));
+            assertEquals(idle, actors.actorMemoryBytes());
+
+            ref = actors.spawnCodeActor(
+                    ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), code.get(2), "Counter");
+            ref.ready().get(10, TimeUnit.SECONDS);
+            assertEquals(idle + 48, actors.actorMemoryBytes());
+            ref.send(4L);
+            assertEquals(9L, next(ref));
         } finally {
             stopAndClose(ref, context);
         }
