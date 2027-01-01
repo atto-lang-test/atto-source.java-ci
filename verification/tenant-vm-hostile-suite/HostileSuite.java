@@ -1,3 +1,5 @@
+import dev.atto.tenancy.BesideGuests;
+import dev.atto.tenancy.CoreScheduling;
 import dev.atto.tenancy.GuestTrust;
 import dev.atto.tenancy.TenantActor;
 import dev.atto.tenancy.TenantGuest;
@@ -116,6 +118,27 @@ public final class HostileSuite {
         }
     }
 
+    /** The core's own test shows that it works. Here, that the question and the answer get through. */
+    private void checkCoreScheduling(Path core) {
+        if (host.besideGuests() != BesideGuests.NOT_ASKED) fail("the host scheduled cores without being asked");
+        try (TenantVmHost possible = new TenantVmHost(core, 2, 1, CoreScheduling.IF_POSSIBLE)) {
+            BesideGuests beside = possible.besideGuests();
+            System.out.println("  beside a guest: " + beside);
+            if (beside == BesideGuests.UNAVAILABLE) {
+                expect("required core scheduling", IllegalStateException.class, () -> new TenantVmHost(core, 1, 1, CoreScheduling.REQUIRED));
+            } else {
+                try (TenantVmHost required = new TenantVmHost(core, 1, 1, CoreScheduling.REQUIRED)) {
+                    if (beside == BesideGuests.NOT_ASKED || required.besideGuests() != beside)
+                        fail("core scheduling: " + beside + " if possible, " + required.besideGuests() + " if required");
+                }
+            }
+            try (TenantVm vm = possible.open("alone", guest, Duration.ofSeconds(5)); TenantActor actor = vm.spawn(0)) {
+                Reply reply = turn(actor, 0, 5, 0);
+                if (reply.status != TenantVmStatus.OK || reply.value != 5) fail("no turn on a host that schedules cores");
+            }
+        }
+    }
+
     /** What the host library itself promises. */
     private void checkHost(Path core, Path guestFile, String digest) throws InterruptedException {
         Duration second = Duration.ofSeconds(1);
@@ -126,6 +149,8 @@ public final class HostileSuite {
         refused(TenantVmStatus.INVALID_ARGUMENT, () -> host.open("a b", guest, second));
         expect("no deadline", IllegalArgumentException.class, () -> host.open("a", guest, Duration.ZERO));
         expect("a second core", IllegalStateException.class, () -> new TenantVmHost(Path.of(core + "2"), 1, 1));
+
+        checkCoreScheduling(core);
 
         // Closing a tenant ends it, also while an actor is still held.
         TenantVm vm = host.open("closed", guest, Duration.ofSeconds(30));
