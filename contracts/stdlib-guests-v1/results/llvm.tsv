@@ -76,7 +76,7 @@ core/math	pass		89d4f17b54183cf5	00a2dcdecd6de2cc
 core/measure	rejected	oreslang-llvmc: expected '->' at byte 3569 [file: main.atto]	103739578d68604d	cf965f373d98de2f
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
 core/net/udp	pass		752c195823018a5b	2ee73c748122a3c0
-core/num	pass		9ae24c59157afca6	13057e3e6e8e722b
+core/num	pass		0a1bbbeb98b7e2cb	63c89852758b68c4
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
 core/ordering	rejected	oreslang-llvmc: expected 'as' at byte 494 [file: main.atto]	612fd8fe9c5edad0	6690bad1aee5586f
 core/perf_ids	pass		059e0fdd2c874f44	dbd914f55c74e444

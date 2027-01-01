@@ -86,7 +86,7 @@ core/measure	pass		103739578d68604d	cf965f373d98de2f
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
 core/net/tcp_policy	pass		fbb6bef8bd582456	7551c5f6584dd371
 core/net/udp	pass		f0f8494967855c0c	ef177701de51e539
-core/num	pass		d3952377db8a9f29	1b6b159d69318731
+core/num	pass		0a1bbbeb98b7e2cb	63c89852758b68c4
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
 core/ordering	pass		612fd8fe9c5edad0	38fe58df22a2b565
 core/perf_ids	pass		059e0fdd2c874f44	dbd914f55c74e444
