@@ -1,13 +1,20 @@
 package dev.oreslang.runtime;
 
+import dev.oreslang.runtime.deploy.AttoDeployEndpointV1;
+
+import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -16,6 +23,10 @@ import java.util.concurrent.TimeUnit;
  * Its caller thread drains bounded stdout records; no dedicated output
  * thread or guest interpreter is created here. HTTP transport is the
  * existing NativeHttp provider, with a separately authenticated listener.
+ *
+ * <p>With {@code --actor-control-service=NAME} or {@code --actor-control-socket=PATH}
+ * the caller thread also serves {@code atto-deploy}, which can then change the
+ * code of the program's worker pools while they run.</p>
  */
 public final class CompiledHttpGuest {
     @FunctionalInterface
@@ -63,6 +74,62 @@ public final class CompiledHttpGuest {
         actors = Map.copyOf(registered);
     }
 
+    /** Serves atto-deploy between two lines of output. Each worker pool is a cohort with the name of its actor. */
+    private static final class Control implements AutoCloseable {
+        private static final String SOCKET = "--actor-control-socket=", SERVICE = "--actor-control-service=";
+        private static final Duration DRAIN = Duration.ofSeconds(5);
+        private static final long PAUSE_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
+
+        private final AttoDeployEndpointV1 endpoint;
+        private final NativeHttp http;
+        private final SharedCodeImageStore images;
+        private final Queue<NativeHttp.Handler> opened = new ConcurrentLinkedQueue<>();
+        private long last = System.nanoTime() - PAUSE_NANOS;
+        private boolean broken;
+
+        private Control(AttoDeployEndpointV1 endpoint, NativeHttp http, SharedCodeImageStore images) {
+            this.endpoint = endpoint;
+            this.http = http;
+            this.images = images;
+            http.poolOpened = opened::add;
+        }
+
+        static boolean isOption(String argument) { return argument.startsWith(SOCKET) || argument.startsWith(SERVICE); }
+
+        /** Before any actor runs, so that a program that was asked to listen for an operator does, or does not start. */
+        static Control open(List<String> options, NativeHttp http, SharedCodeImageStore images) throws IOException {
+            if (options.isEmpty()) return null;
+            if (options.size() > 1) throw new IllegalArgumentException("a program has one actor control socket");
+            String option = options.getFirst(), value = option.substring(option.indexOf('=') + 1);
+            return new Control(option.startsWith(SOCKET) ? AttoDeployEndpointV1.open(Path.of(value))
+                    : AttoDeployEndpointV1.openService(value), http, images);
+        }
+
+        /** Returns soon. Does nothing if it was called a moment ago, so that it does not slow output down. */
+        void poll() {
+            if (broken || System.nanoTime() - last < PAUSE_NANOS) return;
+            for (NativeHttp.Handler pool; (pool = opened.poll()) != null; ) offer(pool);
+            try {
+                endpoint.poll(0);
+            } catch (IOException | RuntimeException failure) {
+                broken = true; // the program itself goes on
+                System.err.println("actor control stopped: " + failure);
+            }
+            last = System.nanoTime();
+        }
+
+        private void offer(NativeHttp.Handler pool) {
+            String type = pool.actorType(), name = type.substring(type.lastIndexOf('.') + 1);
+            var target = new AttoPoolDeployTargetV1(http, pool, images, DRAIN);
+            for (int at = 1; at <= AttoDeployEndpointV1.MAXIMUM_TARGETS; at++) {
+                if (endpoint.add(at == 1 ? name : name + "-" + at, type, target)) return;
+            }
+            System.err.println("actor control cannot offer another pool of " + type);
+        }
+
+        @Override public void close() throws IOException { endpoint.close(); }
+    }
+
     /** The supplied launcher options grant listener authority, never guest I/O arguments. */
     static RuntimePermissions listenerPermissions(String[] arguments) {
         RuntimePermissions.Builder permissions = new RuntimePermissions.Builder();
@@ -93,7 +160,9 @@ public final class CompiledHttpGuest {
                    PrintStream stdout) throws Exception {
         Objects.requireNonNull(factory);
         Objects.requireNonNull(stdout);
-        RuntimePermissions permissions = listenerPermissions(arguments);
+        List<String> control = new ArrayList<>(), grants = new ArrayList<>();
+        for (String argument : arguments) (Control.isOption(argument) ? control : grants).add(argument);
+        RuntimePermissions permissions = listenerPermissions(grants.toArray(String[]::new));
         // The closed source root can use stdout, spawn its compiled actors
         // and listen under the separately checked exact operator scope. No
         // host interop, filesystem, process-run, or outbound connect bridge.
@@ -108,7 +177,8 @@ public final class CompiledHttpGuest {
                  OresVM vm = layout == null ? OresVM.create(Runnable::run) : OresVM.createCompiled(layout, receipt)) {
             ActorRuntime actors = vm.createActorRuntime(policy, layout == null ? ActorRuntime.DispatcherConfig.defaults() : layout.actorConfig(),
                     ActorRuntime.TurnExecutor.direct());
-            try (NativeHttp transport = new NativeHttp(actors, permissions, vm)) {
+            try (NativeHttp transport = new NativeHttp(actors, permissions, vm);
+                 Control operator = Control.open(control, transport, images)) {
                 CompiledHttpGuest host = new CompiledHttpGuest(vm.rootScheduler(), transport, images,
                         List.copyOf(descriptors));
                 TaskScope scope = vm.rootScheduler().newTaskScope();
@@ -117,6 +187,7 @@ public final class CompiledHttpGuest {
                 try {
                     while (!root.getDone().isDone() || !host.output.isEmpty()) {
                         OutputLine line = host.output.poll(25, TimeUnit.MILLISECONDS);
+                        if (operator != null) operator.poll();
                         if (line == null) continue;
                         stdout.println(line.text());
                         if (stdout.checkError()) {
