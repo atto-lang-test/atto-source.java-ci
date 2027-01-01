@@ -52,7 +52,9 @@ function compilePureModule(input, api, moduleName) {
   const code = input.replace(/\/\/[^\n]*/g, "");
   // Shared sources wrap their functions in one module and indent them.
   const wrapped = new RegExp("^\\s*define module " + moduleName + " as\\n([\\s\\S]*)^end\\s*$", "m").exec(code);
-  const withoutComments = wrapped ? wrapped[1].replace(/^  /gm, "") : code;
+  const plain = wrapped ? wrapped[1].replace(/^  /gm, "") : code;
+  // Spread a function that is written on one line over three.
+  const withoutComments = plain.replace(/^(pub fnc .*\{) (.*) \}$/gm, "$1\n  $2\n}");
   assert.doesNotMatch(withoutComments, /\b(?:import|new|await|throw|rt|ffi|asm|class)\b|java:|csharp:|do-java/,
     "no host or privileged authority in " + moduleName);
   const pattern = /^pub fnc ([a-z_][a-z0-9_]*)\(([\s\S]*?)\): (int|bool) \{([\s\S]*?)^\}/gm;
@@ -74,7 +76,9 @@ function compilePureModule(input, api, moduleName) {
     });
     if (!extra.includes(name)) assert.deepEqual([...params.map(p => p.type), returns], api[name],
       moduleName + "." + name + " public signature drift");
-    const body = rawBody.replace(/if\s+([\s\S]*?)\s+(?:then|do)\s+return\s+([^;]+);\s*fi/g,
+    const body = rawBody
+      .replace(/Integer\.rem\(([a-z_0-9]+), ([0-9]+)\)/g, "($1 % $2)")
+      .replace(/if\s+([\s\S]*?)\s+(?:then|do)\s+return\s+([^;]+);\s*fi/g,
       (_, condition, result) => "if (" + condition.trim() + ") return " + result.trim() + ";");
     assert.doesNotMatch(body, /\b(?:then|fi|while|for|do|function|let|const)\b|[{}]/,
       name + " outside supported source-only interpreter subset");
@@ -136,8 +140,8 @@ test("five negative admission mutations fail closed", () => {
     alter("sync", "return released >= 1 && released <= capacity - available;",
       "return released >= 0 && released <= capacity - available;"));
   assertMutantRejected("sample bit inversion",
-    alter("telemetry", "return flags >= 0 && flags <= 255 && flags % 2 == 1;",
-      "return flags >= 0 && flags <= 255 && flags % 2 == 0;"));
+    alter("telemetry", "Integer.rem(flags, 2) == 1;",
+      "Integer.rem(flags, 2) == 0;"));
   assertMutantRejected("injected host code",
     alter("telemetry", "pub fnc sampled_flag", "java:evil\npub fnc sampled_flag"));
 });
