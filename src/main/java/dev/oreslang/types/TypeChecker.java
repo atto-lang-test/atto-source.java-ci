@@ -5919,15 +5919,10 @@ public final class TypeChecker {
                 case "+" -> isStringLike(left) && isStringLike(right) ? Primitive.STRING : numericJoin(left, right, "+");
                 case "-", "*", "%" -> numericJoin(left, right, binary.operator());
                 case "/" -> {
+                    // Two integers of any width give a double (atto-spec
+                    // decisions/2026-12-31-int-division.md and -sized-integer-division.md).
                     Type result = numericJoin(left, right, "/");
-                    if (result != Primitive.INT) yield result;
-                    // int / int is a double (atto-spec decisions/2026-12-31-int-division.md).
-                    // Sized integers keep whole-number division until S-71 is decided.
-                    if (checkedI64Arithmetic && dividesSizedIntegers(binary, env)) {
-                        dev.oreslang.ast.SizedIntegerDivisionsV1.mark(binary);
-                        yield Primitive.INT;
-                    }
-                    yield Primitive.FLOAT;
+                    yield result == Primitive.INT ? Primitive.FLOAT : result;
                 }
                 default -> Unknown.INSTANCE;
             };
@@ -11014,6 +11009,15 @@ public final class TypeChecker {
             requireInteger(
                     deref(typeOf(argument, env, generics, self)),
                     owner + "." + name + " argument " + (i + 1));
+        }
+        if (name.equals("div_trunc")) {
+            Ast.Expr dividend = call.arguments().get(0), divisor = call.arguments().get(1);
+            String left = strictNumericSource(dividend, env), right = strictNumericSource(divisor, env);
+            if (left != null && right != null && contextualIntegerLiteral(dividend) == null
+                    && contextualIntegerLiteral(divisor) == null && !sameIntegerWidth(left, right)) {
+                throw new IllegalArgumentException(owner + ".div_trunc requires two values of one integer type, found "
+                        + left + " and " + right);
+            }
         }
         return Primitive.INT;
     }
@@ -16668,15 +16672,6 @@ public final class TypeChecker {
     }
 
     /** One proven sized operand is enough: both sides have the same type. */
-    private boolean dividesSizedIntegers(Ast.BinaryExpr division, Env env) {
-        for (Ast.Expr operand : List.of(division.left(), division.right())) {
-            String width = strictNumericSource(operand, env);
-            if (width != null && (width.equals("uint") || width.equals("bigint")
-                    || width.matches("[iu](8|16|32|64)"))) return true;
-        }
-        return false;
-    }
-
     private String strictNumericSource(Ast.Expr expr, Env env) {
         if (closedAotNominals && expr instanceof Ast.RuntimeCallExpr transfer
                 && transfer.operation().equals("$binding_transfer") && transfer.arguments().size() == 1) {
@@ -16774,7 +16769,9 @@ public final class TypeChecker {
             String left = strictNumericSource(arithmetic.left(), env);
             String right = strictNumericSource(arithmetic.right(), env);
             if (arithmetic.operator().equals("/")
-                    && "int".equals(left) && "int".equals(right)) return "float";
+                    && commonIntegerWidth(arithmetic.left(), left, arithmetic.right(), right) != null) {
+                return "float";
+            }
             // The primitive matrix admits checked literal factors. Keep additive
             // source-width requirements, including desugared increment, intact.
             if (checkedI32LiteralOperands && arithmetic.operator().equals("*")
@@ -16793,7 +16790,12 @@ public final class TypeChecker {
         if (expr instanceof Ast.CallExpr call && !call.typeArgumentsPresent()
                 && call.arguments().size() == 2) {
             String intrinsic = integerIntrinsicName(call, env);
-            if (("rem".equals(intrinsic) || "mod".equals(intrinsic) || "div_trunc".equals(intrinsic))
+            if ("div_trunc".equals(intrinsic)) {
+                Ast.Expr dividend = call.arguments().get(0), divisor = call.arguments().get(1);
+                return commonIntegerWidth(dividend, strictNumericSource(dividend, env),
+                        divisor, strictNumericSource(divisor, env));
+            }
+            if (("rem".equals(intrinsic) || "mod".equals(intrinsic))
                     && "int".equals(strictNumericSource(call.arguments().get(0), env))
                     && "int".equals(strictNumericSource(call.arguments().get(1), env))) {
                 return "int";
@@ -16805,6 +16807,38 @@ public final class TypeChecker {
         // Unknown / polymorphic / effectful scalar origins cannot prove width
         // merely because the erased type checker currently says INT or FLOAT.
         return null;
+    }
+
+    /** The one integer type of two operands, where a literal takes the other operand's type; else null. */
+    private static String commonIntegerWidth(Ast.Expr left, String leftWidth, Ast.Expr right, String rightWidth) {
+        if (!INTEGER_WIDTHS.contains(leftWidth == null ? "" : leftWidth)
+                || !INTEGER_WIDTHS.contains(rightWidth == null ? "" : rightWidth)) return null;
+        if (sameIntegerWidth(leftWidth, rightWidth)) return leftWidth;
+        Long literal = contextualIntegerLiteral(right);
+        if (literal != null && integerFits(leftWidth, literal)) return leftWidth;
+        literal = contextualIntegerLiteral(left);
+        return literal != null && integerFits(rightWidth, literal) ? rightWidth : null;
+    }
+
+    private static final Set<String> INTEGER_WIDTHS = Set.of(
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "int", "uint", "bigint");
+
+    /** `int` and `i64` are one type. */
+    private static boolean sameIntegerWidth(String left, String right) {
+        return left.equals(right) || Set.of("int", "i64").containsAll(List.of(left, right));
+    }
+
+    private static boolean integerFits(String width, long n) {
+        return switch (width) {
+            case "i8" -> n >= Byte.MIN_VALUE && n <= Byte.MAX_VALUE;
+            case "i16" -> n >= Short.MIN_VALUE && n <= Short.MAX_VALUE;
+            case "i32" -> n >= Integer.MIN_VALUE && n <= Integer.MAX_VALUE;
+            case "u8" -> n >= 0 && n <= 0xffL;
+            case "u16" -> n >= 0 && n <= 0xffffL;
+            case "u32" -> n >= 0 && n <= 0xffffffffL;
+            case "u64", "uint" -> n >= 0;
+            default -> true; // i64 / int / bigint, limited to parsed Long literals
+        };
     }
 
     private Ast.TypeRef strictDirectCallReturnRef(Ast.CallExpr call, Env env) {
@@ -16852,21 +16886,9 @@ public final class TypeChecker {
         String expected = strictNumericName(expectedType);
         if (expected == null) return;
         Long integerLiteral = contextualIntegerLiteral(value);
-        if (integerLiteral != null
-                && Set.of("i8", "i16", "i32", "i64", "u8", "u16",
-                        "u32", "u64", "int", "uint", "bigint").contains(expected)) {
+        if (integerLiteral != null && INTEGER_WIDTHS.contains(expected)) {
             long n = integerLiteral;
-            boolean inRange = switch (expected) {
-                case "i8" -> n >= Byte.MIN_VALUE && n <= Byte.MAX_VALUE;
-                case "i16" -> n >= Short.MIN_VALUE && n <= Short.MAX_VALUE;
-                case "i32" -> n >= Integer.MIN_VALUE && n <= Integer.MAX_VALUE;
-                case "u8" -> n >= 0 && n <= 0xffL;
-                case "u16" -> n >= 0 && n <= 0xffffL;
-                case "u32" -> n >= 0 && n <= 0xffffffffL;
-                case "u64", "uint" -> n >= 0;
-                default -> true; // i64 / int / bigint, limited to parsed Long literals
-            };
-            if (inRange) return;
+            if (integerFits(expected, n)) return;
             throw new IllegalArgumentException(
                     "ATTO_STRICT_NUMERIC_LITERAL_OUT_OF_RANGE: "
                     + n + " does not fit " + expected + " in " + where);
