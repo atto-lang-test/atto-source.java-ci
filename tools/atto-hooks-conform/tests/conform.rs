@@ -157,9 +157,12 @@ fn rs_manifest_covers_error_hooks_but_has_no_actor_event_probe() {
 
 #[test]
 fn java_manifest_declares_partial_index_and_coverage_without_error_hooks() {
-    // Real `--instrument-capabilities` output of atto-source.java (#3937, #3956).
-    let (r, ok) = check_capabilities(&json("java-capabilities.json"));
+    // Real `--instrument-capabilities` output of atto-source.java (#3937, #3956, #4115).
+    let m = json("java-capabilities.json");
+    let (r, ok) = check_capabilities(&m);
     assert!(ok, "{r:#}");
+    // The direct compiler and the evaluator are separate coverage profiles.
+    assert_eq!(m["tools"]["coverage"]["modes"], serde_json::json!(["aot", "jit"]));
     assert_eq!(r["tools"]["index"]["manifest_supports"], "L1");
     assert_eq!(r["tools"]["coverage"]["manifest_supports"], "L1");
     for t in ["profiler", "debugger", "tracer"] {
