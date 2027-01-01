@@ -7,6 +7,7 @@ stdlib/actor/policy.atto	actor	-	actors
 stdlib/alloc/allocator.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/arc.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/arena.atto	alloc	module_imports	general
+stdlib/alloc/bitset.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/bounds.atto	alloc	-	general
 stdlib/alloc/box.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/byte_array.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
@@ -16,12 +17,16 @@ stdlib/alloc/dense_index.atto	alloc	-	general
 stdlib/alloc/deque.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/drop.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/env.atto	alloc	-	general
+stdlib/alloc/heap.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/incremental/zset_int.atto	alloc	module_imports,int64_exact,collections_closures	advanced_compute
 stdlib/alloc/io_copy.atto	alloc	classes,mutable_receivers,module_imports	general
 stdlib/alloc/layout_policy.atto	alloc	int64_exact	general
 stdlib/alloc/linked_list.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
+stdlib/alloc/map.atto	alloc	classes,mutable_receivers,collections_closures	general
+stdlib/alloc/net/http.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/net/udp_stream_budget.atto	alloc	classes	general
 stdlib/alloc/option_with.atto	alloc	collections_closures	general
+stdlib/alloc/path_lexical.atto	alloc	classes,collections_closures	general
 stdlib/alloc/perf_trace_buffer.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/policy/arena_lifecycle.atto	alloc	-	general
 stdlib/alloc/policy/vec.atto	alloc	classes,mutable_receivers,collections_closures	general
@@ -41,6 +46,7 @@ stdlib/alloc/text_convert.atto	alloc	int64_exact	general
 stdlib/alloc/text_fmt.atto	alloc	int64_exact,collections_closures	general
 stdlib/alloc/vec.atto	alloc	-	general
 stdlib/alloc/weak.atto	alloc	classes	general
+stdlib/core/aligned.atto	core	int64_exact	general
 stdlib/core/arena_plan.atto	core	-	general
 stdlib/core/ascii.atto	core	-	general
 stdlib/core/atomic.atto	core	-	general
