@@ -309,8 +309,8 @@ final class StrictIntegerArithmeticTest {
         Path entry = temp.resolve("to-float.ores");
         Files.writeString(entry, """
                 pub routine main(): void {
-                  val float exactly = Integer.toFloatExact(42);
-                  val float min = Integer.toFloatExact(-9223372036854775808);
+                  val float exactly = Integer.to_float_exact(42);
+                  val float min = Integer.to_float_exact(-9223372036854775808);
                   stdio.println(exactly);
                   return;
                 }
@@ -319,7 +319,7 @@ final class StrictIntegerArithmeticTest {
         Path invalid = temp.resolve("to-float-lossy.ores");
         Files.writeString(invalid, """
                 pub routine main(): void {
-                  val float wrong = Integer.toFloatExact(9007199254740993);
+                  val float wrong = Integer.to_float_exact(9007199254740993);
                   return;
                 }
                 """);
