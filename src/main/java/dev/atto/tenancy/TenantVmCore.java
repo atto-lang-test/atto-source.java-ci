@@ -15,9 +15,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
-/** {@code TenantVmCApi.h}, version 8. */
+/** {@code TenantVmCApi.h}, version 9. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 8;
+    private static final int REQUIRED_API_VERSION = 9;
     private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80, UPGRADE_BYTES = 32; // OresVmCLimits, OresVmCUsage, AttoVmCUpgrade
     private static TenantVmCore current;
 
@@ -29,6 +29,7 @@ final class TenantVmCore {
     private final MethodHandle defaultLimits, usage, upgrade;
     private final MethodHandle typesRead, typesFree, toFrame, toFrameWith, fromFrame;
     private final MethodHandle waitIdle, filesNew, filesFree, filesOpen, httpHasTls, httpNew, httpFree, httpOpen;
+    private final MethodHandle deployNew, deployFree, deployOffer, deployOpen, deployPoll, deployStarted;
 
     /** One process has one core, because the core owns the process's fault handlers. */
     static synchronized TenantVmCore use(Path path) {
@@ -88,6 +89,12 @@ final class TenantVmCore {
         httpFree = bind("http_free", FunctionDescriptor.ofVoid(ADDRESS));
         httpOpen = bind("http_open", open);
         upgrade = link("atto_vm_c_upgrade", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS));
+        deployNew = link("atto_vm_c_deploy_new", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
+        deployFree = link("atto_vm_c_deploy_free", FunctionDescriptor.ofVoid(ADDRESS));
+        deployOffer = link("atto_vm_c_deploy_offer", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
+        deployOpen = link("atto_vm_c_deploy_open", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS));
+        deployPoll = link("atto_vm_c_deploy_poll", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        deployStarted = link("atto_vm_c_deploy_started", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     }
 
     private MethodHandle bind(String name, FunctionDescriptor type) {
@@ -440,6 +447,84 @@ final class TenantVmCore {
         } finally {
             types.release();
             service.release();
+        }
+    }
+
+    /** {@code texts} are those of {@code AttoVmCDeployOptions}, and a null is a NULL. */
+    Handle deployNew(Handle host, String socket, String service, String store, String build, TenantVmStatus[] status) {
+        String[] texts = {socket, service, store, build};
+        refuseNul(texts);
+        host.acquire(); // for the endpoint
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment code = arena.allocate(JAVA_INT), why = arena.allocate(WHY_CAPACITY), options = arena.allocate(ADDRESS, texts.length);
+            for (int i = 0; i < texts.length; ++i) if (texts[i] != null) options.setAtIndex(ADDRESS, i, arena.allocateFrom(texts[i]));
+            Handle deploy = own((MemorySegment) deployNew.invokeExact(host.raw, options, code, why, WHY_CAPACITY), host, deployFree);
+            status[0] = TenantVmStatus.of(code.get(JAVA_INT, 0));
+            return deploy == null ? refused(why) : deploy;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        }
+    }
+
+    /** What the core warns about, or null. */
+    String deployOffer(Handle deploy, String name, Handle builtIn) {
+        refuseNul(name);
+        deploy.acquire();
+        try {
+            builtIn.acquire();
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment why = arena.allocate(WHY_CAPACITY);
+                TenantVmStatus status = TenantVmStatus.of(
+                        (int) deployOffer.invokeExact(deploy.raw, arena.allocateFrom(name), builtIn.raw, why, WHY_CAPACITY));
+                if (status == TenantVmStatus.OK) return why.get(JAVA_BYTE, 0) == 0 ? null : why.getString(0);
+                refused(why);
+                throw new TenantVmException("cannot offer " + name, status);
+            } finally {
+                builtIn.release();
+            }
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            deploy.release();
+        }
+    }
+
+    Handle deployOpen(Handle deploy, String name, String tenant, TenantLimits limits, TenantVmStatus[] status) {
+        refuseNul(name, tenant);
+        deploy.acquire();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment code = arena.allocate(JAVA_INT), program = arena.allocateFrom(name), id = arena.allocateFrom(tenant);
+            Handle host = deploy.root().acquire(); // for the new tenant
+            MemorySegment vm = (MemorySegment) deployOpen.invokeExact(deploy.raw, program, id, copy(limits, arena), code);
+            status[0] = TenantVmStatus.of(code.get(JAVA_INT, 0));
+            return own(vm, host, vmFree);
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            deploy.release();
+        }
+    }
+
+    /** False if the socket failed. */
+    boolean deployPoll(Handle deploy, int timeoutMs) {
+        deploy.acquire();
+        try {
+            return (int) deployPoll.invokeExact(deploy.raw, timeoutMs) >= 0;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            deploy.release();
+        }
+    }
+
+    boolean deployStarted(Handle deploy) {
+        deploy.acquire();
+        try {
+            return TenantVmStatus.of((int) deployStarted.invokeExact(deploy.raw)) == TenantVmStatus.OK;
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            deploy.release();
         }
     }
 
