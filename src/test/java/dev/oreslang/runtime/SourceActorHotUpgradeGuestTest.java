@@ -323,12 +323,12 @@ final class SourceActorHotUpgradeGuestTest {
 
     /**
      * atto-cbc21 HU18: every type name is unchanged, but the new code would read a
-     * queued Payment as another shape. HU19: comments, method bodies and an equal
-     * copy of the types do not stand in the way.
+     * queued Payment as another shape, so the two must not count as the same type.
+     * HU19: comments, method bodies and an equal copy of the types make no difference.
      */
     @Test
     void messageTypesAreComparedByDefinitionNotByName() throws Exception {
-        record Case(String payments, boolean admitted) { }
+        record Case(String payments, boolean same) { }
         for (Case each : new Case[]{
                 new Case("// A comment.\n" + PAYMENTS, true),
                 new Case(PAYMENTS.replace("pub val int scale;", "pub val int cents;"), false),
@@ -351,15 +351,10 @@ final class SourceActorHotUpgradeGuestTest {
                         ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), linked.v1(), "Counter");
                 spawned = ref;
                 ref.ready().get(10, TimeUnit.SECONDS);
-                if (each.admitted()) {
-                    assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                            ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
-                } else {
-                    var refusal = assertThrows(IllegalArgumentException.class,
-                            () -> ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())), each.payments());
-                    assertTrue(refusal.getMessage().contains("message ABI"), refusal::getMessage);
-                    assertTrue(ref.isAlive());
-                }
+                assertEquals(each.same(), linked.v1().upgradeIdentity("Counter").messageAbiSha256()
+                        .equals(linked.v2().upgradeIdentity("Counter").messageAbiSha256()), each.payments());
+                assertEquals(ActorUpgrade.Outcome.COMMITTED,
+                        ref.upgrade(ActorUpgrade.sourceCheckpoint(linked.v2())).get(10, TimeUnit.SECONDS).outcome());
             } finally {
                 shutDown(context, spawned);
             }

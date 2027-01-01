@@ -30,7 +30,12 @@ public final class IsolateSuite {
             int result = HostileSuite.runAll(new String[] {library, CTypeConversion.toJavaString(guest),
                     CTypeConversion.toJavaString(digest), CTypeConversion.toJavaString(cases)});
             if (result != 0 || folder.isEmpty()) return result;
-            return AttoSuite.runAll(new String[] {library, folder, CTypeConversion.toJavaString(actorCases)});
+            result = AttoSuite.runAll(new String[] {library, folder, CTypeConversion.toJavaString(actorCases)});
+            FilesSuite.runAll(Path.of(library), Path.of(folder));
+            HttpSuite.runAll(Path.of(library), Path.of(folder));
+            UpgradeSuite.main(new String[] {library, folder});
+            DeploySuite.main(new String[] {library, folder});
+            return result;
         } catch (Throwable thrown) {
             thrown.printStackTrace();
             return 3;
@@ -102,6 +107,12 @@ public final class IsolateSuite {
         // The first isolate still works after the others are gone.
         if (HostileSuite.runAll(new String[] {args[1], args[2], args[3], args[4]}) != 0) bad.incrementAndGet();
         if (actors && AttoSuite.runAll(new String[] {args[1], args[5], args[6]}) != 0) bad.incrementAndGet();
+        if (actors) {
+            FilesSuite.runAll(Path.of(args[1]), Path.of(args[5]));
+            HttpSuite.runAll(Path.of(args[1]), Path.of(args[5]));
+            UpgradeSuite.main(new String[] {args[1], args[5]});
+            DeploySuite.main(new String[] {args[1], args[5]});
+        }
         System.out.println(bad.get() == 0 ? "ISOLATE_SUITE_PASS: " + count + " isolates" : "ISOLATE_SUITE_FAIL: " + bad);
         System.exit(bad.get() == 0 ? 0 : 1);
     }

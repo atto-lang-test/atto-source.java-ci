@@ -352,12 +352,17 @@ final class AttoActorMigrationBlockTest {
     void blocksRefuseWhatIsNotAnEnumValue() {
         String block = "upgrade from (Level level, int count) as |old, s| -> {";
         assertTrue(MOOD_ACTOR.contains(block));
-        String helper = "define class Box as\n  pub static fnc make(int by): Mood { return Mood.Calm; }\nend\n";
+        String helper = "define class Box as\n  pub static fnc make(int by): Mood { return Mood.Calm; }\n"
+                + "  pub static susp fnc later(int by): Mood { return Mood.Calm; }\nend\n";
         for (String[] bad : new String[][]{
                 {"s.mood = Box.make(old.count); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
                 {"s.mood = match old.level over on Level.Low -> Mood.Calm end; }", "Level"},
                 {"s.mood = match old.level over on _ -> Box.make(1) end; }", "E_UPGRADE_MIGRATE_IMPURE"},
                 {"s.mood = match old.level over on _ -> s.mood end; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                // A block runs between two turns, so nothing in it may wait.
+                {"s.mood = await Box.later(old.count); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"s.mood = match old.level over on _ -> await Box.later(1) end; }", "E_UPGRADE_MIGRATE_IMPURE"},
+                {"await sleep(1ms); drop! old.level; }", "E_UPGRADE_MIGRATE_IMPURE"},
                 {"s.mood = old.level; }", "migration of actor field 'mood'"},
                 {"drop! old.level; }", "E_UPGRADE_FIELD_UNSOURCED"},
         }) {
@@ -607,7 +612,7 @@ final class AttoActorMigrationBlockTest {
                 }
             }
         }
-        assertEquals(17, files);
+        assertEquals(18, files);
         assertEquals(List.of(), problems);
     }
 

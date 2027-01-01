@@ -3490,6 +3490,25 @@ public final class Parser {
         }
     }
 
+    /** Takes an operator word. Call it only where an infix operator can stand. */
+    private boolean matchOperatorWord(String word) {
+        if (!isContextualIdentifier(word)) return false;
+        advance();
+        return true;
+    }
+
+    /** Whether `not` at the cursor is the operator word rather than a name. */
+    private boolean isNotOperator() {
+        if (!isContextualIdentifier("not") || current + 1 >= tokens.size()) return false;
+        Token next = tokens.get(current + 1);
+        return switch (next.type()) {
+            case LPAREN, BANG, UNICODE_NOT, TRUE, FALSE, SELF, AWAIT, TRAP -> true;
+            case IDENT -> !java.util.Set.of("and", "or", "xor", "eq", "neq", "is", "as", "in")
+                    .contains(next.lexeme());
+            default -> false;
+        };
+    }
+
     private boolean isContextualIdentifier(String lexeme) {
         return check(IDENT) && peek().lexeme().equals(lexeme);
     }
@@ -6451,12 +6470,13 @@ public final class Parser {
 
     /**
      * `mut T x` is an exclusive loan unless the body gives the value away with
-     * `return x` or `take! x`. Then the parameter owns it, and calls must give it up.
+     * `return x` or `take! x`, or keeps an HTTP exchange through its response. Then
+     * the parameter owns it, and calls must give it up.
      */
     private static List<Ast.Param> settleMutParameters(List<Ast.Param> params, List<Ast.Stmt> body) {
         if (params.stream().noneMatch(p -> p.receives() != null && p.type().isBorrow())) return params;
         return params.stream().map(p -> p.receives() != null && p.type().isBorrow()
-                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p.name())
+                        && dev.oreslang.types.OwnershipChecker.givesAway(body, p)
                 ? new Ast.Param(p.type().borrowedTarget(), p.name(), false, false, false, p.receives()) : p).toList();
     }
 
@@ -6527,6 +6547,14 @@ public final class Parser {
     }
 
     private Ast.TypeRef parseTypeAtom() {
+        if (match(SUSPENDS)) {
+            Token marker = previous();
+            Ast.TypeRef function = parseTypeAtom();
+            if (!function.name().equals("Fnc")) {
+                throw error(marker, "'susp' in a type belongs to a function type, such as susp fnc(int) => int");
+            }
+            return Ast.TypeRef.suspending(function);
+        }
         if (check(FNC) && checkNext(LPAREN)) {
             // `fnc(A, B) => R` and `fnc(A, B) -> R` are the same type as `(A, B) => R`.
             advance();
@@ -8692,22 +8720,12 @@ public final class Parser {
             advance(); // <
             advance(); // -
             Ast.Expr rhs = parseExpression();
-            if (target instanceof Ast.MemberExpr) {
-                // `set place <- value` on a field is simple reassignment
-                // (atto-spec spec/27-optional-and-named-arguments.md): it
-                // lowers to the same AssignExpr as the legacy `self.f = v`,
-                // so the existing field-assignment type, mutability and
-                // ownership checks own write authority. No transfer is implied.
-                value = rhs;
-            } else {
-                // A literal or an operator result is already a fresh value, so
-                // there is no source binding to retire. Every other source goes
-                // through the checked intrinsic transfer lane: a transfer arrow
-                // neither requests nor implies a deep copy, and affine/nominal
-                // local transfer remains separately gated.
-                value = isFreshUpdateValue(rhs)
-                        ? rhs : new Ast.RuntimeCallExpr("$binding_transfer", List.of(rhs));
+            if (target instanceof Ast.NameExpr local && arrowSource(rhs) instanceof Ast.NameExpr source
+                    && source.name().equals(local.name())) {
+                throw error(previous(), "E_OWNERSHIP: '" + local.name()
+                        + "' cannot be set from itself (self-move)");
             }
+            value = arrowValue(rhs);
         } else {
             consume(EQUAL, "expected '=' or explicit update operator");
             value = parseExpression();
@@ -8716,11 +8734,38 @@ public final class Parser {
         return new Ast.AssignExpr(target, value);
     }
 
+    // atto-spec decisions/2026-12-31-arrow-borrows.md: a plain place after
+    // `<-` is read, not moved. OwnershipChecker decides from its type whether
+    // that is a value (number, bool, string) or a loan of an object.
+    private static Ast.Expr arrowValue(Ast.Expr value) {
+        if (isFreshUpdateValue(value)) return value;
+        // An exclusive loan is always written out and means what it does after `=`.
+        if (value instanceof Ast.UnaryExpr loan && loan.operator().equals("&mut")) return value;
+        // `<- borrow! b` says the same as `<- b`.
+        Ast.Expr source = value instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
+                && loan.arguments().size() == 1 ? loan.arguments().getFirst() : value;
+        return new Ast.RuntimeCallExpr("$binding_transfer", List.of(source));
+    }
+
+    private static Ast.Expr arrowSource(Ast.Expr value) {
+        return value instanceof Ast.RuntimeCallExpr action && action.arguments().size() == 1
+                && java.util.Set.of("take", "borrow").contains(action.operation())
+                ? action.arguments().getFirst() : value;
+    }
+
     private static boolean isFreshUpdateValue(Ast.Expr value) {
         return switch (value) {
             case Ast.LiteralExpr literal ->
                     literal.value() instanceof Long || literal.value() instanceof Boolean
+                            || literal.value() instanceof Double
                             || literal.value() instanceof String;
+            case Ast.ListExpr list -> true;
+            case Ast.AwaitExpr awaited -> true;
+            case Ast.TaskExpr task -> true;
+            case Ast.ObjectExpr object -> true;
+            case Ast.TupleExpr tuple -> true;
+            case Ast.MapLiteralExpr map -> true;
+            case Ast.LambdaExpr lambda -> true;
             // Only operators that compute a new scalar or string. An operator
             // that can yield one of its operands must stay on the copy lane.
             case Ast.BinaryExpr binary -> FRESH_UPDATE_OPERATORS.contains(binary.valueOperator());
@@ -8927,16 +8972,6 @@ public final class Parser {
                 : new Ast.TypedEmptyAggregateExpr(declaredType);
     }
 
-    // Literal-only pilot: no source place to invalidate and no hidden owner
-    // duplication. Named/compound RHS require a typed transfer operation.
-    private Ast.Expr requireLiteralBindingTransfer(Ast.Expr value) {
-        if (value instanceof Ast.LiteralExpr literal
-                && (literal.value() instanceof Long || literal.value() instanceof Boolean)) {
-            return value;
-        }
-        throw error(previous(), "E_OWNERSHIP: binding arrow currently requires an intrinsic int or bool literal");
-    }
-
     private Ast.BindingStmt parseBindingStatement() {
         return parseBindingStatement(List.of());
     }
@@ -9099,7 +9134,7 @@ public final class Parser {
                         new Ast.TypeRef("Array", List.of(Ast.TypeRef.simple("int")), false)), false);
             }
         }
-        if (transfer) initializer = requireLiteralBindingTransfer(initializer);
+        if (transfer) initializer = arrowValue(initializer);
         initializer = resolveDirectContextualEmptyMap(type, initializer);
         // A fixed local with an explicit shared loan initializer names the
         // referent type, not a new owner. Both contextual bang and legacy rt
@@ -11337,6 +11372,9 @@ public final class Parser {
                         IDENT,
                         "expected enum case after '.' in match pattern").lexeme();
             }
+            if (Character.isUpperCase(name.charAt(0)) && startsQualifiedEnumFieldList()) {
+                return parseQualifiedEnumFields(name);
+            }
             if (!startsGroupedValueArmResult() && match(LPAREN)) {
                 List<Ast.Pattern> args = new ArrayList<>();
                 if (!check(RPAREN)) {
@@ -12108,7 +12146,8 @@ public final class Parser {
 
     private Ast.Expr parseLogicalOr() {
         Ast.Expr expr = parseLogicalAnd();
-        while (current != delimitedSubjectEnd && !isChannelCallbackDelimiter() && matchAdjacentPair(PIPE)) {
+        while (current != delimitedSubjectEnd && !isChannelCallbackDelimiter()
+                && (matchAdjacentPair(PIPE) || matchOperatorWord("or"))) {
             expr = new Ast.BinaryExpr("||", expr, parseLogicalAnd());
         }
         return expr;
@@ -12124,7 +12163,9 @@ public final class Parser {
 
     private Ast.Expr parseLogicalAnd() {
         Ast.Expr expr = parseBitwiseOr();
-        while (matchAdjacentPair(AMP)) expr = new Ast.BinaryExpr("&&", expr, parseBitwiseOr());
+        while (matchAdjacentPair(AMP) || matchOperatorWord("and")) {
+            expr = new Ast.BinaryExpr("&&", expr, parseBitwiseOr());
+        }
         return expr;
     }
 
@@ -12477,6 +12518,12 @@ public final class Parser {
                     + canonical + ".of(...) to construct collections");
         }
         if (match(UNICODE_NOT)) return new Ast.UnaryExpr("!", parseUnary());
+        // `not x` is `!x`, with the same precedence. Like the other operator
+        // words, `not` is the operator only where it can be one.
+        if (isNotOperator()) {
+            advance();
+            return new Ast.UnaryExpr("!", parseUnary());
+        }
         if (match(BANG, PLUS)) return new Ast.UnaryExpr(previous().lexeme(), parseUnary());
         if (match(TILDE)) {
             Token sigil = previous();
@@ -13374,8 +13421,8 @@ public final class Parser {
     }
 
     /**
-     * A worker slot admits suspension: Future.map_limit, and any parameter of
-     * type `Sendable<fnc(...) -> R>`. Lower `susp |x| -> body` in an argument to
+     * A worker slot, a parameter of type `Sendable<fnc(...) -> R>`, admits
+     * suspension. Lower `susp |x| -> body` in an argument to
      * `|x| -> task { return body; }`: the caller awaits the handle it returns,
      * owns it, and cancels it when it is cancelled itself. The lambda stays
      * marked as suspending, so every other slot still refuses it.
@@ -13450,6 +13497,30 @@ public final class Parser {
     }
 
     /** Preserve postfix member/index behavior for typed aggregate literals. */
+    /** {@code with { name = …; stack_size = …; }} after {@code thread.create(f, x)}. An absent option is a false. */
+    private Ast.Expr parseThreadOptions(Ast.CallExpr created, Ast.MemberExpr create) {
+        advance();
+        consume(LBRACE, "expected '{' after with");
+        Map<String, Ast.Expr> options = new java.util.LinkedHashMap<>();
+        while (!match(RBRACE)) {
+            Token site = peek();
+            String option = consumeMemberName();
+            if (!option.equals("name") && !option.equals("stack_size"))
+                throw error(site, "E_THREAD: unknown thread option " + option + "; there are name and stack_size");
+            consume(EQUAL, "expected '=' after a thread option");
+            if (options.put(option, parseExpression()) != null)
+                throw error(site, "E_THREAD: thread option " + option + " is repeated");
+            if (!match(SEMICOLON) && !check(RBRACE)) throw error(peek(), "expected ';' after a thread option");
+        }
+        List<Ast.Expr> arguments = new ArrayList<>(created.arguments());
+        if (arguments.size() != 2)
+            throw error(previous(), "E_THREAD: thread.create takes a function and its one argument");
+        for (String option : List.of("name", "stack_size"))
+            arguments.add(options.getOrDefault(option, new Ast.LiteralExpr(false)));
+        return new Ast.CallExpr(
+                new Ast.MemberExpr(create.receiver(), dev.oreslang.types.ThreadUseChecker.CREATE_WITH), arguments);
+    }
+
     private Ast.Expr parsePostfixSuffix(Ast.Expr expr) {
         while (true) {
             if (startsGroupedValueArmResult() && atOuterMatchGuard()) break;
@@ -13507,6 +13578,11 @@ public final class Parser {
             } else if (match(LPAREN)) {
                 expr = parseOrdinaryCall(expr, RPAREN, previous());
                 consume(RPAREN, "expected ')' after arguments");
+                if (isContextualIdentifier("with") && checkNext(LBRACE)
+                        && expr instanceof Ast.CallExpr created && created.callee() instanceof Ast.MemberExpr create
+                        && create.member().equals("create")
+                        && dev.oreslang.types.ThreadUseChecker.isNamespace(create.receiver()))
+                    expr = parseThreadOptions(created, create);
             } else if (match(DOT, DOUBLE_COLON)) {
                 Token.Type qualifier = previous().type();
                 String member = consumeMemberName();
@@ -15868,7 +15944,8 @@ public final class Parser {
                 args.add(new Ast.NamedArgExpr(name, new Ast.NameExpr(name), true));
                 continue;
             }
-            if (check(IDENT) && (checkNext(COLON) || (canonicalAttoSource && checkNext(EQUAL)))) {
+            // `label: value` and `label = value` mean the same. A call argument never assigns.
+            if (check(IDENT) && (checkNext(COLON) || checkNext(EQUAL))) {
                 namedStarted = true;
                 String name = advance().lexeme();
                 advance(); // The lookahead proved the named argument separator.
@@ -16112,6 +16189,9 @@ public final class Parser {
         }
         if (expression instanceof Ast.SpreadExpr spread) {
             return containsExpressionBodyLambda(spread.expression());
+        }
+        if (expression instanceof Ast.NamedArgExpr named) {
+            return containsExpressionBodyLambda(named.value());
         }
         if (expression instanceof Ast.CallExpr call) {
             if (containsExpressionBodyLambda(call.callee())) return true;
