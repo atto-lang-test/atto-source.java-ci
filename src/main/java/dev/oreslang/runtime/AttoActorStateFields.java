@@ -11,29 +11,42 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * The ordinary fields of one source actor. Numbers, bools and text live in its
- * own 32-bit native heap (atto-spec chapter 27 section 1), not in a Java map.
- * A field that holds an object keeps a Java reference, and does not move its
- * neighbours out of the heap.
+ * The ordinary fields of one source actor. Numbers, bools, text and values made
+ * of them (enums, tuples, options, results, records) live in its own 32-bit
+ * native heap (atto-spec chapter 27 section 1), not in a Java map. A field that
+ * holds an object keeps a Java reference, and does not move its neighbours out
+ * of the heap.
  *
  * <p>Layout: a bitmap of initialized heap fields, one bit each in as many
  * little-endian 8-byte words as needed, then one word per heap field in
  * declaration order, as on the LLVM and .NET backends. A text field's word is
  * its length and its characters have their own region; {@link
- * AttoSealedStateCells} describes both. All of it is charged to the actor's heap
+ * AttoSealedStateCells} describes both. A VALUE field is stored the same way,
+ * as the bytes its {@link ValueCodec} wrote, or as the word -1 when the codec
+ * refused it: then the field keeps a Java reference, like an OBJECT field. All of it is charged to the actor's heap
  * budget, readable only during its own turn, freed by {@link #close()} after an
  * upgrade, and otherwise freed with the actor.</p>
  *
  * <p>The key set is fixed. Values are {@code Long} for int, {@code Boolean} for
  * bool, {@code Double} for float, {@code String} for text, or the caller's
- * "uninitialized" sentinel; a heap field refuses anything else.</p>
+ * "uninitialized" sentinel; a heap field refuses anything else. A VALUE field
+ * gives back an equal value, not the same Java object.</p>
  */
 public final class AttoActorStateFields extends AbstractMap<String, Object> implements AutoCloseable {
     /** Only a bound for the length arithmetic. The actor's heap budget refuses far earlier. */
     private static final int MAX_TEXT_CHARS = 1 << 28;
 
+    private static final long HELD_AS_OBJECT = -1;
+
     /** OBJECT is any type this layout cannot hold. */
-    public enum Kind { INT, BOOL, FLOAT, TEXT, OBJECT }
+    public enum Kind { INT, BOOL, FLOAT, TEXT, VALUE, OBJECT }
+
+    /** Writes a value without identity as bytes, and makes an equal one from them. */
+    public interface ValueCodec {
+        /** Null if the value reaches an object, which has identity or is mutable. */
+        byte[] encode(Object value);
+        Object decode(byte[] bytes);
+    }
 
     private final String[] names;
     private final Kind[] kinds;
@@ -42,10 +55,13 @@ public final class AttoActorStateFields extends AbstractMap<String, Object> impl
     private final int[] heapIndex;
     private final int bitmapWords;
     private final AttoSealedStateCells cells;
-    /** Values of the OBJECT fields, by field index. */
+    private final ValueCodec codec;
+    /** By field index: values of the OBJECT fields, and VALUE fields held as objects. */
     private final Object[] objects;
 
-    private AttoActorStateFields(ActorNativeArena heap, String[] names, Kind[] kinds, Object uninitialized) {
+    private AttoActorStateFields(ActorNativeArena heap, String[] names, Kind[] kinds, Object uninitialized,
+            ValueCodec codec) {
+        this.codec = codec;
         this.names = names;
         this.kinds = kinds;
         this.uninitialized = uninitialized;
@@ -69,13 +85,15 @@ public final class AttoActorStateFields extends AbstractMap<String, Object> impl
      * fallback: it throws.
      */
     public static Map<String, Object> create(
-            ActorRuntime.ActorContext<?> context, List<String> names, List<Kind> kinds, Object uninitialized) {
+            ActorRuntime.ActorContext<?> context, List<String> names, List<Kind> kinds, Object uninitialized,
+            ValueCodec codec) {
+        if (kinds.contains(Kind.VALUE)) Objects.requireNonNull(codec, "codec");
         Objects.requireNonNull(uninitialized, "uninitialized");
         if (names.size() != kinds.size()) throw new IllegalArgumentException("field names and kinds differ");
         if (kinds.stream().anyMatch(kind -> kind != Kind.OBJECT)) {
             try {
                 return new AttoActorStateFields(
-                        context.heap(), names.toArray(String[]::new), kinds.toArray(Kind[]::new), uninitialized);
+                        context.heap(), names.toArray(String[]::new), kinds.toArray(Kind[]::new), uninitialized, codec);
             } catch (UnsupportedOperationException | UnsatisfiedLinkError unavailable) {
                 // No actor heap in this host; the managed map below is equivalent.
             }
@@ -103,6 +121,7 @@ public final class AttoActorStateFields extends AbstractMap<String, Object> impl
             case BOOL -> cells.readBool(cell);
             case FLOAT -> Double.longBitsToDouble(cells.readInt(cell));
             case TEXT -> cells.readText(cell);
+            case VALUE -> cells.readInt(cell) == HELD_AS_OBJECT ? objects[index] : codec.decode(cells.readBytes(cell));
             case OBJECT -> throw new AssertionError();
         };
     }
@@ -115,14 +134,15 @@ public final class AttoActorStateFields extends AbstractMap<String, Object> impl
         return index < 0 ? null : load(index);
     }
 
+    /** Always null: no caller needs the old value, and reading one back can cost a copy of it. */
     @Override public Object put(String key, Object value) {
         int index = indexOf(key);
         if (index < 0) throw new IllegalArgumentException("unknown actor state field " + key);
-        Object previous = load(index);
         int slot = heapIndex[index];
         if (slot < 0) {
+            if (cells.closed()) throw new IllegalStateException("actor state fields are closed");
             objects[index] = value;
-            return previous;
+            return null;
         }
         int cell = bitmapWords + slot;
         Kind kind = kinds[index];
@@ -134,12 +154,17 @@ public final class AttoActorStateFields extends AbstractMap<String, Object> impl
             cells.writeInt(cell, Double.doubleToRawLongBits(number));
         } else if (kind == Kind.TEXT && value instanceof String text) {
             cells.store(new int[] {cell}, new Object[] {text});
+        } else if (kind == Kind.VALUE && value != uninitialized) {
+            byte[] bytes = codec.encode(value);
+            if (bytes == null) cells.writeInt(cell, HELD_AS_OBJECT);
+            else cells.store(new int[] {cell}, new Object[] {bytes});
+            objects[index] = bytes == null ? value : uninitialized;
         } else {
             throw new IllegalStateException("actor state field " + key + " is " + kind
                     + " and cannot hold " + (value == null ? "null" : value.getClass().getName()));
         }
         cells.writeInt(slot / Long.SIZE, cells.readInt(slot / Long.SIZE) | (1L << slot));
-        return previous;
+        return null;
     }
 
     @Override public Set<Entry<String, Object>> entrySet() {

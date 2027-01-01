@@ -132,6 +132,7 @@ public final class OwnershipChecker {
     /** Only this exact expression may discard a freshly staged response receipt. */
     private Ast.Expr discardedExpression;
     private int lambdaBodyDepth;
+    private boolean inSuspendingLambda;
     // Conservative stand-in only for unproved call targets in the staged typed lane.
     private final Object unresolvedParkingTarget = new Object();
     // Check-only provenance from the exact expanded/type-checked AST; null for legacy passes.
@@ -1392,6 +1393,30 @@ public final class OwnershipChecker {
         return false;
     }
 
+    /** Whether a lambda in the body uses {@code name}. */
+    private static boolean keptByLambda(Object node, String name) {
+        return keptByLambda(node, name, false);
+    }
+
+    private static boolean keptByLambda(Object node, String name, boolean inLambda) {
+        if (node instanceof Ast.NameExpr used) return inLambda && used.name().equals(name);
+        boolean inside = inLambda || node instanceof Ast.LambdaExpr;
+        if (node instanceof java.util.Collection<?> items) {
+            return items.stream().anyMatch(item -> keptByLambda(item, name, inside));
+        }
+        if (!(node instanceof Record record)) return false;
+        for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+            Class<?> type = component.getType();
+            if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+            try {
+                if (keptByLambda(component.getAccessor().invoke(record), name, inside)) return true;
+            } catch (ReflectiveOperationException unknownShape) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Ordinary synchronous class formals are read loans. A transfer or
      * write in the body must be checked against that declared authority.
@@ -1420,6 +1445,8 @@ public final class OwnershipChecker {
         boolean generic = !type.arguments().isEmpty();
         if ((klass == null || generic || param.receives() != null)
                 && (containsSuspension(body) || consumesName(body, param.name()))) return;
+        // `rebind` receives the object, and a lambda that uses it takes it over.
+        if (param.receives() != null && param.receives().rebinds() && keptByLambda(body, param.name())) return;
         if (generic) {
             // Writing through a plain generic formal is refused later (E_MUTABILITY):
             // the spec wants it marked mut.
@@ -1595,6 +1622,7 @@ public final class OwnershipChecker {
      * response holds its exchange until it is sent, so using its Future counts too.
      */
     public static boolean givesAway(Object body, Ast.Param param) {
+        if (param.receives() != null && param.receives().rebinds() && keptByLambda(body, param.name())) return true;
         Ast.TypeRef type = param.type().isBorrow() ? param.type().borrowedTarget() : param.type();
         return givesAway(body, param.name(), type.equals(Ast.TypeRef.simple("HttpExchange")));
     }
@@ -1651,6 +1679,16 @@ public final class OwnershipChecker {
     private boolean writesReceiver(Ast.MethodDecl method) {
         if (receiverWriters == null) computeReceiverWriters();
         return receiverWriters.contains(method);
+    }
+
+    /** Whether a call of {@code method} can write its object, also through an override that this file declares. */
+    private boolean mayWriteReceiver(Ast.ClassDecl owner, Ast.MethodDecl method) {
+        if (declaresWritableReceiver(method) || writesReceiver(method)) return true;
+        return checkedProgram.modules().stream().flatMap(module -> module.declarations().stream())
+                .anyMatch(declaration -> declaration instanceof Ast.ClassDecl derived && derived != owner
+                        && ancestorsOf(derived).contains(owner)
+                        && derived.methods().stream().anyMatch(override -> overrides(override, method)
+                                && (declaresWritableReceiver(override) || writesReceiver(override))));
     }
 
     public static boolean declaresWritableReceiver(Ast.MethodDecl method) {
@@ -3048,6 +3086,17 @@ public final class OwnershipChecker {
         }
     }
 
+    /**
+     * The object of a suspending method that does not write it. The caller waits in
+     * the same task and keeps the object, so this read-only loan may cross a wait.
+     */
+    private boolean isReadOnlySuspendingSelf(VarState state) {
+        return lambdaBodyDepth == 0 && state.origin == Origin.PARAM
+                && state.kind == ValueKind.IMM_BORROW
+                && currentParkingCallable instanceof Ast.MethodDecl method
+                && method.suspends() && !declaresWritableReceiver(method) && !writesReceiver(method);
+    }
+
     private boolean isSnapshotDispatcherSelf(VarState state) {
         // Only HttpServer.serve can invoke this suspended method: ordinary
         // suspending class calls retain their existing E_LOAN_SUSPEND fence.
@@ -3071,7 +3120,7 @@ public final class OwnershipChecker {
         // still cannot cross suspension.
         if (scope.visibleStates().stream().anyMatch(state -> !state.moved
                 && !("self".equals(state.debugName) && (isActorConfinedBorrow(state)
-                        || isSnapshotDispatcherSelf(state)) && state.immutableBorrows == 0 && !state.mutableBorrowed)
+                        || isSnapshotDispatcherSelf(state) || isReadOnlySuspendingSelf(state)) && state.immutableBorrows == 0 && !state.mutableBorrowed)
                 && (state.kind == ValueKind.IMM_BORROW || state.kind == ValueKind.MUT_BORROW
                     || state.immutableBorrows > 0 || state.mutableBorrowed
                     || (!state.captureFreeCallbackSignature && containsBorrowType(state.type))))) {
@@ -3099,7 +3148,8 @@ public final class OwnershipChecker {
     }
 
     private void recordRuntimeParkingCall(Object target, Scope scope, String label) {
-        runtimeParking.edge(currentParkingCallable, target,
+        // What a suspending lambda calls makes the lambda wait, not the callable that creates it.
+        runtimeParking.edge(inSuspendingLambda ? null : currentParkingCallable, target,
                 suspensionLoanViolation(scope, "call potentially runtime-parking " + label));
     }
 
@@ -6702,12 +6752,15 @@ public final class OwnershipChecker {
                 }
                 if (method.suspends()) {
                     checkExplicitSuspension(scope, "suspends call " + method.name());
-                    // Ordinary instance calls retain an implicit self loan,
-                    // even if the caller has not declared a separate view.
+                    // An instance call lends its object until the call ends. That loan may
+                    // cross a wait only when it is proven read-only and its target stays
+                    // valid (atto-spec decisions/2026-12-22-suspension.md, rule 2). The caller
+                    // waits in the same task and still owns the object, so it stays valid.
                     // Actor-self continuation ownership is a different domain.
-                    if (target.owner().actorKind() == Ast.ActorKind.NONE && !method.isStatic()) {
+                    if (target.owner().actorKind() == Ast.ActorKind.NONE && !method.isStatic()
+                            && mayWriteReceiver(target.owner(), method)) {
                         throw error(E_LOAN_SUSPEND, "method " + method.name()
-                                + " cannot suspend while an ordinary receiver borrow is live");
+                                + " cannot suspend while an ordinary receiver borrow is live: it changes its object");
                     }
                 }
                 if (method.explicitReceiverType() != null
@@ -6796,7 +6849,10 @@ public final class OwnershipChecker {
         }
 
         ValueInfo callee = checkExpr(call.callee(), scope, false);
-        Ast.TypeRef callableType = sendableShape(callee.type) != null ? sendableShape(callee.type) : callee.type;
+        Ast.TypeRef callableType = waitingShape(callee.type) != null ? waitingShape(callee.type) : callee.type;
+        if (callee.type != null && callee.type.suspendingShape() != null) {
+            checkExplicitSuspension(scope, "call of a suspending function value");
+        }
         if (callableType != null
                 && !callableType.isBorrow()
                 && (callableType.name().equals("Fnc") || callableType.name().equals("Function"))
@@ -7804,6 +7860,12 @@ public final class OwnershipChecker {
                 ? type.arguments().getFirst() : null;
     }
 
+    /** The function type inside `Sendable<fnc(...) -> R>` or `susp fnc(...) -> R`, or null. */
+    private static Ast.TypeRef waitingShape(Ast.TypeRef type) {
+        Ast.TypeRef sendable = sendableShape(type);
+        return sendable != null || type == null ? sendable : type.suspendingShape();
+    }
+
     /**
      * Several tasks may call this lambda at once, so it may only hold copies of
      * task-safe values, and it may not write to what it captured (owner decision
@@ -7840,6 +7902,10 @@ public final class OwnershipChecker {
             String callable,
             int position) {
         requireSendableLambdas(arg, param.type(), scope, callable, position);
+        // Its body runs in place and keeps what it captured; it is not a task of its own.
+        if (param.type().suspendingShape() != null && arg instanceof Ast.LambdaExpr lambda) {
+            arg = lambda.suspendingAsWritten();
+        }
         if (!param.type().isBorrow() && param.type().name().equals("Map")
                 && param.type().arguments().size() == 2
                 && arg instanceof Ast.NameExpr) {
@@ -7952,7 +8018,8 @@ public final class OwnershipChecker {
         }
         // The name of a declared function is not an owner that the call could give up.
         if (param.receives() != null && !param.type().isBorrow() && kindOfType(param.type()) != ValueKind.COPY
-                && lendsPlace(arg) && selectedFunction(arg, scope, true) == null) {
+                && lendsPlace(arg) && selectedFunction(arg, scope, true) == null
+                && !(arg instanceof Ast.NameExpr none && none.name().equals("None") && scope.lookup("None") == null)) {
             checkExpr(arg, scope, false);
             throw error(E_OWNERSHIP, callable + " argument " + position
                     + " is kept by the callable, so the call must give it up with take!");
@@ -8689,10 +8756,13 @@ public final class OwnershipChecker {
             Ast.TypeRef expectedCallback,
             boolean immediatePipelineStage) {
         lambdaBodyDepth++;
+        boolean enclosing = inSuspendingLambda;
+        inSuspendingLambda |= lambda.suspends() && !(lambda.expressionBody() instanceof Ast.TaskExpr);
         try {
             return checkLambdaBody(lambda, outer, recursiveBinding, allowActorSelfCapture,
                     deferredCleanup, expectedCallback, immediatePipelineStage);
         } finally {
+            inSuspendingLambda = enclosing;
             lambdaBodyDepth--;
         }
     }
@@ -8762,9 +8832,10 @@ public final class OwnershipChecker {
                         capturedState(source, source.mutable, source.rebindable, source.kind));
             } else if (source.kind == ValueKind.MOVE_ONLY) {
                 if (!deferredCleanup) move(source, capture.name);
+                // The lambda owns the object now, and may change it if the old owner could.
                 closure.define(
                         capture.name,
-                        capturedState(source, false, false, ValueKind.MOVE_ONLY));
+                        capturedState(source, source.mutable && !deferredCleanup, false, ValueKind.MOVE_ONLY));
             } else {
                 closure.define(
                         capture.name,
@@ -10171,8 +10242,10 @@ public final class OwnershipChecker {
     private void inferLambdaBindings(
             Ast.TypeRef pattern, Ast.LambdaExpr lambda, Set<String> genericNames,
             Map<String, Ast.TypeRef> bindings, Set<String> fixed, Scope scope) {
-        boolean worker = sendableShape(pattern) != null;
-        if (worker) pattern = sendableShape(pattern);
+        boolean worker = waitingShape(pattern) != null;
+        boolean inPlace = worker && pattern.suspendingShape() != null;
+        if (worker) pattern = waitingShape(pattern);
+        if (inPlace) lambda = lambda.suspendingAsWritten();
         if (pattern == null || !(pattern.name().equals("Fnc") || pattern.name().equals("Function"))
                 || pattern.arguments().size() != lambda.parameters().size() + 1) return;
         Scope body = new Scope(lambda.nonLexical() ? null : scope, lambda.nonLexical());
@@ -10203,7 +10276,7 @@ public final class OwnershipChecker {
             }
         }
         if (result != null) {
-            if (worker) result = awaitedResult(result, pattern.arguments().getLast());
+            if (worker && !inPlace) result = awaitedResult(result, pattern.arguments().getLast());
             inferGenericBindings(pattern.arguments().getLast(), result, genericNames, bindings, fixed);
         }
     }
@@ -10216,9 +10289,13 @@ public final class OwnershipChecker {
                     list.elements().getFirst(), formal.arguments().getFirst(), scope);
             return first == null ? null : new Ast.TypeRef(formal.name(), List.of(first), false);
         }
-        Ast.TypeRef shape = sendableShape(formal);
+        Ast.TypeRef shape = waitingShape(formal);
         Ast.FunctionDecl fn = shape == null ? null : selectedFunction(argument, scope, true);
         if (fn == null || fn.returnType() == null || shape.arguments().isEmpty()) return null;
+        if (formal.suspendingShape() != null) {
+            return Ast.TypeRef.suspending(Ast.TypeRef.functionType(
+                    fn.parameters().stream().map(Ast.Param::type).toList(), fn.returnType()));
+        }
         return new Ast.TypeRef("Sendable", List.of(Ast.TypeRef.functionType(
                 fn.parameters().stream().map(Ast.Param::type).toList(),
                 awaitedResult(fn.returnType(), shape.arguments().getLast()))), false);
@@ -11107,7 +11184,7 @@ public final class OwnershipChecker {
         if (switch (name) {
             case "Task", "TaskHandle", "TaskScope",
                     "MutexGuard",
-                    "Fnc", "Function",
+                    "Fnc", "Function", "susp",
                     "ActorMail", "ActorOutput", "ActorOutputStream", "PipeHandle",
                     "TaskFuture", "TcpConnection", "HttpExchange", "HttpServer",
                     "HttpHandler", "HttpRequest", "HttpResponse", "HttpResponseDraft",
