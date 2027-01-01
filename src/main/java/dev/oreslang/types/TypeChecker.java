@@ -14146,6 +14146,10 @@ public final class TypeChecker {
                             bindings,
                             generics,
                             self);
+                    if (strictAttoEquality) {
+                        defineEnumPayloadSources(
+                                constructor.arguments().get(i), enumCase.payload(), bindings);
+                    }
                 }
                 return;
             }
@@ -16454,6 +16458,42 @@ public final class TypeChecker {
         return widths;
     }
 
+    /**
+     * The record type a written type names: the type itself, or the target of a
+     * non-generic alias, which is how `define record` is declared. Null for any
+     * other type, including a borrow and a generic record.
+     */
+    private Ast.TypeRef strictRecordRef(Ast.TypeRef ref) {
+        Set<String> seen = new HashSet<>();
+        while (ref != null && !ref.isBorrow() && !ref.inferArguments()) {
+            if (ref.isRecordType()) return ref;
+            if (!ref.arguments().isEmpty() || !seen.add(ref.name())) return null;
+            Ast.TypeAliasDecl alias = findTypeAlias(ref.name());
+            if (alias == null || !alias.genericParameters().isEmpty()) return null;
+            ref = alias.target();
+        }
+        return null;
+    }
+
+    /**
+     * Records the declared types of the names an enum-case pattern binds, so
+     * that `amount` in `on Ev.Added { amount }` has the width the case declares.
+     * The pattern has been checked already, so each name is bound.
+     */
+    private void defineEnumPayloadSources(Ast.Pattern pattern, Ast.TypeRef payload, Env bindings) {
+        if (payload == null) return;
+        if (pattern instanceof Ast.BindingPattern binding) {
+            bindings.defineStrictSourceType(binding.name(), payload);
+        } else if (pattern instanceof Ast.RecordPattern fields) {
+            Ast.TypeRef record = strictRecordRef(payload);
+            if (record == null) return;
+            for (Ast.RecordFieldPattern field : fields.fields()) {
+                defineEnumPayloadSources(
+                        field.value(), record.aggregateMembers().get(field.name()), bindings);
+            }
+        }
+    }
+
     // Propagate the checked referent's declaration through shared results.
     // Never recover a source width from an erased host integer or from a
     // method name alone. The ownership pass checks every possible root.
@@ -16561,9 +16601,8 @@ public final class TypeChecker {
             }
             // Exact declared structural fields carry their original source
             // widths. Never reconstruct a width from erased runtime INT.
-            if (receiver != null && receiver.isRecordType() && !receiver.inferArguments()) {
-                return receiver.aggregateMembers().get(member.member());
-            }
+            Ast.TypeRef record = strictRecordRef(receiver);
+            if (record != null) return record.aggregateMembers().get(member.member());
             // An inferred fixed local initialized by a concrete new has the
             // same exact nominal witness already used by checked dispatch.
             // Resolve only its declared field, with no method-return inference.
@@ -16701,6 +16740,12 @@ public final class TypeChecker {
             if (local != null && local.exactOkInt) return "int";
         }
         if (expr instanceof Ast.ClosedRecurExpr) return "int";
+        // `set a <- b` hands over the same value, so it keeps its source width.
+        if (expr instanceof Ast.RuntimeCallExpr transfer
+                && transfer.operation().equals("$binding_transfer")
+                && transfer.arguments().size() == 1) {
+            return strictNumericSource(transfer.arguments().getFirst(), env);
+        }
         if (expr instanceof Ast.LiteralExpr lit) {
             if (lit.value() instanceof Long) return "int";
             if (lit.value() instanceof Double) return "float";
