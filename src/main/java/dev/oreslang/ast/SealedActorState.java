@@ -149,6 +149,13 @@ public final class SealedActorState {
                         && method.receiver() instanceof Ast.MemberExpr field
                         && field.receiver() instanceof Ast.NameExpr owner && owner.name().equals(binder) ->
                         collectionCall(state(field), method.member(), call.arguments(), locals);
+                // Whole-number division: an operator with a name.
+                case Ast.CallExpr call when call.origin() == Ast.CallOrigin.DIRECT && !call.typeArgumentsPresent()
+                        && call.arguments().size() == 2 && call.callee() instanceof Ast.MemberExpr method
+                        && method.member().equals("div_trunc") && method.receiver() instanceof Ast.NameExpr owner
+                        && owner.name().equals("Integer") && !binder.equals("Integer") && !locals.contains("Integer") ->
+                        new Ast.CallExpr(call.callee(),
+                                call.arguments().stream().map(argument -> expression(argument, locals)).toList());
                 default -> throw unsupported(expr);
             };
         }
