@@ -25,12 +25,19 @@ final class AttoSealedStateCells implements AutoCloseable {
     static final int MAX_TEXT_CHARS = 65_536;
     private static final int MIN_TEXT_BYTES = 16;
 
+    private final int maxTextChars;
+
     private final ActorNativeArena heap;
     private final ActorNativeArena.Region cells;
     private final ActorNativeArena.Region[] text;
 
     /** Each value is a Long, Boolean or String. Leaves nothing charged if it throws. */
     AttoSealedStateCells(ActorNativeArena heap, Object[] initial) {
+        this(heap, initial, MAX_TEXT_CHARS);
+    }
+
+    AttoSealedStateCells(ActorNativeArena heap, Object[] initial, int maxTextChars) {
+        this.maxTextChars = maxTextChars;
         this.heap = Objects.requireNonNull(heap, "actor heap");
         this.cells = heap.region(Math.multiplyExact(initial.length, Long.BYTES));
         this.text = new ActorNativeArena.Region[initial.length];
@@ -46,6 +53,8 @@ final class AttoSealedStateCells implements AutoCloseable {
 
     long readInt(int field) { return cells.readLong(field * Long.BYTES); }
     boolean readBool(int field) { return readInt(field) != 0; }
+    /** One int or bool field, without the staging that text needs. */
+    void writeInt(int field, long value) { cells.writeLong(field * Long.BYTES, value); }
 
     String readText(int field) {
         long cell = readInt(field);
@@ -74,8 +83,8 @@ final class AttoSealedStateCells implements AutoCloseable {
                     case Long number -> words[i] = number;
                     case Boolean flag -> words[i] = flag ? 1 : 0;
                     case String string -> {
-                        if (string.length() > MAX_TEXT_CHARS) {
-                            throw new IllegalArgumentException("sealed String exceeds scalar slot bound");
+                        if (string.length() > maxTextChars) {
+                            throw new IllegalArgumentException("actor state String exceeds its field bound");
                         }
                         byte[] narrow = string.getBytes(StandardCharsets.ISO_8859_1);
                         // Comparing the round trip is much faster than testing each character.
@@ -124,6 +133,8 @@ final class AttoSealedStateCells implements AutoCloseable {
             if (cleanup != failure) failure.addSuppressed(cleanup);
         }
     }
+
+    boolean closed() { return cells.closed(); }
 
     /** Wipes, frees and refunds every region. Owning turn only, unless the heap already did it. */
     @Override public void close() {

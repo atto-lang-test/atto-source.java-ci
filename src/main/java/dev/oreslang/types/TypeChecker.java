@@ -6496,12 +6496,8 @@ public final class TypeChecker {
                     yield operand;
                 }
                 case "$binding_transfer" -> {
-                    if (operand != Primitive.INT && operand != Primitive.BOOL
-                            && operand != Primitive.STRING && !(operand instanceof Types.BoolLiteral)) {
-                        throw new IllegalArgumentException(
-                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
-                    }
-                    yield operand;
+                    // OwnershipChecker decides between a value and a loan.
+                    yield operand instanceof Borrow loan ? loan.target() : operand;
                 }
                 case "copy", "share" -> {
                     // A readonly structural view may still alias a writable owner.

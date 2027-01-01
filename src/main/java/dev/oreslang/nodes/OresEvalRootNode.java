@@ -1421,19 +1421,20 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ClassDecl klass, ActorRuntime.ActorContext<?> actorContext) {
             List<String> names = new ArrayList<>();
             List<dev.oreslang.runtime.AttoActorStateFields.Kind> kinds = new ArrayList<>();
-            boolean words = true;
             for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
                 names.add(field.name());
                 Ast.TypeRef type = field.type();
                 String name = type == null || !type.arguments().isEmpty() ? "" : type.name();
-                switch (name) {
-                    case "int" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.INT);
-                    case "bool", "boolean" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL);
-                    default -> words = false;
-                }
+                kinds.add(switch (name) {
+                    case "int" -> dev.oreslang.runtime.AttoActorStateFields.Kind.INT;
+                    case "bool" -> dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL;
+                    case "float", "f64" -> dev.oreslang.runtime.AttoActorStateFields.Kind.FLOAT;
+                    case "string", "String" -> dev.oreslang.runtime.AttoActorStateFields.Kind.TEXT;
+                    default -> dev.oreslang.runtime.AttoActorStateFields.Kind.OBJECT;
+                });
             }
             return dev.oreslang.runtime.AttoActorStateFields.create(
-                    actorContext, names, words ? kinds : null, UNINITIALIZED_FIELD);
+                    actorContext, names, kinds, UNINITIALIZED_FIELD);
         }
 
         /** How a state descriptor spells a field's type. An enum changes with its definition. */
@@ -13764,13 +13765,8 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield value;
                 }
-                case "$binding_transfer" -> {
-                    if (!(value instanceof Long || value instanceof Boolean || value instanceof String)) {
-                        throw new IllegalStateException(
-                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
-                    }
-                    yield value;
-                }
+                // A value, or a read-only loan of the same object.
+                case "$binding_transfer" -> value;
                 case "share", "copy" -> {
                     if (value instanceof OresFuture<?> future) {
                         if (future.isSourceTaskPrincipal()

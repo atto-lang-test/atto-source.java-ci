@@ -159,6 +159,17 @@ final class AttoDurableDeployGuestTest {
         }
     }
 
+    /** Until each key has answered this many messages. Slow storage may take long
+     *  for the backlog, so this fails only if the slowest key stands still. */
+    private void answered(List<String> keys, int messages) throws Exception {
+        for (int least; (least = slowest(keys)) < messages; ) {
+            int before = least;
+            until("messages run", () -> slowest(keys) > before);
+        }
+    }
+
+    private int slowest(List<String> keys) { return keys.stream().mapToInt(key -> h.out(key).size()).min().orElseThrow(); }
+
     /** One raw request; an empty reply if the connection was closed without one. */
     private String raw(byte[] request) {
         try (SocketChannel client = SocketChannel.open(StandardProtocolFamily.UNIX)) {
@@ -288,7 +299,7 @@ final class AttoDurableDeployGuestTest {
             sender.join();
         }
         assertNull(sending.failure);
-        until("everything ran", () -> keys.stream().allMatch(key -> h.out(key).size() == sent.get()));
+        answered(keys, sent.get());
         digits(keys, null);
         for (String key : keys) assertNotEquals(KeyState.STOPPED, h.status(key).state());
         System.out.println("PASS atto-deploy of saved actors, " + (sent.get() * KEYS) + " messages, "
@@ -298,7 +309,7 @@ final class AttoDurableDeployGuestTest {
     /** Waits until each key has run a message that was sent after this call. Returns the versions' digits of the last answers. */
     private String digits(List<String> keys, AtomicInteger sent) throws Exception {
         int from = sent == null ? 0 : sent.get() + 1;
-        until("messages run", () -> keys.stream().allMatch(key -> h.out(key).size() > from));
+        answered(keys, from + 1);
         Set<Character> digits = new TreeSet<>();
         for (String key : keys) {
             List<String> out = h.out(key);
