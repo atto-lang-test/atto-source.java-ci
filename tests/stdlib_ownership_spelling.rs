@@ -178,7 +178,7 @@ const OPERATORS_LEFT_IN_SIGNATURES: [(&str, usize); 11] = [
     ("stdlib/alloc/policy/vec.atto", 1),
     ("stdlib/alloc/result_with.atto", 10),
     ("stdlib/alloc/slab.atto", 1),
-    ("stdlib/std/incremental/single_key_transaction.atto", 3),
+    ("stdlib/core/incremental/single_key_transaction.atto", 3),
     ("stdlib/std/policy/io.atto", 1),
     ("stdlib/std/reflect.atto", 2),
     ("stdlib/std/time.atto", 3),

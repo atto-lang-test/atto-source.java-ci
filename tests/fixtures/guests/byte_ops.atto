@@ -1,4 +1,4 @@
-// Guest for stdlib/std/byte_ops.atto. Append this file to the unit, compile, and call
+// Guest for stdlib/core/byte_ops.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
 // `length` bytes of `value`, except for the byte at `odd`.

@@ -1,4 +1,4 @@
-// Guest for stdlib/std/net/udp_stream_budget.atto. Append this file to the unit, compile, and call
+// Guest for stdlib/alloc/net/udp_stream_budget.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
 pub fnc main(): int {

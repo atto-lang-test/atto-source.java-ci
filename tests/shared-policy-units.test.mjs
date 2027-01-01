@@ -3,7 +3,7 @@
 // a host evaluator, so they are source evidence and not compiler evidence.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {evaluate, load, I64_MAX as MAX, I64_MIN as MIN} from './support/atto-source-eval.mjs';
 
 const EDGES = [MIN, MIN + 1n, -2n, -1n, 0n, 1n, 2n, 3n, 7n, 8n, 9n, 16n, 100n, MAX / 2n, MAX / 2n + 1n, MAX - 1n, MAX];
@@ -88,6 +88,16 @@ test('index_bounds slices and strides never overflow', () => {
       (count === 0n || off + stride * (count - 1n) < len);
     same(u.valid_strided_slice(off, stride, count, len), want, [off, stride, count, len]);
   }
+});
+
+test('slice and index_bounds admit the same ranges', () => {
+  // The evaluator has no arrays, so it gets the functions before the first of those.
+  const source = readFileSync(new URL('../stdlib/core/slice.atto', import.meta.url), 'utf8');
+  const slice = evaluate(source.slice(0, source.indexOf('  pub fnc is_empty')) + 'end\n'), bounds = load('stdlib/core/index_bounds.atto');
+  for (const [off, count, len] of tuples(3)) {
+    same(slice.valid_range(off, count, len), bounds.valid_slice(off, count, len), [off, count, len]);
+  }
+  for (const [a, b] of tuples(2)) same(slice.valid_index(a, b), bounds.valid_index(a, b), [a, b]);
 });
 
 const utf8Bytes = c => c < 0 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) ? -1n : BigInt(Buffer.byteLength(String.fromCodePoint(c)));

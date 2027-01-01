@@ -205,13 +205,37 @@ Not hoisted in wave 1, and why:
   unchanged. Compilers keep their own `stdlib/net/` output paths.
 * Hoisted, code-identical in the number of backends shown:
   `core/error` (8), `core/types` (8) and `core/cell` (6).
-* Not hoisted: the integer-array units `core/{slice,iter,cmp}`, 329 lines,
-  identical in 8 backends (in llvm, net and rs as `slice_array`,
-  `iter_array` and `cmp_array`). They do not allocate, but they take
-  `Array<int>`, which the layer guard does not admit in `core`. See D3.
+* The integer-array units `core/{slice,iter,cmp}`, 329 lines, were identical in
+  8 backends. `core/slice` is shared since 2026-12-31, when D3 was decided: it has
+  the functions of the copies, and the range functions of `cmp` as
+  `slice.compare_int` and `slice.is_sorted_int`. Not shared yet: `iter`, whose
+  functions take a function value, which not every compiler accepts.
 * Still local in 7 backends: `alloc/string`. The shared source uses in-class
   methods and explicit `borrow!`; the copies use `pub mtd (Utf8String self)`
   receivers. Adopting it needs a guest run on each compiler.
+
+### Units moved to a lower layer (2026-12-31)
+
+D2 lets a unit move down once its guest proves it. These units use no operating
+system and no heap of their own, and their guests pass on Java and Cranelift in the
+new place. Code did not change.
+
+| Was | Is now |
+| --- | --- |
+| `std/{byte_ops,stream_watermarks,zset_weights,quic,websocket}` | `core/` |
+| `std/incremental/{count_delta,preflight,single_key_transaction}` | `core/incremental/` |
+| `std/net/udp` | `core/net/udp` |
+| `std/net/udp_stream_budget`, `std/incremental/zset_int` | `alloc/` |
+
+A compiler that updates its pin changes its imports from `atto.std/quic` to
+`atto.core/quic`, and likewise for the others. Guest results of the other
+compilers were kept under the new names; `atto-guests table` lists them as out of
+date until they run again.
+
+Still in `std` although they need no operating system: `compute` and the three
+HTTP/3 units, whose contracts name their paths; `crypto` and `crypto_envelope`,
+which atto-spec names; and the `fs_*`, `path_*`, `thread` and `http_*` rules, which
+only make sense on a hosted target.
 
 ### Wave 3, first part: Java's generic policies
 
@@ -233,6 +257,7 @@ These functions repeat an older `core` function and stay for now:
 | --- | --- | --- |
 | `utf8_width_v1.scalar_width`, `.is_octet` | `unicode.utf8_scalar_width`, `byte_bounds.byte_u8_valid` | LLVM, Cranelift and .NET embed `core/utf8_width_v1` and import it by name |
 | `capacity_plan.reservation_fits` | `byte_budget.can_fit_bytes`, `reactive.reactive_fits` | .NET guests import it by name, and the LLVM and .NET policy contracts name it |
+| `slice.valid_range` | `index_bounds.valid_slice` | the compilers' own copies of `core/slice` have it under this name |
 | `index_bounds.valid_slice` | `byte_bounds.byte_range_valid` | element ranges and byte ranges; the stride check in `index_bounds` builds on it |
 
 `tests/shared-policy-units.test.mjs` fails if any of these pairs stops agreeing.
@@ -353,7 +378,7 @@ Each wave's compiler PRs run that compiler's normal library guest corpus. The
 change is comment-only for wave 1, but the corpus still runs because the
 vendored copies are new inputs to the build.
 
-## 8. Decisions (D3 is open)
+## 8. Decisions
 
 * **D1, actor platform layer: decided 2026-12-26 (owner).** `stdlib/actor/` is a
   separate tree beside `std`, imported as `atto.actor/<unit>`. It may import
@@ -369,13 +394,11 @@ vendored copies are new inputs to the build.
   vectors as a guest on the backends that ship it. Passing the structural guard
   is not enough. Units named in the normative catalog (for example `std/time`)
   still need an atto-spec change first.
-* **D3, borrowed arrays in `core`.** The integer-array slice, iterator and
-  compare units only read an array their caller already owns, as Rust's
-  `core::slice` does. `Array<int>` is a heap-backed type, so the guard
-  rejects it in `core`. Options: (a) a non-owning `Slice<T>` parameter type
-  that `core` admits; (b) put these units in `alloc`, which means moving them
-  out of each compiler's top-level `core/` folder. Recommendation: (a), since
-  slices without a heap are what freestanding targets need.
+* **D3, borrowed arrays in `core`: decided 2026-12-31 (owner).** A `core` function
+  may take an array that its caller lends to it, and change the elements when the
+  parameter is `mut`. It may not create, return, store or take over one
+  ([atto-spec](https://github.com/atto-lang/atto-spec/blob/main/decisions/2026-12-31-core-borrowed-arrays.md)).
+  The layer guard admits exactly that.
 
 ## 9. Superseded statements
 

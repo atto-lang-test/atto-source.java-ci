@@ -1,4 +1,4 @@
-// Guest for stdlib/std/net/udp.atto. Append this file to the unit, compile, and call
+// Guest for stdlib/core/net/udp.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
 pub fnc main(): int {

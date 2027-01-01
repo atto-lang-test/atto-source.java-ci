@@ -1,4 +1,4 @@
-// Guest for stdlib/std/zset_weights.atto. Append this file to the unit, compile, and call
+// Guest for stdlib/core/zset_weights.atto. Append this file to the unit, compile, and call
 // main(): 42 is success, any other value names the failing check.
 
 // The value inside, or -1000 for None.
