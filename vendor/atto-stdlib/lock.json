@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "21b29388ad4a61207fa9e659704500de504948d4",
-    "tree": "7fd8f98c0c2cf5b1161b0fc58325bf6fc63baf10"
+    "commit": "f52d6a5dbbf2813046fe6df86324a36fbdd7def6",
+    "tree": "4e09bffb5c4f34c558caa6e2b3be2e5cc0ace302"
   },
   "units": [
     {
@@ -331,8 +331,8 @@
     {
       "source": "stdlib/core/perf_policy.atto",
       "output": "library/core/perf_policy.atto",
-      "source_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a",
-      "output_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a"
+      "source_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee",
+      "output_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"
     },
     {
       "source": "stdlib/core/policy/arena_limits.atto",
@@ -347,6 +347,14 @@
       "extension": "vendor/atto-stdlib/extensions/core/policy/sync.atto.inc",
       "extension_sha256": "a175e78bab24fb209183eef2cf62bc683f151159199fcfedf5421d4a4d3df9c5",
       "output_sha256": "d615f54753268a24cc4d36434954e8c0844f57814bd649b7c22ff8e19040a6a3"
+    },
+    {
+      "source": "stdlib/core/policy/telemetry.atto",
+      "output": "stdlib/telemetry.atto",
+      "source_sha256": "0f4289e0663e2af289e03a42dead61284d7c8c38e658f9701da9443c6ec33d69",
+      "extension": "vendor/atto-stdlib/extensions/core/policy/telemetry.atto.inc",
+      "extension_sha256": "cb9320d23146ebae7c84f4225248ca23576ead5416fa1f340e9e4a9f98cb97d1",
+      "output_sha256": "2aeca78ddaf3ad67add7231302892b3025e02f2a24feb9331a06ee048f5dbb25"
     },
     {
       "source": "stdlib/core/process_policy.atto",
@@ -509,8 +517,8 @@
     {
       "source": "stdlib/std/observable.atto",
       "output": "library/std/observable.atto",
-      "source_sha256": "a64ede78e4863f9a6ac872d978bb95e3ad62cb157a1fb2084739653f0e9d1eb3",
-      "output_sha256": "a64ede78e4863f9a6ac872d978bb95e3ad62cb157a1fb2084739653f0e9d1eb3"
+      "source_sha256": "add7f9f510d6f711f8775702c426cd1a1a7004f5bb573fbc8ee5aa1ee4a603ac",
+      "output_sha256": "add7f9f510d6f711f8775702c426cd1a1a7004f5bb573fbc8ee5aa1ee4a603ac"
     },
     {
       "source": "stdlib/std/path_posix.atto",

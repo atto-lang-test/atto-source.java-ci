@@ -241,6 +241,15 @@ A per-actor atomic scheduling gate ensures only one drain task for that actor is
 
 The runtime does not interrupt a carrier thread to stop one actor because that thread belongs to the dispatcher and may subsequently execute unrelated actors. Actor cancellation is observed at compiler-injected scheduler safepoints. Whole-runtime shutdown may interrupt the dispatcher executors.
 
+### Tasks of an actor
+
+A task that an actor starts runs in the pool of that actor, one at a time with its receives. Tasks belong to what starts them:
+
+- **`task scope`** works in shared, serial and isolated actors. If a child fails or the deadline passes, the other children are cancelled and have cleaned up before the scope ends. The scope of an actor that stops is cancelled too. Untrusted actors have no scope yet.
+- **A function, method or receive** cancels the tasks it leaves behind when it returns, and waits for their cleanup.
+- **An awaited method** belongs to its caller. If the caller is stopped, the method is cancelled, and the caller goes on once the method has cleaned up. This also holds outside actors.
+
+A graceful stop waits for every admitted receive, also for those that wait in an `await`. Then `tear_down` runs.
 
 ## Shared actor memory
 
