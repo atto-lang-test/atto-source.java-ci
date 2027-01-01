@@ -1135,7 +1135,8 @@ public final class OresEvalRootNode extends RootNode {
                     descriptor,
                     constantInitializedFields(klass),
                     migrationSchemas(klass, false),
-                    migrationSchemas(klass, true));
+                    migrationSchemas(klass, true),
+                    protocol);
         }
 
         @Override
@@ -1159,6 +1160,86 @@ public final class OresEvalRootNode extends RootNode {
             Ast.MethodDecl receive = findMethod(
                     requireLocalActorClass(actorTypeName), CallableSelector.instance("receive", 1));
             return receive != null && oresTypeMatches(message, messageType(receive));
+        }
+
+        @Override
+        public Object messageFor(String actorTypeName, Object message) {
+            Ast.MethodDecl receive = findMethod(
+                    requireLocalActorClass(actorTypeName), CallableSelector.instance("receive", 1));
+            return receive == null ? message : readMessage(message, messageType(receive), true);
+        }
+
+        /**
+         * Two versions share an enum case if its name, its payload's definition
+         * and its enum's name are equal. Where it stands does not matter, except
+         * in an enum that the message only contains, which is compared whole.
+         * Returns null if {@code value} is not of this type.
+         */
+        private Object readMessage(Object value, Ast.TypeRef type, boolean caseOnly) {
+            if (type == null || value == null) return value;
+            Ast.TypeAliasDecl alias = findTypeAlias(type.name());
+            if (alias != null) return alias.genericParameters().isEmpty() ? readMessage(value, alias.target(), caseOnly) : value;
+            if (nominalEnums.enums().containsKey(type.name())) {
+                if (!(value instanceof NominalEnumValue made) || !made.enumName().equals(type.name())) return null;
+                NominalEnumRegistry.Case known = nominalEnums.caseOrNull(type.name() + "." + made.variant());
+                if (known == null) return null;
+                if (made.ownerUnitId().equals(codeUnitId)) return made.tag() == known.tag() ? made : null;
+                if (!(context.linkedCodeUnit(made.ownerUnitId()) instanceof Evaluator maker)
+                        || !enumDefinition(made, caseOnly).equals(maker.enumDefinition(made, caseOnly))) return null;
+                return new NominalEnumValue(codeUnitId, type.name(), made.variant(), known.tag(), made.payload());
+            }
+            if (value instanceof NominalEnumValue) return null;
+            if (type.isRecordType() && value instanceof Map<?, ?> record) {
+                Map<Object, Object> read = new LinkedHashMap<>(record);
+                for (Map.Entry<String, Ast.TypeRef> member : type.recordMembers().entrySet()) {
+                    Object held = record.get(member.getKey());
+                    Object part = readMessage(held, member.getValue(), false);
+                    if (part == null && (held != null || !record.containsKey(member.getKey()))) return null;
+                    read.put(member.getKey(), part);
+                }
+                return java.util.Collections.unmodifiableMap(read);
+            }
+            if (value instanceof java.util.Collection<?> items && (type.isTupleType()
+                    || List.of("List", "Array", "Set").contains(type.name()) && type.arguments().size() == 1)) {
+                if (type.isTupleType() && type.arguments().size() != items.size()) return null;
+                java.util.Collection<Object> read = value instanceof Set<?> ? new LinkedHashSet<>() : new ArrayList<>();
+                int at = 0;
+                for (Object item : items) {
+                    Object part = readMessage(item, type.arguments().get(type.isTupleType() ? at++ : 0), false);
+                    if (part == null && item != null) return null;
+                    read.add(part);
+                }
+                return read instanceof Set<Object> set ? java.util.Collections.unmodifiableSet(set)
+                        : java.util.Collections.unmodifiableList((List<Object>) read);
+            }
+            return switch (type.name()) {
+                case "int", "bool", "string", "String" -> oresTypeMatches(value, type) ? value : null;
+                default -> value instanceof Long number && !fits(type.name(), number) ? null : value;
+            };
+        }
+
+        private static boolean fits(String integerType, long value) {
+            return switch (integerType) {
+                case "i8", "int8" -> value == (byte) value;
+                case "i16", "int16" -> value == (short) value;
+                case "i32", "int32" -> value == (int) value;
+                case "u8", "uint8" -> value >>> 8 == 0;
+                case "u16", "uint16" -> value >>> 16 == 0;
+                case "u32", "uint32" -> value >>> 32 == 0;
+                case "u64", "uint64", "uint" -> value >= 0;
+                default -> true;
+            };
+        }
+
+        private final Map<String, String> enumDefinitions = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** The definition of one case's payload, or of its whole enum; "" if this unit has no such case. */
+        private String enumDefinition(NominalEnumValue made, boolean caseOnly) {
+            NominalEnumRegistry.Case known = nominalEnums.caseOrNull(made.enumName() + "." + made.variant());
+            if (known == null) return "";
+            return caseOnly ? enumDefinitions.computeIfAbsent(known.qualifiedName(),
+                            name -> canonicalUpgradeType(known.payload(), java.util.Set.of(), new ArrayList<>()))
+                    : enumDefinitions.computeIfAbsent(known.owner(), name -> definition(name, new ArrayList<>()));
         }
 
         /** The {@code P} of receive(ActorMail<P>). */
@@ -1227,7 +1308,7 @@ public final class OresEvalRootNode extends RootNode {
         /** The header of a block as a state descriptor spells it. */
         private Map<String, String> described(ActorMigration block) {
             Map<String, String> schema = ActorMigration.schema(block.header());
-            schema.replaceAll((name, type) -> stateType(Ast.TypeRef.simple(type)));
+            schema.replaceAll((name, type) -> stateType(ActorMigration.typeRef(type)));
             return schema;
         }
 
@@ -1239,7 +1320,7 @@ public final class OresEvalRootNode extends RootNode {
         private List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
             return fields.stream().map(field -> {
                 int digest = field.type().indexOf('#');
-                Ast.TypeRef type = Ast.TypeRef.simple(digest < 0 ? field.type() : field.type().substring(0, digest));
+                Ast.TypeRef type = ActorMigration.typeRef(digest < 0 ? field.type() : field.type().substring(0, digest));
                 if (digest >= 0 && !stateType(type).equals(field.type())) {
                     throw new IllegalArgumentException("enum " + type.name() + " of actor field '" + field.name()
                             + "' has another definition in this version");
@@ -1296,7 +1377,8 @@ public final class OresEvalRootNode extends RootNode {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             requireSupportedActorExecutionPolicy(klass);
             LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(
-                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot);
+                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot,
+                    actorContext.upgradeReferences().orElse(null));
             ActorMigration block = migrationBlock(klass, false, fromStateDescriptor);
             if (block != null) {
                 Map<String, Object> values = new LinkedHashMap<>();
@@ -1346,13 +1428,15 @@ public final class OresEvalRootNode extends RootNode {
             ActorMigration block = migrationBlock(klass, true, toStateDescriptor);
             if (block == null) throw new IllegalStateException("actor has no 'downgrade to' block for that state");
             Map<String, Object> current = SourceActorCheckpointCodecV1.decode(
-                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot);
+                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot,
+                    actorContext.upgradeReferences().orElse(null));
             List<ActorMigration.Field> older = migrationFields(toStateDescriptor);
             Map<String, Object> values = new LinkedHashMap<>();
             for (ActorMigration.Field field : older) {
                 values.put(field.name(), migratedField(klass, block, field.name(), current));
             }
-            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values);
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values,
+                    actorContext.upgradeReferences().orElse(null));
         }
 
         @Override
@@ -1374,7 +1458,8 @@ public final class OresEvalRootNode extends RootNode {
             Map<String, Object> values = new LinkedHashMap<>();
             state.object().fields.forEach((name, value) -> values.put(SealedActorState.sourceName(name), value));
             if (state.object().sealed != null) values.putAll(state.object().sealed.values());
-            return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values);
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values,
+                    actorContext.upgradeReferences().orElse(null));
         }
 
         @Override
@@ -1392,7 +1477,8 @@ public final class OresEvalRootNode extends RootNode {
             requireSupportedActorExecutionPolicy(klass);
             // Decode first: a bad checkpoint must not allocate actor state.
             LinkedHashMap<String, Object> decoded =
-                    SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot);
+                    SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot,
+                            actorContext.upgradeReferences().orElse(null));
             return restoredState(actorTypeName, klass, decoded, actorContext);
         }
 
@@ -1442,19 +1528,20 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.ClassDecl klass, ActorRuntime.ActorContext<?> actorContext) {
             List<String> names = new ArrayList<>();
             List<dev.oreslang.runtime.AttoActorStateFields.Kind> kinds = new ArrayList<>();
-            boolean words = true;
             for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
                 names.add(field.name());
                 Ast.TypeRef type = field.type();
                 String name = type == null || !type.arguments().isEmpty() ? "" : type.name();
-                switch (name) {
-                    case "int" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.INT);
-                    case "bool", "boolean" -> kinds.add(dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL);
-                    default -> words = false;
-                }
+                kinds.add(switch (name) {
+                    case "int" -> dev.oreslang.runtime.AttoActorStateFields.Kind.INT;
+                    case "bool" -> dev.oreslang.runtime.AttoActorStateFields.Kind.BOOL;
+                    case "float", "f64" -> dev.oreslang.runtime.AttoActorStateFields.Kind.FLOAT;
+                    case "string", "String" -> dev.oreslang.runtime.AttoActorStateFields.Kind.TEXT;
+                    default -> dev.oreslang.runtime.AttoActorStateFields.Kind.OBJECT;
+                });
             }
             return dev.oreslang.runtime.AttoActorStateFields.create(
-                    actorContext, names, words ? kinds : null, UNINITIALIZED_FIELD);
+                    actorContext, names, kinds, UNINITIALIZED_FIELD);
         }
 
         /** How a state descriptor spells a field's type. An enum changes with its definition. */
@@ -1487,11 +1574,15 @@ public final class OresEvalRootNode extends RootNode {
             return type;
         }
 
-        /** What a checkpoint writes for a field: a scalar, or an enum of scalars and other enums. */
+        /** What a checkpoint writes for a field: a scalar, an enum of scalars and other enums, or a place for an actor. */
         private SourceActorCheckpointCodecV1.Field checkpointField(String name, Ast.TypeRef type) {
+            String written = ActorMigration.fieldType(type);
+            if (written != null && ActorMigration.referenced(written) != null) {
+                return new SourceActorCheckpointCodecV1.Field(name, written);
+            }
             if (type == null || !type.arguments().isEmpty()) {
                 throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint supports only scalar and enum actor fields");
+                        "v1 hot-upgrade checkpoint supports only scalar, enum and ActorRef actor fields");
             }
             NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(type.name());
             if (enumeration == null) {
@@ -1757,6 +1848,10 @@ public final class OresEvalRootNode extends RootNode {
                 RequestLayout layout = state.object().owner.requestLayout(received, new LinkedHashSet<>());
                 Object payload = transformRequestData(layout, mail.value(), false, new RequestWireBudget(), 0);
                 mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), payload, null);
+            }
+            if (context.actors().hasSourceVersions() && mail.sourceReply() == null
+                    && messageFor(actorTypeName, mail.value()) instanceof Object read && read != mail.value()) {
+                mail = new ActorRuntime.ActorInboxMail<>(mail.recipient(), mail.sender(), mail.sequence(), read, null);
             }
             if (mail.sourceReply() != null) {
                 if (!state.object().klass.actorConcurrency().serialReceive() || receive.suspends() || receive.async())
@@ -14173,13 +14268,8 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield value;
                 }
-                case "$binding_transfer" -> {
-                    if (!(value instanceof Long || value instanceof Boolean || value instanceof String)) {
-                        throw new IllegalStateException(
-                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
-                    }
-                    yield value;
-                }
+                // A value, or a read-only loan of the same object.
+                case "$binding_transfer" -> value;
                 case "share", "copy" -> {
                     if (value instanceof OresFuture<?> future) {
                         if (future.isSourceTaskPrincipal()

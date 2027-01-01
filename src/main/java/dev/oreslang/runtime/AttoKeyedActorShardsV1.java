@@ -481,8 +481,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             handoff.source.ref.upgrade(ActorUpgrade
                             .sourceCheckpoint(new HandedOffExecutor(handoff))
                             .drainDeadline(drainDeadline)
-                            .admitsQueued(mail -> false)
-                            .onRejected(mail -> handoff.unread.add(mail.value())))
+                            .handOffQueued(mail -> handoff.unread.add(mail.value())))
                     .whenCompleteRuntime((result, failure) -> control(() -> {
                         if (failure == null && result.outcome() == ActorUpgrade.Outcome.COMMITTED) {
                             handoff.refusal = null;
@@ -709,6 +708,9 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
 
         @Override public ActorRuntime.ActorOwnedGuestState restoreActorState(
                 String type, byte[] snapshot, ActorRuntime.ActorContext<Object> context) throws Exception {
+            // The target could not read them, and the source must not stop for nothing.
+            if (context.upgradeReferences().map(references -> !references.isEmpty()).orElse(false))
+                throw new IllegalArgumentException("an actor that holds an ActorRef cannot move to another shard owner");
             var state = super.restoreActorState(type, snapshot.clone(), context);
             Moved moved;
             try {

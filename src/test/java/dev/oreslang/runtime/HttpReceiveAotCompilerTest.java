@@ -51,7 +51,7 @@ final class HttpReceiveAotCompilerTest {
                   pub fnc text(take! HttpExchange mut exchange, int status, String body): Future<void> {
                     return wire.send(take! exchange, status, body);
                   }
-                  pub fnc rendered(take! HttpExchange mut exchange, int status, view.Message message): Future<void> {
+                  pub fnc rendered(mut HttpExchange exchange, int status, view.Message message): Future<void> {
                     exchange.set_header("X-Compiled-View", "yes");
                     return exchange.respond(status, "text/plain; charset=utf-8", message.content());
                   }

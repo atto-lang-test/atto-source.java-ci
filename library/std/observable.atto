@@ -1,0 +1,388 @@
+// std/observable: values pushed to zero or more subscribers.
+//
+// Written in Atto over std/stream, std/timer, Channel and Future. A backend that
+// runs those needs no other runtime code for this unit.
+//
+// An Observable is a factory: each subscribe() opens an independent
+// Observation. Operators are lazy and run once per subscription. A Subject is
+// the producer side and broadcasts to its subscribers.
+//
+// next_signal() settles to one of four signals:
+//   Ok(Some(v))   a value; v may itself be None or Err
+//   Ok(None)      complete
+//   Err(None)     this subscription was cancelled
+//   Err(Some(e))  the source failed with e
+// The last three are final: every later next_signal() repeats them.
+//
+// Known limits:
+// - Atto cannot withdraw a pending channel read. Cancelling an Observation of a
+//   borrowed channel (from_ch) while next_signal() is outstanding leaves that
+//   read in place, and it takes one later item. A Subject's feed is not affected.
+// - A cancelled or failed emit() may already have reached some subscribers.
+// - An error is passed on by message, as a new Error.
+import module stream from "atto.std/stream";
+import module time from "atto.std/time";
+import module timer from "atto.std/timer";
+
+define module observable as
+  define pub class Observation<T> as
+    // Owns the state: `true` cancels, `false` pulls.
+    let (fnc(bool) => Future<Result<Option<T>, Option<Error>>>) drive;
+    pub constructor((fnc(bool) => Future<Result<Option<T>, Option<Error>>>) drive) {
+      self.drive = drive;
+    }
+    // One call may be outstanding. A second one throws E_CONCURRENT_PULL.
+    pub fnc next_signal(): Future<Result<Option<T>, Option<Error>>> {
+      return self.drive(false);
+    }
+    // Stop receiving. Safe to repeat. Never affects other subscribers.
+    pub fnc cancel(): void {
+      val settled = self.drive(true);
+      return;
+    }
+    // The values as a Stream. It ends on complete or cancel, and next() fails
+    // with the source's error.
+    pub fnc values(): stream.Stream<T> {
+      return values_of<T>(self);
+    }
+  end
+
+  fnc values_of<T>(Observation<T> source): stream.Stream<T> {
+    return new stream.Stream<T>(|| -> source.next_signal()
+        .map(|Result<Option<T>, Option<Error>> signal| -> value_step<T>(signal)));
+  }
+
+  fnc value_step<T>(Result<Option<T>, Option<Error>> signal): stream.Step<T> {
+    match signal over
+      on Ok(item) -> {
+        match item over
+          on Some(v) -> { return new stream.Step<T>(false, Some(v)); }
+          on None -> { return new stream.Step<T>(true, None); }
+        end
+      }
+      on Err(cause) -> {
+        match cause over
+          on Some(e) -> { throw! e; }
+          on None -> { return new stream.Step<T>(true, None); }
+        end
+      }
+    end
+  }
+
+  // `failure` is asked once, when `source` ends: Some(e) means it failed.
+  // `release` runs once, on the first terminal signal or on cancel().
+  fnc observe<T>(stream.Stream<T> source, (fnc() => Option<Error>) failure,
+      (fnc() => void) release): Observation<T> {
+    // 0 open, 1 complete, 2 cancelled, 3 failed
+    let mut int state = 0;
+    let mut bool pulling = false;
+    let mut string reason = "";
+    return new Observation<T>(|bool cancel| : Future<Result<Option<T>, Option<Error>>> -> {
+      if cancel && state == 0; do
+        set state <- 2;
+        release();
+      fi
+      if state != 0; do
+        return stream.ready<Result<Option<T>, Option<Error>>>(terminal_signal<T>(state, reason));
+      fi
+      if pulling; do throw! new Error("E_CONCURRENT_PULL: await the outstanding next_signal() first"); fi
+      set pulling <- true;
+      return Future.settle(source.next())
+          .map(|Result<stream.Step<T>, Error> settled| : Result<Option<T>, Option<Error>> -> {
+            set pulling <- false;
+            if state != 0; do return terminal_signal<T>(state, reason); fi
+            match settled over
+              on Ok(step) -> {
+                match step.item over
+                  on Some(v) -> { return Ok(Some(v)); }
+                  on None -> { }
+                end
+                match failure() over
+                  on Some(e) -> {
+                    set reason = e.message;
+                    set state <- 3;
+                  }
+                  on None -> { set state <- 1; }
+                end
+              }
+              on Err(e) -> {
+                set reason = e.message;
+                set state <- 3;
+              }
+            end
+            release();
+            return terminal_signal<T>(state, reason);
+          });
+    });
+  }
+
+  fnc terminal_signal<T>(int state, string reason): Result<Option<T>, Option<Error>> {
+    if state == 1; do return Ok(None); fi
+    if state == 2; do return Err(None); fi
+    return Err(Some(new Error(reason)));
+  }
+
+  // A factory of Observations. Nothing happens before subscribe().
+  define pub class Observable<T> as
+    let (fnc() => Observation<T>) open;
+    pub constructor((fnc() => Observation<T>) open) {
+      self.open = open;
+    }
+    pub fnc subscribe(): Observation<T> {
+      return self.open();
+    }
+    // Apply any std/stream pipeline to each subscription.
+    pub fnc through<U>((fnc(stream.Stream<T>) => stream.Stream<U>) f): Observable<U> {
+      return through_observable<T, U>(self, f);
+    }
+    pub fnc map<U>((fnc(T) => U) f): Observable<U> {
+      return through_observable<T, U>(self, |stream.Stream<T> s| -> s.map<U>(f));
+    }
+    pub fnc filter((fnc(T) => bool) keep): Observable<T> {
+      return through_observable<T, T>(self, |stream.Stream<T> s| -> s.filter(keep));
+    }
+    // Completes after `count` values and then releases the source.
+    pub fnc take(int count): Observable<T> {
+      return through_observable<T, T>(self, |stream.Stream<T> s| -> s.take(count));
+    }
+    pub fnc skip(int count): Observable<T> {
+      return through_observable<T, T>(self, |stream.Stream<T> s| -> s.skip(count));
+    }
+    // Only the last value of a burst, once `quiet` has passed without another.
+    pub fnc debounce(time.Duration quiet): Observable<T> {
+      val int quiet_ns = quiet.nanos;
+      return through_observable<T, T>(self,
+          |stream.Stream<T> s| -> timer.debounce<T>(s, time.nanoseconds(quiet_ns).unwrap()));
+    }
+    // The first value, then none of those that follow it within `period`.
+    pub fnc throttle(time.Duration period): Observable<T> {
+      val int period_ns = period.nanos;
+      return through_observable<T, T>(self,
+          |stream.Stream<T> s| -> timer.throttle<T>(s, time.nanoseconds(period_ns).unwrap()));
+    }
+  end
+
+  fnc through_observable<T, U>(Observable<T> source,
+      (fnc(stream.Stream<T>) => stream.Stream<U>) f): Observable<U> {
+    return new Observable<U>(|| : Observation<U> -> {
+      val upstream = source.subscribe();
+      return observe<U>(f(upstream.values()), || : Option<Error> -> None,
+          || : void -> { upstream.cancel(); return; });
+    });
+  }
+
+  // Cold: `make` builds a fresh stream for every subscription.
+  pub fnc defer_stream<T>((fnc() => stream.Stream<T>) make): Observable<T> {
+    return new Observable<T>(|| : Observation<T> ->
+        observe<T>(make(), || : Option<Error> -> None, || : void -> { return; }));
+  }
+
+  // One subscriber only: two readers of a channel would split its items. A
+  // second subscribe() throws. The channel is borrowed and is never closed.
+  pub fnc from_ch<T>(Channel<T> ch): Observable<T> {
+    let mut bool taken = false;
+    return new Observable<T>(|| : Observation<T> -> {
+      if taken; do throw! new Error("E_OBSERVABLE_UNICAST: a channel has one subscriber; use a Subject to broadcast"); fi
+      set taken <- true;
+      return observe<T>(stream.from_ch<T>(ch), || : Option<Error> -> None, || : void -> { return; });
+    });
+  }
+
+  // One subscriber's bounded end of a Subject. It holds only channels, so it
+  // can be handed to another task, which then calls subscribe() once.
+  define pub class Feed<T> as
+    pub let Channel<T> values;
+    // Holds the failure, if any. Written before `values` closes, so items that
+    // were already accepted always arrive first.
+    pub let Channel<Error> failure;
+    pub constructor(Channel<T> values, Channel<Error> failure) {
+      self.values = values;
+      self.failure = failure;
+    }
+    pub fnc subscribe(): Observation<T> {
+      return feed_observation<T>(self.values, self.failure);
+    }
+  end
+
+  // Cancelling closes this subscriber's own channel, which is how the Subject
+  // learns that it left.
+  fnc feed_observation<T>(Channel<T> values, Channel<Error> failure): Observation<T> {
+    return observe<T>(stream.from_ch<T>(values), || : Option<Error> -> try readch failure,
+        || : void -> { values.close(); return; });
+  }
+
+  define class Slot<T> as
+    // 0 reliable, 1 latest, 2 lossy
+    pub let int policy;
+    pub let Channel<T> values;
+    pub let Channel<Error> failure;
+    constructor(int policy, Channel<T> values, Channel<Error> failure) {
+      self.policy = policy;
+      self.values = values;
+      self.failure = failure;
+    }
+  end
+
+  // The producer side. Keep it in one task. `clone` makes the copy that each
+  // subscriber gets, because Atto never copies an owned value implicitly.
+  define pub class Subject<T> as
+    let (fnc(T) => T) clone;
+    let mut Array<Slot<T>> slots;
+    // Holds one token while an emit() is in progress. Claiming it is one atomic
+    // write, so two overlapping calls can never both proceed.
+    let Channel<bool> turn;
+    // 0 open, 1 complete, 2 failed
+    let mut int terminal;
+    let mut string reason;
+
+    pub constructor((fnc(T) => T) clone) {
+      self.clone = clone;
+      self.slots = new Array<Slot<T>>();
+      self.turn = Channel.new<bool>(1);
+      self.terminal = 0;
+      self.reason = "";
+    }
+
+    // Every value arrives. emit() waits while this subscriber is full.
+    pub fnc reliable(mut self)(int capacity): Feed<T> { return self.join(0, capacity); }
+    // Keeps the newest values. A full buffer drops its oldest one.
+    pub fnc latest(mut self)(int capacity): Feed<T> { return self.join(1, capacity); }
+    // Keeps the oldest values. A full buffer drops the new one.
+    pub fnc lossy(mut self)(int capacity): Feed<T> { return self.join(2, capacity); }
+
+    // A subscriber that joins after the end gets only the final signal.
+    fnc join(mut self)(int policy, int capacity): Feed<T> {
+      if capacity < 1; do throw! new Error("E_SUBJECT_CAPACITY: capacity must be at least 1"); fi
+      val Channel<T> values = Channel.new<T>(capacity);
+      val Channel<Error> failure = Channel.new<Error>(1);
+      if self.terminal == 0; do
+        self.slots.add(new Slot<T>(policy, values, failure));
+      else
+        finish_slot<T>(values, failure, self.terminal, self.reason);
+      fi
+      return new Feed<T>(values, failure);
+    }
+
+    // Subscribers that have not cancelled.
+    pub fnc subscriber_count(): int {
+      let mut int live = 0;
+      for const slot of self.slots {
+        if !slot.values.is_closed(); do set live <- live + 1; fi
+      }
+      return live;
+    }
+
+    // Send `value` to every subscriber. Settles, with the number of values that
+    // latest and lossy subscribers dropped, once all reliable ones accepted it.
+    // Await it before the next emit(): overlapping calls throw E_SUBJECT_BUSY.
+    pub fnc emit(mut self)(T value): Future<int> {
+      self.claim_turn();
+      let mut Array<Slot<T>> live = new Array<Slot<T>>();
+      let mut Array<Future<Result<void, Error>>> pending = new Array<Future<Result<void, Error>>>();
+      let mut bool sent = false;
+      let mut int waits = 0;
+      let mut int dropped = 0;
+      try {
+        for const slot of self.slots {
+          if !slot.values.is_closed(); do
+            val T each = self.clone(value);
+            if slot.policy == 1; do
+              set dropped <- dropped + offer_latest<T>(slot.values, take! each);
+            else
+              match (try writech slot.values, take! each) over
+                on Accepted -> { }
+                on Full(rejected) -> {
+                  if slot.policy == 0; do
+                    pending.add(Future.settle(nb writech slot.values, take! rejected));
+                    set waits <- waits + 1;
+                  else
+                    set dropped <- dropped + 1;
+                  fi
+                }
+                on Closed(rejected) -> { }
+              end
+            fi
+            live.add(new Slot<T>(slot.policy, slot.values, slot.failure));
+          fi
+        }
+        set sent <- true;
+      } finally {
+        // `clone` threw: give the turn back so that emit() can be retried.
+        if !sent; do release_turn(self.turn); fi
+      }
+      self.slots = live;
+      if waits == 0; do
+        release_turn(self.turn);
+        return stream.ready<int>(dropped);
+      fi
+      return settle_emit(self.turn, Future.all(pending), dropped);
+    }
+
+    // End every subscription after the values already accepted.
+    pub fnc complete(mut self)(): void {
+      self.finish(1, "");
+      return;
+    }
+
+    // Fail every subscription after the values already accepted.
+    pub fnc fail(mut self)(Error cause): void {
+      self.finish(2, cause.message);
+      return;
+    }
+
+    fnc finish(mut self)(int terminal, string reason): void {
+      self.claim_turn();
+      self.terminal = terminal;
+      self.reason = reason;
+      for const slot of self.slots {
+        finish_slot<T>(slot.values, slot.failure, terminal, reason);
+      }
+      self.slots = new Array<Slot<T>>();
+      release_turn(self.turn);
+      return;
+    }
+
+    fnc claim_turn(): void {
+      if self.terminal != 0; do throw! new Error("E_SUBJECT_CLOSED: the subject has already ended"); fi
+      match (try writech self.turn, true) over
+        on Accepted -> { return; }
+        on Full(rejected) -> { throw! new Error("E_SUBJECT_BUSY: await the previous emit() first"); }
+        on Closed(rejected) -> { return; }
+      end
+    }
+  end
+
+  fnc release_turn(Channel<bool> turn): void {
+    val released = try readch turn;
+    return;
+  }
+
+  fnc finish_slot<T>(Channel<T> values, Channel<Error> failure, int terminal, string reason): void {
+    if terminal == 2; do
+      val written = try writech failure, new Error(reason);
+    fi
+    values.close();
+    return;
+  }
+
+  // Returns how many older values made room for `value`.
+  fnc offer_latest<T>(Channel<T> values, T value): int {
+    match (try writech values, take! value) over
+      on Accepted -> { return 0; }
+      on Full(rejected) -> {
+        val oldest = try readch values;
+        val int made_room = if oldest.is_some() then 1 else 0 fi;
+        return made_room + offer_latest<T>(values, take! rejected);
+      }
+      on Closed(rejected) -> { return 0; }
+    end
+  }
+
+  fnc settle_emit(Channel<bool> turn, Future<List<Result<void, Error>>> writes, int dropped): Future<int> {
+    // A subscriber that cancels while full settles its write as Err; it left.
+    return writes.map(|List<Result<void, Error>> settled| : int -> {
+      val released = try readch turn;
+      return dropped;
+    });
+  }
+end
