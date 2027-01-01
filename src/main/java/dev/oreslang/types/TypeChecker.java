@@ -3272,6 +3272,7 @@ public final class TypeChecker {
             return true;
         }
         if (expr instanceof Ast.SpreadExpr spread) return fieldInitializerMaySuspend(spread.expression(), scalarInitializerArgs);
+        if (expr instanceof Ast.NamedArgExpr named) return fieldInitializerMaySuspend(named.value(), scalarInitializerArgs);
         if (expr instanceof Ast.ListExpr list)
             return list.elements().stream().anyMatch(value -> fieldInitializerMaySuspend(value, scalarInitializerArgs));
         if (expr instanceof Ast.TupleExpr tuple)
@@ -17220,12 +17221,13 @@ public final class TypeChecker {
         }
     }
 
-    // Restricted first executable slice: strict source, resolved local root fnc,
-    // Copy products and local nominal inputs, no generic/actor/virtual/async target.
+    // Ordinary, non-generic, synchronous file-root functions. Actors keep their own
+    // dependency rules, and a name that a class method owns is a method call; neither
+    // is bound here. Methods, constructors and module functions are not supported yet.
     private Type checkDirectNamedCallV1(Ast.CallExpr call, Env env, Set<String> generics, Type self) {
-        if (!strictAttoEquality || currentFunction == null || currentClassOwner != null
-                || currentActorKind != Ast.ActorKind.NONE
+        if (currentActorKind != Ast.ActorKind.NONE
                 || !(call.callee() instanceof Ast.NameExpr name)
+                || lexicalMethodOwnsCallName(call, env, name.name())
                 || env.lookup(name.name()) != null || importedFunctions.containsKey(name.name())
                 || !Parser.ROOT_MODULE.equals(unqualifiedFunctionOwners.get(name.name()))) {
             throw DirectNamedCallV1.unsupported();
@@ -17239,19 +17241,12 @@ public final class TypeChecker {
             if (!DirectNamedCallV1.supportsLexicalPunType(strictSourceRef(named.value(), env))) return false;
             checkedPuns.add(named);
             return true;
-        }, formal -> {
-            Ast.TypeRef ref = formal.type();
-            if (ref == null || ref.isBorrow() || !ref.arguments().isEmpty() || ref.inferArguments()
-                    || typeAliases.containsKey(ref.name()) || ambiguousTypeAliases.contains(ref.name())) return false;
-            Ast.ClassDecl cls = findClass(ref.name());
-            return NamedLifetimeSelectorProfile.plainClass(cls)
-                    && Parser.ROOT_MODULE.equals(classOwners.get(cls));
         });
         List<Ast.Expr> values = DirectNamedCallV1.sourceArguments(call);
         List<Ast.Param> params = DirectNamedCallV1.sourceParameters(target, binding);
         Type result = checkGenericCallable(List.of(), params, target.returnType(), values,
                 env, generics, self, null, Map.of(), "function " + name.name());
-        for (int i = 0; i < values.size(); i++) {
+        for (int i = 0; strictAttoEquality && i < values.size(); i++) {
             requireNamedProductSource(params.get(i).type(), values.get(i), env);
         }
         rejectImplicitClassCallable(name.name());
@@ -18559,6 +18554,8 @@ public final class TypeChecker {
             rejectStaticClassGenericReferences(conditional.whenFalse(), classGenerics, klass, method);
         } else if (expression instanceof Ast.SpreadExpr spread) {
             rejectStaticClassGenericReferences(spread.expression(), classGenerics, klass, method);
+        } else if (expression instanceof Ast.NamedArgExpr named) {
+            rejectStaticClassGenericReferences(named.value(), classGenerics, klass, method);
         } else if (expression instanceof Ast.RuntimeCallExpr runtime) {
             for (Ast.Expr argument : runtime.arguments()) {
                 rejectStaticClassGenericReferences(argument, classGenerics, klass, method);
