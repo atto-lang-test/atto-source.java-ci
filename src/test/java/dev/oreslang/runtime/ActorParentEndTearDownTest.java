@@ -496,23 +496,26 @@ final class ActorParentEndTearDownTest {
     @Test
     void aFatalErrorAboveAnEndingSupervisorRevokesItsChildren() throws Exception {
         Worker fatal = new Worker(image);
+        Worker witness = new Worker(image); // the root ends it only after the ban is in place
         Children outer = new Children();
         try (ActorRuntime runtime = runtime(null)) {
             var root = started(runtime, SupervisorStrategy.supervisor(Mode.ONE_FOR_ONE, 1,
                     Duration.ofMinutes(1), List.of(
                             new ChildSpec<>("inner", ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(),
                                     Restart.PERMANENT, bothWorkers(Restart.PERMANENT, 1)),
-                            source("fatal", fatal, Restart.PERMANENT)), outer), first, second, fatal);
+                            source("fatal", fatal, Restart.PERMANENT),
+                            source("witness", witness, Restart.PERMANENT)), outer),
+                    first, second, fatal, witness);
             first.only().ref.send("busy");
             assertTrue(first.busy.await(10, TimeUnit.SECONDS));
             outer.current("inner").orElseThrow().cancel();
             until(() -> !first.only().ref.isAlive(), "the child was told to end");
             fatal.only().ref.send("link-error");
-            until(() -> !root.isAlive(), "the fatal error reached the root");
+            until(() -> !witness.only().ref.isAlive(), "the fatal error ended the root's children");
             assertInstanceOf(SupervisorStrategy.FatalChildFailureException.class, root.failure().orElseThrow());
-            Thread.sleep(50); // the root publishes its failure before it ends its children
             first.receiveMayEnd.countDown();
             first.requireRetired(0);
+            witness.requireRetired(0);
             assertTrue(root.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
