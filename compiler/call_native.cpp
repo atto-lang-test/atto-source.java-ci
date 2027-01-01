@@ -5,6 +5,7 @@
 #include "compiler/with_source_gate.hpp"
 #include "compiler/topic_publish_source_gate.hpp"
 #include "compiler/call_native.hpp"
+#include "compiler/module_names.hpp"
 #include "compiler/wrapper_graph.hpp"
 #include "compiler/trap_option_status.hpp"
 #include "compiler/call_native_stack_envelope.hpp"
@@ -110,7 +111,7 @@ std::size_t source_for_formal(const Node& node,std::size_t formal) {
 }
 class Parser {
  public:
-  explicit Parser(std::string_view text,bool compact=false) : text_(text), compact_chains_(compact) { next(); }
+  explicit Parser(std::string_view text,bool compact=false) : text_(text), edits_(oresforge::module_names::flatten(text)), compact_chains_(compact) { next(); }
   Module parse(bool index_root=false,bool cfg_versions=false) {
     retain_index_names_=index_root;
     index_cfg_versions_=cfg_versions;
@@ -180,6 +181,7 @@ class Parser {
   }
  private:
   std::string_view text_;
+  module_names::Edits edits_;
   bool compact_chains_=false;
   bool retain_index_names_=false;
   bool index_cfg_versions_=false;
@@ -680,6 +682,12 @@ class Parser {
     }
     const std::size_t begin=at_;
     if (at_==text_.size()) {token_={{},begin}; return;}
+    if (const auto edit=edits_.find(begin); edit!=edits_.end()) {
+      at_=edit->second.end;
+      if (edit->second.name.empty()) return next();
+      token_={edit->second.name,begin};
+      return;
+    }
     const char c=text_[at_++];
     if (c=='@')
       throw std::runtime_error("annotations require typed target validation and AOT lowering; unsupported in Forge native-call compiler at byte "+
