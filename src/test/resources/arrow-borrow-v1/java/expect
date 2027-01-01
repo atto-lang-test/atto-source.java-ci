@@ -157,3 +157,12 @@ try-around-loop-with-loan rejects E_LIFETIME
 for-in-continue-with-loan rejects E_LIFETIME
 loop-in-loop-with-break rejects E_LIFETIME
 one-arm-take-lender rejects E_LIFETIME
+let-computed runs 42
+brk-after runs 42
+brk-live rejects E_BORROW
+cont-after runs 42
+ret-after runs 42
+ret-live rejects E_BORROW
+try-after runs 42
+arm-expire rejects E_BORROW
+loop-over rejects E_BORROW
