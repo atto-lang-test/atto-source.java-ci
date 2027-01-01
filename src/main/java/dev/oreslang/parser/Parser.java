@@ -7096,11 +7096,13 @@ public final class Parser {
         if (operand instanceof Ast.UnaryExpr unary && unary.operator().equals("-"))
             return "int".equals(conditionalScalarCandidate(unary.operand(), depth + 1)) ? "int" : null;
         if (colonSwitchInteger(operand) != null) return "int";
+        if (operand instanceof Ast.CallExpr call && call.arguments().size() == 2
+                && call.callee() instanceof Ast.MemberExpr member && member.member().equals("div_trunc")
+                && member.receiver() instanceof Ast.NameExpr owner && owner.name().equals("Integer")) return "int";
         if (operand instanceof Ast.BinaryExpr binary) {
             return switch (binary.valueOperator()) {
-                // Integer division is an int candidate in checked units. The
-                // typed binding still rejects float and legacy real division.
-                case "+", "-", "*", "/", "^^" -> "int";
+                // "/" is no candidate: int / int is a double.
+                case "+", "-", "*", "^^" -> "int";
                 case "eq", "neq", "<", "<=", ">", ">=", "&&", "||" -> "bool";
                 default -> null;
             };

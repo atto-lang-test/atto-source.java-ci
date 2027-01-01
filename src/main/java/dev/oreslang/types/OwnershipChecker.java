@@ -9414,6 +9414,7 @@ public final class OwnershipChecker {
         if (!left.equals(right)) return null;
         boolean numeric = Set.of("int", "uint", "i8", "i16", "i32", "i64",
                 "u8", "u16", "u32", "u64", "float", "f32", "f64").contains(left.name());
+        if (binary.operator().equals("/") && left.name().equals("int")) return Ast.TypeRef.simple("float");
         if (numeric && Set.of("+", "-", "*", "/").contains(binary.operator())) return left;
         if (numeric && Set.of("<", "<=", ">", ">=").contains(binary.operator())) {
             return Ast.TypeRef.simple("bool");
@@ -9445,6 +9446,7 @@ public final class OwnershipChecker {
                             "u8", "u16", "u32", "u64", "float",
                             "f32", "f64").contains(left.name())
                     && Set.of("+", "-", "*", "/").contains(binary.operator())) {
+                if (binary.operator().equals("/") && left.name().equals("int")) return Ast.TypeRef.simple("float");
                 return left;
             }
             // Other binary operators and mixed types have no ownership-only

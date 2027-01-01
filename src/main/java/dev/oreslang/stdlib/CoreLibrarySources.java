@@ -109,6 +109,8 @@ public final class CoreLibrarySources {
             "core/convert.atto",
             "core/fmt.atto",
             "core/ptr.atto",
+            "core/budget_growth_v2.atto",
+            "core/html_text_width_v1.atto",
             "core/utf8_width_v1.atto",
             "index_bounds.atto",
             "log.atto",
