@@ -66,7 +66,7 @@ final class ActorIoPressureTest {
     private static Source reader(int port) {
         return Source.newBuilder(OresLanguage.ID, """
                 define serial actor Reader as
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     val socket = await network.connect("127.0.0.1", %d);
                     if mail.value == "marker"; do
                       await socket.write_text("!");
