@@ -369,10 +369,16 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     public Set<String> nodes() { return Set.copyOf(nodes.keySet()); }
 
-    /** A shard must be able to go to another version and back. */
+    /**
+     * A shard must be able to go to another version and back. Its stored messages
+     * go with it, and no old version finishes them first, so both versions must
+     * receive the same message type.
+     */
     private static void requireSwitch(ActorRuntime.SourceUpgradeIdentity from, String fromNode,
                                       ActorRuntime.SourceUpgradeIdentity to, String toNode) {
-        String problem = from.equals(to) ? null : from.incompatibilityWith(to);
+        String problem = from.equals(to) ? null
+                : !from.messageAbiSha256().equals(to.messageAbiSha256()) ? "DATA message ABI"
+                : from.incompatibilityWith(to);
         if (problem != null) throw new IllegalArgumentException(
                 "a shard cannot move from node " + fromNode + " to " + toNode + ", which runs another version: " + problem);
     }
