@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.graalvm.polyglot.Context;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Source;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -50,21 +51,23 @@ final class IntDivisionTest {
         assertTrue(error.getMessage().contains("FLOAT") && error.getMessage().contains("INT"), error::getMessage);
     }
 
-    /** Open in the spec (S-71): unchanged until it is decided. */
+    /** Sized integers follow the same rule: decisions/2026-12-31-sized-integer-division.md. */
     @ParameterizedTest
-    @ValueSource(strings = {
-        "fnc f(i32 a, i32 b): i32 { return a / b; } fnc g(int a, int b): float { return a / b; } "
-            + "pub fnc main(): int { val i32 a = 7; val i32 b = 2; "
-            + "if f(a, b) eq 3 && g(7, 2) eq 3.5 then return 42; fi return 1; }",
-        "define class Box as let i32 n; constructor(i32 n) { self.n = n; } "
-            + "pub half(i32 d): i32 { return self.n / d; } end "
-            + "pub fnc main(): int { val Box b = new Box(7); val i32 two = 2; "
-            + "if b.half(two) eq 3 then return 42; fi return 1; }",
-        "fnc f(i32 a, i32 b): i32 { return a / b; } "
-            + "pub fnc main(): int { val r = trap! f(1, 0); do match r over "
-            + "on Ok(v) -> { return 1; } on Err(e) -> { return 42; } end return 2; }",
-    })
-    void sizedIntegersKeepWholeNumberDivision(String source) throws Exception {
-        assertEquals(42, run(source));
+    @ValueSource(strings = {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "uint"})
+    void sizedIntegersGiveADouble(String type) throws Exception {
+        assertEquals(42, run(("fnc f(T a, T b): float { return a / b; } "
+                + "pub fnc main(): int { val T zero = 0; if f(7, 2) eq 3.5 && f(1, zero) > 1000000.0 "
+                + "&& !(f(zero, zero) eq f(zero, zero)) then return 42; fi return 1; }").replace("T ", type + " ")));
+        var error = assertThrows(PolyglotException.class, () -> run(
+                "pub fnc main(): int { val T a = 4; val T b = 2; val T n = a / b; return 1; }".replace("T ", type + " ")));
+        assertTrue(error.getMessage().contains("FLOAT") && error.getMessage().contains("INT"), error::getMessage);
+    }
+
+    @Test
+    void sizedFieldsGiveADouble() throws Exception {
+        assertEquals(42, run("define class Box as let i32 n; constructor(i32 n) { self.n = n; } "
+                + "pub half(i32 d): float { return self.n / d; } end "
+                + "pub fnc main(): int { val Box b = new Box(7); val i32 two = 2; "
+                + "if b.half(two) eq 3.5 then return 42; fi return 1; }"));
     }
 }

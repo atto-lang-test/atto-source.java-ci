@@ -5467,15 +5467,10 @@ public final class TypeChecker {
                 case "+" -> isStringLike(left) && isStringLike(right) ? Primitive.STRING : numericJoin(left, right, "+");
                 case "-", "*", "%" -> numericJoin(left, right, binary.operator());
                 case "/" -> {
+                    // Two integers of any width give a double (atto-spec
+                    // decisions/2026-12-31-int-division.md and -sized-integer-division.md).
                     Type result = numericJoin(left, right, "/");
-                    if (result != Primitive.INT) yield result;
-                    // int / int is a double (atto-spec decisions/2026-12-31-int-division.md).
-                    // Sized integers keep whole-number division until S-71 is decided.
-                    if (checkedI64Arithmetic && dividesSizedIntegers(binary, env)) {
-                        dev.oreslang.ast.SizedIntegerDivisionsV1.mark(binary);
-                        yield Primitive.INT;
-                    }
-                    yield Primitive.FLOAT;
+                    yield result == Primitive.INT ? Primitive.FLOAT : result;
                 }
                 default -> Unknown.INSTANCE;
             };
@@ -15141,15 +15136,6 @@ public final class TypeChecker {
     }
 
     /** One proven sized operand is enough: both sides have the same type. */
-    private boolean dividesSizedIntegers(Ast.BinaryExpr division, Env env) {
-        for (Ast.Expr operand : List.of(division.left(), division.right())) {
-            String width = strictNumericSource(operand, env);
-            if (width != null && (width.equals("uint") || width.equals("bigint")
-                    || width.matches("[iu](8|16|32|64)"))) return true;
-        }
-        return false;
-    }
-
     private String strictNumericSource(Ast.Expr expr, Env env) {
         if (expr instanceof Ast.CallExpr call && call.origin() == Ast.CallOrigin.DIRECT
                 && !call.typeArgumentsPresent() && call.arguments().isEmpty()

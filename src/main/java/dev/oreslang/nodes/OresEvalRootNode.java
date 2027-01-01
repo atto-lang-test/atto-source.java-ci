@@ -6904,7 +6904,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 try {
                                                     Object result =
                                                             binary(
-                                                                    evaluatedOperator(binary),
+                                                                    binary.operator(),
                                                                     left,
                                                                     right);
                                                     continuation.accept(
@@ -12185,7 +12185,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (binary.operator().equals("|") && left instanceof Boolean lb && right instanceof Boolean rb) {
                     return lb || rb;
                 }
-                return binary(evaluatedOperator(binary), left, right);
+                return binary(binary.operator(), left, right);
             }
             if (expr instanceof Ast.TypeTestExpr test) {
                 Object value = eval(test.value(), env);
@@ -16789,18 +16789,8 @@ public final class OresEvalRootNode extends RootNode {
             private static ConditionResult noMatch() { return new ConditionResult(false, Map.of()); }
         }
 
-        private static final String SIZED_DIVIDE = "$sized_integer_divide";
-
-        /** Sized integers divide to a whole number, `int`s to a double. */
-        private String evaluatedOperator(Ast.BinaryExpr binary) {
-            return checkedI64Arithmetic && binary.operator().equals("/")
-                    && dev.oreslang.ast.SizedIntegerDivisionsV1.contains(binary)
-                    ? SIZED_DIVIDE : binary.operator();
-        }
-
         private Object binary(String op, Object left, Object right) {
             return switch (op) {
-                case SIZED_DIVIDE -> sizedDivide(integralLong(left), integralLong(right));
                 case Ast.VerifiedI64.ADD, Ast.VerifiedI64.SUBTRACT, Ast.VerifiedI64.MULTIPLY,
                         Ast.VerifiedI64.DIVIDE -> verifiedI64(op, integralLong(left), integralLong(right));
                 case "+" -> add(left, right); case "-" -> numeric(left, right, '-'); case "*" -> numeric(left, right, '*');
@@ -17114,15 +17104,6 @@ public final class OresEvalRootNode extends RootNode {
             }
             double x = a.doubleValue(), y = b.doubleValue();
             return switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; case '%' -> x % y; default -> throw new IllegalArgumentException("bad numeric operator"); };
-        }
-
-        private long sizedDivide(long x, long y) {
-            if (y == 0) throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
-                    dev.oreslang.runtime.GuestErrorValue.divisionByZero());
-            if (x == Long.MIN_VALUE && y == -1)
-                throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
-                        dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow());
-            return dev.oreslang.runtime.StrictIntegerArithmetic.div(x, y);
         }
 
         private long integralLong(Object value) {
