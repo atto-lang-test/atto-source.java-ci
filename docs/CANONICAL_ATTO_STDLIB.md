@@ -14,10 +14,10 @@ Source-free local test: node --test tests/canonical-stdlib-bytes.test.mjs
 
 ## Core / alloc / std expansion candidate (2026-11-20)
 
-The canonical manifest now SHA-256-pins seven `.atto` sources. New pieces are:
+The canonical manifest now SHA-256-pins ten `.atto` sources. New pieces are:
 - `stdlib/core/size_math.atto`: allocation-free checked bounded add/multiply and integer clamping.
 - `stdlib/alloc/byte_region.atto`: owned bytes kept eight to an `int` in an `Array<int>`, with checked reads, writes and resizing. It needs no compiler primitive.
-- `stdlib/std/byte_ops.atto`: equality of any two `io.ByteSource` values, without I/O.
+- `stdlib/core/byte_ops.atto`: equality of any two `io.ByteSource` values, without I/O.
 
 `stdlib/std/buffer.atto` stores an `alloc.ByteRegion`. Both run as guest programs on the compilers listed in `contracts/stdlib-guests-v1/results`. The `core -> alloc -> std` import DAG is source-audited only, not enforced by a compiler on this branch.
 

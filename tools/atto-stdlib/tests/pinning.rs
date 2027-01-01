@@ -553,7 +553,7 @@ fn source_paths_allow_one_domain_level_only() {
     for ok in [
         "stdlib/core/mem.atto",
         "stdlib/core/policy/mem.atto",
-        "stdlib/std/net/udp.atto",
+        "stdlib/core/net/udp.atto",
         "stdlib/alloc/string.atto",
         "stdlib/actor/policy.atto",
     ] {

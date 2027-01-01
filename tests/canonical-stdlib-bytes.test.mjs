@@ -16,9 +16,9 @@ test('ten canonical .atto modules are SHA-pinned, never a .ores alias',()=>{
  assert.equal(manifest.sourcePolicy,'CANONICAL_ATTO_BYTES_ONLY');
  assert.deepEqual(manifest.sources.map(s=>s.path),[
    'stdlib/alloc/byte_region.atto','stdlib/core/borrow_ranges.atto',
-   'stdlib/core/byte_bounds.atto',
+   'stdlib/core/byte_bounds.atto','stdlib/core/byte_ops.atto',
    'stdlib/core/identity.atto','stdlib/core/io.atto','stdlib/core/measure.atto','stdlib/core/size_math.atto','stdlib/core/u32_endian.atto',
-   'stdlib/std/buffer.atto','stdlib/std/byte_ops.atto'
+   'stdlib/std/buffer.atto'
  ]);
  const bounds=readFileSync(new URL('../stdlib/core/byte_bounds.atto',import.meta.url));
  assert.equal(bounds.byteLength,718);

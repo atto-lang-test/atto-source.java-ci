@@ -18,7 +18,7 @@ mechanics.
    one upstream pin and a nonempty `units` list.
    * `source` is `stdlib/<layer>/<unit>.atto` or, for a domain group,
      `stdlib/<layer>/<domain>/<unit>.atto` (for example
-     `stdlib/core/policy/mem.atto` or `stdlib/std/net/udp.atto`). The layer
+     `stdlib/core/policy/mem.atto` or `stdlib/core/net/udp.atto`). The layer
      always comes first. Names are lowercase identifiers of at most 64 bytes.
    * `output` is the compiler's existing path for the unit under its
      `stdlib/`, `library/`, `core/`, or `alloc/` tree, with the same file name
