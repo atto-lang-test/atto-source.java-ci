@@ -308,4 +308,63 @@ final class StaticNominalAotCompilerTest {
         assertTrue(diagnostic.getMessage().startsWith("ATTO_STATIC_NOMINAL_AOT:"), diagnostic::toString);
         assertFalse(Files.exists(output));
     }
+
+    private Object run(String name, String source) throws Exception {
+        Path entry = Files.writeString(root.resolve(name + ".atto"), source);
+        Path output = root.resolve(name + "-classes");
+        var generated = StaticNominalAotCompiler.compileExecutable(entry, Map.of(), output);
+        try (var loader = new URLClassLoader(new URL[]{output.toUri().toURL()}, getClass().getClassLoader())) {
+            return loader.loadClass(generated.binaryName()).getMethod("run").invoke(null);
+        }
+    }
+
+    @Test
+    void aVoidTailCallThatIsNotTakenReturns() throws Exception {
+        // The tail loop used to start again when the body fell off its end.
+        // A daemon thread, so that a regression cannot hang the test JVM.
+        var result = new java.util.concurrent.FutureTask<>(() -> run("voidtail", """
+                fnc down(int n): void { if n > 0 do return down(n - 1); fi }
+                pub fnc main(): int { down(3); return 7; }
+                """));
+        Thread guest = new Thread(result);
+        guest.setDaemon(true);
+        guest.start();
+        assertEquals(7L, result.get(30, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    @Test
+    void statementsThatCanNeverRunAreCheckedButNotEmitted() throws Exception {
+        assertEquals(1L, run("afterreturn", "pub fnc main(): int { return 1; val x = 2; }"));
+        assertEquals(3L, run("afterif", """
+                fnc pick(int n): int { if n eq 1 do return 1; else return 2; fi  return 30; }
+                pub fnc main(): int { return pick(1) + pick(5); }
+                """));
+        assertEquals(1L, run("afterbreak", """
+                pub fnc main(): int {
+                  let int t = 0;
+                  for (let int i = 0; i < 4; i++) do
+                    t = t + 1;
+                    break;
+                    t = t + 100;
+                  done
+                  return t;
+                }
+                """));
+    }
+
+    @Test
+    void aDeadSelfTailCallDoesNotMakeALoop() throws Exception {
+        assertEquals(5L, run("deadtail", """
+                fnc once(int n): int { return n; return once(n); }
+                pub fnc main(): int { return once(5); }
+                """));
+    }
+
+    @Test
+    void deadStatementsMustStillBeSupported() {
+        // This profile cannot drop an unused result.
+        var refusal = assertThrows(IllegalArgumentException.class,
+                () -> run("deadunsupported", "pub fnc main(): int { return 1; 1 + 2; }"));
+        assertTrue(refusal.getMessage().contains("discarded value"), refusal::toString);
+    }
 }

@@ -682,7 +682,7 @@ public final class StaticNominalAotCompiler {
                     slot, slot && param.mutable() || param.type().isBorrow() && param.type().mutableBorrow()
                             || param.mutable() && !param.consuming(), false)) != null) throw unsupported("duplicate formal");
         }
-        frame.block(callable.body(), 0);
+        boolean fallsOff = frame.block(callable.body(), 0);
         if (callable.constructor != null) {
             if (!frame.initializedFields.equals(layout(callable.owner).fields.keySet()))
                 throw unsupported("constructor has uninitialized compiled fields");
@@ -693,7 +693,8 @@ public final class StaticNominalAotCompiler {
                 .append("        if (charge) LogicalStackQuota.pushFrame();\n        try {\n");
         if (frame.selfTail) methods.append("            tailLoop: while (true) {\n");
         methods.append(frame.java);
-        if (frame.selfTail) methods.append("            }\n");
+        // Falling off the end of a void body leaves the tail loop.
+        if (frame.selfTail) methods.append(fallsOff ? "            return;\n            }\n" : "            }\n");
         methods.append("        } finally { if (charge) LogicalStackQuota.popFrame(); }\n    }\n");
         active.remove(callable);
         return code;
@@ -778,9 +779,17 @@ public final class StaticNominalAotCompiler {
             if (local == null) throw unsupported("unresolved local " + name);
             return local;
         }
-        void block(List<Ast.Stmt> body, int depth) {
+        /**
+         * @return whether execution can reach the end of {@code body}. Atto allows
+         * statements that can never run and Java does not, so they are lowered,
+         * which still checks them, and then left out.
+         */
+        boolean block(List<Ast.Stmt> body, int depth) {
             if (depth > MAX_DEPTH) throw unsupported("block nesting budget");
+            boolean completes = true, tailBeforeDead = false;
+            int live = -1;
             for (Ast.Stmt stmt : body) {
+                if (!completes && live < 0) { live = java.length(); tailBeforeDead = selfTail; }
                 if (++statements > MAX_STATEMENTS) throw unsupported("statement budget");
                 if (callable.constructor != null && !(stmt instanceof Ast.BindingStmt)
                         && !(stmt instanceof Ast.ExprStmt))
@@ -818,6 +827,7 @@ public final class StaticNominalAotCompiler {
                             + " = " + (slot ? "new Slot<>(" + value.code + ")" : value.code) + ";");
                 } else if (stmt instanceof Ast.ReturnStmt ret) {
                     if (callable.constructor != null) throw unsupported("constructor control exit");
+                    completes = false;
                     if (ret.value() == null) { require(VOID, function.result); line("return;"); }
                     else {
                         if (emitSelfTail(ret.value(), depth + 1)) continue;
@@ -835,13 +845,14 @@ public final class StaticNominalAotCompiler {
                         throw unsupported("discarded value requires drop lowering");
                     line(value.code + ";");
                 } else if (stmt instanceof Ast.IfStmt conditional) {
-                    boolean first = true;
+                    boolean first = true, exits = !conditional.elseBody().isEmpty();
                     for (Ast.IfBranch branch : conditional.branches()) {
                         Value test = expression(branch.condition(), false, depth + 1); require(BOOL, test.type);
                         line((first ? "if (" : "else if (") + test.code + ") {");
-                        scoped(branch.body(), depth + 1); line("}"); first = false;
+                        exits &= !scoped(branch.body(), depth + 1); line("}"); first = false;
                     }
-                    if (!conditional.elseBody().isEmpty()) { line("else {"); scoped(conditional.elseBody(), depth + 1); line("}"); }
+                    if (!conditional.elseBody().isEmpty()) { line("else {"); exits &= !scoped(conditional.elseBody(), depth + 1); line("}"); }
+                    if (exits) completes = false;
                 } else if (stmt instanceof Ast.ForOfStmt loop) {
                     if (loop.asyncIteration() || loop.bindingKind() != Ast.BindingKind.CONST || loop.mutableReferent()
                             || locals.containsKey(loop.bindingName())) throw unsupported("only readonly array iteration");
@@ -877,21 +888,25 @@ public final class StaticNominalAotCompiler {
                 } else if (stmt instanceof Ast.BreakStmt || stmt instanceof Ast.ContinueStmt) {
                     if (loopDepth == 0) throw unsupported("control exit outside loop");
                     line(stmt instanceof Ast.BreakStmt ? "break;" : "continue;");
+                    completes = false;
                 } else if (stmt instanceof Ast.TryStmt attempt) {
                     if (callable.constructor != null || !attempt.finallyBody().isEmpty()
                             || attempt.errorName() == null || locals.containsKey(attempt.errorName()))
                         throw unsupported("unsupported checked try/catch shape");
-                    line("try {"); scoped(attempt.body(), depth + 1);
+                    line("try {"); boolean reachesEnd = scoped(attempt.body(), depth + 1);
                     String error = "caught" + nextLocal++;
                     line("} catch (dev.oreslang.runtime.GuestOrdinaryThrow " + error + ") {");
                     locals.put(attempt.errorName(), new Local(ERROR, error + ".error()", false, false, false));
-                    scoped(attempt.catchBody(), depth + 1);
+                    reachesEnd |= scoped(attempt.catchBody(), depth + 1);
                     locals.remove(attempt.errorName());
                     line("}");
+                    if (!reachesEnd) completes = false;
                 } else if (stmt instanceof Ast.BlockStmt nested && !nested.localStreamTerminal()) {
-                    line("{"); scoped(nested.body(), depth + 1); line("}");
+                    line("{"); if (!scoped(nested.body(), depth + 1)) completes = false; line("}");
                 } else throw unsupported("unsupported statement " + stmt.getClass().getSimpleName());
             }
+            if (live >= 0) { java.setLength(live); selfTail = tailBeforeDead; }
+            return completes;
         }
         private boolean emitSelfTail(Ast.Expr expr, int depth) {
             if (!(expr instanceof Ast.CallExpr call) || call.typeArgumentsPresent()
@@ -922,10 +937,11 @@ public final class StaticNominalAotCompiler {
             return true;
         }
 
-        private void scoped(List<Ast.Stmt> body, int depth) {
+        private boolean scoped(List<Ast.Stmt> body, int depth) {
             Set<String> prior = Set.copyOf(locals.keySet());
-            block(body, depth);
+            boolean completes = block(body, depth);
             locals.keySet().retainAll(prior);
+            return completes;
         }
         private Ast.Expr transferOperand(Ast.Expr rhs) {
             if (rhs instanceof Ast.RuntimeCallExpr op && op.operation().equals("$binding_transfer")
