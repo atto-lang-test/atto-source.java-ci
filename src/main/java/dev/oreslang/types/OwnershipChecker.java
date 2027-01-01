@@ -2075,10 +2075,12 @@ public final class OwnershipChecker {
         }
         if (stmt instanceof Ast.BreakStmt) {
             if (loopDepth == 0) throw error(E_SYNTAX, "'break' may only appear inside loop or for");
+            recordLoopJump(true);
             return;
         }
         if (stmt instanceof Ast.ContinueStmt) {
             if (loopDepth == 0) throw error(E_SYNTAX, "'continue' may only appear inside loop or for");
+            recordLoopJump(false);
             return;
         }
         if (stmt instanceof Ast.ReturnStmt ret) {
@@ -2542,9 +2544,15 @@ public final class OwnershipChecker {
                         kindOfType(bindingType),
                         Origin.LOCAL));
             }
-            checkLoopBlock(loop.body(), loopScope, returnType);
+            openLoops.push(new LoopMoves(before));
+            try {
+                checkLoopBlock(loop.body(), loopScope, returnType);
+            } finally {
+                openLoops.pop();
+            }
             loopScope.close();
             rejectLoopMoves(before, scope);
+            keepMoved(movedBefore(before));
             return;
         }
         if (stmt instanceof Ast.ForOfStmt loop) {
@@ -2571,9 +2579,15 @@ public final class OwnershipChecker {
                     loop.bindingKind() == Ast.BindingKind.LET,
                     kindOfType(elementType),
                     Origin.LOCAL));
-            checkLoopBlock(loop.body(), loopScope, returnType);
+            openLoops.push(new LoopMoves(before));
+            try {
+                checkLoopBlock(loop.body(), loopScope, returnType);
+            } finally {
+                openLoops.pop();
+            }
             loopScope.close();
             rejectLoopMoves(before, scope);
+            keepMoved(movedBefore(before));
             return;
         }
         if (stmt instanceof Ast.ForStmt loop) {
@@ -2585,20 +2599,35 @@ public final class OwnershipChecker {
             if (loop.initializer() != null) checkStatement(loop.initializer(), loopScope, returnType);
             Map<VarState,Boolean> before = movedSnapshot(scope);
             repeatedConstructorExpressionDepth++;
+            LoopMoves moves = new LoopMoves(before);
+            openLoops.push(moves);
             try {
                 if (loop.condition() != null) checkExpr(loop.condition(), loopScope, false);
                 checkLoopBlock(loop.body(), loopScope, returnType);
+                keepMoved(moves.atContinue);
                 if (loop.update() != null) checkExpr(loop.update(), loopScope, false);
             } finally {
+                openLoops.pop();
                 repeatedConstructorExpressionDepth--;
             }
             rejectLoopMoves(before, scope);
+            // With a condition the body may never run. Without one, only a
+            // break leaves the loop.
+            if (loop.condition() != null) keepMoved(movedBefore(before));
+            else moves.leaveOnlyAtBreak();
             loopScope.close();
             return;
         }
         if (stmt instanceof Ast.DoWhileStmt loop) {
             Map<VarState,Boolean> before = movedSnapshot(scope);
-            checkLoopBlock(loop.body(), scope, returnType);
+            LoopMoves moves = new LoopMoves(before);
+            openLoops.push(moves);
+            try {
+                checkLoopBlock(loop.body(), scope, returnType);
+            } finally {
+                openLoops.pop();
+            }
+            keepMoved(moves.atContinue);
             repeatedConstructorExpressionDepth++;
             try {
                 checkExpr(loop.condition(), scope, false);
@@ -2606,12 +2635,64 @@ public final class OwnershipChecker {
                 repeatedConstructorExpressionDepth--;
             }
             rejectLoopMoves(before, scope);
+            keepMoved(moves.atBreak);
             return;
         }
         if (stmt instanceof Ast.LoopStmt loop) {
             Map<VarState,Boolean> before = movedSnapshot(scope);
-            checkLoopBlock(loop.body(), scope, returnType);
+            LoopMoves moves = new LoopMoves(before);
+            openLoops.push(moves);
+            try {
+                checkLoopBlock(loop.body(), scope, returnType);
+            } finally {
+                openLoops.pop();
+            }
             rejectLoopMoves(before, scope);
+            moves.leaveOnlyAtBreak();
+        }
+    }
+
+    /**
+     * Owners that were moved before a loop. The body may give them a new value,
+     * but not on every way out: it may never run, or jump before that point.
+     */
+    private static final class LoopMoves {
+        private final Set<VarState> before;
+        private boolean breaks;
+        private final Set<VarState> atBreak = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<VarState> atContinue = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+        LoopMoves(Map<VarState,Boolean> snapshot) {
+            before = movedBefore(snapshot);
+        }
+
+        /** For a loop without a condition. Nothing follows one without a break. */
+        void leaveOnlyAtBreak() {
+            if (!breaks) return;
+            for (VarState owner : before) owner.moved = atBreak.contains(owner);
+        }
+    }
+
+    private final java.util.ArrayDeque<LoopMoves> openLoops = new java.util.ArrayDeque<>();
+
+    private static Set<VarState> movedBefore(Map<VarState,Boolean> snapshot) {
+        Set<VarState> moved = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Map.Entry<VarState,Boolean> entry : snapshot.entrySet()) {
+            if (entry.getValue()) moved.add(entry.getKey());
+        }
+        return moved;
+    }
+
+    private static void keepMoved(Set<VarState> owners) {
+        for (VarState owner : owners) owner.moved = true;
+    }
+
+    private void recordLoopJump(boolean leaves) {
+        LoopMoves loop = openLoops.peek();
+        if (loop == null) return;
+        loop.breaks |= leaves;
+        for (VarState owner : loop.before) {
+            if (owner.moved) (leaves ? loop.atBreak : loop.atContinue).add(owner);
         }
     }
 
