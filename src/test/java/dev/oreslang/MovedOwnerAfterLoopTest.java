@@ -50,4 +50,31 @@ final class MovedOwnerAfterLoopTest {
     void everyPathWithTheNewOwnerMayUseIt(String body) {
         assertDoesNotThrow(() -> check(body));
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "if k > 5 then c = new C(); else c = new C(); fi return c.x;",
+        "if k > 5 then c = new C(); elif k > 3 then return k; else c = new C(); fi return c.x;",
+        "switch k over { case 1: c = new C(); default: c = new C(); } return c.x;",
+        "while k < 9 { let mut C d = new C(); k = k + 1; if k > 3 then k = k + eat(take! d); break; fi k = k + d.x; } return k;",
+        "while k < 9 { let mut C d = new C(); k = k + 1; if k > 3 then k = k + eat(take! d); continue; fi k = k + d.x; } return k;",
+    })
+    void onlyPathsThatContinueCountAfterABranch(String body) {
+        assertDoesNotThrow(() -> check(body));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "if k > 5 then c = new C(); fi return c.x;",
+        "if k > 5 then c = new C(); elif k > 3 then c = new C(); fi return c.x;",
+        "switch k over { case 1: c = new C(); default: k = 0; } return c.x;",
+        "try { c = new C(); } catch (e) { k = 2; } return c.x;",
+        "c = new C(); while k < 9 { k = k + 1; if k > 3 then k = k + eat(take! c); break; fi } return k;",
+        "c = new C(); while k < 9 { k = k + 1; if k > 3 then k = k + eat(take! c); continue; fi } return k;",
+        "c = new C(); while k < 9 { k = k + 1; if k > 3 then k = k + eat(take! c); break; fi } return c.x;",
+    })
+    void onePathWithTheMovedOwnerIsEnough(String body) {
+        var error = assertThrows(RuntimeException.class, () -> check(body));
+        assertTrue(error.getMessage().contains("E_MOVED"), error::getMessage);
+    }
 }
