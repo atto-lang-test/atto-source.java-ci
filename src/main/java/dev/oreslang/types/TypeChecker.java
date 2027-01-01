@@ -3028,6 +3028,7 @@ public final class TypeChecker {
             }
         }
 
+        validateNoInheritedFinalFieldShadowing(klass);
         validateFieldLayout(klass);
 
         Set<String> effectiveFieldNames = new LinkedHashSet<>();
@@ -3106,6 +3107,17 @@ public final class TypeChecker {
                             "E_CONST: class constant '" + klass.name() + "." + field.name()
                                     + "' must be provably compile-time evaluable; runtime calls, "
                                     + "constructor parameters, effects, and unsupported values are forbidden");
+                }
+            }
+            if (field.compileTimeRequired()) {
+                // Pure AST evaluation only. Never run guest methods, imports,
+                // type initializers, user-defined operators or host calls.
+                try {
+                    CompileTimeConstantEvaluator.evaluate(field.initializer());
+                } catch (IllegalArgumentException error) {
+                    throw new IllegalArgumentException(
+                            "invalid final const field '" + klass.name() + "."
+                                    + field.name() + "': " + error.getMessage(), error);
                 }
             }
             if (klass.actorKind() == Ast.ActorKind.NONE
@@ -3857,7 +3869,9 @@ public final class TypeChecker {
             Ast.BindingStmt binding, Env env, Set<String> generics) {
         if (binding.inferredTypeName() != null || binding.kind() != Ast.BindingKind.CONST
                 || binding.mutableReferent()
-                || !(binding.initializer() instanceof Ast.ObjectExpr object && object.inferredAggregate())) {
+                || !((binding.initializer() instanceof Ast.ObjectExpr object && object.inferredAggregate())
+                     || (binding.initializer() instanceof Ast.TupleExpr tuple
+                         && !tuple.elements().isEmpty()))) {
             return false;
         }
         Ast.TypeRef ref = binding.declaredType();
@@ -4502,7 +4516,8 @@ public final class TypeChecker {
             Type subject = deref(typeOf(switched.subject(), env, generics, self));
             Map<Env.Binding, Set<String>> beforeCases = env.initializationSnapshot();
             List<Map<Env.Binding, Set<String>>> exits = new ArrayList<>();
-            Set<Object> seen = new HashSet<>();
+            Set<String> seenAggregateShapes = new HashSet<>();
+            SwitchScalarCaseSet seenScalarValues = new SwitchScalarCaseSet();
             for (Ast.SwitchCase arm : switched.cases()) {
                 env.restoreInitialization(beforeCases);
                 if (arm.constants().isEmpty()) throw new IllegalArgumentException("switch case requires at least one constant");
@@ -4517,12 +4532,21 @@ public final class TypeChecker {
                             && !assignable(actual, subject) && !assignable(subject, actual)) {
                         throw new IllegalArgumentException("switch case type " + actual + " is incompatible with " + subject);
                     }
-                    // Display text cannot be used for identity: String "#x" and
-                    // Symbol #x can render alike, while #x and #"x" are equal.
-                    Object key = constant instanceof Ast.LiteralExpr literal
-                            ? new SwitchLiteralCaseKey(literal.value().getClass(), literal.value())
-                            : constant.toString();
-                    if (!seen.add(key)) throw new IllegalArgumentException("duplicate switch case: " + constant);
+                    if (constant instanceof Ast.ListExpr
+                            || constant instanceof Ast.TupleExpr
+                            || constant instanceof Ast.ObjectExpr) {
+                        // Preserve legacy aggregate-key handling pending typed
+                        // immutable aggregate values shared with the runtime.
+                        String shape = constant.toString();
+                        if (!seenAggregateShapes.add(shape)) {
+                            throw new IllegalArgumentException("duplicate switch case: " + shape);
+                        }
+                    } else {
+                        Object value = CompileTimeConstantEvaluator.evaluate(constant);
+                        if (!seenScalarValues.add(value)) {
+                            throw new IllegalArgumentException("duplicate switch case: " + constant);
+                        }
+                    }
                 }
                 checkBlock(arm.body(), env, generics, expectedReturn, self);
                 exits.add(env.initializationSnapshot());
@@ -8682,6 +8706,11 @@ public final class TypeChecker {
                 ResolvedField resolvedField = fields.get(i);
                 Ast.FieldDecl field = resolvedField.field();
                 if (i < created.arguments().size()) {
+                    if (field.finalDeclaration() && field.initializer() != null) {
+                        throw new IllegalArgumentException(
+                                "constructor for " + klass.name() + " cannot replace initialized final field '"
+                                        + field.name() + "'");
+                    }
                     Type fieldPattern = classFieldType(resolvedField.owner(), field);
                     Type expected = substituteGenerics(
                             fieldPattern,
@@ -15546,6 +15575,39 @@ public final class TypeChecker {
         }
     }
 
+    /**
+     * Explicit finality seals the member name across the whole ancestry,
+     * regardless of type equality, visibility, or intervening shadowing.
+     * Legacy val fields are intentionally not treated as final declarations.
+     */
+    private void validateNoInheritedFinalFieldShadowing(Ast.ClassDecl klass) {
+        Set<String> localNames = new HashSet<>();
+        for (Ast.FieldDecl field : klass.fields()) localNames.add(field.name());
+        Set<Ast.ClassDecl> visited = new HashSet<>();
+        for (Ast.TypeRef parentRef : klass.parents()) {
+            rejectShadowedFinalAncestor(klass, klass, parentRef, localNames, visited);
+        }
+    }
+
+    private void rejectShadowedFinalAncestor(
+            Ast.ClassDecl child,
+            Ast.ClassDecl scope,
+            Ast.TypeRef parentRef,
+            Set<String> localNames,
+            Set<Ast.ClassDecl> visited) {
+        Ast.ClassDecl parent = resolveClassParent(parentRef, scope);
+        if (parent == null || !visited.add(parent)) return;
+        for (Ast.FieldDecl inherited : parent.fields()) {
+            if (inherited.finalDeclaration() && localNames.contains(inherited.name())) {
+                throw new IllegalArgumentException("class '" + child.name()
+                        + "' cannot shadow final field '" + parent.name() + "." + inherited.name() + "'");
+            }
+        }
+        for (Ast.TypeRef ancestor : parent.parents()) {
+            rejectShadowedFinalAncestor(child, parent, ancestor, localNames, visited);
+        }
+    }
+
     private Record classShape(Ast.ClassDecl klass, Set<Ast.ClassDecl> stack) {
         Record cached = classShapeCache.get(klass);
         if (cached != null) return cached;
@@ -15695,6 +15757,12 @@ public final class TypeChecker {
             }
             for (int i = 0; i < arguments.size(); i++) {
                 ResolvedField resolvedField = fields.get(i);
+                if (resolvedField.field().finalDeclaration()
+                        && resolvedField.field().initializer() != null) {
+                    throw new IllegalArgumentException(
+                            "constructor for " + klass.name() + " cannot replace initialized final field '"
+                                    + resolvedField.field().name() + "'");
+                }
                 Type fieldPattern = resolve(
                         resolvedField.field().type(),
                         Set.copyOf(resolvedField.owner().genericParameters()),
@@ -18984,17 +19052,50 @@ public final class TypeChecker {
         return result;
     }
 
-    private record SwitchLiteralCaseKey(Class<?> nominalType, Object value) { }
+    /**
+     * Scalar switch cases already seen, under the runtime's value equality:
+     * numbers by exact value across int and float, and everything else by its
+     * own kind, so a Symbol never equals a String with the same spelling.
+     */
+    private static final class SwitchScalarCaseSet {
+        private final Set<Object> seen = new HashSet<>();
+
+        boolean add(Object value) {
+            return seen.add(switch (value) {
+                case Long integer -> new java.math.BigDecimal(integer).stripTrailingZeros();
+                case Double floating -> new java.math.BigDecimal(floating).stripTrailingZeros();
+                default -> value;
+            });
+        }
+    }
 
     private boolean constant(Ast.Expr expr) {
-        if (expr instanceof Ast.LiteralExpr) return true;
-        if (expr instanceof Ast.UnaryExpr unary) return constant(unary.operand());
-        if (expr instanceof Ast.BinaryExpr binary) return constant(binary.left()) && constant(binary.right());
-        if (expr instanceof Ast.ConditionalExpr conditional) return constant(conditional.condition()) && constant(conditional.whenTrue()) && constant(conditional.whenFalse());
-        if (expr instanceof Ast.ListExpr list) return list.elements().stream().allMatch(this::constant);
-        if (expr instanceof Ast.TupleExpr tuple) return tuple.elements().stream().allMatch(this::constant);
-        if (expr instanceof Ast.ObjectExpr object) return object.fields().stream().allMatch(field -> constant(field.value()));
-        return false;
+        return constant(expr, 0, new int[]{0});
+    }
+
+    private boolean constant(Ast.Expr expr, int depth, int[] budget) {
+        // Preserve existing closed aggregate switch cases, but enforce an
+        // aggregate traversal budget as well as the scalar evaluator's budget.
+        // Arbitrary operators with constant-looking operands are not proofs.
+        if (depth > 64 || ++budget[0] > 1024) return false;
+        if (expr instanceof Ast.ListExpr list) {
+            return list.elements().stream()
+                    .allMatch(item -> constant(item, depth + 1, budget));
+        }
+        if (expr instanceof Ast.TupleExpr tuple) {
+            return tuple.elements().stream()
+                    .allMatch(item -> constant(item, depth + 1, budget));
+        }
+        if (expr instanceof Ast.ObjectExpr object) {
+            return object.fields().stream()
+                    .allMatch(field -> constant(field.value(), depth + 1, budget));
+        }
+        try {
+            CompileTimeConstantEvaluator.evaluate(expr);
+            return true;
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
     }
 
     private static Ast.RuntimeCallExpr boundedCaughtRethrow(Ast.TryStmt attempted) {
