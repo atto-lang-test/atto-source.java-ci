@@ -11400,6 +11400,9 @@ public final class Parser {
                         IDENT,
                         "expected enum case after '.' in match pattern").lexeme();
             }
+            if (Character.isUpperCase(name.charAt(0)) && startsQualifiedEnumFieldList()) {
+                return parseQualifiedEnumFields(name);
+            }
             if (!startsGroupedValueArmResult() && match(LPAREN)) {
                 List<Ast.Pattern> args = new ArrayList<>();
                 if (!check(RPAREN)) {
@@ -13522,6 +13525,30 @@ public final class Parser {
     }
 
     /** Preserve postfix member/index behavior for typed aggregate literals. */
+    /** {@code with { name = …; stack_size = …; }} after {@code thread.create(f, x)}. An absent option is a false. */
+    private Ast.Expr parseThreadOptions(Ast.CallExpr created, Ast.MemberExpr create) {
+        advance();
+        consume(LBRACE, "expected '{' after with");
+        Map<String, Ast.Expr> options = new java.util.LinkedHashMap<>();
+        while (!match(RBRACE)) {
+            Token site = peek();
+            String option = consumeMemberName();
+            if (!option.equals("name") && !option.equals("stack_size"))
+                throw error(site, "E_THREAD: unknown thread option " + option + "; there are name and stack_size");
+            consume(EQUAL, "expected '=' after a thread option");
+            if (options.put(option, parseExpression()) != null)
+                throw error(site, "E_THREAD: thread option " + option + " is repeated");
+            if (!match(SEMICOLON) && !check(RBRACE)) throw error(peek(), "expected ';' after a thread option");
+        }
+        List<Ast.Expr> arguments = new ArrayList<>(created.arguments());
+        if (arguments.size() != 2)
+            throw error(previous(), "E_THREAD: thread.create takes a function and its one argument");
+        for (String option : List.of("name", "stack_size"))
+            arguments.add(options.getOrDefault(option, new Ast.LiteralExpr(false)));
+        return new Ast.CallExpr(
+                new Ast.MemberExpr(create.receiver(), dev.oreslang.types.ThreadUseChecker.CREATE_WITH), arguments);
+    }
+
     private Ast.Expr parsePostfixSuffix(Ast.Expr expr) {
         while (true) {
             if (startsGroupedValueArmResult() && atOuterMatchGuard()) break;
@@ -13579,6 +13606,11 @@ public final class Parser {
             } else if (match(LPAREN)) {
                 expr = parseOrdinaryCall(expr, RPAREN, previous());
                 consume(RPAREN, "expected ')' after arguments");
+                if (isContextualIdentifier("with") && checkNext(LBRACE)
+                        && expr instanceof Ast.CallExpr created && created.callee() instanceof Ast.MemberExpr create
+                        && create.member().equals("create")
+                        && dev.oreslang.types.ThreadUseChecker.isNamespace(create.receiver()))
+                    expr = parseThreadOptions(created, create);
             } else if (match(DOT, DOUBLE_COLON)) {
                 Token.Type qualifier = previous().type();
                 String member = consumeMemberName();

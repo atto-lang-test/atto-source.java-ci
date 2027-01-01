@@ -805,6 +805,7 @@ public final class TypeChecker {
         rejectUnloweredCheckedEffects(program);
         if (strictAttoEquality) rejectUnprovedStrictNamedReturns(program);
         ReturnCleanupChecker.check(program);
+        ThreadUseChecker.check(program);
         return withExtensionCalls(program, lowered -> checkOnce(lowered, strictAttoEquality, preludeProfile,
                 checkedI64Arithmetic, canonicalStdoutCheckOnly, proofSink, closedExecutable,
                 checkedI32LiteralOperands));
@@ -925,6 +926,7 @@ public final class TypeChecker {
         NamedLifetimeSelectorProfile.check(program);
         rejectUnloweredCheckedEffects(program);
         ReturnCleanupChecker.check(program);
+        ThreadUseChecker.check(program);
         TypeChecker checker = new TypeChecker();
         checker.validateImports(program);
         checker.collect(program);
@@ -981,6 +983,7 @@ public final class TypeChecker {
         source = AnnotationExpander.expand(source);
         rejectUnloweredCheckedEffects(source);
         ReturnCleanupChecker.check(source);
+        ThreadUseChecker.check(source);
         TypeChecker checker = new TypeChecker();
         checker.validateImports(source);
         checker.collect(source);
@@ -1187,6 +1190,7 @@ public final class TypeChecker {
         rejectUnloweredCheckedEffects(program);
         if (strictAttoEquality) rejectUnprovedStrictNamedReturns(program);
         ReturnCleanupChecker.check(program);
+        ThreadUseChecker.check(program);
         return withExtensionCalls(program, lowered -> checkLinkedOnce(lowered, linkedClasses, linkedAliases,
                 linkedContracts, linkedModules, linkedImportFunctions, strictAttoEquality, checkedI64Arithmetic,
                 linkedSuspendingStdio, linkedRequestEffects, closedAotNominals));
@@ -4900,10 +4904,10 @@ public final class TypeChecker {
             return;
         }
         if (stmt instanceof Ast.TaskScopeStmt taskScope) {
-            if (currentActorKind != Ast.ActorKind.NONE) {
+            if (currentActorKind == Ast.ActorKind.UNTRUSTED) {
                 throw new IllegalArgumentException(
-                        "task scope is not enabled inside actor execution until "
-                                + "actor quota/hot-reload structured lifetime authority is proven");
+                        "task scope is not enabled inside untrusted actors until "
+                                + "their tasks are admitted against the actor quota");
             }
             if (!currentMaySuspend) {
                 throw new IllegalArgumentException(
@@ -6718,6 +6722,20 @@ public final class TypeChecker {
                         && (sum.name().equals("Option") || sum.name().equals("Result"))) {
                     return checkTypedSumCombinator(call, sum, sumMethod.member(),
                             env, generics, self);
+                }
+            }
+            if (call.callee() instanceof Ast.MemberExpr threaded) {
+                if (ThreadUseChecker.isNamespace(threaded.receiver()) && canonicalStdoutRoot("thread", env))
+                    return checkThreadCreate(call, threaded.member(), env, generics, self);
+                if ((threaded.member().equals("run") || threaded.member().equals("join")) && call.arguments().isEmpty()
+                        && !isLinkNamespace(threaded.receiver())
+                        && typeOf(threaded.receiver(), env, generics, self) instanceof Named receiver
+                        && (receiver.name().equals(CREATED_THREAD) || receiver.name().equals(STARTED_THREAD))) {
+                    boolean created = receiver.name().equals(CREATED_THREAD);
+                    if (created != threaded.member().equals("run"))
+                        throw new IllegalArgumentException(created ? "E_THREAD: a created thread only has run"
+                                : "E_THREAD: a thread handle only has join");
+                    return new Named(created ? STARTED_THREAD : "Future", receiver.arguments());
                 }
             }
             if (call.callee() instanceof Ast.MemberExpr access
@@ -11024,6 +11042,77 @@ public final class TypeChecker {
         Ast.MemberExpr method = (Ast.MemberExpr) call.callee();
         Ast.MemberExpr endpoint = (Ast.MemberExpr) method.receiver();
         return !endpoint.member().equals("meta") && !endpoint.member().equals("stdmeta");
+    }
+
+    // Native threads, atto-spec chapter 30. No source text can spell these types.
+    private static final String CREATED_THREAD = "$Thread", STARTED_THREAD = "$ThreadHandle";
+
+    private Type checkThreadCreate(Ast.CallExpr call, String operation, Env env, Set<String> generics, Type self) {
+        boolean options = operation.equals(ThreadUseChecker.CREATE_WITH);
+        if (!options && !operation.equals("create"))
+            throw new IllegalArgumentException("E_THREAD: unknown operation thread." + operation
+                    + "; a thread is made with thread.create and started with run");
+        if (currentActorKind == Ast.ActorKind.UNTRUSTED)
+            throw new IllegalArgumentException("E_THREAD: untrusted code cannot start threads");
+        if (call.typeArgumentsPresent() || call.arguments().size() != (options ? 4 : 2)
+                || call.arguments().stream().anyMatch(argument ->
+                        argument instanceof Ast.SpreadExpr || argument instanceof Ast.NamedArgExpr))
+            throw new IllegalArgumentException("E_THREAD: thread.create takes a function and its one argument");
+        Ast.Expr entry = call.arguments().getFirst();
+        Ast.FunctionDecl function = null;
+        if (entry instanceof Ast.NameExpr name && env.lookup(name.name()) == null) {
+            function = findFunction(name.name(), 1);
+            if (function == null && linkedImportCallables.contains(name.name())) {
+                function = findQualifiedFunction(Parser.IMPORTS_NAMESPACE + "." + name.name(), 1);
+                entry = new Ast.MemberExpr(new Ast.NameExpr(Parser.IMPORTS_NAMESPACE), name.name());
+            }
+        } else if (entry instanceof Ast.MemberExpr member && member.receiver() instanceof Ast.NameExpr module
+                && env.lookup(module.name()) == null) {
+            function = findFunction(module.name() + "." + member.member(), 1);
+        }
+        if (function == null || function.parameters().size() != 1)
+            throw new IllegalArgumentException("E_THREAD: a thread starts a named function that takes one argument; an imported one needs its types imported too");
+        if (function.suspends() || function.async())
+            throw new IllegalArgumentException("E_THREAD: " + function.name()
+                    + " suspends, and a thread has no scheduler to resume it");
+        Ast.Param parameter = function.parameters().getFirst();
+        if (function.generator() || function.trapped() || function.actorKind() != Ast.ActorKind.NONE
+                || function.kind() == Ast.CallableKind.ROUTINE || !function.genericParameters().isEmpty()
+                || function.namedLifetimes() != null || parameter.structural())
+            throw new IllegalArgumentException(
+                    "E_THREAD: a thread starts a free function that owns its argument and returns an owned value");
+        if (!crossesThreads(parameter.type(), new HashSet<>()) || !crossesThreads(function.returnType(), new HashSet<>()))
+            throw new IllegalArgumentException(
+                    "E_THREAD: only int, bool, string and owned values built from them can move into or out of a thread");
+        Type result = typeOf(new Ast.CallExpr(entry, List.of(call.arguments().get(1))), env, generics, self);
+        if (options) {
+            for (int i = 2; i < 4; i++) {
+                if (call.arguments().get(i) instanceof Ast.LiteralExpr absent && Boolean.FALSE.equals(absent.value())) continue;
+                Type given = typeOf(call.arguments().get(i), env, generics, self);
+                if (i == 2 ? !isStringLike(given) : given != Primitive.INT)
+                    throw new IllegalArgumentException("E_THREAD: thread option " + (i == 2 ? "name is a string" : "stack_size is an int"));
+            }
+        }
+        return new Named(CREATED_THREAD, List.of(result));
+    }
+
+    /** Scalars, strings, and what is built only from them. */
+    private boolean crossesThreads(Ast.TypeRef type, Set<String> visited) {
+        if (type.isBorrow() || type.inferArguments()) return false;
+        if (type.arguments().isEmpty() && Set.of("int", "bool", "String", "string", "void").contains(type.name())) return true;
+        if (type.isRecordType()) return type.recordMembers().values().stream().allMatch(part -> crossesThreads(part, visited));
+        if (type.isTupleType() || Set.of("Option", "Result", "Array", "List").contains(type.name()))
+            return !type.arguments().isEmpty() && type.arguments().stream().allMatch(part -> crossesThreads(part, visited));
+        if (!type.arguments().isEmpty()) return false;
+        if (nominalEnums != null && nominalEnums.enums().containsKey(type.name()))
+            return !visited.add(type.name()) || nominalEnums.requireEnum(type.name()).cases().stream()
+                    .allMatch(one -> one.payload() == null || crossesThreads(one.payload(), visited));
+        Ast.ClassDecl klass = classes.get(type.name());
+        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || klass.isAbstract()
+                || !klass.genericParameters().isEmpty() || ambiguousClasses.contains(type.name())) return false;
+        return !visited.add(type.name())
+                || klass.fields().stream().allMatch(field -> crossesThreads(field.type(), visited))
+                && klass.parents().stream().allMatch(parent -> crossesThreads(parent, visited));
     }
 
     private boolean canonicalStdoutRoot(String name, Env env) {

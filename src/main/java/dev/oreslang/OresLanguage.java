@@ -218,7 +218,8 @@ public final class OresLanguage extends TruffleLanguage<OresContext> {
                 || dev.oreslang.runtime.TenantIsolateManager.isManagedEntryThread(thread)
                 || ActorRuntime.isActorCarrierThread()
                 || AsyncRuntime.isAsyncCarrierThread()
-                || OresScheduler.isSchedulerCarrierThread();
+                || OresScheduler.isSchedulerCarrierThread()
+                || dev.oreslang.runtime.NativeThreads.onGuestThread();
     }
 
     @Override

@@ -352,7 +352,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
 
     /** Spawns; does not run guest code on this thread. */
     private Activation start(Activation activation) {
-        activation.ref = activation.node.actors().spawnCodeActor(
+        activation.ref = activation.node.actors().spawnKeyedCodeActor(
                 kind, policy, activation.node.executor(), actorType);
         outputs.execute(() -> pump(activation));
         return activation;
@@ -558,7 +558,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             Activation activation = new Activation(s, h.source.key, node, epoch);
             activation.restored = new RestoredExecutor(node.executor(), h.checkpoint);
             try {
-                activation.ref = node.actors().spawnCodeActor(kind, policy, activation.restored, actorType);
+                activation.ref = node.actors().spawnKeyedCodeActor(kind, policy, activation.restored, actorType);
             } catch (RuntimeException refused) {
                 ready.add(CompletableFuture.failedFuture(refused));
                 continue;

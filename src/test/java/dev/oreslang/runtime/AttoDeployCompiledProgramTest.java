@@ -124,8 +124,58 @@ final class AttoDeployCompiledProgramTest {
                 + (System.getenv("ATTO_DEPLOY") == null ? "protocol only" : "real command"));
     }
 
+    @Test void aRestartedProgramRunsWhatWasPromoted() throws Exception {
+        Path root = Files.createTempDirectory(Path.of("/tmp"), "atto-prs-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path store = Files.createDirectory(root.resolve("store"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path entry = Files.writeString(root.resolve("main.atto"), PROGRAM), image = root.resolve("v2.image");
+        try {
+            String sha256 = ActorImageCli.build(Files.writeString(root.resolve("next.atto"), PROGRAM.replace("\"v1\"", "\"v2\"")), "Counter", Map.of(), image);
+            // Promotes and is killed, runs to its end, is killed three times, gives the version up.
+            String[] versions = {"v1", "v2", "v2", "v2", "v2", "v1"};
+            for (int start = 0; start < versions.length; start++) {
+                // Compiling it again without a change gives the same build.
+                Path classes = root.resolve("classes" + start), socket = root.resolve("ctl");
+                String main = HttpRootAotCompiler.compile(entry, Map.of(), classes).binaryName();
+                Process program = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                        "--enable-native-access=ALL-UNNAMED", "-Djava.library.path=" + Path.of("target", "native").toAbsolutePath(),
+                        "-cp", classes + java.io.File.pathSeparator + System.getProperty("java.class.path"), main,
+                        "--allow-net-listen=127.0.0.1:0", "--actor-control-socket=" + socket, "--actor-control-store=" + store)
+                        .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+                var operator = new AttoDeployOperator(socket, "Counter");
+                try (var stdout = new BufferedReader(new InputStreamReader(program.getInputStream(), StandardCharsets.UTF_8))) {
+                    int port = Integer.parseInt(stdout.readLine());
+                    var answer = AttoLoadClient.once(port, "/");
+                    assertEquals(200, answer.status());
+                    assertEquals(versions[start], answer.version(), "start " + start);
+                    assertEquals(versions[start].equals("v2") ? sha256 : "host", operator.field("stable"));
+                    if (start == 0) {
+                        operator.operate(0, "stage", "--image", image.toString(), "--sha256", sha256);
+                        operator.operate(0, "traffic", "--percent", "100");
+                        operator.operate(0, "promote");
+                        assertEquals(sha256, operator.field("after_restart"));
+                        Files.delete(image);
+                    } else if (start == 1) {
+                        assertEquals("1", operator.field("unconfirmed_starts"));
+                        assertEquals(200, AttoLoadClient.once(port, "/stop").status());
+                        assertTrue(program.waitFor(20, TimeUnit.SECONDS));
+                        assertEquals(0, program.exitValue());
+                    } else if (start < 5) {
+                        assertEquals("" + (start - 1), operator.field("unconfirmed_starts"), "the good end has reset the count");
+                    }
+                } finally {
+                    program.destroyForcibly().waitFor();
+                }
+            }
+        } finally {
+            try (var files = Files.walk(root)) {
+                for (Path file : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+            }
+        }
+    }
+
     @Test void aProgramThatCannotListenForItsOperatorDoesNotStart() {
         for (String[] options : new String[][]{{"--actor-control-socket=relative"}, {"--actor-control-service=Bad Name"},
+                {"--actor-control-store=/tmp"}, {"--actor-control-service=a", "--actor-control-store=relative"},
                 {"--actor-control-service=a", "--actor-control-service=b"}}) {
             assertThrows(Exception.class, () -> CompiledHttpGuest.run(options, List.of(), host -> fail("started")));
         }

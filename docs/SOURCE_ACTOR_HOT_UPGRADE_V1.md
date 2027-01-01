@@ -190,7 +190,42 @@ chosen by their keys. The rest of this section is about worker pools.
 - **One-way versions:** a version whose state cannot go back to the old one takes
   all traffic or none, and cannot be a canary.
 - **Afterwards:** the target owns the pool's code, and `Handler.upgrade` is
-  refused. A restarted process runs the version it was built with.
+  refused.
+
+#### After a restart
+
+Without more options, a restarted program runs the versions it was built with.
+To start on the promoted ones, give it a directory of its own:
+
+```sh
+mkdir -m 700 /var/lib/shop/deploy
+java ... Main --allow-net-listen=127.0.0.1:8080 --actor-control-service=shop --actor-control-store=/var/lib/shop/deploy
+```
+
+A host program in Java calls `keepPromoted` before its first `add`, and `add`
+before the pool gets a request or the cohort its first member:
+
+```java
+endpoint.keepPromoted(Path.of("/var/lib/shop/deploy"), BUILD_COMMIT, 10_000, log::warn);
+```
+
+- **What is kept:** `stage` copies the image, and `promote` (or a canary that
+  succeeds) records its SHA-256. Versions that were only staged are not kept, and
+  neither is the state of actors. The files are the same as on LLVM and .NET.
+- **Good starts:** each start with a stored version is counted before its code is
+  loaded. Ten seconds later, or when the program returns 0, the count goes back to
+  zero. After three starts without that, the program uses the version it was built
+  with until something is promoted again.
+- **Ordinary releases win:** a program with other class files forgets what was
+  promoted to the one before it.
+- **Damaged files** are reported and never run.
+- **Failed writes:** `stage` is refused. `promote` still works, its reply says
+  what a restart would run (`after_restart`), and each later request tries to
+  write again.
+- **One process per directory:** a second one does not start. So several processes
+  of one service need one directory each.
+- **Saved actors** (`AttoDurableDeployTargetV1`) take part too. What they saved
+  survives anyway, see [DURABLE_KEYED_ACTORS_V1](runtime/DURABLE_KEYED_ACTORS_V1.md).
 
 The path has not been run in a Native Image.
 
