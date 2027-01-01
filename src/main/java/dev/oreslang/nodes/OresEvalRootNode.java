@@ -1795,7 +1795,7 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.MethodDecl startup = init != null ? init : findMethod(
                         klass, CallableSelector.instance("on_start", 0));
                 if (startup != null) {
-                    if (methodContainsPotentialSuspension(startup) && !provedSealedScalarStartup(startup)
+                    if (hookWaits(startup) && !provedSealedScalarStartup(startup)
                             && !provedOwnedLifecycle(klass, startup)) {
                         throw new IllegalStateException(
                                 "actor on_start cannot suspend; startup must finish before ready settles");
@@ -2174,8 +2174,7 @@ public final class OresEvalRootNode extends RootNode {
                     CallableSelector.instance("tear_down", 0));
             if (teardown == null) return;
             if (teardown.async() || teardown.suspends()
-                    || methodContainsPotentialSuspension(teardown)
-                            && !provedOwnedLifecycle(state.object().klass, teardown)) {
+                    || hookWaits(teardown) && !provedOwnedLifecycle(state.object().klass, teardown)) {
                 throw new IllegalStateException(
                         "actor tear_down cannot suspend until scheduler-owned teardown awaits are supported");
             }
@@ -2318,6 +2317,11 @@ public final class OresEvalRootNode extends RootNode {
             return klass;
         }
 
+        /** What a hook calls runs in place, so only a wait of its own is in the way. */
+        private static boolean hookWaits(Ast.MethodDecl hook) {
+            return hook.async() || hook.suspends() || waitsDirectly(hook.body());
+        }
+
         private void executeActorLifecycleMethod(
                 OresObject object, Ast.MethodDecl method, String hook) {
             executeActorLifecycleMethod(object, method, hook, List.of(), Map.of());
@@ -2340,7 +2344,8 @@ public final class OresEvalRootNode extends RootNode {
                 body = body.subList(1, body.size());
             }
             try {
-                executeBlock(body, env);
+                List<Ast.Stmt> statements = body;
+                inPlace(() -> { executeBlock(statements, env); return null; });
             } catch (ReturnSignal signal) {
                 if (signal.value != null) {
                     throw new IllegalStateException(
@@ -4022,7 +4027,7 @@ public final class OresEvalRootNode extends RootNode {
                             }
                             done(flow.value());
                         }
-                        case THROW -> throw sourceFailure(flow.failure());
+                        case THROW -> throw uncaughtFailure(flow.failure());
                         case BREAK, CONTINUE ->
                                 throw new IllegalStateException(
                                         "loop control crossed a source continuation boundary");
@@ -4046,7 +4051,7 @@ public final class OresEvalRootNode extends RootNode {
                                 throw new RuntimeException(failure);
                             }
                         } else {
-                            throw sourceFailure(flow.failure());
+                            throw uncaughtFailure(flow.failure());
                         }
                     }
                     case BREAK, CONTINUE ->
@@ -4087,6 +4092,12 @@ public final class OresEvalRootNode extends RootNode {
                 return function != null && function.trapped()
                         ? trapOk(shaped) : shaped;
             }
+        }
+
+        /** A cancellation that the task awaited and did not catch is the end of this task too. */
+        private RuntimeException uncaughtFailure(Throwable failure) {
+            return OresScheduler.isTaskCancelled(OresFuture.unwrap(failure))
+                    ? new java.util.concurrent.CancellationException("the task was cancelled") : sourceFailure(failure);
         }
 
         private RuntimeException sourceFailure(Throwable failure) {
@@ -4152,20 +4163,31 @@ public final class OresEvalRootNode extends RootNode {
             return startSourceTask(new SourceTask(function, arguments), false);
         }
 
-        /** @param principal whether the returned Future is the handle that controls the task */
-        private OresFuture<Object> startSourceTask(SourceTask task, boolean principal) {
-            chargeHeapCallFrame(task);
-            OresFuture<Object> future;
+        /**
+         * Starts the callee of `await f(args)`, which the awaiting task owns.
+         * Null if this is not such a call; the caller then starts the task.
+         */
+        private OresFuture<Object> startOwnedCallee(SourceTask task) {
             java.util.function.Consumer<dev.oreslang.runtime.TaskHandle<Object>> owner =
                     OWNED_CALLEE_SINK.get();
-            if (owner != null && !ActorRuntime.inActorExecution()) {
-                OresScheduler current = OresScheduler.current();
-                dev.oreslang.runtime.TaskHandle<Object> handle = (current != null
-                        ? current
-                        : context.vm().rootScheduler()).startTracked(task);
-                owner.accept(handle);
-                return handle.result();
-            }
+            if (owner == null || !callablesOwnTheirTasks()) return null;
+            // The actor runtime has its own way to fail an actor that has no room left.
+            if (ActorRuntime.inActorExecution() && context.actors().currentActorTaskQuotaExhausted()) return null;
+            OresScheduler current = OresScheduler.current();
+            TaskHandle<Object> handle = ActorRuntime.inActorExecution()
+                    ? context.actors().startTrackedActorTask(task)
+                    : (current != null ? current : context.vm().rootScheduler()).startTracked(task);
+            owner.accept(handle);
+            return handle.result();
+        }
+
+        /** @param principal whether the returned Future is the handle that controls the task */
+        private OresFuture<Object> startSourceTask(SourceTask task, boolean principal) {
+            dev.oreslang.runtime.NativeThreads.refuseOnGuestThread("tasks");
+            chargeHeapCallFrame(task);
+            OresFuture<Object> future;
+            OresFuture<Object> owned = startOwnedCallee(task);
+            if (owned != null) return owned;
             if (ActorRuntime.inActorExecution()) {
                 future = context.actors().startActorTask(task);
                 context.actors().ownCurrentActorFuture(future);
@@ -4462,11 +4484,9 @@ public final class OresEvalRootNode extends RootNode {
                 // guest work on the supervisor CONTROL workers.
                 TaskHandle<Object> handle;
                 if (ActorRuntime.inActorExecution()) {
-                    if (structuredScope != null) {
-                        throw new IllegalStateException(
-                                "actor task scopes require separate lifetime/quota admission");
-                    }
-                    handle = context.actors().startTrackedActorTask(task);
+                    handle = structuredScope == null
+                            ? context.actors().startTrackedActorTask(task)
+                            : context.actors().startScopedActorTask(structuredScope, task);
                 } else if (structuredScope != null) {
                     handle = structuredScope.startTask(task);
                 } else {
@@ -4511,6 +4531,8 @@ public final class OresEvalRootNode extends RootNode {
             requireSnapshotDispatchReceiver(receiver, method);
             SourceTask task = new SourceTask(method, receiver, arguments);
             chargeHeapCallFrame(task);
+            OresFuture<Object> owned = receive ? null : startOwnedCallee(task);
+            if (owned != null) return owned;
             OresFuture<Object> future;
             if (ActorRuntime.inActorExecution()) {
                 future = receive ? context.actors().startActorReceiveTask(task)
@@ -4546,7 +4568,11 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 SourceValueCont continuation) {
             if (ready) continuation.accept(task, value, null);
-            else suspendOnAwaitable(task, value, env, continuation);
+            else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
+                    // The cancellation of this task itself never arrives here, but in a cleanup turn.
+                    failure != null && OresFuture.unwrap(failure).getClass()
+                            == java.util.concurrent.CancellationException.class
+                            ? OresScheduler.taskCancelled() : failure));
         }
 
         /**
@@ -4860,7 +4886,8 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         private static boolean runsInsideSyncLambda() {
-            return SYNC_LAMBDA_DEPTH.get()[0] > 0
+            // A native thread has no scheduler, so all its code runs in place.
+            return dev.oreslang.runtime.NativeThreads.onGuestThread() || SYNC_LAMBDA_DEPTH.get()[0] > 0
                     && (ActorRuntime.inActorExecution() || OresScheduler.current() != null);
         }
 
@@ -6377,12 +6404,11 @@ public final class OresEvalRootNode extends RootNode {
                 }
 
                 if (stmt instanceof Ast.TaskScopeStmt taskScope) {
-                    if (ActorRuntime.inActorExecution()) {
+                    if (!callablesOwnTheirTasks()) {
                         continuation.accept(
                                 task,
                                 SourceFlow.throwing(new IllegalStateException(
-                                        "task scope inside actor execution is not enabled until "
-                                                + "actor quota/hot-reload lifetime authority is proven")));
+                                        "task scope is not enabled inside untrusted actors")));
                         return;
                     }
 
@@ -7901,7 +7927,7 @@ public final class OresEvalRootNode extends RootNode {
                     final boolean ready = Ast.CheckedReadyAwait.contains(awaited);
                     final ArrayList<dev.oreslang.runtime.TaskHandle<Object>> callees =
                             awaited.expression() instanceof Ast.CallExpr call
-                                    && !ActorRuntime.inActorExecution()
+                                    && callablesOwnTheirTasks()
                                     && call.arguments().stream().noneMatch(argument ->
                                             expressionContainsPotentialSuspension(
                                                     argument, java.util.Collections.newSetFromMap(
@@ -10642,11 +10668,19 @@ public final class OresEvalRootNode extends RootNode {
             // the consumer within an invocation catch would deliver a failure
             // twice if downstream threw during synchronous completion.
             Object result;
+            List<TaskHandle<Object>> callee = !declaredFuture && startsItsOwnTask(invocation)
+                    ? new ArrayList<>(1) : null;
+            java.util.function.Consumer<TaskHandle<Object>> previousSink = OWNED_CALLEE_SINK.get();
             try {
                 if (tail) dev.oreslang.runtime.LogicalStackQuota.markTailCall();
+                if (callee != null) OWNED_CALLEE_SINK.set(callee::add);
                 try {
                     result = invoke(invocation, !hasLiveMutexGuards(env));
                 } finally {
+                    if (callee != null) {
+                        if (previousSink == null) OWNED_CALLEE_SINK.remove();
+                        else OWNED_CALLEE_SINK.set(previousSink);
+                    }
                     if (tail) dev.oreslang.runtime.LogicalStackQuota.clearTailCall();
                 }
             } catch (RuntimeException | Error failure) {
@@ -10686,6 +10720,10 @@ public final class OresEvalRootNode extends RootNode {
                                     "cannot suspend on an implicit Future while holding a live MutexGuard")));
                     return;
                 }
+                if (callee != null && !callee.isEmpty()) {
+                    awaitCallee(task, callee.getFirst(), continuation);
+                    return;
+                }
                 // suspend() can synchronously resume a completed Future. Its
                 // callback's exception must never enter an evaluation catch.
                 task.suspend(future, (t, value, failure) ->
@@ -10697,7 +10735,40 @@ public final class OresEvalRootNode extends RootNode {
                     () -> continuation.accept(task, result, null));
         }
 
-                private boolean invocationDeclaresAsync(Invocation invocation) {
+        /** Whether invoking this starts one task for its body, whose result the caller waits for. */
+        private static boolean startsItsOwnTask(Invocation invocation) {
+            if (!callablesOwnTheirTasks() || invocation.owner().guardedCallActive()) return false;
+            return switch (invocation.target()) {
+                case Ast.MethodDecl method -> !method.async() && !method.returnType().name().equals("Future")
+                        && invocation.owner().runsAsSourceTask(method);
+                case Ast.FunctionDecl function -> !function.async() && !function.returnType().name().equals("Future")
+                        && invocation.owner().runsAsSourceTask(function);
+                default -> false;
+            };
+        }
+
+        /**
+         * Waits for a call whose body is a task of its own. Nobody else can hold
+         * that task. If the caller is stopped or cancelled, so is the callee, and
+         * the caller goes on only after the callee has cleaned up and retired.
+         */
+        private void awaitCallee(SourceTask task, TaskHandle<Object> callee, SourceValueCont continuation) {
+            OresFuture<?> retired = callee.getDone();
+            SourceCleanupFrame cleanup = task.registerSourceCleanup((owner, finished) -> {
+                callee.cancel("caller cancelled");
+                owner.suspend(retired, (t, ignored, failure) -> finished.accept(t, SourceFlow.normal()));
+            });
+            task.suspend(callee.result(), (t, value, failure) -> {
+                SourceValueCont deliver = (t2, ignored, ignoredFailure) -> {
+                    t2.disarmSourceCleanup(cleanup);
+                    t2.dispatchImmediateSourceCallback(() -> continuation.accept(t2, value, failure));
+                };
+                if (retired.isDone()) deliver.accept(t, null, null);
+                else t.suspend(retired, deliver);
+            });
+        }
+
+        private boolean invocationDeclaresAsync(Invocation invocation) {
             return switch (invocation.kind()) {
                 case FUNCTION, FUNCTION_BODY ->
                         ((Ast.FunctionDecl) invocation.target()).async()
@@ -11845,6 +11916,14 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         /**
+         * A function, and a receive, cancels the tasks that it leaves unfinished.
+         * Untrusted actors start tasks under their own quota, without scopes.
+         */
+        private static boolean callablesOwnTheirTasks() {
+            return ActorRuntime.currentActorKind() != ActorRuntime.ActorKind.UNTRUSTED;
+        }
+
+        /**
          * Heap-continuation counterpart of the recover boundary in
          * callFunctionBodyUnchecked. Defers have already run when the body
          * delivers its flow; cancellation unwinding is never recoverable.
@@ -11865,7 +11944,7 @@ public final class OresEvalRootNode extends RootNode {
             // so retiring them here would cancel the result it returns.
             boolean handsBackTasks = returnType != null
                     && (returnType.name().equals("Future") || returnType.name().equals("TaskFuture"));
-            if (!handsBackTasks && !ActorRuntime.inActorExecution()) {
+            if (!handsBackTasks && callablesOwnTheirTasks()) {
                 params.structuredTaskScope = null;
                 ImplicitSourceTaskScope lexical = new ImplicitSourceTaskScope();
                 params.implicitTaskScope = lexical;
@@ -14501,6 +14580,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (name.name().equals("process")) return new ProcessFacade(context);
                 if (name.name().equals("int")) return IntNamespace.INSTANCE;
                 if (name.name().equals("actor")) return new ActorFacade(context);
+                if (name.name().equals("thread")) return new ThreadFacade(context);
                 if (name.name().equals("Mutex")) return new MutexFactory(false, context);
                 if (name.name().equals("SharedMutex")) return new MutexFactory(true, context);
                 if (name.name().equals("Atomic")) return AtomicFactory.INSTANCE;
@@ -16489,6 +16569,22 @@ public final class OresEvalRootNode extends RootNode {
                     default -> throw new IllegalArgumentException("unknown process member " + name);
                 };
             }
+            if (receiver instanceof ThreadFacade threads
+                    && (name.equals("create") || name.equals(dev.oreslang.types.ThreadUseChecker.CREATE_WITH))) {
+                return (Invokable) threads::create;
+            }
+            if (receiver instanceof CreatedThread created && name.equals("run")) {
+                return (Invokable) args -> {
+                    requireZero(args, "run");
+                    return created.run(this);
+                };
+            }
+            if (receiver instanceof ThreadHandleValue handle && name.equals("join")) {
+                return (Invokable) args -> {
+                    requireZero(args, "join");
+                    return handle.result();
+                };
+            }
             if (receiver instanceof dev.oreslang.runtime.NativeChildProcesses.Child child) {
                 return switch (name) {
                     case "wait" -> (Invokable) args -> {
@@ -16559,6 +16655,10 @@ public final class OresEvalRootNode extends RootNode {
                             "unknown ProcessOutput member " + name);
                 };
             }
+            // catch binds the failure itself. Its text is bounded like the one that trap! gives.
+            if (receiver instanceof RuntimeException failure && name.equals("message")) return TrapError.of(failure).message();
+            if (receiver instanceof TrapError failure && name.equals("message")) return failure.message();
+            if (receiver instanceof dev.oreslang.runtime.GuestErrorValue failure && name.equals("message")) return failure.message();
             if (receiver instanceof SourceTextTail.IoError failure) {
                 return switch (name) {
                     case "code" -> failure.code();
@@ -21459,7 +21559,9 @@ public final class OresEvalRootNode extends RootNode {
      */
     private record TrapError(String type, String message) {
         private static final int MAX_TEXT = 256;
-        static TrapError of(Throwable failure) {
+        static TrapError of(Throwable thrown) {
+            // A failure that crossed a second await is wrapped.
+            Throwable failure = OresFuture.unwrap(thrown);
             return new TrapError(bounded(failure.getClass().getSimpleName()),
                     bounded(failure.getMessage() == null ? "" : failure.getMessage()));
         }
@@ -21769,6 +21871,31 @@ public final class OresEvalRootNode extends RootNode {
         }
     }
     private record StdFacade(OresContext context) { }
+    /** {@code thread} of atto-spec chapter 30. */
+    private record ThreadFacade(OresContext context) {
+        private Object create(List<Object> args) {
+            if (args.size() != 2 && args.size() != 4 || !(args.getFirst() instanceof Invokable entry))
+                throw new IllegalArgumentException("thread.create takes a function and its one argument");
+            return new CreatedThread(context, entry, args.get(1),
+                    args.size() == 4 && args.get(2) instanceof String name ? name : null,
+                    args.size() == 4 && args.get(3) instanceof Long size ? size : null);
+        }
+    }
+
+    /** Says what a thread will do, and starts nothing. */
+    private record CreatedThread(OresContext context, Invokable entry, Object argument, String name, Long stackSize) {
+        private ThreadHandleValue run(Evaluator evaluator) {
+            return new ThreadHandleValue(context.nativeThreads().start(
+                    () -> evaluator.invokeInPlace(entry, java.util.Collections.singletonList(argument)), name, stackSize,
+                    // Its own failure stays on the thread. Whoever joins learns which kind it was.
+                    failure -> dev.oreslang.runtime.NativeThreads.error("the thread's function " + (failure instanceof GuestRaise ? "raised"
+                            : failure instanceof RuntimeException thrown && evaluator.isTrappableFailure(thrown) ? "threw"
+                            : "panicked"))));
+        }
+    }
+
+    private record ThreadHandleValue(OresFuture<Object> result) { }
+
     private record ProcessFacade(OresContext context) {
         private Object exit(List<Object> args) {
             requireOne(args, "std.process.exit");

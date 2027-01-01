@@ -2239,6 +2239,16 @@ public final class OwnershipChecker {
         }
     }
 
+    /** A body that always leaves does not come round again, so what it moved is settled at its jumps. */
+    private void checkLoopBody(List<Ast.Stmt> body, Scope parent, Ast.TypeRef returnType) {
+        Map<VarState,Boolean> start = movedSnapshot(parent);
+        checkLoopBlock(body, parent, returnType);
+        if (!leaves(body)) return;
+        for (Map.Entry<VarState,Boolean> entry : start.entrySet()) {
+            if (!entry.getValue() && !entry.getKey().taskResultTaken) entry.getKey().moved = false;
+        }
+    }
+
     private boolean discardingSelectReturn;
 
     private void checkStatement(Ast.Stmt stmt, Scope scope, Ast.TypeRef returnType) {
@@ -2914,15 +2924,17 @@ public final class OwnershipChecker {
                         kindOfType(bindingType),
                         Origin.LOCAL));
             }
-            openLoops.push(new LoopMoves(before));
+            LoopMoves moves = new LoopMoves(before);
+            openLoops.push(moves);
             try {
-                checkLoopBlock(loop.body(), loopScope, returnType);
+                checkLoopBody(loop.body(), loopScope, returnType);
             } finally {
                 openLoops.pop();
             }
             loopScope.close();
             rejectLoopMoves(before);
             keepMoved(movedBefore(before));
+            keepMoved(moves.usedAtBreak);
             return;
         }
         if (stmt instanceof Ast.ForOfStmt loop) {
@@ -2966,15 +2978,17 @@ public final class OwnershipChecker {
                     Origin.LOCAL);
             item.borrowSource = elementLender;
             loopScope.define(loop.bindingName(), item);
-            openLoops.push(new LoopMoves(before));
+            LoopMoves moves = new LoopMoves(before);
+            openLoops.push(moves);
             try {
-                checkLoopBlock(loop.body(), loopScope, returnType);
+                checkLoopBody(loop.body(), loopScope, returnType);
             } finally {
                 openLoops.pop();
             }
             loopScope.close();
             rejectLoopMoves(before);
             keepMoved(movedBefore(before));
+            keepMoved(moves.usedAtBreak);
             return;
         }
         if (stmt instanceof Ast.ForStmt loop) {
@@ -2990,7 +3004,7 @@ public final class OwnershipChecker {
             openLoops.push(moves);
             try {
                 if (loop.condition() != null) checkExpr(loop.condition(), loopScope, false);
-                checkLoopBlock(loop.body(), loopScope, returnType);
+                checkLoopBody(loop.body(), loopScope, returnType);
                 keepMoved(moves.atContinue);
                 if (loop.update() != null) checkExpr(loop.update(), loopScope, false);
             } finally {
@@ -3002,6 +3016,7 @@ public final class OwnershipChecker {
             // break leaves the loop.
             if (loop.condition() != null) keepMoved(movedBefore(before));
             else moves.leaveOnlyAtBreak();
+            keepMoved(moves.usedAtBreak);
             loopScope.close();
             return;
         }
@@ -3010,7 +3025,7 @@ public final class OwnershipChecker {
             LoopMoves moves = new LoopMoves(before);
             openLoops.push(moves);
             try {
-                checkLoopBlock(loop.body(), scope, returnType);
+                checkLoopBody(loop.body(), scope, returnType);
             } finally {
                 openLoops.pop();
             }
@@ -3023,6 +3038,7 @@ public final class OwnershipChecker {
             }
             rejectLoopMoves(before);
             keepMoved(moves.atBreak);
+            keepMoved(moves.usedAtBreak);
             return;
         }
         if (stmt instanceof Ast.LoopStmt loop) {
@@ -3030,12 +3046,13 @@ public final class OwnershipChecker {
             LoopMoves moves = new LoopMoves(before);
             openLoops.push(moves);
             try {
-                checkLoopBlock(loop.body(), scope, returnType);
+                checkLoopBody(loop.body(), scope, returnType);
             } finally {
                 openLoops.pop();
             }
             rejectLoopMoves(before);
             moves.leaveOnlyAtBreak();
+            keepMoved(moves.usedAtBreak);
         }
     }
 
@@ -3048,6 +3065,8 @@ public final class OwnershipChecker {
         private final Set<VarState> before;
         private boolean breaks;
         private final Set<VarState> atBreak = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        /** Owners from before the loop that were moved right before a break, so at most once. */
+        private final Set<VarState> usedAtBreak = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<VarState> atContinue = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
         LoopMoves(Map<VarState,Boolean> snapshot) {
@@ -3080,7 +3099,16 @@ public final class OwnershipChecker {
         LoopMoves loop = openLoops.peek();
         if (loop == null) return;
         loop.breaks |= leaves;
-        rejectLoopMoves(loop.entry);
+        if (leaves) {
+            for (Map.Entry<VarState,Boolean> entry : loop.entry.entrySet()) {
+                VarState owner = entry.getKey();
+                if (entry.getValue() || owner.kind == ValueKind.COPY) continue;
+                if (owner.taskResultTaken) rejectLoopMoves(Map.of(owner, false));
+                if (owner.moved) loop.usedAtBreak.add(owner);
+            }
+        } else {
+            rejectLoopMoves(loop.entry);
+        }
         for (VarState owner : loop.before) {
             if (owner.moved) (leaves ? loop.atBreak : loop.atContinue).add(owner);
         }
@@ -5504,7 +5532,53 @@ public final class OwnershipChecker {
         return mail;
     }
 
+    /** Native threads, atto-spec chapter 30. Null for any other call. */
+    private ValueInfo checkThreadCall(Ast.CallExpr call, Scope scope) {
+        if (!(call.callee() instanceof Ast.MemberExpr member)) return null;
+        if (ThreadUseChecker.isNamespace(member.receiver()) && scope.lookup("thread") == null
+                && !modules.contains("thread") && !importedFncs.contains("thread")
+                && (member.member().equals("create") || member.member().equals(ThreadUseChecker.CREATE_WITH))) {
+            Ast.Expr argument = call.arguments().get(1);
+            ValueInfo part = argument instanceof Ast.MemberExpr || argument instanceof Ast.IndexExpr
+                    ? checkExpr(argument, scope, false) : null;
+            ValueInfo result = checkCall(
+                    new Ast.CallExpr(call.arguments().getFirst(), List.of(argument)), scope);
+            // The argument moves into the thread, whatever its parameter would do in a call.
+            if (argument instanceof Ast.NameExpr name) {
+                VarState owner = scope.lookup(name.name());
+                if (owner != null && ownershipRoot(owner).kind != ValueKind.COPY && !ownershipRoot(owner).moved) {
+                    if (ownershipRoot(owner).kind != ValueKind.MOVE_ONLY)
+                        throw error(E_LIFETIME, "a thread cannot take the borrowed value '" + name.name() + "'");
+                    move(owner, name.name());
+                }
+            } else if (part != null && part.kind != ValueKind.COPY) {
+                throw error(E_MOVE_UNPROVEN, "a thread takes its argument; give it an owned value and not a part of one");
+            }
+            for (int i = 2; i < call.arguments().size(); i++) checkExpr(call.arguments().get(i), scope, false);
+            return new ValueInfo(new Ast.TypeRef("$Thread", List.of(result.type), false), ValueKind.MOVE_ONLY, null);
+        }
+        boolean run = member.member().equals("run");
+        if (!run && !member.member().equals("join") || !call.arguments().isEmpty()) return null;
+        String wanted = run ? "$Thread" : "$ThreadHandle";
+        Ast.TypeRef thread = null;
+        if (member.receiver() instanceof Ast.NameExpr name) {
+            VarState owner = scope.lookup(name.name());
+            if (owner == null || owner.type == null || !owner.type.name().equals(wanted)) return null;
+            thread = owner.type;
+            move(owner, name.name());
+        } else if (member.receiver() instanceof Ast.CallExpr inner) {
+            ValueInfo receiver = checkThreadCall(inner, scope);
+            if (receiver == null) return null;
+            thread = receiver.type;
+        }
+        if (thread == null || !thread.name().equals(wanted)) return null;
+        return new ValueInfo(new Ast.TypeRef(run ? "$ThreadHandle" : "Future", thread.arguments(), false),
+                ValueKind.MOVE_ONLY, null);
+    }
+
     private ValueInfo checkCall(Ast.CallExpr call, Scope scope) {
+        ValueInfo threaded = checkThreadCall(call, scope);
+        if (threaded != null) return threaded;
         if (isLinePlanFactory(call, scope))
             throw error(E_LIFETIME, "line selection plan: requires a fixed local plan binding");
         if (call.callee() instanceof Ast.MemberExpr member
