@@ -49,7 +49,7 @@ final class BorrowedProjectionOwnedEscapeTest {
         reject("fnc consume(rebind Leaf value): int { return value.number; } "
                 + "fnc bad(borrow Wrapper input): int { return consume(take! input.parcel.child); }");
         reject("fnc consume(Leaf value): Leaf { return value; } "
-                + "fnc bad(borrow Wrapper input): Leaf { return consume(take! input.parcel.child); }");
+                + "fnc bad(borrow Wrapper input): Leaf { return consume(input.parcel.child); }");
     }
     /** implicit-argument-borrow-v1: an ordinary formal is a read loan, not a move. */
     @Test void borrowedProjectionCanBeLentToAnOrdinaryArgument() {

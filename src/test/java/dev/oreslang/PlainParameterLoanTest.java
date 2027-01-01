@@ -87,10 +87,10 @@ final class PlainParameterLoanTest {
                 """);
     }
 
-    /** A loan inferred from the body does not stop a caller from giving the value away. */
+    /** atto-spec decision 2026-12-31: a plain parameter never receives ownership. */
     @Test
-    void aCallerMayGiveAValueToAPlainParameterThatOnlyReadsIt() {
-        String source = """
+    void aCallerCannotGiveAValueToAPlainParameterThatOnlyReadsIt() {
+        var refused = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck("""
                 define class Cell as pub let int total = 1; end
                 fnc has(Option<Cell> p): bool { return p.is_some(); }
                 pub fnc main(): int {
@@ -98,11 +98,8 @@ final class PlainParameterLoanTest {
                   val first = has(take! x);
                   return 0;
                 }
-                """;
-        OresCompiler.parseAndTypeCheck(source);
-        var moved = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(
-                source.replace("return 0;", "val again = has(x); return 0;")));
-        assertTrue(moved.getMessage().contains("E_MOVED"), moved::getMessage);
+                """));
+        assertTrue(refused.getMessage().contains("cannot transfer an owner to a read parameter"), refused::getMessage);
     }
 
     /** The override keeps its argument, so a call through the base class may not lend it. */

@@ -313,10 +313,10 @@ final class AttoImportedModuleClassGuestTest {
                 () -> compiler.compile(Map.of("cells.atto", invalid, "main.atto", consumer)));
         assertTrue(invalidBody.getMessage().contains("E_BORROW"), invalidBody::getMessage);
         // Declaring consumption changes the exported ownership contract.
-        String consuming = invalid.replace("inspect(Item item)", "inspect(take! Item item)");
+        String consuming = invalid.replace("inspect(Item item)", "inspect(rebind Item item)");
         var problem = assertThrows(IllegalArgumentException.class,
                 () -> compiler.compile(Map.of("cells.atto", consuming, "main.atto", consumer)));
-        assertTrue(problem.getMessage().contains("E_MOVED"), problem::getMessage);
+        assertTrue(problem.getMessage().contains("must give it up with take!"), problem::getMessage);
         compiler.compile(fixture);
     }
 
