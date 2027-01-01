@@ -583,7 +583,8 @@ public final class OresMutex {
 
         private void rejectBlockingActorAcquisition() {
             requireActorAccess();
-            if (ActorRuntime.inActorExecution()) {
+            // The worker that ran a turn is still an actor carrier after it.
+            if (ActorRuntime.inActorExecution() || ActorRuntime.isActorCarrierThread()) {
                 throw new WrongMutexDomainException(
                         "blocking SharedMutex.lock()/lock_for()/with_lock() is forbidden during actor execution; use try_lock() or await lock_async()");
             }
