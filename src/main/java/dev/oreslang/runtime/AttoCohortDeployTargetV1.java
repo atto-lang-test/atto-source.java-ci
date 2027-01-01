@@ -3,7 +3,7 @@ package dev.oreslang.runtime;
 import dev.oreslang.runtime.AttoActorCohortV1.CanaryReport;
 import dev.oreslang.runtime.AttoActorCohortV1.Member;
 import dev.oreslang.runtime.deploy.AttoDeployRouteV1;
-import dev.oreslang.runtime.deploy.AttoDeployTargetV1;
+import dev.oreslang.runtime.deploy.AttoRestartDeployTargetV1;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -23,10 +23,12 @@ import java.util.function.Predicate;
  *
  * <p>In a canary a good sample is a turn that an actor finished on the new
  * version. A failure is a crash, a refused switch, or a health check that says
- * no. A promoted version is not stored: a restarted process runs the version it
- * was built with.</p>
+ * no.</p>
+ *
+ * <p>If the endpoint keeps promoted versions, offer the cohort before its first
+ * member is added.</p>
  */
-public final class AttoCohortDeployTargetV1 implements AttoDeployTargetV1 {
+public final class AttoCohortDeployTargetV1 implements AttoRestartDeployTargetV1 {
     private static final int RETRY_MILLISECONDS = 1000;
 
     private final AttoActorCohortV1 cohort;
