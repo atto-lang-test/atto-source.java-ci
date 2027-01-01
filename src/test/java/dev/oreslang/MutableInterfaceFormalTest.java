@@ -199,7 +199,7 @@ final class MutableInterfaceFormalTest {
 
     @Test
     void implementationCannotKeepALentArgument() {
-        rejects("only borrows it", """
+        rejects("E_LIFETIME: borrowed references cannot be assigned", """
                 define pub class Value as let int x = 1; end
                 define pub interface Holder as keep(mut self)(Value v): int; end
                 define pub class Slot implements Holder as
@@ -219,5 +219,76 @@ final class MutableInterfaceFormalTest {
         String write = compiler.compile(Map.of("a.atto", source.formatted("(mut self)")))
                 .units().get("a.atto").abiDigest();
         assertNotEquals(read, write, "callers in other files must be checked again");
+    }
+
+    private static final String GENERIC = """
+            define pub interface Items<T> as
+              count(): int;
+              total(): int;
+            end
+            define pub class Pair<T> implements Items<T> as
+              pub let T item;
+              pub let int size;
+              pub constructor(T item, int size) { self.item = item; self.size = size; }
+              pub count(): int { return 2; }
+              pub total(): int { return self.size + 22; }
+              pub shrink(): int { self.size = 1; return self.size; }
+            end
+            """;
+
+    @Test
+    void plainGenericParameterReadsAndTheCallerKeepsTheOwner() throws Exception {
+        assertEquals("42 42 2", run(GENERIC + """
+                fnc total(Items<int> items): int { return items.total(); }
+                fnc direct(Pair<int> pair): int { return total(pair); }
+                pub fnc main(): void {
+                  let Pair<int> pair = new Pair<int>(7, 20);
+                  stdio.stdout.write(total(pair));
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(direct(pair));
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(pair.count());
+                  return;
+                }
+                """));
+    }
+
+    @Test
+    void plainGenericParameterThatIsKeptTakesTheOwnerAndCannotBeWritten() throws Exception {
+        rejects("E_MOVED", GENERIC + """
+                fnc keep(Pair<int> pair): Pair<int> { return pair; }
+                pub fnc main(): void {
+                  let Pair<int> pair = new Pair<int>(7, 20);
+                  let Pair<int> kept = keep(pair);
+                  stdio.stdout.write(pair.count());
+                  return;
+                }
+                """);
+        rejects("E_MUTABILITY", GENERIC + """
+                fnc spend(Pair<int> pair): int { return pair.shrink(); }
+                pub fnc main(): void {
+                  let mut Pair<int> pair = new Pair<int>(7, 20);
+                  stdio.stdout.write(spend(pair));
+                  return;
+                }
+                """);
+    }
+
+    @Test
+    void plainGenericParameterThatEscapesStaysOwned() throws Exception {
+        // Each body compiled before plain generic parameters could be loans.
+        String program = GENERIC + """
+                fnc hold<T>(T value): T { return value; }
+                fnc captured(Pair<int> pair): (fnc() => int) { return || -> pair.total(); }
+                fnc passed(Pair<int> pair): Pair<int> { return hold<Pair<int>>(pair); }
+                pub fnc main(): void {
+                  let read = captured(new Pair<int>(7, 20));
+                  stdio.stdout.write(read());
+                  stdio.stdout.write(" ");
+                  stdio.stdout.write(passed(new Pair<int>(7, 1)).total());
+                  return;
+                }
+                """;
+        assertEquals("42 23", run(program));
     }
 }

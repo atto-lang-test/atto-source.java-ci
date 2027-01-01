@@ -55,7 +55,7 @@ final class MovedLetReinitializationTest {
     void movedBindingStillCannotBeReadInsideItsReplacement() {
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> TypeChecker.check(Parser.parse(BOX + """
-                        fnc id(Box value): Box { return value; }
+                        fnc id(take! Box value): Box { return value; }
                         fnc bad(): void {
                           let Box current = new Box(1);
                           consume(current);

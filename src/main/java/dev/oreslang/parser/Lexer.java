@@ -126,7 +126,7 @@ public final class Lexer {
                     advance();
                     advance();
                     add(NEQ);
-                } else add(BANG);
+                } else addBang();
             }
             case '=' -> add(match('>') ? FAT_ARROW : match('=') ? EQUAL_EQUAL : EQUAL);
             case '<' -> add(match('|') ? PIPE_REVERSE : match('=') ? LTE : LT); case '>' -> add(match('=') ? GTE : GT);
@@ -313,7 +313,7 @@ public final class Lexer {
             }
             if (c == '\n') { newline(); value.append('\n'); continue; }
             if (c == '\\') {
-                if (isAtEnd()) throw error("unterminated string escape");
+                if (isAtEnd()) throw error("E_SYNTAX: unterminated string escape");
                 char escaped = advance();
                 value.append(switch (escaped) {
                     case 'u' -> unicodeEscape();
@@ -321,7 +321,7 @@ public final class Lexer {
                 });
             } else value.append(c);
         }
-        if (isAtEnd()) throw error("unterminated string");
+        if (isAtEnd()) throw error("E_SYNTAX: unterminated string");
         advance();
         validateDecodedUnicode(value, "string");
         tokens.add(new Token(STRING, value.toString(), tokenLine, startColumn, quote));
@@ -458,6 +458,13 @@ public final class Lexer {
             return;
         }
         Token.Type type = KEYWORDS.getOrDefault(text, IDENT);
+        // Only `stop!` is reserved; bare `stop` is an ordinary name.
+        if (type == STOP && (peek() != '!' || peekNext() == '='
+                || (source.startsWith("!eq", current)
+                    && (current + 3 == source.length()
+                        || !isIdentPart(source.codePointAt(current + 3)))))) {
+            type = IDENT;
+        }
         // Bang-suffixed exceptional control and the mut alias use existing token kinds.
         // Preserve != and !eq, and do not consume an unrelated logical-not.
         if ((type == TRAP || type == THROW || type == RAISE || type == PANIC || type == MUT)
@@ -479,6 +486,15 @@ public final class Lexer {
     private char peek() { return isAtEnd() ? '\0' : source.charAt(current); }
     private char peekNext() { return current + 1 >= source.length() ? '\0' : source.charAt(current + 1); }
     private void newline() { line++; column = 1; }
+    /** Preserve immediate trivia provenance before the scanner skips comments. */
+    private void addBang() {
+        boolean whitespace = switch (peek()) {
+            case ' ', '\t', '\r', '\n', '\f', '\u000b' -> true;
+            default -> false;
+        };
+        tokens.add(new Token(BANG, "!", line, startColumn, '\0', whitespace));
+    }
+
     private void add(Token.Type type) { tokens.add(new Token(type, source.substring(start, current), line, startColumn)); }
     private boolean isDigit(char c) { return c >= '0' && c <= '9'; }
     private boolean isIdentStart(int c) { return Character.isLetter(c) || c == '_' || c == 0x3007; }

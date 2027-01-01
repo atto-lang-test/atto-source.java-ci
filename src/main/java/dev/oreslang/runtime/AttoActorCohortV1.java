@@ -242,10 +242,10 @@ public final class AttoActorCohortV1 {
             return first < 0 ? 0 : Math.max(0, lastProcessedSequence - first + 1);
         }
 
-        @Override public ActorRuntime.ActorOwnedGuestState initializeActor(
-                String type, ActorRuntime.ActorContext<Object> context) throws Exception {
+        @Override ActorRuntime.ActorOwnedGuestState begin(
+                String type, ActorRuntime.ActorContext<Object> context, Start start) throws Exception {
             adopted = true; // a failing start is this image's failure
-            return super.initializeActor(type, context);
+            return super.begin(type, context, start);
         }
 
         @Override public void receiveActor(String type, ActorRuntime.ActorOwnedGuestState state,
