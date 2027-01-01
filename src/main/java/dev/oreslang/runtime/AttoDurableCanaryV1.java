@@ -41,8 +41,9 @@ public final class AttoDurableCanaryV1 {
      * @param maxTicks    time a step may take, in the units of {@link #tick}, at least 1
      * @param maxFailures failures tolerated over the whole rollout
      * @param healthy     asked once per tick; false, or an exception, is a failure. May be null.
+     * @param held        after each step, wait for {@link #release}. A step that is not released in time is taken back.
      */
-    public record Policy(List<Integer> stepsBps, long minSaved, long maxTicks, long maxFailures, BooleanSupplier healthy) {
+    public record Policy(List<Integer> stepsBps, long minSaved, long maxTicks, long maxFailures, BooleanSupplier healthy, boolean held) {
         public Policy {
             stepsBps = List.copyOf(stepsBps);
             int previous = 0;
@@ -53,6 +54,10 @@ public final class AttoDurableCanaryV1 {
             if (previous != AttoDeployRouteV1.BUCKETS) throw new IllegalArgumentException("the last step must be 10000");
             if (minSaved < 1 || maxTicks < 1 || maxFailures < 0) throw new IllegalArgumentException("limits");
         }
+
+        public Policy(List<Integer> stepsBps, long minSaved, long maxTicks, long maxFailures, BooleanSupplier healthy) {
+            this(stepsBps, minSaved, maxTicks, maxFailures, healthy, false);
+        }
     }
 
     public enum Phase { RUNNING, PROMOTED, ROLLING_BACK, ROLLED_BACK }
@@ -62,8 +67,9 @@ public final class AttoDurableCanaryV1 {
      * @param saved    messages the new version saved in this step
      * @param failures over the whole rollout
      * @param reason   why it went back, else empty
+     * @param waiting  held, and its step has passed
      */
-    public record Report(Phase phase, int step, int shards, long saved, long failures, String reason) { }
+    public record Report(Phase phase, int step, int shards, long saved, long failures, String reason, boolean waiting) { }
 
     private final AttoDurableKeyedActorsV1 table;
     private final List<String> candidates;
@@ -78,6 +84,7 @@ public final class AttoDurableCanaryV1 {
     private int step;
     private long stepStart, lastTick, savedAtStep, unhealthy;
     private String reason = "";
+    private boolean waiting, released;
 
     /**
      * Starts with the first step.
@@ -140,8 +147,13 @@ public final class AttoDurableCanaryV1 {
                 return goBack("a shard could not be moved");
         }
         long saved = adopted ? stats().saved() - savedAtStep : 0;
-        switch (AttoCanaryControlV1.decide(moved.size(), failures(), policy.maxFailures(), saved, policy.minSaved(),
-                now - stepStart, policy.maxTicks())) {
+        int action = AttoCanaryControlV1.decide(moved.size(), failures(), policy.maxFailures(), saved, policy.minSaved(),
+                now - stepStart, policy.maxTicks());
+        if (policy.held()) {
+            waiting = adopted && action == AttoCanaryControlV1.ADVANCE;
+            action = AttoCanaryControlV1.heldDecide(action, released, now - stepStart, policy.maxTicks());
+        }
+        switch (action) {
             case AttoCanaryControlV1.HOLD: break;
             case AttoCanaryControlV1.ADVANCE:
                 if (step + 1 == policy.stepsBps().size()) {
@@ -149,6 +161,7 @@ public final class AttoDurableCanaryV1 {
                     break;
                 }
                 step++;
+                waiting = released = false;
                 stepStart = now;
                 savedAtStep = stats().saved();
                 moveTo(policy.stepsBps().get(step));
@@ -157,6 +170,11 @@ public final class AttoDurableCanaryV1 {
                 return goBack(failures() > policy.maxFailures() ? failures() + " failures" : "step " + step + " took too long");
         }
         return report();
+    }
+
+    /** Let a held rollout go on at the next tick. False if its step has not passed yet. */
+    public synchronized boolean release() {
+        return phase == Phase.RUNNING && waiting && (released = true);
     }
 
     private long failures() { return stats().stopped() - stoppedBefore + unhealthy; }
@@ -204,7 +222,7 @@ public final class AttoDurableCanaryV1 {
 
     private Report report() {
         return new Report(phase, step, phase == Phase.ROLLED_BACK ? 0 : moved.size(),
-                stats().saved() - savedAtStep, failures(), reason);
+                stats().saved() - savedAtStep, failures(), reason, phase == Phase.RUNNING && waiting);
     }
 
     /** Messages the new version has saved since the rollout began. */

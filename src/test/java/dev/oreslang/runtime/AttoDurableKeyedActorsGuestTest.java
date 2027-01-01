@@ -43,7 +43,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(180)
 final class AttoDurableKeyedActorsGuestTest {
     /** Adds the message and sends the total. 0 crashes after changing the state; a negative number is slow. */
-    private static final String COUNTER = """
+    static final String COUNTER = """
             define actor Counter as
               state { let int count = 0; }
 
@@ -66,7 +66,7 @@ final class AttoDurableKeyedActorsGuestTest {
             """;
 
     /** The same actor with its field renamed, and the way there and back. */
-    private static final String RENAMED = COUNTER.replace("s.count", "s.total").replace("let int count = 0; }", """
+    static final String RENAMED = COUNTER.replace("s.count", "s.total").replace("let int count = 0; }", """
             let int total = 0; }
 
               upgrade from (int count) as |old, s| -> { s.total = old.count; }
@@ -80,7 +80,7 @@ final class AttoDurableKeyedActorsGuestTest {
         for (int i = open.size() - 1; i >= 0; i--) open.get(i).close();
     }
 
-    private static Node link(List<Context> contexts, String name, String source) {
+    static Node link(List<Context> contexts, String name, String source) {
         Context context = Context.newBuilder(OresLanguage.ID).allowAllAccess(true).build();
         contexts.add(context);
         context.eval(Source.newBuilder(OresLanguage.ID, source, "counter.atto").buildLiteral());
@@ -94,7 +94,7 @@ final class AttoDurableKeyedActorsGuestTest {
     }
 
     /** Fails or holds chosen calls of the real store. */
-    private static final class Faults implements DurableActorStore {
+    static final class Faults implements DurableActorStore {
         final DurableActorStore real;
         volatile boolean failBeforeCommit, failAfterCommit, failAcknowledge;
         volatile CountDownLatch holdCommit;
@@ -103,6 +103,7 @@ final class AttoDurableKeyedActorsGuestTest {
 
         Faults(DurableActorStore real) { this.real = real; }
         @Override public List<SavedStates> savedStates(String t, String w, String r) { return real.savedStates(t, w, r); }
+        @Override public List<WaitingMessages> waitingMessages(String t, String w, String r) { return real.waitingMessages(t, w, r); }
         @Override public boolean exists(Address a) { return real.exists(a); }
         @Override public boolean bootstrap(Address a, Snapshot s) { return real.bootstrap(a, s); }
         @Override public Activation activate(Address a) { return real.activate(a); }
@@ -139,12 +140,13 @@ final class AttoDurableKeyedActorsGuestTest {
     }
 
     /** One host process's worth of owners: two nodes, a connection of its own and a table. */
-    private final class Host implements AutoCloseable {
+    final class Host implements AutoCloseable {
         final List<Context> contexts = new ArrayList<>();
         final SqliteDurableActorStore sqlite;
         final Faults store;
         final ExecutorService storage = Executors.newFixedThreadPool(4, task -> new Thread(task, "storage"));
         final Map<String, List<String>> outputs = new ConcurrentHashMap<>();
+        final List<Node> nodes;
         final AttoDurableKeyedActorsV1 table;
 
         Host() throws Exception { this(COUNTER, 8); }
@@ -157,9 +159,10 @@ final class AttoDurableKeyedActorsGuestTest {
         Host(String source, String sourceOfB, int shards, String newer) throws Exception {
             sqlite = SqliteDurableActorStore.open(folder.resolve("actors.db"));
             store = new Faults(sqlite);
+            nodes = List.of(link(contexts, "a", source), link(contexts, "b", sourceOfB));
             table = new AttoDurableKeyedActorsV1(store, storage, "tenant", "test", "Counter",
                     ActorRuntime.ActorKind.SHARED, IsolatePolicy.developer(), shards,
-                    List.of(link(contexts, "a", source), link(contexts, "b", sourceOfB)), (key, id, value) -> {
+                    nodes, (key, id, value) -> {
                 assertEquals("storage", Thread.currentThread().getName());
                 outputs.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>())).add(id + "=" + value);
             }, newer == null ? null : link(contexts, "newer", newer).executor());
@@ -195,7 +198,7 @@ final class AttoDurableKeyedActorsGuestTest {
         }
     }
 
-    private static void await(BooleanSupplier condition) throws Exception {
+    static void await(BooleanSupplier condition) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (!condition.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(1);
         assertTrue(condition.getAsBoolean(), "timed out");
@@ -372,7 +375,7 @@ final class AttoDurableKeyedActorsGuestTest {
 
     // State saved by another version of the code.
 
-    private static String version(String name) throws Exception {
+    static String version(String name) throws Exception {
         try (var in = AttoDurableKeyedActorsGuestTest.class.getResourceAsStream("/atto-actor-migration/" + name + ".atto")) {
             return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
         }
@@ -769,7 +772,7 @@ final class AttoDurableKeyedActorsGuestTest {
         return new AttoDurableCanaryV1.Policy(List.of(1000, 5000, 10_000), minSaved, 10, 0, healthy);
     }
 
-    private static long shardsOn(Host h, String node) {
+    static long shardsOn(Host h, String node) {
         return java.util.stream.IntStream.range(0, 8).filter(s -> h.table.placement(s).owner().equals(node)).count();
     }
 
@@ -799,7 +802,7 @@ final class AttoDurableKeyedActorsGuestTest {
                 long on = shards[step], now = 101 + step;
                 await(() -> shardsOn(h, "b") == on);
                 var waiting = canary.tick(now);
-                assertEquals(new AttoDurableCanaryV1.Report(AttoDurableCanaryV1.Phase.RUNNING, step, (int) on, 0, 0, ""), waiting);
+                assertEquals(new AttoDurableCanaryV1.Report(AttoDurableCanaryV1.Phase.RUNNING, step, (int) on, 0, 0, "", false), waiting);
                 h.tell(keys.get(step == 0 ? 0 : step == 1 ? 3 : 7), "s" + step, 2L);   // only a shard of this step has it
                 await(() -> h.table.stats("b").saved() == canary.savedInTotal() && canary.savedInTotal() == waiting.step() + 1);
                 canary.tick(now);

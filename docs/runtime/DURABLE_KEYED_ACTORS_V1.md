@@ -165,6 +165,55 @@ current version's state, older blocks can be deleted.
 `PostgresDurableActorStore` refuses to save a converted state and does not support
 `check`, `convertIdle` or `removeNode`.
 
+## With atto deploy
+
+`AttoDurableDeployTargetV1` lets an operator do all of this with
+[`atto-deploy`](https://github.com/atto-lang/atto-deploy.rs) while the actors run.
+The process opens a Unix socket that speaks the protocol of atto-source.llvm
+([`docs/ATTO_DEPLOY_CONTROL_V1.md`](https://github.com/atto-lang/atto-source.llvm/blob/main/docs/ATTO_DEPLOY_CONTROL_V1.md)):
+
+```java
+var target = new AttoDurableDeployTargetV1(table, nodes, (path, sha256) -> nodesFor(path, sha256), node -> end(node));
+try (var endpoint = AttoDeployEndpointV1.open(Path.of("/run/shop/deploy/ctl.sock"))) {
+    endpoint.add("orders", "Order", target);
+    while (running) endpoint.poll(100);    // on one control thread that runs no actors
+}
+```
+
+```sh
+export ATTO_DEPLOY_SOCKET=/run/shop/deploy/ctl.sock
+atto-deploy stage  --cohort orders --image order-v2 --sha256 "$DIGEST"
+atto-deploy canary --cohort orders --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+- **The host loads the code.** `nodesFor` must check that the file has this
+  SHA-256, and return nodes with names that the table does not use. What kind of
+  file it is, is up to the host.
+- **Polyglot contexts.** Only the thread that made a context may close it, and
+  GraalVM can deadlock when one thread closes a context while another makes one.
+  Let one thread of the host do both, in `nodesFor` and `end`.
+- The members of the cohort are the shards, and a key never changes its shard. So
+  all of a key's messages run on one version at a time, and `--key-argument` does
+  not apply.
+- `stage` runs the check described above, also for the messages that wait. A
+  version that would stop an actor, or from which the actors could not come back,
+  is refused with the reason.
+- A shard moves once its running messages are saved. Taking the version back does
+  not wait: what was running there runs again on the old version.
+- After an abort or a rollback, state that the new version saved is converted back,
+  a few actors at a time. Then its nodes are closed. If that cannot finish,
+  `problem()` says why, and it is tried again every 30 seconds.
+- The socket's folder must be private to the user of the process, and only that
+  user can connect. Whoever can run programs as that user can deploy.
+- `AttoDeployEndpointV1.openService("orders")` makes a socket that
+  `atto-deploy inspect --service orders` finds, next to those of the other
+  processes of the service.
+
+**A restarted process runs the version it was built with.** A promoted version is
+not stored. Before the next restart, build it into the program, or pass it as
+`newer` if it has a `downgrade to` block. Otherwise the actors that it saved stop,
+with their data unchanged.
+
 ## Storage
 
 `SqliteDurableActorStore` keeps everything in one file, in WAL mode with
@@ -199,5 +248,8 @@ downgrades of saved state. One test kills the owning process with SIGKILL at
 random moments, switches between two versions of the code on the way, and checks
 that every accepted message was applied once and in order. Set `-Datto.durable.kills=N` for a
 longer run and `-Datto.durable.seed=N` to repeat its timing choices.
+
+`AttoDurableDeployGuestTest` changes the code of 48 actors under constant load
+through the control socket, with the real command if `ATTO_DEPLOY` names one.
 
 SIGKILL does not show what a power loss would do.
