@@ -59,6 +59,25 @@ final class ThreadBudgetFlagsTest {
     }
 
     @Test
+    void isolatedActorLimitAcceptsZero() {
+        String key = "ores.runtime.actor.isolated-actors", previous = System.getProperty(key);
+        try {
+            System.clearProperty(key);
+            OresMain.applyIsolatedActors(null);
+            assertNull(System.getProperty(key), "without the flag the variable decides");
+            OresMain.applyIsolatedActors("0");
+            assertEquals("0", System.getProperty(key));
+            OresMain.applyIsolatedActors("1024");
+            assertEquals("1024", System.getProperty(key));
+            for (String bad : new String[] { "-1", "1025", "two", "" })
+                assertThrows(IllegalArgumentException.class, () -> OresMain.applyIsolatedActors(bad), bad);
+        } finally {
+            if (previous == null) System.clearProperty(key);
+            else System.setProperty(key, previous);
+        }
+    }
+
+    @Test
     void minimalModeRunsAProgramOnOneControlWorker() throws Exception {
         String main = "pub fnc main(): int {\n  return 7;\n}\n";
         try (Context warm = Context.newBuilder("ores").allowAllAccess(false).build()) {
