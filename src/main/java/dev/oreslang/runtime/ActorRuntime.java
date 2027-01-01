@@ -3830,6 +3830,7 @@ public final class ActorRuntime implements AutoCloseable {
         private final OresFuture<SourceRequestOutcome> result = new OresFuture<>();
         private boolean settled;
         private boolean retainedReceive;
+        private boolean answeredByStop;
         private SourceReplyPacket value;
 
         private synchronized boolean stage(SourceReplyPacket reply) {
@@ -3862,10 +3863,22 @@ public final class ActorRuntime implements AutoCloseable {
         private void retireEnvelope() {
             SourceRequestOutcome outcome;
             synchronized (this) {
-                if (retainedReceive) return;
+                if (retainedReceive || answeredByStop) return;
                 outcome = claim(false, false, "Request did not complete successfully");
             }
             publish(outcome);
+        }
+        private void retireContinuation() {
+            SourceRequestOutcome outcome;
+            synchronized (this) {
+                if (answeredByStop) return;
+                outcome = claim(false, false, "Request continuation was cancelled");
+            }
+            publish(outcome);
+        }
+        private synchronized boolean leaveToStop() {
+            if (settled) return false;
+            return answeredByStop = true;
         }
         private void failReply(String diagnostic) { publish(claim(false, false, diagnostic)); }
         private void failSend(String diagnostic) { publish(claim(false, true, diagnostic)); }
@@ -5603,8 +5616,11 @@ public final class ActorRuntime implements AutoCloseable {
                     }
                 }
                 if (reply != null) reply.publish(outcome);
+            } catch (RuntimeException | Error crash) {
+                cell.answerAfterStop(reply, crash);
+                throw crash;
             } finally {
-                if (reply != null) reply.failReply("Request continuation failed or was cancelled");
+                if (reply != null) reply.retireContinuation();
             }
         })) {
             boolean failActor = false;
@@ -5617,9 +5633,9 @@ public final class ActorRuntime implements AutoCloseable {
                     failActor = true;
                 }
             }
-            if (reply != null) reply.failReply("Request continuation admission failed");
             if (failActor) cell.fail(new IllegalStateException(
                     "actor source receive completion could not re-enter its continuation lane"));
+            if (reply != null) reply.failReply("Request continuation admission failed");
         }
     }
 
@@ -13576,6 +13592,8 @@ public final class ActorRuntime implements AutoCloseable {
         private static final int MAX_PENDING_DRAIN_WAITERS = 1_024;
         private final ArrayList<DrainWaiter> pendingDrains = new ArrayList<>();
         private ActorInboxMail<M> activeMail;
+        /** The sender of a receive that crashed; the stop that follows answers it. */
+        private SourceReplyReceipt crashedReply;
         /**
          * Route frames of accepted pipeline mail by mailbox sequence; null until
          * the first. A frame leaves when its receive is complete, or when this
@@ -15946,8 +15964,9 @@ public final class ActorRuntime implements AutoCloseable {
                                 } else if (!rejectedByUpgrade(mail)) {
                                     behavior.onMessage(mail.value(), context);
                                 }
-                            } catch (RuntimeException | Error failure) {
+                            } catch (Throwable failure) {
                                 actorTurnFailed = true;
+                                answerAfterStop(mail.sourceReply(), failure);
                                 throw failure;
                             } finally {
                                 SemanticTraceBuffer.finish(actorTurnSpan, 0, actorTurnFailed);
@@ -15969,7 +15988,9 @@ public final class ActorRuntime implements AutoCloseable {
                             if (receiveStack.poisoned()) {
                                 // Trusted host code swallowed the overflow; a poisoned
                                 // invocation still fails the incarnation.
-                                throw receiveStack.overflowFailure();
+                                var overflow = receiveStack.overflowFailure();
+                                answerAfterStop(mail.sourceReply(), overflow);
+                                throw overflow;
                             }
                             if (mail.sourceReply() != null) {
                                 // A cooperative helper may retain the serial invocation.
@@ -16168,6 +16189,20 @@ public final class ActorRuntime implements AutoCloseable {
             }
         }
 
+        /**
+         * A receive crashed. Its sender is told once this actor is marked as
+         * stopped, so a program that reacts to the error, for example by
+         * exiting, never finds the crashed actor still running.
+         */
+        private void answerAfterStop(SourceReplyReceipt reply, Throwable crash) {
+            // A cancelled turn belongs to an actor that was already stopped.
+            if (reply == null || crash instanceof ActorCancellationSignal) return;
+            synchronized (lifecycleLock) {
+                if (!stopped.get() && !finalized && !reentrantSourceReceives && reply.leaveToStop())
+                    crashedReply = reply;
+            }
+        }
+
         private void drainOrdinaryMailboxReservations(List<SourceReplyReceipt> retiredReplies) {
             synchronized (lifecycleLock) {
                 while (continuationMailbox.drainOne(continuation -> {
@@ -16199,8 +16234,9 @@ public final class ActorRuntime implements AutoCloseable {
             synchronized (lifecycleLock) {
                 if (!reentrantSourceReceives) {
                     sourceReceiveSuspended = false;
-                    abandoned = activeMail == null ? null : activeMail.sourceReply();
+                    abandoned = activeMail == null ? crashedReply : activeMail.sourceReply();
                     activeMail = null;
+                    crashedReply = null;
                 }
             }
             if (abandoned != null) retiredReplies.add(abandoned);
