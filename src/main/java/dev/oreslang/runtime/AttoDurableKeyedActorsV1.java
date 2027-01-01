@@ -6,6 +6,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +64,11 @@ import java.util.function.Supplier;
  * constructor). A key whose state cannot be converted stops, unchanged, and so
  * does one with a message of a type that this version does not receive.</p>
  *
+ * <p><b>Two versions at once.</b> Nodes may run different versions, so
+ * {@link #move moving} one shard to a node with the new one tries it on that
+ * shard's keys, and moving it back undoes that. The versions must be able to
+ * convert each other's state and receive the same messages.</p>
+ *
  * <p>Not provided: output from {@code on_start}, mail sent straight to another
  * actor (it is not held back or saved), and choosing owners. Host use only.</p>
  */
@@ -113,8 +121,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         final Deque<DurableActorStore.Inbound> pending = new ArrayDeque<>();
         final List<Object> outputs = new ArrayList<>();
         ActorRuntime.ActorRef<Object> ref;
+        /** Running a message, or being converted without one. */
         boolean running;
         boolean retired;
+        /** Set if the actor was started only to convert its state. */
+        CompletableFuture<Outcome> converting;
         /** Written by the actor before it emits {@link #turnEnd}. */
         volatile byte[] nextState;
         /** Written by the actor if it cannot start from the saved state. */
@@ -128,9 +139,11 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     /**
      * @param from   the saved state's descriptor
-     * @param byDowngrade whether the later version's {@code downgrade to} block does it
+     * @param downgrade the version whose {@code downgrade to} block does it, or null
      */
-    private record Conversion(String from, boolean byDowngrade) { }
+    private record Conversion(String from, ActorRuntime.ActorCodeExecutor downgrade) { }
+
+    private enum Outcome { CONVERTED, STOPPED, NOTHING_TO_DO }
 
     /** Everything about a shard happens on its lane, one step at a time, so it needs no lock. */
     private final class Shard {
@@ -141,6 +154,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         /** Messages, in order, that wait for their key's first state. */
         final Map<String, List<Consumer<RuntimeException>>> provisioning = new HashMap<>();
         CompletableFuture<Moved> move;
+        /** Keys without an actor that got a message during the move. */
+        final Set<String> afterMove = new LinkedHashSet<>();
         AttoKeyedActorShardsV1.Node moveTarget;
 
         private final Deque<Runnable> steps = new ArrayDeque<>();
@@ -183,16 +198,15 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     private final OutputSink sink;
     private final Map<String, AttoKeyedActorShardsV1.Node> nodes = new HashMap<>();
     private final Shard[] shards;
-    private final ActorRuntime.SourceUpgradeIdentity code;
-    /** Saved state can be read by any code with the same state schema. */
-    private final String schema;
-    /** A later version that may have saved some of the keys, or null. */
-    private final ActorRuntime.ActorCodeExecutor newer;
+    /** One of each version that may have saved a key: those of the nodes, and {@code newer}. */
+    private final List<ActorRuntime.ActorCodeExecutor> versions = new ArrayList<>();
+    /** By node: what its version calls its state schema. Any version with the same one can read the state. */
+    private final Map<String, String> schemas = new HashMap<>();
     private volatile boolean closed;
 
     /**
-     * Shards start spread over {@code nodes} in order, at epoch 1. Every node
-     * must run the same code for {@code actorType}.
+     * Shards start spread over the nodes that run the first node's version, in
+     * order, at epoch 1. A node with another version gets shards by {@link #move}.
      *
      * @param storage runs blocking storage calls and the sink; it must outlive the table
      */
@@ -223,17 +237,31 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         if (shardCount < 1 || shardCount > AttoKeyedActorShardsV1.MAX_SHARDS)
             throw new IllegalArgumentException("shard count " + shardCount);
         if (nodes.isEmpty()) throw new IllegalArgumentException("at least one node is required");
-        this.code = nodes.get(0).executor().upgradeIdentity(actorType);
-        this.schema = schema(code);
-        this.newer = newer;
+        Map<ActorRuntime.SourceUpgradeIdentity, String> distinct = new LinkedHashMap<>();
+        List<String> initial = new ArrayList<>();
         for (AttoKeyedActorShardsV1.Node node : nodes) {
             if (this.nodes.putIfAbsent(node.name(), node) != null)
                 throw new IllegalArgumentException("duplicate node " + node.name());
-            if (!code.equals(node.executor().upgradeIdentity(actorType)))
-                throw new IllegalArgumentException("node " + node.name() + " runs different code for " + actorType);
+            ActorRuntime.SourceUpgradeIdentity code = node.executor().upgradeIdentity(actorType);
+            schemas.put(node.name(), schema(code));
+            distinct.forEach((other, name) -> {
+                requireSwitch(other, name, code, node.name());
+                requireSwitch(code, node.name(), other, name);
+            });
+            if (distinct.putIfAbsent(code, node.name()) == null) versions.add(node.executor());
+            if (versions.size() == 1) initial.add(node.name());
         }
+        if (newer != null) versions.add(newer);
         this.shards = new Shard[shardCount];
-        for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, nodes.get(i % nodes.size()).name());
+        for (int i = 0; i < shardCount; i++) shards[i] = new Shard(i, initial.get(i % initial.size()));
+    }
+
+    /** A shard must be able to go to another version and back. */
+    private static void requireSwitch(ActorRuntime.SourceUpgradeIdentity from, String fromNode,
+                                      ActorRuntime.SourceUpgradeIdentity to, String toNode) {
+        String problem = from.equals(to) ? null : from.incompatibilityWith(to);
+        if (problem != null) throw new IllegalArgumentException(
+                "a shard cannot move from node " + fromNode + " to " + toNode + ", which runs another version: " + problem);
     }
 
     /**
@@ -273,7 +301,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             String problem = null;
             try {
                 descriptor = version.checkpointStateDescriptor(actorType, saved.sample());
-                conversion(actorType, saved.codeGeneration(), saved.sample(), version, newer);
+                conversion(actorType, saved.codeGeneration(), saved.sample(), version, newer == null ? List.of() : List.of(newer));
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();
             }
@@ -304,17 +332,20 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     /** Null if {@code version} can read the state as it is. */
     private static Conversion conversion(String actorType, String savedSchema, byte[] state,
-                                         ActorRuntime.ActorCodeExecutor version, ActorRuntime.ActorCodeExecutor newer) {
+                                         ActorRuntime.ActorCodeExecutor version, List<ActorRuntime.ActorCodeExecutor> versions) {
         ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
         if (savedSchema.equals(schema(code))) return null;
-        ActorRuntime.SourceUpgradeIdentity later = newer == null ? null : newer.upgradeIdentity(actorType);
-        if (later != null && !savedSchema.equals(schema(later))) later = null;
+        ActorRuntime.ActorCodeExecutor saver = null;
+        for (ActorRuntime.ActorCodeExecutor known : versions)
+            if (savedSchema.equals(schema(known.upgradeIdentity(actorType)))) saver = known;
+        ActorRuntime.SourceUpgradeIdentity later = saver == null ? null : saver.upgradeIdentity(actorType);
         String from = version.checkpointStateDescriptor(actorType, state);
         String problem = ActorRuntime.SourceUpgradeIdentity.stateIncompatibility(
                 from, later == null ? Set.of() : later.downgradesTo(), code);
         if (problem != null)
             throw new IllegalStateException("saved by a version with another state schema: " + problem);
-        return new Conversion(from, later != null && !later.upgradesByBlockTo(code) && later.downgradesByBlockTo(code));
+        boolean byDowngrade = later != null && !later.upgradesByBlockTo(code) && later.downgradesByBlockTo(code);
+        return new Conversion(from, byDowngrade ? saver : null);
     }
 
     /** The key's shard, the same as in {@link AttoKeyedActorShardsV1}. */
@@ -369,6 +400,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     /** Run the initializer and {@code on_start} once in this key's life, and save the result as its first state. */
     private void provision(Shard s, String key) {
+        String schema = schemas.get(owner(s).name());
         Provisioner provisioner = new Provisioner(owner(s).executor());
         ActorRuntime.ActorRef<Object> ref;
         try {
@@ -397,10 +429,21 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         for (Consumer<RuntimeException> waiting : s.provisioning.remove(key)) waiting.accept(failure);
     }
 
-    /** Send what the last owner left unsent, then start the actor if a message is waiting. */
-    private void activate(Shard s, String key) {
-        if (closed || s.move != null || s.active.containsKey(key) || s.stopped.containsKey(key)) return;
+    private void activate(Shard s, String key) { activate(s, key, null); }
+
+    /**
+     * Send what the last owner left unsent, then start the actor if a message is waiting.
+     *
+     * @param converting if not null, also start it to convert its state, and say how that ended
+     */
+    private void activate(Shard s, String key, CompletableFuture<Outcome> converting) {
+        if (closed || s.move != null || s.active.containsKey(key) || s.stopped.containsKey(key)) {
+            if (converting != null) converting.complete(s.stopped.containsKey(key) ? Outcome.STOPPED : Outcome.NOTHING_TO_DO);
+            else if (s.move != null) s.afterMove.add(key);
+            return;
+        }
         Active a = new Active(key, owner(s));
+        a.converting = converting;
         try {
             DurableActorStore.Activation saved = store.activate(address(key));
             a.epoch = saved.epoch();
@@ -408,22 +451,71 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
             a.pending.addAll(saved.inbox());
             s.active.put(key, a);
             for (DurableActorStore.Outbound output : saved.pendingOutbox()) deliver(a, output);
-            if (a.pending.isEmpty()) {
-                retire(s, a);
-                store.hibernate(address(key), a.epoch);
+            boolean foreign = !a.state.codeGeneration().equals(schemas.get(a.node.name()));
+            if (a.pending.isEmpty() && (converting == null || !foreign)) {
+                rest(s, a);
                 return;
             }
-            a.conversion = conversion(actorType, a.state.codeGeneration(), a.state.encodedState(), a.node.executor(), newer);
+            if (foreign)
+                a.conversion = conversion(actorType, a.state.codeGeneration(), a.state.encodedState(), a.node.executor(), versions);
+            a.running = converting != null;
             a.ref = a.node.actors().spawnCodeActor(kind, policy, new Turns(a), actorType);
         } catch (RuntimeException failure) {
             stopKey(s, a, failure.toString());
+            return;
+        }
+        if (converting != null) {
+            a.ref.ready().whenCompleteRuntime((ready, failure) -> s.execute(() -> converted(s, a, failure)));
             return;
         }
         pump(s, a);
         next(s, a);
     }
 
+    /** The key has nothing to do. */
+    private void rest(Shard s, Active a) {
+        retire(s, a);
+        store.hibernate(address(a.key), a.epoch);
+    }
+
+    /** The actor was started to convert its state. Save that, then run what arrived meanwhile. */
+    private void converted(Shard s, Active a, Throwable failure) {
+        if (a.retired) return;
+        try {
+            if (failure != null) {
+                stopKey(s, a, endReason(a, failure));
+                return;
+            }
+            if (a.conversion != null) {
+                DurableActorStore.Snapshot next = nextSnapshot(a, schemas.get(a.node.name()), a.nextState);
+                store.convert(address(a.key), a.epoch, next, a.state.codeGeneration());
+                a.state = next;
+            }
+            a.converting.complete(a.conversion == null ? Outcome.NOTHING_TO_DO : Outcome.CONVERTED);
+            a.running = false;
+            if (a.pending.isEmpty() && s.move == null) {
+                rest(s, a);
+                return;
+            }
+        } catch (RuntimeException refused) {
+            stopKey(s, a, refused.toString());
+            return;
+        }
+        if (s.move != null) {
+            finishMoveIfQuiet(s);
+            return;
+        }
+        pump(s, a);
+        next(s, a);
+    }
+
+    private static String endReason(Active a, Object failure) {
+        return a.startFailure != null ? "the saved state cannot be used: " + a.startFailure
+                : "actor ended" + (failure == null ? "" : ": " + failure);
+    }
+
     /** Give the actor its next message, if it is free. */
+
     private void next(Shard s, Active a) {
         if (a.running || a.retired || s.move != null || a.pending.isEmpty()) return;
         try {
@@ -442,8 +534,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         a.ref.outputs().next().whenCompleteRuntime((step, failure) -> s.execute(() -> {
             if (a.retired) return;
             if (failure != null || step.done()) {
-                stopKey(s, a, a.startFailure != null ? "the saved state cannot be used: " + a.startFailure
-                        : "actor ended" + (failure == null ? "" : ": " + failure));
+                stopKey(s, a, endReason(a, failure));
                 return;
             }
             collect(s, a, step.value().value());
@@ -470,7 +561,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 String id = mail.deliveryId() + "/" + outgoing.size();
                 outgoing.add(new DurableActorStore.Outbound(id, id, encode(value)));
             }
-            save(a, mail, schema, a.nextState, outgoing);
+            save(a, mail, schemas.get(a.node.name()), a.nextState, outgoing);
             a.outputs.clear();
             a.running = false;
             for (DurableActorStore.Outbound output : outgoing) deliver(a, output);
@@ -485,13 +576,17 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     private void save(Active a, DurableActorStore.Inbound mail, String stateSchema, byte[] state,
                       List<DurableActorStore.Outbound> outgoing) {
-        DurableActorStore.Snapshot next = new DurableActorStore.Snapshot(a.state.formatVersion(),
-                a.state.stateSchemaVersion(), stateSchema, a.state.stateVersion() + 1, state);
+        DurableActorStore.Snapshot next = nextSnapshot(a, stateSchema, state);
         store.commitTurn(new DurableActorStore.Turn(
                 address(a.key), a.epoch, a.state.stateVersion(), mail.deliveryId(), next, outgoing,
                 stateSchema.equals(a.state.codeGeneration()) ? null : a.state.codeGeneration()));
         a.state = next;
         a.pending.remove();
+    }
+
+    private static DurableActorStore.Snapshot nextSnapshot(Active a, String stateSchema, byte[] state) {
+        return new DurableActorStore.Snapshot(a.state.formatVersion(), a.state.stateSchemaVersion(), stateSchema,
+                a.state.stateVersion() + 1, state);
     }
 
     /** If the sink fails, the output stays in the store for the next activation. */
@@ -502,6 +597,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     private void stopKey(Shard s, Active a, String reason) {
+        if (a.converting != null) a.converting.complete(Outcome.STOPPED);
         retire(s, a);
         s.stopped.put(a.key, reason);
         if (s.move != null) finishMoveIfQuiet(s);
@@ -509,8 +605,61 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
 
     private void retire(Shard s, Active a) {
         a.retired = true;
+        if (a.converting != null) a.converting.complete(Outcome.NOTHING_TO_DO); // unless it ended before
         s.active.remove(a.key, a);
         if (a.ref != null) stop(a.ref);
+    }
+
+    /**
+     * @param last the last key it looked at, to continue after; null if there are no more
+     * @param stopped keys whose state cannot be converted, and keys that had stopped before
+     */
+    public record Converted(String last, int converted, List<String> stopped) { }
+
+    /**
+     * Convert the state of up to {@code limit} keys that another version saved
+     * and that have no message. Otherwise a key is converted by its first
+     * message, which can be years later, and the code needs its migration block
+     * until then. The host sets the pace by when it calls this again.
+     *
+     * <p>It activates the keys, so another table that runs them loses them: call
+     * it once the old version has ended. All shards must run one version. Going
+     * back then needs its {@code downgrade to} block for every key.</p>
+     *
+     * @param after the previous call's {@link Converted#last}; null to start
+     */
+    public CompletableFuture<Converted> convertIdle(String after, int limit) {
+        if (limit < 1 || limit > DurableActorStore.MAX_PULL_BATCH) throw new IllegalArgumentException("limit " + limit);
+        Set<String> running = new HashSet<>();
+        for (Shard s : shards) running.add(schemas.get(s.placement.owner()));
+        if (running.size() != 1) throw new IllegalStateException("the shards run different versions");
+        CompletableFuture<Converted> done = new CompletableFuture<>();
+        storage.execute(() -> {
+            try {
+                List<String> keys = store.savedByOthers(tenant, domain, actorType, running.iterator().next(),
+                        after == null ? "" : after, limit);
+                List<CompletableFuture<Outcome>> outcomes = new ArrayList<>();
+                for (String key : keys) {
+                    CompletableFuture<Outcome> outcome = new CompletableFuture<>();
+                    Shard s = shards[shardOf(key)];
+                    s.execute(() -> activate(s, key, outcome));
+                    outcomes.add(outcome);
+                }
+                CompletableFuture.allOf(outcomes.toArray(CompletableFuture[]::new)).whenComplete((all, never) -> {
+                    int converted = 0;
+                    List<String> stopped = new ArrayList<>();
+                    for (int i = 0; i < keys.size(); i++) {
+                        Outcome outcome = outcomes.get(i).join();
+                        if (outcome == Outcome.CONVERTED) converted++;
+                        if (outcome == Outcome.STOPPED) stopped.add(keys.get(i));
+                    }
+                    done.complete(new Converted(keys.size() < limit ? null : keys.getLast(), converted, List.copyOf(stopped)));
+                });
+            } catch (RuntimeException failure) {
+                done.completeExceptionally(failure);
+            }
+        });
+        return done;
     }
 
     public CompletableFuture<KeyStatus> keyStatus(String key) {
@@ -609,6 +758,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         }
         long epoch = Math.addExact(s.placement.epoch(), 1);
         s.placement = new AttoKeyedActorShardsV1.Placement(s.index, to.name(), epoch, false);
+        busy.addAll(s.afterMove);
+        s.afterMove.clear();
         for (String key : busy) activate(s, key);
         return epoch;
     }
@@ -731,12 +882,18 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 String type, ActorRuntime.ActorContext<Object> context, Map<String, Long> startup) throws Exception {
             byte[] saved = active.state.encodedState();
             try {
-                if (active.conversion != null && !active.conversion.byDowngrade())
-                    return delegate.migrateActorState(type, active.conversion.from(), saved, context);
-                if (active.conversion != null)
-                    saved = newer.downgradeActorState(type, code.stateDescriptor(), saved,
-                            ActorRuntime.underCodeOf(newer, context));
-                return delegate.restoreActorState(type, saved, context);
+                Conversion conversion = active.conversion;
+                if (conversion == null) return delegate.restoreActorState(type, saved, context);
+                ActorRuntime.ActorOwnedGuestState state;
+                if (conversion.downgrade() == null) {
+                    state = delegate.migrateActorState(type, conversion.from(), saved, context);
+                } else {
+                    state = delegate.restoreActorState(type, conversion.downgrade().downgradeActorState(
+                            type, delegate.upgradeIdentity(type).stateDescriptor(), saved,
+                            ActorRuntime.underCodeOf(conversion.downgrade(), context)), context);
+                }
+                if (active.converting != null) active.nextState = delegate.snapshotActorState(type, state, context);
+                return state;
             } catch (Exception failure) {
                 active.startFailure = failure;
                 throw failure;

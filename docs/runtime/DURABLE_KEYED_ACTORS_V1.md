@@ -96,7 +96,42 @@ To check going back, pass the earlier version and the later one as `newer`. The
 check compares schemas and types, not the values of each actor: a block can
 still fail on some of them.
 
-`PostgresDurableActorStore` refuses to save a converted state and does not support `check`.
+### Some shards first
+
+The nodes of a table may run different versions. Shards start on the nodes that
+run the first node's version. Move a shard to a node with the new version to try
+it on that shard's keys, and move it back to undo that:
+
+```java
+var table = new AttoDurableKeyedActorsV1(store, storage, tenant, domain, actorType, kind, policy,
+        64, List.of(oldNode, newNode), sink);
+table.move(3, "new", table.placement(3).epoch());
+```
+
+The constructor refuses versions that cannot go both ways: each must be able to
+convert the other's state, and both must receive the same messages. A change
+without a way back is still deployed to all shards at once, by a new table.
+
+### Keys that get no messages
+
+They keep their old state, and the code must keep the migration block for it.
+`convertIdle` converts them in steps. The host decides how fast, by when it
+makes the next call:
+
+```java
+String after = null;
+do {
+    var step = table.convertIdle(after, 100).join();
+    after = step.last();      // step.stopped(): keys whose state cannot be converted
+} while (after != null);
+```
+
+Call it once the old version has ended, and when going back is no longer likely:
+afterwards, every key needs the `downgrade to` block. When `check` reports only the
+current version's state, older blocks can be deleted.
+
+`PostgresDurableActorStore` refuses to save a converted state and does not support
+`check` or `convertIdle`.
 
 ## Storage
 
