@@ -4905,7 +4905,7 @@ public final class ActorRuntime implements AutoCloseable {
 
     /**
      * Gracefully terminate the current actor and register one final synchronous
-     * cleanup action. This is the lowering target for self.endWithCleanup(...).
+     * cleanup action. This is the lowering target for self.end_with_cleanup(...).
      * The mailbox is sealed immediately, so no later receive turn can begin.
      * Cleanup runs exactly once after the current turn body returns, while
      * actor-local state is still alive, and before outputs close or done settles.
@@ -4916,7 +4916,7 @@ public final class ActorRuntime implements AutoCloseable {
         ActorCell<?> cell = currentActor.get();
         if (cell == null) {
             throw new IllegalStateException(
-                    "self.endWithCleanup is only valid during an actor execution turn");
+                    "self.end_with_cleanup is only valid during an actor execution turn");
         }
         cell.requestEnd(finalCleanup);
     }
@@ -5729,7 +5729,10 @@ public final class ActorRuntime implements AutoCloseable {
         // An HTTP shutdown observer must not treat a removed ActorCell as
         // physically absent while its TurnExecutor wrapper still owns the
         // RuntimeBlockingGuard/ACTOR_CARRIER exit boundary.
-        private final AtomicBoolean physicalCarrierExitPending = new AtomicBoolean();
+        // A count, not a flag: once a turn has released carrierActive, mail can
+        // start the next turn on another lane while the first carrier is still
+        // clearing its ThreadLocals. carrierActive alone keeps turns apart.
+        private final AtomicInteger physicalCarrierExitsPending = new AtomicInteger();
         private volatile ActorOutputStream<Object> outputStream;
 
         private ActorRef(ActorId id, ActorKind kind, long generation,
@@ -5840,6 +5843,9 @@ public final class ActorRuntime implements AutoCloseable {
             }
             return stream;
         }
+
+        /** Whether {@link #awaitTermination} would return true now. Never waits, so any thread may ask. */
+        boolean retired() { return retirementBarrier.getCount() == 0; }
 
         public boolean awaitTermination(long timeout, TimeUnit unit)
                 throws InterruptedException {
@@ -10886,13 +10892,13 @@ public final class ActorRuntime implements AutoCloseable {
         // ActorCell may already be removed, and doneFuture may have been
         // published under finalizeStopLocked before the carrier wrapper has
         // cleared its ThreadLocal execution authority.
-        if (ref.physicalCarrierExitPending.get()) return false;
+        if (ref.physicalCarrierExitsPending.get() != 0) return false;
         ActorCell<?> cell = actors.get(ref.id());
         if (cell == null || cell.ref != ref) {
-            return !ref.physicalCarrierExitPending.get();
+            return ref.physicalCarrierExitsPending.get() == 0;
         }
         synchronized (cell.lifecycleLock) {
-            if (ref.physicalCarrierExitPending.get()) return false;
+            if (ref.physicalCarrierExitsPending.get() != 0) return false;
             if (cell.finalized) return true;
             // A stopped actor may still own source cleanup or child leases
             // even when no guest turn is currently executing.
@@ -13680,7 +13686,7 @@ public final class ActorRuntime implements AutoCloseable {
         private final Object lifecycleLock = new Object();
         // Lazy, actor-incarnation-local physical resource receipts; guarded by lifecycleLock.
         private ActorPhysicalRetirementRegistry physicalResources;
-        private final Object executionDomain = new Object();
+        private final OresMutex.ActorGuardDomain executionDomain = new OresMutex.ActorGuardDomain();
         private int activeTurns;
         /** Payload/credit state retained by sendAsync before mailbox publication. Guarded by lifecycleLock. */
         private int activeAsyncSendAdmissions;
@@ -13709,7 +13715,7 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean sourceStopCleanupAborted;
         private boolean sourceSchedulerCloseFinished;
         private Throwable sourceSchedulerCloseFailure;
-        /** self.end()/self.endWithCleanup(...) lifecycle state; guarded by lifecycleLock. */
+        /** self.end()/self.end_with_cleanup(...) lifecycle state; guarded by lifecycleLock. */
         private boolean endRequested;
         private Runnable finalCleanup;
         private boolean finalCleanupStarted;
@@ -15052,6 +15058,12 @@ public final class ActorRuntime implements AutoCloseable {
             // Only release virtual activation ownership after all physical
             // reclamation, group deregistration and parent-child finalization.
             boolean virtualPhysicalCleanupComplete = true;
+            try { executionDomain.releaseAbandoned(); }
+            catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
+            catch (Throwable failure) {
+                virtualPhysicalCleanupComplete = false;
+                recordFinalizationFailure(failure);
+            }
             SealedActorStateRegion sealedState = sealedRegion(state);
             if (sealedState != null) {
                 // Off the actor's turn: its heap closes below and frees the cells.
@@ -15343,7 +15355,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (closed.get()) {
                     throw new IllegalStateException("actor runtime is closed");
                 }
-                // self.end/self.endWithCleanup seals the mailbox immediately, but
+                // self.end/self.end_with_cleanup seals the mailbox immediately, but
                 // the current turn and its final cleanup retain the actor's output
                 // capability until finalization closes the stream.
                 if (!acceptsActorOutputLocked()) {
@@ -15557,10 +15569,7 @@ public final class ActorRuntime implements AutoCloseable {
                     carrierActive = true;
                     // Publish before entering Truffle/TurnExecutor, and retain
                     // across ActorCell removal/done Future callbacks.
-                    if (!ref.physicalCarrierExitPending.compareAndSet(false, true)) {
-                        throw new IllegalStateException(
-                                "actor physical exit receipt already outstanding for " + ref.id());
-                    }
+                    ref.physicalCarrierExitsPending.incrementAndGet();
                     carrierEntered = true;
                 }
 
@@ -15662,7 +15671,7 @@ public final class ActorRuntime implements AutoCloseable {
                         // This is intentionally AFTER the guest carrier has
                         // fully returned and its thread-local authority has
                         // been retired. A failed exit never clears the receipt.
-                        ref.physicalCarrierExitPending.set(false);
+                        ref.physicalCarrierExitsPending.decrementAndGet();
                     }
                 }
                 completeFinalizationOutsideLock();

@@ -543,7 +543,7 @@ public final class OresEvalRootNode extends RootNode {
         }
         private static final ThreadLocal<RoutineFrameState> ACTIVE_ROUTINES = new ThreadLocal<>();
         /**
-         * Depth of synchronous lambda bodies on this thread. Such a body has no
+         * Depth of synchronous lambda and constructor bodies on this thread. Such a body has no
          * continuation, so a callee it needs a value from cannot hand back a
          * scheduled Future.
          */
@@ -1281,7 +1281,7 @@ public final class OresEvalRootNode extends RootNode {
                     boolean starts = !block.computed().contains(name) && (block.dropped().contains(name)
                             || !ActorMigration.fieldType(field.type()).equals(old.get(name)));
                     values.put(name, starts
-                            ? eval(field.initializer(), new Env(null, false, klass, null))
+                            ? evalInitializer(field.initializer(), new Env(null, false, klass, null))
                             : migratedField(klass, block, name, oldValues));
                 }
                 return restoredState(actorTypeName, klass, values, actorContext);
@@ -1299,7 +1299,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (result.carried().containsKey(name)) {
                     values.put(name, result.carried().get(name));
                 } else if (result.initialize().contains(name)) {
-                    values.put(name, eval(field.initializer(), new Env(null, false, klass, null)));
+                    values.put(name, evalInitializer(field.initializer(), new Env(null, false, klass, null)));
                 } else {
                     throw new IllegalStateException("migration left field " + name + " unset");
                 }
@@ -2660,17 +2660,17 @@ public final class OresEvalRootNode extends RootNode {
         private Runnable actorEndCleanup(List<Object> args) {
             if (args.size() != 1) {
                 throw new IllegalArgumentException(
-                        "self.endWithCleanup expects exactly one final cleanup function");
+                        "self.end_with_cleanup expects exactly one final cleanup function");
             }
             if (!(args.getFirst() instanceof Invokable cleanup)) {
                 throw new IllegalArgumentException(
-                        "self.endWithCleanup cleanup must be a synchronous zero-argument function");
+                        "self.end_with_cleanup cleanup must be a synchronous zero-argument function");
             }
             return () -> {
                 Object result = invoke(invokableInvocation(cleanup, List.of()));
                 if (result != null) {
                     throw new IllegalStateException(
-                            "self.endWithCleanup cleanup must return void");
+                            "self.end_with_cleanup cleanup must return void");
                 }
             };
         }
@@ -4841,7 +4841,7 @@ public final class OresEvalRootNode extends RootNode {
                     if (observeSuccess) {
                         if (mapped != null) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess callback must return void");
+                                    "Future.on_success callback must return void");
                         }
                         pc = 3;
                         return OresScheduler.done(sourceValue);
@@ -4854,7 +4854,7 @@ public final class OresEvalRootNode extends RootNode {
 
                     if (!(mapped instanceof OresFuture<?> nested)) {
                         throw new IllegalArgumentException(
-                                "Future.compose/flatMap callback must return Future<T>");
+                                "Future.compose/flat_map callback must return Future<T>");
                     }
                     SourceTaskHandles.claimAwait(nested, context);
                     pc = 2;
@@ -5001,9 +5001,10 @@ public final class OresEvalRootNode extends RootNode {
 
         /**
          * A callable that only loops or recurses normally runs as a resumable
-         * SourceTask. When a synchronous lambda body calls it, it runs in place:
-         * otherwise the lambda would compute with the task's Future. Callables
-         * that wait themselves still go to the scheduler.
+         * SourceTask. When a synchronous lambda body, a constructor or a
+         * field initializer calls it, it runs in place: otherwise the caller would
+         * compute with the task's Future. Callables that wait themselves still go
+         * to the scheduler.
          */
         private boolean runsAsSourceTask(Ast.FunctionDecl fn) {
             return functionContainsPotentialSuspension(fn)
@@ -7991,7 +7992,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 try {
                                                     Object result =
                                                             binary(
-                                                                    evaluatedOperator(binary),
+                                                                    binary.operator(),
                                                                     left,
                                                                     right);
                                                     continuation.accept(
@@ -10511,7 +10512,7 @@ public final class OresEvalRootNode extends RootNode {
                         && member.member().equals("end")) {
                     if (!args.isEmpty()) {
                         throw new IllegalArgumentException(
-                                "self.end expects no arguments; use self.endWithCleanup(...) for final cleanup");
+                                "self.end expects no arguments; use self.end_with_cleanup(...) for final cleanup");
                     }
                     return object.owner.invokableInvocation(
                             ignored -> {
@@ -10522,7 +10523,7 @@ public final class OresEvalRootNode extends RootNode {
                             List.of());
                 }
                 if (object.klass.actorKind() != Ast.ActorKind.NONE
-                        && member.member().equals("endWithCleanup")) {
+                        && member.member().equals("end_with_cleanup")) {
                     Runnable cleanup =
                             object.owner.actorEndCleanup(args);
                     return object.owner.invokableInvocation(
@@ -11173,10 +11174,20 @@ public final class OresEvalRootNode extends RootNode {
          * called anywhere else in a synchronous lambda body.
          */
         private Object invokeInPlace(Invokable callback, List<Object> values) {
+            return inPlace(() -> invoke(invokableInvocation(callback, values)));
+        }
+
+        /** The initial value of a module or class field, which is needed at once. */
+        private Object evalInitializer(Ast.Expr initializer, Env env) {
+            return inPlace(() -> eval(initializer, env));
+        }
+
+        /** Runs {@code body} where a callee that only loops must deliver its value, not a Future. */
+        private static <T> T inPlace(java.util.function.Supplier<T> body) {
             int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
             syncDepth[0]++;
             try {
-                return invoke(invokableInvocation(callback, values));
+                return body.get();
             } finally {
                 syncDepth[0]--;
             }
@@ -13387,7 +13398,7 @@ public final class OresEvalRootNode extends RootNode {
                             && methodCall.member().equals("end")) {
                         if (!args.isEmpty()) {
                             throw new IllegalArgumentException(
-                                    "self.end expects no arguments; use self.endWithCleanup(...) for final cleanup");
+                                    "self.end expects no arguments; use self.end_with_cleanup(...) for final cleanup");
                         }
                         return object.owner.invokableInvocation(
                                 ignored -> {
@@ -13398,7 +13409,7 @@ public final class OresEvalRootNode extends RootNode {
                                 List.of());
                     }
                     if (object.klass.actorKind() != Ast.ActorKind.NONE
-                            && methodCall.member().equals("endWithCleanup")) {
+                            && methodCall.member().equals("end_with_cleanup")) {
                         Runnable cleanup =
                                 object.owner.actorEndCleanup(args);
                         return object.owner.invokableInvocation(
@@ -13604,7 +13615,7 @@ public final class OresEvalRootNode extends RootNode {
                     || hostClasses.containsKey("Integer")
                     || hostFunctions.containsKey("Integer")) return null;
             return switch (member.member()) {
-                case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
+                case "rem", "mod", "div_trunc", "pow", "bit_xor", "to_float_exact", "abs", "neg" -> member.member();
                 default -> null;
             };
         }
@@ -13690,7 +13701,7 @@ public final class OresEvalRootNode extends RootNode {
 
         private Object applyIntegerIntrinsic(
                 String owner, String operation, List<Object> values) {
-            if (operation.equals("toFloatExact")
+            if (operation.equals("to_float_exact")
                     || operation.equals("abs")
                     || operation.equals("neg")) {
                 if (values.size() != 1) {
@@ -13699,7 +13710,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 long value = integralLong(values.getFirst());
                 return switch (operation) {
-                    case "toFloatExact" ->
+                    case "to_float_exact" ->
                             dev.oreslang.runtime.StrictIntegerArithmetic.toFloatExact(value);
                     case "abs" -> dev.oreslang.runtime.StrictIntegerArithmetic.abs(value);
                     case "neg" -> dev.oreslang.runtime.StrictIntegerArithmetic.neg(value);
@@ -13739,7 +13750,7 @@ public final class OresEvalRootNode extends RootNode {
                         throw overflow;
                     }
                 }
-                case "bitXor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
+                case "bit_xor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
                 default -> throw new IllegalArgumentException(
                         "unknown " + owner + " intrinsic: " + operation);
             };
@@ -14468,7 +14479,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (binary.operator().equals("|") && left instanceof Boolean lb && right instanceof Boolean rb) {
                     return lb || rb;
                 }
-                return binary(evaluatedOperator(binary), left, right);
+                return binary(binary.operator(), left, right);
             }
             if (expr instanceof Ast.TypeTestExpr test) {
                 Object value = eval(test.value(), env);
@@ -15464,8 +15475,8 @@ public final class OresEvalRootNode extends RootNode {
                     case "println_async" -> (Invokable) stdout::printlnAsync;
                     case "log", "log_blocking" -> (Invokable) stdout::log;
                     case "log_async" -> (Invokable) stdout::logAsync;
-                    case "logList" -> (Invokable) stdout::logList;
-                    case "logList_async" -> (Invokable) stdout::logListAsync;
+                    case "log_list" -> (Invokable) stdout::logList;
+                    case "log_list_async" -> (Invokable) stdout::logListAsync;
                     default -> throw new IllegalArgumentException("unknown stdout member " + name);
                 };
             }
@@ -16797,7 +16808,7 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         return chainFuture(future, callback, false, false);
                     };
-                    case "compose", "flatMap", "flat_map" -> (Invokable) args -> {
+                    case "compose", "flat_map" -> (Invokable) args -> {
                         requireOne(args, "Future." + name);
                         if (!(args.getFirst() instanceof Invokable callback)) {
                             throw new IllegalArgumentException(
@@ -16811,11 +16822,11 @@ public final class OresEvalRootNode extends RootNode {
                         // a producer callback must never execute guest code inline.
                         return chainFuture(future, values -> values.getFirst(), true, false);
                     };
-                    case "onSuccess" -> (Invokable) args -> {
-                        requireOne(args, "Future.onSuccess");
+                    case "on_success" -> (Invokable) args -> {
+                        requireOne(args, "Future.on_success");
                         if (!(args.getFirst() instanceof Invokable callback)) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess expects one callable");
+                                    "Future.on_success expects one callable");
                         }
                         return chainFuture(future, callback, false, true);
                     };
@@ -18216,7 +18227,7 @@ public final class OresEvalRootNode extends RootNode {
                             && field.visibility() == Ast.Visibility.PUBLIC
                             && field.name().equals(name)) {
                         if (field.initializer() == null) throw new IllegalArgumentException("exported binding has no initializer: " + name);
-                        return eval(field.initializer(), new Env(null));
+                        return evalInitializer(field.initializer(), new Env(null));
                     }
                 }
             }
@@ -18232,10 +18243,22 @@ public final class OresEvalRootNode extends RootNode {
             if (field.compileTimeRequired()) {
                 return dev.oreslang.types.CompileTimeConstantEvaluator.evaluate(field.initializer());
             }
-            return eval(field.initializer(), initializerEnv);
+            return evalInitializer(field.initializer(), initializerEnv);
         }
 
+        /**
+         * Construction never suspends. A callable that only loops or recurses
+         * runs in place when a constructor calls it, as in a synchronous lambda
+         * body: otherwise the constructor would compute with the task's Future.
+         */
         private OresObject instantiate(
+                Ast.ClassDecl klass,
+                List<Object> args,
+                boolean externalConstruction) {
+            return inPlace(() -> construct(klass, args, externalConstruction));
+        }
+
+        private OresObject construct(
                 Ast.ClassDecl klass,
                 List<Object> args,
                 boolean externalConstruction) {
@@ -18425,7 +18448,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 if (decl instanceof Ast.FieldDecl field && field.name().equals(name) && field.visibility() == Ast.Visibility.PUBLIC) {
                     if (field.initializer() == null) throw new IllegalArgumentException("module field has no initializer: " + module.name() + "." + name);
-                    return eval(field.initializer(), new Env(null));
+                    return evalInitializer(field.initializer(), new Env(null));
                 }
             }
             throw new IllegalArgumentException("module '" + module.name() + "' does not export '" + name + "'");
@@ -19158,18 +19181,8 @@ public final class OresEvalRootNode extends RootNode {
             private static ConditionResult noMatch() { return new ConditionResult(false, Map.of()); }
         }
 
-        private static final String SIZED_DIVIDE = "$sized_integer_divide";
-
-        /** Sized integers divide to a whole number, `int`s to a double. */
-        private String evaluatedOperator(Ast.BinaryExpr binary) {
-            return checkedI64Arithmetic && binary.operator().equals("/")
-                    && dev.oreslang.ast.SizedIntegerDivisionsV1.contains(binary)
-                    ? SIZED_DIVIDE : binary.operator();
-        }
-
         private Object binary(String op, Object left, Object right) {
             return switch (op) {
-                case SIZED_DIVIDE -> sizedDivide(integralLong(left), integralLong(right));
                 case Ast.VerifiedI64.ADD, Ast.VerifiedI64.SUBTRACT, Ast.VerifiedI64.MULTIPLY,
                         Ast.VerifiedI64.DIVIDE -> verifiedI64(op, integralLong(left), integralLong(right));
                 case "+" -> add(left, right); case "-" -> numeric(left, right, '-'); case "*" -> numeric(left, right, '*');
@@ -19483,15 +19496,6 @@ public final class OresEvalRootNode extends RootNode {
             }
             double x = a.doubleValue(), y = b.doubleValue();
             return switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; case '%' -> x % y; default -> throw new IllegalArgumentException("bad numeric operator"); };
-        }
-
-        private long sizedDivide(long x, long y) {
-            if (y == 0) throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
-                    dev.oreslang.runtime.GuestErrorValue.divisionByZero());
-            if (x == Long.MIN_VALUE && y == -1)
-                throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
-                        dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow());
-            return dev.oreslang.runtime.StrictIntegerArithmetic.div(x, y);
         }
 
         private long integralLong(Object value) {
@@ -21361,9 +21365,9 @@ public final class OresEvalRootNode extends RootNode {
             return context.asyncStdio().logAsync(renderLogLine(args));
         }
         private Object logListAsync(List<Object> args) {
-            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.logList_async");
-            requireOne(args, "stdio.stdout.logList_async");
-            return logAsync(expandArgumentSequence(args.getFirst(), "stdio.stdout.logList_async"));
+            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.log_list_async");
+            requireOne(args, "stdio.stdout.log_list_async");
+            return logAsync(expandArgumentSequence(args.getFirst(), "stdio.stdout.log_list_async"));
         }
         private Object log(List<Object> args) {
             context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.log");
@@ -21380,9 +21384,9 @@ public final class OresEvalRootNode extends RootNode {
             return null;
         }
         private Object logList(List<Object> args) {
-            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.logList");
-            requireOne(args, "stdio.stdout.logList");
-            return log(expandArgumentSequence(args.getFirst(), "stdio.stdout.logList"));
+            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.log_list");
+            requireOne(args, "stdio.stdout.log_list");
+            return log(expandArgumentSequence(args.getFirst(), "stdio.stdout.log_list"));
         }
         private static String renderLogLine(List<Object> args) {
             StringBuilder text = new StringBuilder();

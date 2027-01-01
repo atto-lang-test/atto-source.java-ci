@@ -65,6 +65,9 @@ A send is checked when it is made:
 | not the code it is switching to | `ActorMessageClosedException` |
 | only the code it is switching to | `ActorMailboxFullException`: try again after the switch |
 
+Saved actors (`AttoDurableKeyedActorsV1`) are stricter. Their messages wait on disk for
+whichever version owns the shard, so all versions in one table need the same message type.
+
 After the switch the actor still reads messages made by a program on the other
 version, if both share them. So upgrade an actor that sends new messages after
 the actors that receive them.
