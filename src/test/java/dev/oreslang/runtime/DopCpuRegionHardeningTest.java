@@ -151,9 +151,11 @@ final class DopCpuRegionHardeningTest {
     }
 
     @Test
-    void regionTokenHasOnlyPrimitiveFields() {
+    void regionTokenHoldsItsBufferOnlyWeakly() {
         for (var field : DopKernelIR.HostBuffer.RegionToken.class.getDeclaredFields()) {
-            assertTrue(field.getType().isPrimitive(), "region identity retains buffer memory");
+            assertTrue(field.getType().isPrimitive()
+                    || field.getType() == java.lang.ref.WeakReference.class,
+                    "region identity retains buffer memory");
         }
     }
 
