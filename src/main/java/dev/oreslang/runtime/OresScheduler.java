@@ -193,10 +193,46 @@ public final class OresScheduler implements AutoCloseable {
      * The async task is suspended on a Future. The scheduler, not the Future,
      * owns the continuation placement.
      */
-    public record Await<T>(OresFuture<?> future) implements Step<T> {
+    public record Await<T>(OresFuture<?> future, WaitStop stop) implements Step<T> {
         public Await {
             Objects.requireNonNull(future, "future");
         }
+
+        public Await(OresFuture<?> future) {
+            this(future, null);
+        }
+    }
+
+    /**
+     * Lets a task's owner end the task's current wait early. The awaited
+     * Future is left alone. The task resumes with a failure that
+     * {@link #isStoppedWait} recognises. It may also be resumed that way after
+     * the reason has gone, so it must check and, if need be, wait again.
+     */
+    public static final class WaitStop {
+        private final java.util.function.BooleanSupplier requested;
+        private volatile Runnable wake;
+
+        /** @param requested read on the task's own carrier when a wait begins */
+        public WaitStop(java.util.function.BooleanSupplier requested) {
+            this.requested = Objects.requireNonNull(requested, "requested");
+        }
+
+        /** Call from any thread, after {@code requested} has become true. */
+        public void signal() {
+            Runnable current = wake;
+            if (current != null) current.run();
+        }
+    }
+
+    private static final class StoppedWait extends RuntimeException {
+        private StoppedWait() { super("wait stopped", null, false, false); }
+    }
+
+    private static final StoppedWait STOPPED_WAIT = new StoppedWait();
+
+    public static boolean isStoppedWait(Throwable failure) {
+        return failure == STOPPED_WAIT;
     }
 
     /**
@@ -635,6 +671,11 @@ public final class OresScheduler implements AutoCloseable {
 
     public static <T> Step<T> await(OresFuture<?> future) {
         return new Await<>(Objects.requireNonNull(future, "future"));
+    }
+
+    /** As {@link #await(OresFuture)}, for a wait that {@code stop} can end early. */
+    public static <T> Step<T> await(OresFuture<?> future, WaitStop stop) {
+        return new Await<>(future, Objects.requireNonNull(stop, "stop"));
     }
 
     /** Lowering target for source-level `rt cooperate`. */
@@ -1498,6 +1539,7 @@ public final class OresScheduler implements AutoCloseable {
                 }
                 if (step instanceof Await<?> await) {
                     armAwait(await.future(), SuspensionReason.FUTURE_WAIT);
+                    if (await.stop() != null) armStop(await.stop());
                     return;
                 }
 
@@ -1777,6 +1819,21 @@ public final class OresScheduler implements AutoCloseable {
             } catch (RuntimeException | Error registrationFailure) {
                 failTerminal(registrationFailure);
             }
+        }
+
+        /**
+         * Publishes the wake-up before it reads the request. A request made
+         * before this point is seen here, and a later one finds the wake-up.
+         * The epoch keeps an old wake-up from ending a later wait.
+         */
+        private void armStop(WaitStop stop) {
+            final long epoch;
+            synchronized (pendingResume) {
+                if (phase.get() != WAITING) return;
+                epoch = activeWaitEpoch;
+            }
+            stop.wake = () -> deliverAwaitCompletion(epoch, null, STOPPED_WAIT);
+            if (stop.requested.getAsBoolean()) stop.signal();
         }
 
         @Override
