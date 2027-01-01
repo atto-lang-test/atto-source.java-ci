@@ -80,5 +80,17 @@ TenantRun --core core/libtenantvm.so --kind 1 --http 0 --allow-net=example.com,l
 java --enable-native-access=ALL-UNNAMED -cp classes HttpSuite core/libtenantvm.so GUESTS
 ```
 
+## New code for a tenant that runs
+
+`TenantVm.upgrade` gives the actors of a running tenant the code of another guest. They keep their references, their waiting
+messages and their state. Both guests have to be built with an `atto-nominal-wasm` that names the state of each actor, and
+the core refuses a guest whose messages or state have another form.
+
+`UpgradeSuite.java` checks it with versions of `shop.atto` that the core's own tests build:
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp classes UpgradeSuite core/libtenantvm.so GUESTS
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
