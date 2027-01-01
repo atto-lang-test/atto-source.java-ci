@@ -270,8 +270,8 @@ define module observable as
     let mut int terminal;
     let mut string reason;
 
-    pub constructor((fnc(T) => T) clone) {
-      self.clone = clone;
+    pub constructor(rebind (fnc(T) => T) clone) {
+      self.clone = take! clone;
       self.slots = new Array<Slot<T>>();
       self.turn = Channel.new<bool>(1);
       self.terminal = 0;
@@ -345,7 +345,7 @@ define module observable as
         // `clone` threw: give the turn back so that emit() can be retried.
         if !sent; do release_turn(self.turn); fi
       }
-      self.slots = live;
+      self.slots = take! live;
       if waits == 0; do
         release_turn(self.turn);
         return ready(dropped);
@@ -415,7 +415,9 @@ define module observable as
 
   // A Future that already holds `dropped`.
   fnc ready(int dropped): Future<int> {
-    return Future.all([]).map(|xs| -> dropped);
+    let mut List<Future<int>> none = [];
+    val Future<List<int>> ended = Future.all(take! none);
+    return ended.map(|List<int> xs| : int -> dropped);
   }
 
   fnc settle_emit(Channel<bool> turn, Future<List<Result<void, Error>>> writes, int dropped): Future<int> {
