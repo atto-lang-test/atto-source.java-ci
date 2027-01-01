@@ -42,7 +42,7 @@ final class AttoKeyedActorShardsGuestTest {
               let int count;
 
               on_start(): void {
-                self.count = 0;
+                self.handle_state(critical-write |s| -> { s.count = 0; });
                 return;
               }
 
@@ -54,12 +54,12 @@ final class AttoKeyedActorShardsGuestTest {
                     if i <= 0 then break; fi
                     i = i - 1;
                   }
-                  self.count = self.count + 1;
-                  self.send(self.count);
+                  self.handle_state(critical-write |s| -> { s.count = s.count + 1; });
+                  self.send(self.handle_state(critical-read |s| -> s.count));
                   return;
                 fi
-                self.count = self.count + mail.value;
-                self.send(self.count + 0 / mail.value);
+                self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+                self.send(self.handle_state(critical-read |s| -> s.count) + Integer.div_trunc(0, mail.value));
                 return;
               }
             end

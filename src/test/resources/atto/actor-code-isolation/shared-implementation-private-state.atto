@@ -7,13 +7,14 @@ define serial actor Counter as
   let int total;
 
   on_start(): void {
-    self.total = 0;
+    self.handle_state(critical-write |s| -> { s.total = 0; });
     return;
   }
 
   receive(ActorMail<int> mail): void {
-    self.total = imports::advance(self.total, mail.value);
-    self.send(self.total);
+    val next_total = imports::advance(self.handle_state(critical-read |s| -> s.total), mail.value);
+    self.handle_state(critical-write |s| -> { s.total = next_total; });
+    self.send(self.handle_state(critical-read |s| -> s.total));
     self.end();
     return;
   }
@@ -26,13 +27,14 @@ define serial isoactor PrivateCounter as
   let int total;
 
   on_start(): void {
-    self.total = 0;
+    self.handle_state(critical-write |s| -> { s.total = 0; });
     return;
   }
 
   receive(ActorMail<int> mail): void {
-    self.total = imports::advance(self.total, mail.value);
-    self.send(self.total);
+    val next_total = imports::advance(self.handle_state(critical-read |s| -> s.total), mail.value);
+    self.handle_state(critical-write |s| -> { s.total = next_total; });
+    self.send(self.handle_state(critical-read |s| -> s.total));
     self.end();
     return;
   }

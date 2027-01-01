@@ -18,9 +18,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: typed-map-runtime-exact-head-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: typed-map-runtime-exact-head-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   runtime:
     runs-on: ubuntu-24.04

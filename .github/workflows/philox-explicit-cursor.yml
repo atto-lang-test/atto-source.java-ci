@@ -12,9 +12,11 @@ on:
     branches: [test/philox-explicit-cursor-v1]
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: philox-explicit-cursor-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: philox-explicit-cursor-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   guest:
     runs-on: ubuntu-24.04
@@ -37,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git hash-object tests/fixtures/philox-local-cursor-unrolled.atto)" = a9cfdce39ba64b558943fe2656183845ca96815f
+          test "$(git hash-object tests/fixtures/philox-local-cursor-unrolled.atto)" = bba830f22456c98cd23fbaa964264ef4e8d0ee6c
           mvn -B -ntp -Dores.runtime.carriers=native -Dtest=PhiloxExplicitCursorGuestTest -DfailIfNoTests=true test
           report=target/surefire-reports/TEST-dev.oreslang.PhiloxExplicitCursorGuestTest.xml
           test -s "$report"

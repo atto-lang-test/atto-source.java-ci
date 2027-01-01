@@ -6,9 +6,11 @@ on:
     paths: ['src/main/java/dev/oreslang/parser/Parser.java','src/test/java/dev/oreslang/DestructureLeafPolicyV1Test.java']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: destructure-leaf-policy-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: destructure-leaf-policy-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   java:
     runs-on: ubuntu-24.04

@@ -8,9 +8,11 @@ on:
       - 'docs/ACTOR_ALLOCATION_LEDGER_CORRESPONDENCE.md'
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: actor-charge-ledger-history-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: actor-charge-ledger-history-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   ledger-history:
     runs-on: ubuntu-24.04
