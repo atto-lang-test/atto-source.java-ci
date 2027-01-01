@@ -989,7 +989,6 @@ public final class OresEvalRootNode extends RootNode {
         @Override
         public ActorRuntime.SourceUpgradeIdentity upgradeIdentity(String actorTypeName) {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
-            if (!klass.sealedStateFields().isEmpty()) throw new UnsupportedOperationException("sealed state checkpoint/upgrade lowering is not verified");
             Ast.MethodDecl receive = findMethod(klass, CallableSelector.instance("receive", 1));
             if (receive == null || receive.parameters().size() != 1) {
                 throw new IllegalStateException("source actor '" + actorTypeName
@@ -1022,7 +1021,6 @@ public final class OresEvalRootNode extends RootNode {
         @Override
         public ActorRuntime.CrossBackendImageIds crossBackendImageIds(String actorTypeName) {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
-            if (!klass.sealedStateFields().isEmpty()) throw new UnsupportedOperationException("sealed state checkpoint/upgrade lowering is not verified");
             if (!klass.actorMessageContract().initInts().isEmpty())
                 throw new UnsupportedOperationException("cross-backend startup schema ABI is not defined");
             Ast.MethodDecl receive = findMethod(klass, CallableSelector.instance("receive", 1));
@@ -1057,7 +1055,7 @@ public final class OresEvalRootNode extends RootNode {
         private String canonicalStateDescriptor(String actorTypeName, Ast.ClassDecl klass) {
             StringBuilder out = new StringBuilder("atto.actor.state.v1|").append(actorTypeName).append('|');
             int index = 0;
-            for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+            for (Ast.FieldDecl field : stateFields(klass)) {
                 String type = switch (checkpointScalarType(field.type())) {
                     case "string" -> "String";
                     default -> checkpointScalarType(field.type());
@@ -1074,7 +1072,7 @@ public final class OresEvalRootNode extends RootNode {
          * replace it. An upgraded incarnation never runs the candidate's on_start.
          */
         private java.util.Set<String> constantInitializedFields(Ast.ClassDecl klass) {
-            return ActorMigration.literals(effectiveFields(klass, classVisitSet()), List.of(),
+            return ActorMigration.literals(effectiveFields(klass, classVisitSet()), klass.sealedStateFields(),
                     List.copyOf(callableSlots.get(klass).values()));
         }
 
@@ -1148,18 +1146,17 @@ public final class OresEvalRootNode extends RootNode {
                     checkpointFields(migrationFields(fromStateDescriptor)), snapshot);
             ActorMigration block = migrationBlock(klass, false, fromStateDescriptor);
             if (block != null) {
-                Map<String, Object> fields = newActorStateFields(klass, actorContext);
-                OresObject object = new OresObject(this, klass, fields);
+                Map<String, Object> values = new LinkedHashMap<>();
                 Map<String, String> old = ActorMigration.schema(block.header());
-                for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+                for (Ast.FieldDecl field : stateFields(klass)) {
                     String name = SealedActorState.sourceName(field.name());
                     boolean starts = !block.computed().contains(name) && (block.dropped().contains(name)
                             || !ActorMigration.fieldType(field.type()).equals(old.get(name)));
-                    fields.put(field.name(), starts
-                            ? eval(field.initializer(), new Env(null, false, klass, object))
+                    values.put(name, starts
+                            ? eval(field.initializer(), new Env(null, false, klass, null))
                             : migratedField(klass, block, name, oldValues));
                 }
-                return new SourceActorState(actorContext.self().id(), actorTypeName, object);
+                return restoredState(actorTypeName, klass, values, actorContext);
             }
             var result = dev.oreslang.runtime.AttoActorStateMigratorV1.migrate(
                     fromStateDescriptor, canonicalStateDescriptor(actorTypeName, klass), oldValues,
@@ -1168,19 +1165,18 @@ public final class OresEvalRootNode extends RootNode {
                 throw new IllegalStateException("source actor state migration refused ("
                         + result.status() + "/" + result.status().code + "): " + result.detail());
             }
-            Map<String, Object> fields = newActorStateFields(klass, actorContext);
-            OresObject object = new OresObject(this, klass, fields);
-            for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (Ast.FieldDecl field : stateFields(klass)) {
                 String name = SealedActorState.sourceName(field.name());
                 if (result.carried().containsKey(name)) {
-                    fields.put(field.name(), result.carried().get(name));
+                    values.put(name, result.carried().get(name));
                 } else if (result.initialize().contains(name)) {
-                    fields.put(field.name(), eval(field.initializer(), new Env(null, false, klass, object)));
+                    values.put(name, eval(field.initializer(), new Env(null, false, klass, null)));
                 } else {
                     throw new IllegalStateException("migration left field " + name + " unset");
                 }
             }
-            return new SourceActorState(actorContext.self().id(), actorTypeName, object);
+            return restoredState(actorTypeName, klass, values, actorContext);
         }
 
         @Override
@@ -1224,6 +1220,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             Map<String, Object> values = new LinkedHashMap<>();
             state.object().fields.forEach((name, value) -> values.put(SealedActorState.sourceName(name), value));
+            if (state.object().sealed != null) values.putAll(state.object().sealed.values());
             return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values);
         }
 
@@ -1243,17 +1240,40 @@ public final class OresEvalRootNode extends RootNode {
             // Decode first: a bad checkpoint must not allocate actor state.
             LinkedHashMap<String, Object> decoded =
                     SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot);
+            return restoredState(actorTypeName, klass, decoded, actorContext);
+        }
+
+        /** Actor state from the value of every state field, keyed by source name. */
+        private SourceActorState restoredState(String actorTypeName, Ast.ClassDecl klass,
+                Map<String, Object> values, ActorRuntime.ActorContext<Object> actorContext) {
             Map<String, Object> fields = newActorStateFields(klass, actorContext);
             for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
-                fields.put(field.name(), decoded.get(SealedActorState.sourceName(field.name())));
+                fields.put(field.name(), values.get(SealedActorState.sourceName(field.name())));
             }
-            return new SourceActorState(
-                    actorContext.self().id(), actorTypeName, new OresObject(this, klass, fields));
+            OresObject object = new OresObject(this, klass, fields);
+            if (!klass.sealedStateFields().isEmpty()) {
+                object.sealed = dev.oreslang.runtime.SealedScalarState.restore(klass, actorContext, values);
+            }
+            return new SourceActorState(actorContext.self().id(), actorTypeName, object);
+        }
+
+        /**
+         * Every field of the actor's state: ordinary ones, or those of a
+         * {@code state { ... }} block whose hooks declare {@code using state.read}
+         * or {@code using state.write}, which live in a leased region instead.
+         */
+        private List<Ast.FieldDecl> stateFields(Ast.ClassDecl klass) {
+            List<Ast.FieldDecl> fields = new ArrayList<>(effectiveFields(klass, classVisitSet()));
+            for (Ast.ProtectedStateField field : klass.sealedStateFields()) {
+                fields.add(new Ast.FieldDecl(field.name(), Ast.Visibility.PRIVATE, field.bindingKind(),
+                        field.type(), List.of(), field.initializer(), false));
+            }
+            return fields;
         }
 
         private List<SourceActorCheckpointCodecV1.Field> checkpointFields(Ast.ClassDecl klass) {
             ArrayList<SourceActorCheckpointCodecV1.Field> fields = new ArrayList<>();
-            for (Ast.FieldDecl field : effectiveFields(klass, classVisitSet())) {
+            for (Ast.FieldDecl field : stateFields(klass)) {
                 fields.add(new SourceActorCheckpointCodecV1.Field(
                         SealedActorState.sourceName(field.name()), checkpointScalarType(field.type())));
             }
@@ -6772,7 +6792,7 @@ public final class OresEvalRootNode extends RootNode {
                                                 try {
                                                     Object result =
                                                             binary(
-                                                                    binary.operator(),
+                                                                    evaluatedOperator(binary),
                                                                     left,
                                                                     right);
                                                     continuation.accept(
@@ -12036,7 +12056,7 @@ public final class OresEvalRootNode extends RootNode {
                 if (binary.operator().equals("|") && left instanceof Boolean lb && right instanceof Boolean rb) {
                     return lb || rb;
                 }
-                return binary(binary.operator(), left, right);
+                return binary(evaluatedOperator(binary), left, right);
             }
             if (expr instanceof Ast.TypeTestExpr test) {
                 Object value = eval(test.value(), env);
@@ -16592,8 +16612,18 @@ public final class OresEvalRootNode extends RootNode {
             private static ConditionResult noMatch() { return new ConditionResult(false, Map.of()); }
         }
 
+        private static final String SIZED_DIVIDE = "$sized_integer_divide";
+
+        /** Sized integers divide to a whole number, `int`s to a double. */
+        private String evaluatedOperator(Ast.BinaryExpr binary) {
+            return checkedI64Arithmetic && binary.operator().equals("/")
+                    && dev.oreslang.ast.SizedIntegerDivisionsV1.contains(binary)
+                    ? SIZED_DIVIDE : binary.operator();
+        }
+
         private Object binary(String op, Object left, Object right) {
             return switch (op) {
+                case SIZED_DIVIDE -> sizedDivide(integralLong(left), integralLong(right));
                 case Ast.VerifiedI64.ADD, Ast.VerifiedI64.SUBTRACT, Ast.VerifiedI64.MULTIPLY,
                         Ast.VerifiedI64.DIVIDE -> verifiedI64(op, integralLong(left), integralLong(right));
                 case "+" -> add(left, right); case "-" -> numeric(left, right, '-'); case "*" -> numeric(left, right, '*');
@@ -16883,17 +16913,10 @@ public final class OresEvalRootNode extends RootNode {
                 };
             }
             if (!(left instanceof Number a) || !(right instanceof Number b)) throw new IllegalArgumentException("numeric operator requires numbers");
-            boolean integral = isIntegral(a) && isIntegral(b) && (op != '/' || checkedI64Arithmetic);
+            // int / int is a double: 1 / 0 is infinity and 0 / 0 is NaN.
+            boolean integral = isIntegral(a) && isIntegral(b) && op != '/';
             if (integral) {
                 long x = a.longValue(), y = b.longValue();
-                if (op == '/') {
-                    if (y == 0) throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
-                            dev.oreslang.runtime.GuestErrorValue.divisionByZero());
-                    if (x == Long.MIN_VALUE && y == -1)
-                        throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
-                                dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow());
-                    return dev.oreslang.runtime.StrictIntegerArithmetic.div(x, y);
-                }
                 // An implicit VM fast-throw exception may have suppression disabled,
                 // which would discard source-boundary diagnostics after warm-up.
                 if (op == '%' && y == 0) throw new ArithmeticException("/ by zero");
@@ -16914,6 +16937,15 @@ public final class OresEvalRootNode extends RootNode {
             }
             double x = a.doubleValue(), y = b.doubleValue();
             return switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; case '%' -> x % y; default -> throw new IllegalArgumentException("bad numeric operator"); };
+        }
+
+        private long sizedDivide(long x, long y) {
+            if (y == 0) throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
+                    dev.oreslang.runtime.GuestErrorValue.divisionByZero());
+            if (x == Long.MIN_VALUE && y == -1)
+                throw dev.oreslang.runtime.GuestOrdinaryThrow.signal(
+                        dev.oreslang.runtime.GuestErrorValue.arithmeticOverflow());
+            return dev.oreslang.runtime.StrictIntegerArithmetic.div(x, y);
         }
 
         private long integralLong(Object value) {
