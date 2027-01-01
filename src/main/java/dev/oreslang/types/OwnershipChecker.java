@@ -3493,7 +3493,8 @@ public final class OwnershipChecker {
                     if (source.kind != ValueKind.COPY) {
                         throw error(E_SHARE_ALIAS, "share requires a verified immutable payload and unique owner");
                     }
-                    yield source;
+                    throw error(E_UNSUPPORTED, "share! (rt share) requires Shared<T>; "
+                            + "a shared handle cannot be represented by the original scalar");
                 }
                 case "throw", "raise", "panic", "$caught_rethrow" -> {
                     // The Error payload moves into the failure; it is not borrowed.
