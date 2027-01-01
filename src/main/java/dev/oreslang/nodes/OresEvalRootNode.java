@@ -4457,7 +4457,7 @@ public final class OresEvalRootNode extends RootNode {
             @Override @TruffleBoundary
             public Object binary(String operator, Object left, Object right) {
                 return switch (operator) {
-                    case "rem", "mod", "div_trunc", "bitXor" ->
+                    case "rem", "mod", "div_trunc", "bit_xor" ->
                             applyIntegerIntrinsic("Integer", operator, List.of(left, right));
                     default -> binaryValue(operator, left, right);
                 };
@@ -4500,7 +4500,7 @@ public final class OresEvalRootNode extends RootNode {
                 String operation = integerIntrinsicName(call, caller == null ? env : bodyScope(caller));
                 if (operation == null) return null;
                 return switch (operation) {
-                    case "rem", "mod", "div_trunc", "bitXor" -> operation;
+                    case "rem", "mod", "div_trunc", "bit_xor" -> operation;
                     default -> null;
                 };
             }
@@ -11746,7 +11746,7 @@ public final class OresEvalRootNode extends RootNode {
                     || hostClasses.containsKey("Integer")
                     || hostFunctions.containsKey("Integer")) return null;
             return switch (member.member()) {
-                case "rem", "mod", "div_trunc", "pow", "bitXor", "to_float_exact", "abs", "neg" -> member.member();
+                case "rem", "mod", "div_trunc", "pow", "bit_xor", "to_float_exact", "abs", "neg" -> member.member();
                 default -> null;
             };
         }
@@ -11881,7 +11881,7 @@ public final class OresEvalRootNode extends RootNode {
                         throw overflow;
                     }
                 }
-                case "bitXor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
+                case "bit_xor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
                 default -> throw new IllegalArgumentException(
                         "unknown " + owner + " intrinsic: " + operation);
             };

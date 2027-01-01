@@ -19,7 +19,8 @@ final class GuestCallableNamesTest {
             "on_success ~ onSuccess ~ val Future<int> r = one().NAME(|int x| : void -> { return; });",
             "log_list ~ logList ~ stdio.stdout.NAME([1, 2]);",
             "log_list_async ~ logList_async ~ await stdio.stdout.NAME([1, 2]);",
-            "to_float_exact ~ toFloatExact ~ val float r = Integer.NAME(42);"})
+            "to_float_exact ~ toFloatExact ~ val float r = Integer.NAME(42);",
+            "bit_xor ~ bitXor ~ val int r = Integer.NAME(40, 2);"})
     void onlyTheSnakeCaseSpellingIsAccepted(String name, String old, String statement) {
         assertDoesNotThrow(() -> run(statement.replace("NAME", name)));
         assertThrows(PolyglotException.class, () -> run(statement.replace("NAME", old)));
