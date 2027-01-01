@@ -3882,7 +3882,7 @@ public final class OresEvalRootNode extends RootNode {
                     if (observeSuccess) {
                         if (mapped != null) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess callback must return void");
+                                    "Future.on_success callback must return void");
                         }
                         pc = 3;
                         return OresScheduler.done(sourceValue);
@@ -14423,11 +14423,11 @@ public final class OresEvalRootNode extends RootNode {
                         // a producer callback must never execute guest code inline.
                         return chainFuture(future, values -> values.getFirst(), true, false);
                     };
-                    case "onSuccess" -> (Invokable) args -> {
-                        requireOne(args, "Future.onSuccess");
+                    case "on_success" -> (Invokable) args -> {
+                        requireOne(args, "Future.on_success");
                         if (!(args.getFirst() instanceof Invokable callback)) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess expects one callable");
+                                    "Future.on_success expects one callable");
                         }
                         return chainFuture(future, callback, false, true);
                     };
