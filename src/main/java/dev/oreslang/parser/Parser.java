@@ -13316,8 +13316,8 @@ public final class Parser {
     }
 
     /**
-     * A worker slot admits suspension: Future.map_limit, and any parameter of
-     * type `Sendable<fnc(...) -> R>`. Lower `susp |x| -> body` in an argument to
+     * A worker slot, a parameter of type `Sendable<fnc(...) -> R>`, admits
+     * suspension. Lower `susp |x| -> body` in an argument to
      * `|x| -> task { return body; }`: the caller awaits the handle it returns,
      * owns it, and cancels it when it is cancelled itself. The lambda stays
      * marked as suspending, so every other slot still refuses it.
