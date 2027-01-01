@@ -26,6 +26,18 @@ fnc refuse_two(int x): int {
   return x;
 }
 
+// A source whose every pull is a task. The result of a task can be read only once.
+fnc by_task(Channel<int> ch): stream.Stream<int> {
+  return new stream.Stream<int>(|| -> task_pull(ch));
+}
+
+fnc task_pull(Channel<int> ch): Future<stream.Step<int>> {
+  return task {
+    try { return stream.yielded<int>(readch ch); }
+    catch (e) { return stream.ended<int>(); }
+  };
+}
+
 pub susp fnc main(): int {
   // A drained, closed channel ends the stream, and it stays ended.
   val plain = stream.from_ch<int>(numbers(1));
@@ -99,5 +111,24 @@ pub susp fnc main(): int {
   if one.ended || one.item.unwrap_or(0) != 5; do return 15; fi
   val stop_here = stream.ended<int>();
   if !stop_here.ended || stop_here.item.is_some(); do return 16; fi
+
+  // merge keeps one pull of a silent side open while the other side delivers and
+  // ends, also when each pull is a task.
+  for (let int side = 0; side < 2; set side <- side + 1) {
+    val Channel<int> late = Channel.new<int>(1);
+    val waiting = by_task(late);
+    val busy = by_task(numbers(3));
+    val merged = if side == 0 then stream.merge<int>(waiting, busy) else stream.merge<int>(busy, waiting) fi;
+    for (let int want = 1; want <= 3; set want <- want + 1) {
+      val got = await merged.next();
+      if got.item.unwrap_or(0) != want; do return 17; fi
+    }
+    writech late, 9;
+    late.close();
+    val last = await merged.next();
+    if last.item.unwrap_or(0) != 9; do return 18; fi
+    val over_now = await merged.next();
+    if !over_now.ended; do return 19; fi
+  }
   return 42;
 }

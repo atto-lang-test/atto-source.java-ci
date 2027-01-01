@@ -1,4 +1,4 @@
-# compiler revision: 2fa5ed0a75b46eaf883fe9a4572ac0db4e67d2c5
+# compiler revision: bb09d3299a82165a22f579306a106b65a775838d
 unit	status	detail	source	guest
 actor/actor_heap	pass		f84a49dc0116d1d8	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -26,7 +26,7 @@ alloc/map	pass		85d87a503ec93d7a	d32f07008dd1f03b
 alloc/net/http	pass		d26c28c21d4fe014	58ef81782bef4084
 alloc/net/udp_stream_budget	pass		f49b16b3793eb26b	fc07f919cd1f98e3
 alloc/option_with	pass		7286405cbcc65d69	6bcd7c70a84ba731
-alloc/path_lexical	fail	oreslang: java.util.concurrent.CompletionException: java.lang.IllegalArgumentException: method component_start returned OresFuture but declared TypeRef[name=int	dcde19734eda9a37	7c5d0ba89e353582
+alloc/path_lexical	pass		dcde19734eda9a37	7c5d0ba89e353582
 alloc/perf_trace_buffer	pass		d6509af9dcc740cb	24cee99db5bf1a4f
 alloc/policy/arena_lifecycle	pass		e0b2941ef3158cd3	2ab2beffcbbdf695
 alloc/policy/vec	rejected	main.atto:18:17: error: external receiver must be a non-generic nominal actor	7c182624a62dc494	01bbd0acbb96d528
@@ -142,17 +142,17 @@ std/metrics	pass		91bafbc51405372a	1856f5595643aba3
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
 std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
-std/observable	pass		e7f3184030cb0261	f3f47180514ddf61
+std/observable	pass		307cee2e669daae5	f3f47180514ddf61
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	pass		8d3179b9ece46b4b	c4f528d47c45d760
 std/policy/io	pass		be7364ee0adce93b	15a9ef1f3fbaa980
 std/reactive	pass		9f22e07d721b4b72	0a6fe048a12e599a
 std/reflect	pass		cd7c8bcc31057479	37c12b81bc5cba78
-std/stream	pass		958802894848974b	9595a15895dc1e83
+std/stream	pass		3f9860e74f640ff5	b106a26e492b7524
 std/string_builder	pass		e3f38191f6fc9ac8	0b61d0dc854e9f4e
 std/test_assert	pass		cbe9c5e91053c17b	de8d3de1d5891f7f
 std/thread	pass		076b13b3f7fb4a8b	e4f04602646aaba5
 std/time	pass		cfe8c09216fcdba5	b60ce5253aa9ba99
-std/timer	pass		6ffb2d3f8db6b02e	3779f25e0b03fd85
+std/timer	pass		0c2b966bfeb4ba3d	3779f25e0b03fd85
 std/zorde	pass		4938363f0d0e8ef7	02c6683437c43fd8
