@@ -26,7 +26,7 @@ final class FunctionalLocalStreamLowering {
 
     private record Stage(String operation, Ast.LambdaExpr callback, Ast.Expr result, boolean consumes) { }
 
-    static Ast.Program lower(Ast.Program program, Set<Ast.LambdaExpr> suspending) {
+    static Ast.Program lower(Ast.Program program) {
         List<Ast.ImportDecl> streamImports = program.imports().stream()
                 .filter(i -> Set.of(LIBRARY, LIBRARY + ".atto", RX_LIBRARY, RX_LIBRARY + ".atto").contains(i.path())).toList();
         if (streamImports.isEmpty()) return program;
@@ -55,7 +55,7 @@ final class FunctionalLocalStreamLowering {
             List<Ast.Decl> declarations = new ArrayList<>();
             for (Ast.Decl declaration : module.declarations()) {
                 if (declaration instanceof Ast.FunctionDecl fn) {
-                    Ast.FunctionDecl lowered = lowerFunction(fn, alias, aliases, suspending, rx);
+                    Ast.FunctionDecl lowered = lowerFunction(fn, alias, aliases, rx);
                     if (lowered != fn) plans++;
                     declarations.add(lowered);
                 } else declarations.add(declaration);
@@ -87,7 +87,7 @@ final class FunctionalLocalStreamLowering {
     }
 
     private static Ast.FunctionDecl lowerFunction(Ast.FunctionDecl fn, String alias,
-            Set<String> namespaces, Set<Ast.LambdaExpr> suspending, boolean rx) {
+            Set<String> namespaces, boolean rx) {
         List<Ast.Stmt> body = fn.body();
         int sourceIndex = -1;
         for (int i = 0; i < body.size(); i++) {
@@ -155,7 +155,7 @@ final class FunctionalLocalStreamLowering {
                         || !(stage.arguments().getFirst() instanceof Ast.LambdaExpr callback)
                         || async && !namedLiteral(stage.arguments().get(1), "max_in_flight", 1L))
                     throw unsupported("Rx requires one callback and concat_map_async max_in_flight: 1");
-                stages.addFirst(checkStage(async ? "map_async" : operation, callback, stableCaptures, namespaces, suspending));
+                stages.addFirst(checkStage(async ? "map_async" : operation, callback, stableCaptures, namespaces));
                 upstream = member.receiver();
             } else {
                 if (stage.origin() != Ast.CallOrigin.VALUE_PIPE_ARGUMENT
@@ -163,7 +163,7 @@ final class FunctionalLocalStreamLowering {
                         || !(stage.arguments().get(1) instanceof Ast.LambdaExpr callback)) {
                     throw unsupported("each bounded stage requires one literal callback and no type arguments");
                 }
-                stages.addFirst(checkStage(member.member(), callback, stableCaptures, namespaces, suspending));
+                stages.addFirst(checkStage(member.member(), callback, stableCaptures, namespaces));
                 upstream = stage.arguments().getFirst();
             }
         }
@@ -265,8 +265,9 @@ final class FunctionalLocalStreamLowering {
                 && call.arguments().subList(1, 3).stream().anyMatch(arg -> namedLiteral(arg, "flush_on_complete", true));
     }
 
-    private static Stage checkStage(String operation, Ast.LambdaExpr lambda, Set<String> captures,
-            Set<String> namespaces, Set<Ast.LambdaExpr> suspending) {
+    private static Stage checkStage(String operation, Ast.LambdaExpr argument, Set<String> captures,
+            Set<String> namespaces) {
+        Ast.LambdaExpr lambda = Parser.suspendingWorkerAsWritten(argument);
         if (!Set.of("map", "filter", "map_async").contains(operation) || lambda.nonLexical()
                 || lambda.parameters().size() != 1 || lambda.declaredReturnType() != null
                 || lambda.parameters().getFirst().mutable() || lambda.parameters().getFirst().structural()
@@ -279,7 +280,7 @@ final class FunctionalLocalStreamLowering {
                 && lambda.blockBody().getFirst() instanceof Ast.ReturnStmt returned) result = returned.value();
         if (result == null) throw unsupported("stage callback must return one expression");
         boolean async = operation.equals("map_async");
-        if (async != suspending.contains(lambda) || async != (result instanceof Ast.AwaitExpr)) {
+        if (async != lambda.suspends() || async != (result instanceof Ast.AwaitExpr)) {
             throw unsupported("map_async requires an explicit susp callback returning one awaited value");
         }
         String parameter = lambda.parameters().getFirst().name();

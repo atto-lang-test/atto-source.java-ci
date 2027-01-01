@@ -195,8 +195,6 @@ public final class Parser {
     // available: preserving ordinary CallExpr beats inventing guest authority.
     private final java.util.Set<String> shadowedOfTypes = new java.util.HashSet<>();
     private final Set<String> pipelineNamespaceAliases = new HashSet<>();
-    private final Set<Ast.LambdaExpr> explicitlySuspendingLambdas =
-            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private int current;
     private boolean parsingNamedLifetimeSignature;
     // Exact token index of the standalone subject's closing single bar.
@@ -1610,8 +1608,7 @@ public final class Parser {
         }
         modules = modules.stream().map(Parser::completeForwardActors).toList();
         return StaticProxySynthesis.expand(
-                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports)),
-                        explicitlySuspendingLambdas), staticProxyTargets, staticProxyInterceptors);
+                FunctionalLocalStreamLowering.lower(LocalStdinFlowLowering.lower(new Ast.Program(namespace, imports, modules, exports))), staticProxyTargets, staticProxyInterceptors);
     }
 
     /** `export pub Foo;` and `export pub[pkg] class Bar;` are file-level declarations. */
@@ -12884,6 +12881,14 @@ public final class Parser {
         return new Ast.LambdaExpr(lambda.parameters(), task, null, lambda.nonLexical(), null, true);
     }
 
+    /** Undoes {@link #lowerSuspendingWorker} for a compiler-owned stage that runs the body in place. */
+    static Ast.LambdaExpr suspendingWorkerAsWritten(Ast.LambdaExpr worker) {
+        return worker.suspends() && worker.expressionBody() instanceof Ast.TaskExpr task
+                ? new Ast.LambdaExpr(worker.parameters(), null, task.body(), worker.nonLexical(),
+                        task.payloadType(), true)
+                : worker;
+    }
+
     // Bounded literal-led direct and one-member invocation in explicit
     // statement/group roots. Leave identifier-led, generic and signed-first
     // ambiguities to the existing expression grammar until qualified.
@@ -14491,10 +14496,8 @@ public final class Parser {
             // bounded fused stream lowerer also reads this source provenance.
             advance();
             Ast.LambdaExpr plain = parsePipeLambda(false);
-            Ast.LambdaExpr lambda = new Ast.LambdaExpr(plain.parameters(), plain.expressionBody(), plain.blockBody(),
+            return new Ast.LambdaExpr(plain.parameters(), plain.expressionBody(), plain.blockBody(),
                     plain.nonLexical(), plain.declaredReturnType(), true);
-            explicitlySuspendingLambdas.add(lambda);
-            return lambda;
         }
         if (check(PIPE)) return parsePipeLambda(false);
         if (check(LPAREN) && looksLikeLambda()) return parseLambda(false);
