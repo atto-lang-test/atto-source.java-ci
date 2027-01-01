@@ -36,11 +36,15 @@ public final class TenantVm implements AutoCloseable {
 
     /**
      * Gives its actors the code of another guest. They keep their references, their waiting messages and the state of their
-     * last turn. Going back to the earlier guest is another upgrade. The tenant's {@link ActorTypes} still fit its old kinds,
-     * and {@code next} may be closed afterwards.
+     * last turn. Going back to the earlier guest is another upgrade. {@code next} may be closed afterwards.
      *
-     * @param patience no turn of this tenant starts from now on, and this blocks up to so long for those that run. Other
-     *     tenants do not wait
+     * <p>If an actor's messages changed, its old code first handles what waits for it, up to the last message that
+     * {@code next} does not take. Meanwhile a call gets {@link TenantVmStatus#INTERFACE_CHANGED} for a message that
+     * {@code next} does not take, and {@link TenantVmStatus#MAILBOX_FULL} for one that only {@code next} takes. Afterwards
+     * those actors need the {@link ActorTypes} of {@code next}.
+     *
+     * @param patience no turn of this tenant starts from now on, and this blocks up to so long for those that run and for
+     *     old messages. Other tenants do not wait
      * @throws TenantVmException if the core refused. The tenant then goes on with the code it had. The status is
      *     {@link TenantVmStatus#BUSY} if a turn did not end in time
      */
