@@ -92,5 +92,20 @@ pub susp fnc main(): int {
   let mut bool failed = false;
   try { val never = await risky.next(); } catch (e) { set failed <- true; }
   if !failed || await risky.fold<int>(0, digits) != 3; do return 11; fi
+
+  // A merge wakes up for a timer and for a channel, whichever comes first.
+  val Channel<int> typed = Channel.new<int>(4);
+  val live = stream.merge<int>([
+    stream.map<int, int>(timer.every(span(400)), |int n| -> 100 + n),
+    timer.debounce<int>(stream.from_ch<int>(typed), span(60))
+  ]);
+  writech typed, 1;
+  writech typed, 2;
+  val settled = await live.next();
+  if settled.item.unwrap_or(0) != 2; do return 40; fi
+  val tick = await live.next();
+  if tick.item.unwrap_or(0) != 100; do return 41; fi
+  val neither = await live.next_until(process.monotonic_ns() + 20000000);
+  if !neither.late; do return 43; fi
   return 42;
 }
