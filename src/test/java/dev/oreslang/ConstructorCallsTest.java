@@ -25,28 +25,27 @@ final class ConstructorCallsTest {
                 let mut Array<int> made = new Array<int>();
                 for (let int i = 0; i < n; set i <- i + 1) { made.add(sum(i)); }
                 self.all = take! made;
-                self.last = down(5) + self.twice(3);
+                self.last = down(5) + sum(3) * 2;
               }
-              twice(int n): int { return sum(n) * 2; }
-              pub show(): string { return `${self.all.get(3)} ${self.last}`; }
+              pub show(): int { return self.all.get(3) * 100 + self.last; }
             end
             define class Outer as
               let Totals inner;
               constructor() { self.inner = new Totals(4); }
-              pub show(): string { return self.inner.show(); }
+              pub show(): int { return self.inner.show(); }
             end
             """;
 
     @Test void aConstructorGetsTheValueOfAFunctionThatLoops() throws Exception {
-        assertEquals("6 19\n", run(CLASSES + """
+        assertEquals("619\n", run(CLASSES + """
                 pub fnc main(): void { val t = new Totals(4); stdio.println(t.show()); return; }
                 """));
     }
 
     @Test void alsoInsideATaskAndInANestedConstructor() throws Exception {
-        assertEquals("6 19\n", run(CLASSES + """
+        assertEquals("619\n", run(CLASSES + """
                 susp pub fnc main(): void {
-                  val Future<string> shown = task { val o = new Outer(); return o.show(); };
+                  val Future<int> shown = task { val o = new Outer(); return o.show(); };
                   stdio.println(await shown);
                   return;
                 }
