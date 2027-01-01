@@ -171,7 +171,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         final int index;
         volatile AttoKeyedActorShardsV1.Placement placement;
         final Map<String, Active> active = new HashMap<>();
-        final Map<String, Stop> stopped = new HashMap<>();
+        /** Written on the lane, read anywhere. */
+        final Map<String, Stop> stopped = new ConcurrentHashMap<>();
         final Map<String, Provisioning> provisioning = new HashMap<>();
         CompletableFuture<Moved> move;
         /** Keys without an actor that got a message during the move. */
@@ -297,8 +298,13 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
         }
     }
 
-    /** @param reason why the node is still there, or empty */
-    public record Removed(Status status, String reason) { }
+    /**
+     * @param reason      why the node is still there, or empty
+     * @param unconverted actors that still need this version's code; {@link #convertIdle} converts them
+     */
+    public record Removed(Status status, String reason, long unconverted) {
+        Removed(Status status, String reason) { this(status, reason, 0); }
+    }
 
     /**
      * Forget a node that owns no shard. Afterwards the host may end its runtime
@@ -343,7 +349,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                         try {
                             conversion(actorType, saved.codeGeneration(), saved.sample(), other, others);
                         } catch (RuntimeException needed) {
-                            return new Removed(Status.BUSY, saved.actors() + " saved actors still need its downgrade block");
+                            return new Removed(Status.BUSY, saved.actors() + " saved actors still need its downgrade block", saved.actors());
                         }
                     }
                 }
@@ -401,6 +407,16 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
      */
     public static UpgradeCheck check(DurableActorStore store, String tenant, String domain, String actorType,
                                      ActorRuntime.ActorCodeExecutor version, ActorRuntime.ActorCodeExecutor newer) {
+        return check(store, tenant, domain, actorType, version, newer == null ? List.of() : List.of(newer));
+    }
+
+    /** The same for this table: what a version would do with its actors if it were added now. */
+    public UpgradeCheck check(ActorRuntime.ActorCodeExecutor version) {
+        return check(store, tenant, domain, actorType, version, versions);
+    }
+
+    private static UpgradeCheck check(DurableActorStore store, String tenant, String domain, String actorType,
+                                      ActorRuntime.ActorCodeExecutor version, List<ActorRuntime.ActorCodeExecutor> versions) {
         List<SavedVersion> states = new ArrayList<>();
         for (DurableActorStore.SavedStates saved : store.savedStates(tenant, domain, actorType)) {
             String descriptor = "";
@@ -409,7 +425,7 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
                 ActorRuntime.SourceUpgradeIdentity code = version.upgradeIdentity(actorType);
                 descriptor = saved.codeGeneration().equals(schema(code)) ? code.stateDescriptor()
                         : version.checkpointStateDescriptor(actorType, saved.sample());
-                conversion(actorType, saved.codeGeneration(), saved.sample(), version, newer == null ? List.of() : List.of(newer));
+                conversion(actorType, saved.codeGeneration(), saved.sample(), version, versions);
             } catch (RuntimeException failure) {
                 problem = failure.getMessage();
             }
@@ -834,6 +850,8 @@ public final class AttoDurableKeyedActorsV1 implements AutoCloseable {
     }
 
     public int shardCount() { return shards.length; }
+
+    public boolean hasStoppedKeys(int shard) { return !shards[shard].stopped.isEmpty(); }
 
     public NodeStats stats(String node) {
         Counts c = counts.get(node(node).name());
