@@ -154,7 +154,10 @@ signatures, methods, lifecycle hooks, and lambdas may resolve only:
 - parameters and locals introduced inside the actor.
 
 An actor cannot reach a sibling file-level helper, module, class, actor, interface,
-or type alias merely because it appears in the same source file. Move reusable
+or type alias merely because it appears in the same source file. An enum is the one
+exception: a trusted actor may use an enum of its file whose payloads are only int,
+bool, String, other such enums, or records of these (atto-spec S-73), because such a
+type gives it no function, state or authority. Move other reusable
 actor dependencies to an importable source unit and import them explicitly.
 Same-file import escape hatches such as @self, ., or normalized aliases that
 resolve back to the current physical file are rejected.
