@@ -62,6 +62,7 @@ stdlib/core/capacity_plan.atto	core	-	general
 stdlib/core/cell.atto	core	-	general
 stdlib/core/cmp.atto	core	-	general
 stdlib/core/collection.atto	core	mutable_receivers,module_imports	general
+stdlib/core/contracts.atto	core	-	general
 stdlib/core/convert.atto	core	int64_exact	general
 stdlib/core/counter_math.atto	core	int64_exact	general
 stdlib/core/deploy_receipt.atto	core	int64_exact	hot_deployment

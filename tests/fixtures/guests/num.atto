@@ -38,5 +38,26 @@ pub fnc main(): int {
   if num.saturating_add(top, 1) != top || num.saturating_add(low, -1) != low || num.saturating_add(top, top) != top || num.saturating_add(low, low) != low || num.saturating_add(low, top) != -1 do return 13; fi
   if num.saturating_sub(low, 1) != low || num.saturating_sub(top, -1) != top || num.saturating_sub(0, low) != top || num.saturating_sub(-1, low) != top || num.saturating_sub(-2, top) != low do return 14; fi
   if num.pow(2, 0) != 1 || num.pow(0, 0) != 1 || num.pow(2, 62) != 4611686018427387904 || num.pow(-2, 63) != low || num.pow(-3, 3) != -27 || num.pow(10, 18) != 1000000000000000000 || num.pow(7, 1) != 7 do return 15; fi
+  for (let int a = -4; a <= 4; set a <- a + 1) do
+    for (let int b = -4; b <= 4; set b <- b + 1) do
+      if !num.can_add(a, b) || !num.can_sub(a, b) || !num.can_mul(a, b) do return 16; fi
+      if num.wrapping_add(a, b) != a + b || num.wrapping_sub(a, b) != a - b || num.wrapping_mul(a, b) != a * b || num.saturating_mul(a, b) != a * b do return 17; fi
+      // (top + a) * (top + b) is (a - 1 + 2^63) * (b - 1 + 2^63); modulo 2^64 that is (a - 1) * (b - 1) plus 2^63 when a + b is odd.
+      val int folded = num.wrapping_mul(num.wrapping_add(top, a), num.wrapping_add(top, b));
+      val int small = (a - 1) * (b - 1);
+      val int shift = if Integer.rem(a + b, 2) == 0 then 0 else low fi;
+      if folded != num.wrapping_add(small, shift) do return 18; fi
+    done
+  done
+  if num.can_add(top, 1) || num.can_add(low, -1) || !num.can_add(low, top) || !num.can_add(low, 0) || num.can_sub(low, 1) || num.can_sub(top, -1) || num.can_sub(0, low) || !num.can_sub(-1, low) do return 19; fi
+  if num.can_mul(low, -1) || num.can_mul(-1, low) || !num.can_mul(low, 1) || !num.can_mul(1, low) || !num.can_mul(low, 0) || !num.can_mul(4611686018427387904, -2) || num.can_mul(4611686018427387904, 2) || !num.can_mul(-2, 4611686018427387904) || num.can_mul(-2, 4611686018427387905) do return 20; fi
+  if !num.can_mul(3037000499, 3037000499) || num.can_mul(3037000500, 3037000500) || num.can_mul(-3037000500, -3037000500) do return 21; fi
+  if num.saturating_mul(low, -1) != top || num.saturating_mul(top, 2) != top || num.saturating_mul(top, -2) != low || num.saturating_mul(-2, top) != low || num.saturating_mul(low, low) != top || num.saturating_mul(low, 0) != 0 do return 22; fi
+  if num.saturating_neg(low) != top || num.saturating_neg(top) != -top || num.saturating_neg(0) != 0 || num.saturating_abs(low) != top || num.saturating_abs(-7) != 7 || num.saturating_abs(7) != 7 do return 23; fi
+  if num.wrapping_add(top, 1) != low || num.wrapping_add(low, -1) != top || num.wrapping_add(top, top) != -2 || num.wrapping_add(low, low) != 0 do return 24; fi
+  if num.wrapping_sub(low, 1) != top || num.wrapping_sub(top, -1) != low || num.wrapping_sub(0, low) != low || num.wrapping_sub(low, top) != 1 || num.wrapping_sub(top, low) != -1 do return 25; fi
+  if num.wrapping_neg(low) != low || num.wrapping_neg(top) != -top || num.wrapping_neg(-1) != 1 || num.wrapping_neg(0) != 0 do return 26; fi
+  if num.wrapping_mul(low, -1) != low || num.wrapping_mul(-1, low) != low || num.wrapping_mul(low, low) != 0 || num.wrapping_mul(low, 3) != low || num.wrapping_mul(3, low) != low || num.wrapping_mul(2, low) != 0 || num.wrapping_mul(top, top) != 1 || num.wrapping_mul(top, 2) != -2 do return 27; fi
+  if num.wrapping_mul(6364136223846793005, 6364136223846793005) != 7520897724310334953 || num.wrapping_mul(-7046029254386353131, 1099511628211) != 2503978523384928175 || num.wrapping_mul(1099511628211, -7046029254386353131) != 2503978523384928175 do return 28; fi
   return 42;
 }
