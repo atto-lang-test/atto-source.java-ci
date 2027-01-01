@@ -4558,16 +4558,14 @@ public final class ActorRuntime implements AutoCloseable {
      */
     static <T> T underCodeOf(ActorCodeExecutor version, ActorContext<Object> actor, UnderCode<T> step)
             throws Exception {
+        return underCodeOf(version, actor, null, step);
+    }
+
+    /** @param references the actors named by the state of a live upgrade, or null for saved state */
+    static <T> T underCodeOf(ActorCodeExecutor version, ActorContext<Object> actor,
+            ActorUpgradeReferences references, UnderCode<T> step) throws Exception {
         SharedCodeImageStore.CodeImage image = version.codeImage();
-        ActorContext<Object> context = new ActorContext<>() {
-            @Override public ActorRef<Object> self() { return actor.self(); }
-            @Override public ActorRuntime runtime() { return actor.runtime(); }
-            @Override public IsolatePolicy policy() { return actor.policy(); }
-            @Override public ActorKind kind() { return actor.kind(); }
-            @Override public ActorNativeArena heap() { return actor.heap(); }
-            @Override public Optional<ActorMemorySlice> privateMemory() { return actor.privateMemory(); }
-            @Override public Optional<SharedCodeImageStore.CodeImage> codeImage() { return Optional.of(image); }
-        };
+        ActorContext<Object> context = ActorCell.upgradeContext(actor, Optional.of(image), references);
         ActorExecutionContext installed = CURRENT_ACTOR_EXECUTION.get();
         CURRENT_ACTOR_EXECUTION.set(installed.withCodeImage(image));
         try {
@@ -4619,6 +4617,11 @@ public final class ActorRuntime implements AutoCloseable {
          * supervisor/compiler must attach the exact image at spawn time.</p>
          */
         default Optional<SharedCodeImageStore.CodeImage> codeImage() {
+            return Optional.empty();
+        }
+
+        /** Where a live upgrade keeps the actor references it moves; empty at any other time. */
+        default Optional<ActorUpgradeReferences> upgradeReferences() {
             return Optional.empty();
         }
 
@@ -13899,6 +13902,21 @@ public final class ActorRuntime implements AutoCloseable {
             return next;
         }
 
+        /** The actor's own context, for one version's code and the references this upgrade moves. */
+        private static ActorContext<Object> upgradeContext(ActorContext<Object> actor,
+                Optional<SharedCodeImageStore.CodeImage> image, ActorUpgradeReferences references) {
+            return new ActorContext<>() {
+                @Override public ActorRef<Object> self() { return actor.self(); }
+                @Override public ActorRuntime runtime() { return actor.runtime(); }
+                @Override public IsolatePolicy policy() { return actor.policy(); }
+                @Override public ActorKind kind() { return actor.kind(); }
+                @Override public ActorNativeArena heap() { return actor.heap(); }
+                @Override public Optional<ActorMemorySlice> privateMemory() { return actor.privateMemory(); }
+                @Override public Optional<SharedCodeImageStore.CodeImage> codeImage() { return image; }
+                @Override public Optional<ActorUpgradeReferences> upgradeReferences() { return Optional.ofNullable(references); }
+            };
+        }
+
         /**
          * Source actor switch: checkpoint generation N's state with its own
          * executor, restore it under the candidate, then publish executor,
@@ -13917,8 +13935,11 @@ public final class ActorRuntime implements AutoCloseable {
                 SourceUpgradeIdentity candidateIdentity = candidate.upgradeIdentity(codeActorType);
                 boolean migrates = installedIdentity.migratesStateTo(candidateIdentity);
                 Objects.requireNonNull(previousState, "source actor state");
+                ActorUpgradeReferences references = new ActorUpgradeReferences();
+                ActorContext<Object> checkpointContext =
+                        upgradeContext(sourceContext, sourceContext.codeImage(), references);
                 byte[] checkpoint = Objects.requireNonNull(
-                        previous.snapshotActorState(codeActorType, previousState, sourceContext),
+                        previous.snapshotActorState(codeActorType, previousState, checkpointContext),
                         "source actor checkpoint");
                 if (checkpoint.length > MAX_SOURCE_CHECKPOINT_BYTES) {
                     throw new IllegalStateException(
@@ -13927,7 +13948,7 @@ public final class ActorRuntime implements AutoCloseable {
                 if (migrates && !installedIdentity.upgradesByBlockTo(candidateIdentity)
                         && installedIdentity.downgradesByBlockTo(candidateIdentity)) {
                     checkpoint = previous.downgradeActorState(codeActorType,
-                            candidateIdentity.stateDescriptor(), checkpoint.clone(), sourceContext);
+                            candidateIdentity.stateDescriptor(), checkpoint.clone(), checkpointContext);
                     migrates = false; // the checkpoint now has the candidate's own schema
                     if (checkpoint.length > MAX_SOURCE_CHECKPOINT_BYTES) {
                         throw new IllegalStateException(
@@ -13936,7 +13957,7 @@ public final class ActorRuntime implements AutoCloseable {
                 }
                 byte[] saved = checkpoint;
                 boolean migrate = migrates;
-                restored = Objects.requireNonNull(underCodeOf(candidate, sourceContext, restoreContext -> migrate
+                restored = Objects.requireNonNull(underCodeOf(candidate, sourceContext, references, restoreContext -> migrate
                                 ? candidate.migrateActorState(codeActorType,
                                         installedIdentity.stateDescriptor(), saved.clone(), restoreContext)
                                 : candidate.restoreActorState(codeActorType, saved.clone(), restoreContext)),
