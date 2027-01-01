@@ -3,6 +3,7 @@ package dev.oreslang.nodes;
 import dev.oreslang.runtime.NominalEnumValue;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +12,8 @@ import java.nio.charset.CodingErrorAction;
 import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -97,6 +100,38 @@ final class SourceActorCheckpointCodecV1 {
                 throw new IllegalArgumentException("actor checkpoint state exceeds 1 MiB");
         }
         return out.toByteArray();
+    }
+
+    /**
+     * The fields a checkpoint says it has. Only {@link #decode} checks the whole
+     * checkpoint, so decode it with these before using any of it.
+     */
+    static List<Field> fields(byte[] bytes) {
+        ByteBuffer in = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        List<Field> fields = new ArrayList<>();
+        try {
+            byte[] magic = new byte[MAGIC.length];
+            in.get(magic);
+            if (!Arrays.equals(magic, MAGIC)) throw new IllegalArgumentException("invalid source actor checkpoint magic");
+            in.getInt(); // the field count, which decode compares
+            while (in.hasRemaining()) {
+                byte[] name = new byte[Short.toUnsignedInt(in.getShort())];
+                in.get(name);
+                int tag = in.get();
+                fields.add(new Field(strictUtf8(name), switch (tag) {
+                    case 1 -> "int";
+                    case 2 -> "bool";
+                    case 3 -> "string";
+                    default -> throw new IllegalArgumentException("unknown actor field type tag " + tag);
+                }));
+                int size = tag == 1 ? 8 : tag == 2 ? 1 : in.getInt();
+                if (size < 0 || size > in.remaining()) throw new BufferUnderflowException();
+                in.position(in.position() + size);
+            }
+        } catch (BufferUnderflowException truncated) {
+            throw new IllegalArgumentException("truncated actor checkpoint", truncated);
+        }
+        return fields;
     }
 
     static LinkedHashMap<String, Object> decode(List<Field> expected, byte[] bytes) {

@@ -923,7 +923,7 @@ public final class IncrementalCompiler {
             "int", "uint", "float", "decimal", "complex", "bool", "String", "void",
             "Object", "List", "Map", "Tuple", "FixedArray", "Option", "Result", "Future",
             "Iterator", "AsyncIterator", "IteratorResult", "Generator", "AsyncGenerator",
-            "Channel", "SelectCase", "SelectSet", "SelectResult", "Fnc");
+            "Channel", "SelectCase", "SelectSet", "SelectResult", "Fnc", "Sendable");
 
     private static void validatePortableImportedContract(
             Ast.InterfaceDecl contract,
