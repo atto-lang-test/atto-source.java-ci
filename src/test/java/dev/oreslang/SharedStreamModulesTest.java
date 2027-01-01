@@ -21,7 +21,8 @@ final class SharedStreamModulesTest {
                 pub susp fnc main(): void {
                   val Channel<int> ch = Channel.new<int>(4);
                   writech ch, 1; writech ch, 2; writech ch, 3;
-                  stdio.stdout.write(await stream.from_ch<int>(ch).map(twice).take(2).fold(0, digits));
+                  val doubled = stream.map<int, int>(stream.from_ch<int>(ch), twice);
+                  stdio.stdout.write(await stream.take<int>(take! doubled, 2).fold<int>(0, digits));
                   stdio.stdout.write("|");
                   val Option<int> left = try readch ch;
                   stdio.stdout.write(left.unwrap() - 2);
@@ -32,21 +33,25 @@ final class SharedStreamModulesTest {
     @Test
     void timerBringsInTheOlderTimeModule() throws Exception {
         assertEquals("12", LinkedGuest.run("import module timer from \"atto.std/timer\";\n"
-                + "import module time from \"atto.std/time\";\n" + CALLBACKS + """
+                + "import module time from \"atto.std/time\";\nimport module stream from \"atto.std/stream\";\n" + CALLBACKS + """
                 pub susp fnc main(): void {
-                  stdio.stdout.write(await timer.every(time.milliseconds(5).unwrap()).take(3).fold(0, digits));
+                  val ticks = timer.every(time.milliseconds(5).unwrap());
+                  stdio.stdout.write(await stream.take<int>(take! ticks, 3).fold<int>(0, digits));
                 }
                 """));
     }
 
     @Test
     void observableRunsOverTheSharedStream() throws Exception {
-        assertEquals("24", LinkedGuest.run("import module observable from \"atto.std/observable\";\n" + CALLBACKS + """
+        assertEquals("24", LinkedGuest.run("import module observable from \"atto.std/observable\";\n"
+                + "import module stream from \"atto.std/stream\";\n" + CALLBACKS + """
                 pub susp fnc main(): void {
                   val Channel<int> ch = Channel.new<int>(4);
                   writech ch, 1; writech ch, 2;
                   ch.close();
-                  stdio.stdout.write(await observable.from_ch<int>(ch).map(twice).subscribe().values().fold(0, digits));
+                  val doubled = observable.map<int, int>(observable.from_ch<int>(ch), twice);
+                  val seen = await doubled.subscribe();
+                  stdio.stdout.write(await observable.values<int>(take! seen).fold<int>(0, digits));
                 }
                 """));
     }
