@@ -1120,7 +1120,7 @@ public final class OresEvalRootNode extends RootNode {
         /** The header of a block as a state descriptor spells it. */
         private Map<String, String> described(ActorMigration block) {
             Map<String, String> schema = ActorMigration.schema(block.header());
-            schema.replaceAll((name, type) -> stateType(Ast.TypeRef.simple(type)));
+            schema.replaceAll((name, type) -> stateType(ActorMigration.typeRef(type)));
             return schema;
         }
 
@@ -1132,7 +1132,7 @@ public final class OresEvalRootNode extends RootNode {
         private List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
             return fields.stream().map(field -> {
                 int digest = field.type().indexOf('#');
-                Ast.TypeRef type = Ast.TypeRef.simple(digest < 0 ? field.type() : field.type().substring(0, digest));
+                Ast.TypeRef type = ActorMigration.typeRef(digest < 0 ? field.type() : field.type().substring(0, digest));
                 if (digest >= 0 && !stateType(type).equals(field.type())) {
                     throw new IllegalArgumentException("enum " + type.name() + " of actor field '" + field.name()
                             + "' has another definition in this version");
@@ -1189,7 +1189,8 @@ public final class OresEvalRootNode extends RootNode {
             Ast.ClassDecl klass = requireLocalActorClass(actorTypeName);
             requireSupportedActorExecutionPolicy(klass);
             LinkedHashMap<String, Object> oldValues = SourceActorCheckpointCodecV1.decode(
-                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot);
+                    checkpointFields(migrationFields(fromStateDescriptor)), snapshot,
+                    actorContext.upgradeReferences().orElse(null));
             ActorMigration block = migrationBlock(klass, false, fromStateDescriptor);
             if (block != null) {
                 Map<String, Object> values = new LinkedHashMap<>();
@@ -1239,13 +1240,15 @@ public final class OresEvalRootNode extends RootNode {
             ActorMigration block = migrationBlock(klass, true, toStateDescriptor);
             if (block == null) throw new IllegalStateException("actor has no 'downgrade to' block for that state");
             Map<String, Object> current = SourceActorCheckpointCodecV1.decode(
-                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot);
+                    checkpointFields(ActorMigration.fields(klass.fields(), klass.sealedStateFields())), snapshot,
+                    actorContext.upgradeReferences().orElse(null));
             List<ActorMigration.Field> older = migrationFields(toStateDescriptor);
             Map<String, Object> values = new LinkedHashMap<>();
             for (ActorMigration.Field field : older) {
                 values.put(field.name(), migratedField(klass, block, field.name(), current));
             }
-            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values);
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(older), values,
+                    actorContext.upgradeReferences().orElse(null));
         }
 
         @Override
@@ -1267,7 +1270,8 @@ public final class OresEvalRootNode extends RootNode {
             Map<String, Object> values = new LinkedHashMap<>();
             state.object().fields.forEach((name, value) -> values.put(SealedActorState.sourceName(name), value));
             if (state.object().sealed != null) values.putAll(state.object().sealed.values());
-            return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values);
+            return SourceActorCheckpointCodecV1.encode(checkpointFields(state.object().klass), values,
+                    actorContext.upgradeReferences().orElse(null));
         }
 
         @Override
@@ -1285,7 +1289,8 @@ public final class OresEvalRootNode extends RootNode {
             requireSupportedActorExecutionPolicy(klass);
             // Decode first: a bad checkpoint must not allocate actor state.
             LinkedHashMap<String, Object> decoded =
-                    SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot);
+                    SourceActorCheckpointCodecV1.decode(checkpointFields(klass), snapshot,
+                            actorContext.upgradeReferences().orElse(null));
             return restoredState(actorTypeName, klass, decoded, actorContext);
         }
 
@@ -1381,11 +1386,15 @@ public final class OresEvalRootNode extends RootNode {
             return type;
         }
 
-        /** What a checkpoint writes for a field: a scalar, or an enum of scalars and other enums. */
+        /** What a checkpoint writes for a field: a scalar, an enum of scalars and other enums, or a place for an actor. */
         private SourceActorCheckpointCodecV1.Field checkpointField(String name, Ast.TypeRef type) {
+            String written = ActorMigration.fieldType(type);
+            if (written != null && ActorMigration.referenced(written) != null) {
+                return new SourceActorCheckpointCodecV1.Field(name, written);
+            }
             if (type == null || !type.arguments().isEmpty()) {
                 throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint supports only scalar and enum actor fields");
+                        "v1 hot-upgrade checkpoint supports only scalar, enum and ActorRef actor fields");
             }
             NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(type.name());
             if (enumeration == null) {
@@ -2567,17 +2576,17 @@ public final class OresEvalRootNode extends RootNode {
         private Runnable actorEndCleanup(List<Object> args) {
             if (args.size() != 1) {
                 throw new IllegalArgumentException(
-                        "self.endWithCleanup expects exactly one final cleanup function");
+                        "self.end_with_cleanup expects exactly one final cleanup function");
             }
             if (!(args.getFirst() instanceof Invokable cleanup)) {
                 throw new IllegalArgumentException(
-                        "self.endWithCleanup cleanup must be a synchronous zero-argument function");
+                        "self.end_with_cleanup cleanup must be a synchronous zero-argument function");
             }
             return () -> {
                 Object result = invoke(invokableInvocation(cleanup, List.of()));
                 if (result != null) {
                     throw new IllegalStateException(
-                            "self.endWithCleanup cleanup must return void");
+                            "self.end_with_cleanup cleanup must return void");
                 }
             };
         }
@@ -4748,7 +4757,7 @@ public final class OresEvalRootNode extends RootNode {
                     if (observeSuccess) {
                         if (mapped != null) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess callback must return void");
+                                    "Future.on_success callback must return void");
                         }
                         pc = 3;
                         return OresScheduler.done(sourceValue);
@@ -4761,7 +4770,7 @@ public final class OresEvalRootNode extends RootNode {
 
                     if (!(mapped instanceof OresFuture<?> nested)) {
                         throw new IllegalArgumentException(
-                                "Future.compose/flatMap callback must return Future<T>");
+                                "Future.compose/flat_map callback must return Future<T>");
                     }
                     SourceTaskHandles.claimAwait(nested, context);
                     pc = 2;
@@ -10419,7 +10428,7 @@ public final class OresEvalRootNode extends RootNode {
                         && member.member().equals("end")) {
                     if (!args.isEmpty()) {
                         throw new IllegalArgumentException(
-                                "self.end expects no arguments; use self.endWithCleanup(...) for final cleanup");
+                                "self.end expects no arguments; use self.end_with_cleanup(...) for final cleanup");
                     }
                     return object.owner.invokableInvocation(
                             ignored -> {
@@ -10430,7 +10439,7 @@ public final class OresEvalRootNode extends RootNode {
                             List.of());
                 }
                 if (object.klass.actorKind() != Ast.ActorKind.NONE
-                        && member.member().equals("endWithCleanup")) {
+                        && member.member().equals("end_with_cleanup")) {
                     Runnable cleanup =
                             object.owner.actorEndCleanup(args);
                     return object.owner.invokableInvocation(
@@ -13305,7 +13314,7 @@ public final class OresEvalRootNode extends RootNode {
                             && methodCall.member().equals("end")) {
                         if (!args.isEmpty()) {
                             throw new IllegalArgumentException(
-                                    "self.end expects no arguments; use self.endWithCleanup(...) for final cleanup");
+                                    "self.end expects no arguments; use self.end_with_cleanup(...) for final cleanup");
                         }
                         return object.owner.invokableInvocation(
                                 ignored -> {
@@ -13316,7 +13325,7 @@ public final class OresEvalRootNode extends RootNode {
                                 List.of());
                     }
                     if (object.klass.actorKind() != Ast.ActorKind.NONE
-                            && methodCall.member().equals("endWithCleanup")) {
+                            && methodCall.member().equals("end_with_cleanup")) {
                         Runnable cleanup =
                                 object.owner.actorEndCleanup(args);
                         return object.owner.invokableInvocation(
@@ -13522,7 +13531,7 @@ public final class OresEvalRootNode extends RootNode {
                     || hostClasses.containsKey("Integer")
                     || hostFunctions.containsKey("Integer")) return null;
             return switch (member.member()) {
-                case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
+                case "rem", "mod", "div_trunc", "pow", "bit_xor", "to_float_exact", "abs", "neg" -> member.member();
                 default -> null;
             };
         }
@@ -13608,7 +13617,7 @@ public final class OresEvalRootNode extends RootNode {
 
         private Object applyIntegerIntrinsic(
                 String owner, String operation, List<Object> values) {
-            if (operation.equals("toFloatExact")
+            if (operation.equals("to_float_exact")
                     || operation.equals("abs")
                     || operation.equals("neg")) {
                 if (values.size() != 1) {
@@ -13617,7 +13626,7 @@ public final class OresEvalRootNode extends RootNode {
                 }
                 long value = integralLong(values.getFirst());
                 return switch (operation) {
-                    case "toFloatExact" ->
+                    case "to_float_exact" ->
                             dev.oreslang.runtime.StrictIntegerArithmetic.toFloatExact(value);
                     case "abs" -> dev.oreslang.runtime.StrictIntegerArithmetic.abs(value);
                     case "neg" -> dev.oreslang.runtime.StrictIntegerArithmetic.neg(value);
@@ -13657,7 +13666,7 @@ public final class OresEvalRootNode extends RootNode {
                         throw overflow;
                     }
                 }
-                case "bitXor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
+                case "bit_xor" -> dev.oreslang.runtime.StrictIntegerArithmetic.bitXor(left, right);
                 default -> throw new IllegalArgumentException(
                         "unknown " + owner + " intrinsic: " + operation);
             };
@@ -15382,8 +15391,8 @@ public final class OresEvalRootNode extends RootNode {
                     case "println_async" -> (Invokable) stdout::printlnAsync;
                     case "log", "log_blocking" -> (Invokable) stdout::log;
                     case "log_async" -> (Invokable) stdout::logAsync;
-                    case "logList" -> (Invokable) stdout::logList;
-                    case "logList_async" -> (Invokable) stdout::logListAsync;
+                    case "log_list" -> (Invokable) stdout::logList;
+                    case "log_list_async" -> (Invokable) stdout::logListAsync;
                     default -> throw new IllegalArgumentException("unknown stdout member " + name);
                 };
             }
@@ -16715,7 +16724,7 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         return chainFuture(future, callback, false, false);
                     };
-                    case "compose", "flatMap", "flat_map" -> (Invokable) args -> {
+                    case "compose", "flat_map" -> (Invokable) args -> {
                         requireOne(args, "Future." + name);
                         if (!(args.getFirst() instanceof Invokable callback)) {
                             throw new IllegalArgumentException(
@@ -16729,11 +16738,11 @@ public final class OresEvalRootNode extends RootNode {
                         // a producer callback must never execute guest code inline.
                         return chainFuture(future, values -> values.getFirst(), true, false);
                     };
-                    case "onSuccess" -> (Invokable) args -> {
-                        requireOne(args, "Future.onSuccess");
+                    case "on_success" -> (Invokable) args -> {
+                        requireOne(args, "Future.on_success");
                         if (!(args.getFirst() instanceof Invokable callback)) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess expects one callable");
+                                    "Future.on_success expects one callable");
                         }
                         return chainFuture(future, callback, false, true);
                     };
@@ -21272,9 +21281,9 @@ public final class OresEvalRootNode extends RootNode {
             return context.asyncStdio().logAsync(renderLogLine(args));
         }
         private Object logListAsync(List<Object> args) {
-            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.logList_async");
-            requireOne(args, "stdio.stdout.logList_async");
-            return logAsync(expandArgumentSequence(args.getFirst(), "stdio.stdout.logList_async"));
+            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.log_list_async");
+            requireOne(args, "stdio.stdout.log_list_async");
+            return logAsync(expandArgumentSequence(args.getFirst(), "stdio.stdout.log_list_async"));
         }
         private Object log(List<Object> args) {
             context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.log");
@@ -21291,9 +21300,9 @@ public final class OresEvalRootNode extends RootNode {
             return null;
         }
         private Object logList(List<Object> args) {
-            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.logList");
-            requireOne(args, "stdio.stdout.logList");
-            return log(expandArgumentSequence(args.getFirst(), "stdio.stdout.logList"));
+            context.requireCapability(IsolatePolicy.Capability.STDOUT, "stdio.stdout.log_list");
+            requireOne(args, "stdio.stdout.log_list");
+            return log(expandArgumentSequence(args.getFirst(), "stdio.stdout.log_list"));
         }
         private static String renderLogLine(List<Object> args) {
             StringBuilder text = new StringBuilder();
