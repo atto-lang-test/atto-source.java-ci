@@ -29,7 +29,7 @@ alloc/result_with	pass		4a5face893290291	c5c6f5bbb820f1e6
 alloc/secure	pass		e6e767c225fbe313	4500aac09f437909
 alloc/set	pass		97d852ee02d36d16	0a2f9032216b5a73
 alloc/slab	pass		a92a06713a849bad	479375ee2e202578
-alloc/small_ascii_builder	pass		4fab8a0dc79fe5ce	87d26ee04a4d0bf4
+alloc/small_ascii_builder	pass		5ba06223ebc14ebe	e19e70d982e01712
 alloc/stats	pass		ed6e43c08225411b	07d6c184a04be571
 alloc/string	pass		c97976053f6393dc	9d8dfa106fbce942
 alloc/task	pass		4edfc9d313a5a953	6bb52d6f9dd309fd
@@ -125,7 +125,7 @@ std/net/udp_stream_budget	pass		a9ebe271bf501fbb	e6ff510e83d19b77
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	pass		8d3179b9ece46b4b	c4f528d47c45d760
-std/policy/io	pass		99c84baf33254422	a28864c2faf55606
+std/policy/io	pass		be7364ee0adce93b	15a9ef1f3fbaa980
 std/quic	pass		e54bcaec25ad13b9	c7c66e8f9192ce6f
 std/reactive	pass		9f22e07d721b4b72	0a6fe048a12e599a
 std/reflect	pass		cd7c8bcc31057479	37c12b81bc5cba78

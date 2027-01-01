@@ -75,6 +75,10 @@ test('hosted output requires the declared stdio capability',()=>{
   m.sources.at(-1).capabilities=['os.stdio'];
   assert.equal(check(m,s).libraryCount,2);
 });
+test('an import may be renamed only when the unit declares a module of that name',()=>{
+  assert.deepEqual(inspectAtto('import module io as core_io from "atto.core/io";\ndefine module io as end','std'),
+    ['stdlib/core/io.atto']);
+});
 test('forbidden hosted APIs, external hooks, implicit allocation, unsupported imports reject',()=>{
   for(const [layer,src,bad] of [
     ['core','stdio.out << 1;','E_LIBRARY_HOST'],
@@ -93,7 +97,9 @@ test('forbidden hosted APIs, external hooks, implicit allocation, unsupported im
     ['alloc','dotnet.System.IO.File','E_LIBRARY_HOST'],
     ['alloc','syscall(1)','E_LIBRARY_HOST'],
     ['core','import module m from "stdlib/../std/x.atto";','E_LIBRARY_IMPORT'],
-    ['core','import some_unknown;','E_LIBRARY_IMPORT']
+    ['core','import some_unknown;','E_LIBRARY_IMPORT'],
+    ['core','import module io as core_io from "atto.core/io";','E_LIBRARY_IMPORT'],
+    ['core','import module io as core_io from "atto.core/io";\ndefine module other as end','E_LIBRARY_IMPORT']
   ]) denied(bad,()=>inspectAtto(src,layer));
 });
 test('unmanifested sources, malformed metadata, false guest evidence, and duplicate dependencies reject',()=>{

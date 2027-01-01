@@ -667,8 +667,16 @@ fn import_clauses(src: &str) -> Vec<(String, String)> {
             let q = l.find('"').unwrap_or_else(|| panic!("import without a quoted selector: {l}"));
             let rest = &l[q + 1..];
             let end = rest.find('"').unwrap_or_else(|| panic!("unterminated selector: {l}"));
+            // `module <unit> as <alias>` is only for a unit that declares a module
+            // of the same name, such as std/policy/io importing core/io.
+            let renamed = words.len() == 7
+                && words[3] == "as"
+                && words[5] == "from"
+                && declared_module(src) == Some(words[2]);
             assert!(
-                words.len() == 5 && words[1] == "module" && words[3] == "from" && rest[end + 1..].trim() == ";",
+                words[1] == "module"
+                    && (words.len() == 5 && words[3] == "from" || renamed)
+                    && rest[end + 1..].trim() == ";",
                 "shared import must be `import module <unit> from \"atto.<layer>/<unit>\";`: {l}"
             );
             (words[2].to_string(), rest[..end].to_string())
@@ -725,6 +733,15 @@ fn selector_rule_rejects_paths_dotted_and_mismatched_forms() {
     ] {
         assert!(std::panic::catch_unwind(|| import_clauses(bad)).is_err(), "accepted {bad}");
     }
+}
+
+#[test]
+fn an_import_may_be_renamed_only_on_a_name_clash() {
+    let import = "import module io as core_io from \"atto.core/io\";\n";
+    let clash = format!("{import}define module io as\nend\n");
+    assert_eq!(import_clauses(&clash), [("io".to_string(), "atto.core/io".to_string())]);
+    let other = format!("{import}define module other as\nend\n");
+    assert!(std::panic::catch_unwind(|| import_clauses(&other)).is_err());
 }
 
 /// Public functions and methods. A method is `pub mtd (receiver) name(`, or

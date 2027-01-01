@@ -30,8 +30,13 @@ cargo run --manifest-path tools/atto-guests/Cargo.toml -- run --backend rs \
 `backends.tsv` says how each compiler builds and runs a program. For Java the compiler is
 `java -cp <classes and jars> dev.oreslang.launcher.OresMain`. For LLVM it is
 `env ORESLANG_LLVMC=<oreslang-llvmc> ORES_NO_GC_IR_AUDIT=<audit tool> bash <atto-source.llvm>/scripts/compile-aot.sh`.
+`llvm-nominal` is the other compiler in that repository, the one that compiles classes and interfaces:
+`env CC=<clang from LLVM 22> sh <atto-source.llvm>/scripts/compile-nominal-aot.sh <atto-llvm>`.
+`graal` is run like Java, with the classes from atto-source.graal.
 For Cranelift it is `env ATTO_NATIVE_RUNTIME=<runtime> sh <atto-source.cranelift>/scripts/compile-nominal-aot.sh <orescranelift>`,
 where the runtime is `src/main/cpp/oreslang/runtime` in atto-source.llvm.
+For .NET it is `<atto-source.net>/scripts/compile-shared-program.sh <compiler folder> <runtime folder>`; the script
+says how to build both folders. It runs programs on CoreCLR, so it does not check NativeAOT.
 Imported units are copied next to the
 program, and `"atto.<unit>"` imports point to those copies, so a run always tests the sources in
 this checkout, not the ones a compiler ships. A unit that declares no module is imported there with
