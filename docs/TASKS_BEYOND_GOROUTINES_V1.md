@@ -65,7 +65,7 @@ Things we do that most of these do not:
 | 6 | Actor STOP runs suspended tasks' cleanup before reclaiming the actor | **Fixed in this change** (was dropped by a merge), tested |
 | 7 | Failed cleanup quarantines without hanging actor STOP | **Fixed in this change**, tested |
 | 8 | Bounded cleanup (4096 cleanup dispatches) | Implemented, tested |
-| 9 | `all` / `race` / `all_settled` cancel losers; bounded `map_parallel`; waterfall; pipeline | Implemented (host), tested |
+| 9 | `all` / `race` cancel losers; bounded `map_parallel`; waterfall; pipeline | Implemented (host), tested |
 | 10 | **Source task handle**: `t.cancel()`, `t.cancel_with(#reason)`, `t.is_cancel_requested()`, `await t.get_done()` | Implemented (source), tested |
 | 11 | **Timeouts**: `t.cancel_after(ms)`; `task scope deadline(ms) { }` | Implemented (source), tested |
 | 12 | **Scope policies**: fail-fast by default (first failure cancels siblings); `task scope supervise { }` | Implemented (source), tested |
