@@ -173,7 +173,7 @@ modules go under `policy/`. Total: 3,494 code lines.
 | Shared source | Backends | Code lines | Already identical in |
 | --- | ---: | ---: | --- |
 | `stdlib/alloc/box.atto` | 9 | 48 | cranelift, forge, hdl, java, js, llvm, net, rs, wasm |
-| `stdlib/alloc/env.atto` | 8 | 58 | cranelift, forge, java, js, llvm, net, rs, wasm |
+| `stdlib/std/env.atto` (first in `alloc`) | 8 | 58 | cranelift, forge, java, js, llvm, net, rs, wasm |
 | `stdlib/alloc/perf_trace_buffer.atto` | 6 | 63 | cranelift, forge, js, net, rs, wasm |
 | `stdlib/alloc/policy/arena_lifecycle.atto` | 8 | 19 | cranelift, forge, java, js, llvm, net, rs, wasm |
 | `stdlib/alloc/policy/vec.atto` | 4 | 63 | cranelift, llvm, rs, wasm |
@@ -264,6 +264,11 @@ A compiler that updates its pin changes its imports from `atto.std/quic` to
 `atto.core/quic`, and likewise for the others. Guest results of the other
 compilers were kept under the new names; `atto-guests table` lists them as out of
 date until they run again.
+
+One unit moved the other way on 2027-01-01: `alloc/env` is now `std/env`. It reads the
+environment of the process, which only a hosted target has, and the layer guard did
+not know the name `env`. It now refuses `env`, `fs`, `stdin`, `stdout` and `stderr`
+outside `std`. The compilers already import this unit as `atto.std/env`.
 
 Still in `std` although they need no operating system: `compute` and the three
 HTTP/3 units, whose contracts name their paths; `crypto` and `crypto_envelope`,

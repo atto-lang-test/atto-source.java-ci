@@ -16,7 +16,6 @@ stdlib/alloc/callable.atto	alloc	collections_closures,function_values	general
 stdlib/alloc/dense_index.atto	alloc	-	general
 stdlib/alloc/deque.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/drop.atto	alloc	classes,mutable_receivers,collections_closures	general
-stdlib/alloc/env.atto	alloc	-	general
 stdlib/alloc/heap.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/incremental/zset_int.atto	alloc	module_imports,int64_exact,collections_closures	advanced_compute
 stdlib/alloc/io_copy.atto	alloc	classes,mutable_receivers,module_imports	general
@@ -133,6 +132,7 @@ stdlib/std/collections.atto	std	collections_closures	general
 stdlib/std/compute.atto	std	int64_exact	advanced_compute
 stdlib/std/crypto.atto	std	-	general
 stdlib/std/crypto_envelope.atto	std	-	general
+stdlib/std/env.atto	std	-	general
 stdlib/std/fs_api_policy.atto	std	-	general
 stdlib/std/fs_io_policy.atto	std	-	general
 stdlib/std/fs_path_policy.atto	std	-	general
