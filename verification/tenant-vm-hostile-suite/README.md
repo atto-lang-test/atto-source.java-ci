@@ -47,5 +47,21 @@ If the actor takes typed messages, they are JSON, and `init:` comes before the a
 TenantRun --core core/libtenantvm.so shop.atto 'init:[10]' '{"item":"tea","count":2}' -- --typed-compiler atto-nominal-wasm
 ```
 
+## Files
+
+A tenant reaches only the files that its host grants. `TenantFiles` does that, and `TenantRun` has `--files` and the
+permissions. This copies `in/a.txt` with the guest `copier.atto` from `tests/tenant-vm/lowered/typed`:
+
+```sh
+TenantRun --core core/libtenantvm.so --kind 1 --files 0 --allow-read=in --allow-write=out copier.atto \
+  'init:[{"ActorRef": 0}]' '{"from":"in/a.txt","to":"out/a.txt"}' -- --typed-compiler atto-nominal-wasm --scratch-bytes 131072
+```
+
+`FilesSuite.java` checks it with the same guest. It makes a folder in the current one, and removes it if all is well:
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp classes FilesSuite core/libtenantvm.so GUESTS
+```
+
 Needs JDK 22 or later. Passing does not admit untrusted tenants to this backend. That also needs the Spectre
 tests and an outside security review.
