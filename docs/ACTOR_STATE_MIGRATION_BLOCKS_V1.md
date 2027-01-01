@@ -28,7 +28,8 @@ end
 ```
 
 - The header lists every field of the other version, in any order. Types are
-  `int`, `bool` and `String`.
+  `int`, `bool`, `String`, an enum of the same file that holds only such values,
+  and `ActorRef<Name>`.
 - `count` above is carried, because both versions have it with the same type.
 - Every field of the version being read must be carried, used or dropped with
   `drop!`. Every field being built must be assigned or carried. In an upgrade it
@@ -39,6 +40,10 @@ end
 
 ## What happens at run time
 
+- An `ActorRef` field keeps naming the same actor. The checkpoint holds only its
+  position in a table that exists during this one upgrade, so bytes never give
+  access to an actor. An actor with such a field cannot be a durable actor, and
+  a move to another shard owner is rolled back.
 - If a block fails, for example by dividing by zero, the actor keeps its old
   state and code.
 - Going back to the older version runs the running version's `downgrade to`

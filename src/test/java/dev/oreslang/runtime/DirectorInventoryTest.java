@@ -27,7 +27,8 @@ final class DirectorInventoryTest {
 
     @Test
     void linkedActorPreviewTracksUpgradeAndRejectsReplacedIncarnation() throws Exception {
-        try (Context context = Context.newBuilder(OresLanguage.ID).build()) {
+        Context context = Context.newBuilder(OresLanguage.ID).build();
+        try (AutoCloseable quiescent = () -> closeWhenQuiescent(context)) {
             context.eval(counterSource("director-counter-v1.atto", 1));
             context.eval(counterSource("director-counter-v2.atto", 10));
             context.enter();
@@ -112,6 +113,21 @@ final class DirectorInventoryTest {
             // The last reply arrives mid-turn, and a context cannot close while a turn runs in it.
             root.cancel();
             assertTrue(root.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    /** An output arrives before the receive that sent it has returned. */
+    private static void closeWhenQuiescent(Context context) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            try {
+                context.close(false);
+                return;
+            } catch (IllegalStateException busy) {
+                if (busy.getMessage() == null || !busy.getMessage().contains("currently executing on another thread")
+                        || System.nanoTime() >= deadline) throw busy;
+                Thread.sleep(5);
+            }
         }
     }
 
