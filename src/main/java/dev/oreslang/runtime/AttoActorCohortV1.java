@@ -106,10 +106,16 @@ public final class AttoActorCohortV1 {
      * @param healthy     asked about members that have finished a turn on the candidate; false, or an
      *                    exception, is a failure. Runs on the caller of tickCanary or send, without
      *                    locks. Null to judge by crashes and refused upgrades only.
+     * @param held        after each step, wait for {@link #continueCanary}. The wait counts as part of the step
      */
     public record CanaryPolicy(List<Integer> stepsBps, long minSamples, long maxTicks, long maxFailures,
-                               Predicate<Member> healthy) {
+                               Predicate<Member> healthy, boolean held) {
         public CanaryPolicy { stepsBps = List.copyOf(stepsBps); }
+
+        public CanaryPolicy(List<Integer> stepsBps, long minSamples, long maxTicks, long maxFailures,
+                            Predicate<Member> healthy) {
+            this(stepsBps, minSamples, maxTicks, maxFailures, healthy, false);
+        }
 
         boolean valid() {
             if (stepsBps.isEmpty() || stepsBps.size() > MAX_CANARY_STEPS || minSamples < 1 || maxTicks < 1
@@ -139,9 +145,10 @@ public final class AttoActorCohortV1 {
      * @param samples     turns the candidate finished in this step, as of the latest tick
      * @param failures    candidate failures over the whole rollout
      * @param fenced      new messages through {@link #send} are refused for candidate members
+     * @param waiting     held, and its step has passed, as of the latest tick
      */
     public record CanaryReport(int status, CanaryPhase phase, int step, long candidateBps, int onCandidate,
-                               long samples, long failures, boolean fenced, long routingEpoch) { }
+                               long samples, long failures, boolean fenced, boolean waiting, long routingEpoch) { }
 
     public static final int MAX_CANARY_STEPS = 16;
 
@@ -217,6 +224,8 @@ public final class AttoActorCohortV1 {
         long failures;
         boolean fenced;
         boolean ticking;
+        /** Held: the step has passed; the operator lets it go on. */
+        boolean waiting, released;
 
         Canary(CanaryPolicy policy, long image, long now) {
             this.policy = policy;
@@ -621,15 +630,19 @@ public final class AttoActorCohortV1 {
     /** Holds the monitor. */
     private CanaryReport report(int status) {
         if (canary == null)
-            return new CanaryReport(status, CanaryPhase.IDLE, 0, routing.trafficBps(), 0, 0, 0, false,
+            return new CanaryReport(status, CanaryPhase.IDLE, 0, routing.trafficBps(), 0, 0, 0, false, false,
                     routing.routingEpoch());
         int on = 0;
         for (Slot slot : members.values())
             if (slot != null && routing.candidate() == canary.image
                     && routing.memberImage(slot.bucket) == canary.image) on++;
         return new CanaryReport(status, canary.phase, canary.step, routing.trafficBps(), on, canary.samples,
-                canary.failures, canary.fenced, routing.routingEpoch());
+                canary.failures, canary.fenced, canary.phase == CanaryPhase.RUNNING && canary.waiting,
+                routing.routingEpoch());
     }
+
+    /** The latest automatic rollout of the current candidate, without a decision. */
+    public synchronized CanaryReport canaryReport() { return report(OK); }
 
     /**
      * Roll the staged candidate out automatically, beginning with the first
@@ -753,8 +766,14 @@ public final class AttoActorCohortV1 {
         // A schema change is final once promoted, so every live member must have migrated first.
         long samples = routing.candidateMigrates() && unadopted ? 0 : canary.samples;
         CanaryPolicy policy = canary.policy;
-        switch (AttoCanaryControlV1.decide(routed, canary.failures, policy.maxFailures(), samples,
-                policy.minSamples(), now - canary.stepStart, policy.maxTicks())) {
+        long elapsed = now - canary.stepStart;
+        int action = AttoCanaryControlV1.decide(routed, canary.failures, policy.maxFailures(), samples,
+                policy.minSamples(), elapsed, policy.maxTicks());
+        if (policy.held()) {
+            canary.waiting = action == AttoCanaryControlV1.ADVANCE;
+            action = AttoCanaryControlV1.heldDecide(action, canary.released, elapsed, policy.maxTicks());
+        }
+        switch (action) {
             case AttoCanaryControlV1.HOLD: return OK;
             case AttoCanaryControlV1.ADVANCE: break;
             default: return rollBack();
@@ -771,6 +790,7 @@ public final class AttoActorCohortV1 {
             canary.step++;
             canary.stepStart = now;
             canary.samples = 0;
+            canary.waiting = canary.released = false;
         }
         return status;
     }
@@ -806,6 +826,18 @@ public final class AttoActorCohortV1 {
         int status = abortLocked(routing.routingEpoch());
         if (status == OK) canary.phase = CanaryPhase.ROLLED_BACK;
         return status;
+    }
+
+    /**
+     * Let a held rollout go on once its step has passed. The next tick acts on
+     * it. BUSY if the step has not passed yet, NO_CANDIDATE if no rollout runs.
+     */
+    public synchronized int continueCanary(long expectedEpoch) {
+        if (!canaryOwnsRouting()) return NO_CANDIDATE;
+        if (expectedEpoch != routing.routingEpoch()) return STALE_EPOCH;
+        if (canary.phase != CanaryPhase.RUNNING || !canary.waiting) return BUSY;
+        canary.released = true;
+        return OK;
     }
 
     /** Roll back now. NO_CANDIDATE if no rollout is running. Keep ticking until the phase is ROLLED_BACK. */
@@ -958,6 +990,19 @@ public final class AttoActorCohortV1 {
     public synchronized long leases(long imageId) {
         Image image = images.get(imageId);
         return image == null ? 0 : image.ledger.leaseCount();
+    }
+
+    /** The id of an image that this cohort knows, or 0. */
+    synchronized long imageOf(ActorRuntime.ActorCodeExecutor code) {
+        for (Image image : images.values()) if (image.executor == code) return image.id;
+        return 0;
+    }
+
+    /** All members. */
+    public synchronized List<Member> members() {
+        List<Member> all = new ArrayList<>();
+        for (Slot slot : members.values()) if (slot != null) all.add(view(slot));
+        return all;
     }
 
     public synchronized Member member(long key) {
