@@ -187,6 +187,19 @@ fn cranelift_manifest_declares_aot_coverage_and_call_counts() {
 }
 
 #[test]
+fn atto_llvm_manifest_declares_only_the_debugger() {
+    // Real `atto-llvm --instrument-capabilities` output of atto-source.llvm (#2843).
+    let m = json("atto-llvm-capabilities.json");
+    let (r, ok) = check_capabilities(&m);
+    assert!(ok, "{r:#}");
+    assert_eq!(m["tools"]["debugger"]["modes"], serde_json::json!(["aot_dormant"]));
+    assert_eq!(r["tools"]["debugger"]["manifest_supports"], "L1");
+    for t in ["index", "coverage", "profiler", "tracer"] {
+        assert_eq!(r["tools"][t]["manifest_supports"], "L0", "{t}");
+    }
+}
+
+#[test]
 fn llvm_manifest_declares_aot_coverage_without_error_hooks() {
     // Real `--instrument-capabilities` output of atto-source.llvm (#2507, #2682).
     let m = json("llvm-capabilities.json");
