@@ -2496,6 +2496,56 @@ public final class Ast {
     }
 
     /**
+     * An `await` whose operand the type checker proved to be an ordinary value
+     * (atto-spec language/ready-or-future-v1). The evaluator returns that value
+     * as it is, even when its run-time class could be projected to a Future.
+     */
+    public static final class CheckedReadyAwait {
+        private CheckedReadyAwait() { }
+
+        private static final java.lang.ref.ReferenceQueue<Expr> CLEARED =
+                new java.lang.ref.ReferenceQueue<>();
+        private static final java.util.Set<IdentityKey> READY = new java.util.HashSet<>();
+
+        private static final class IdentityKey extends java.lang.ref.WeakReference<Expr> {
+            private final int hash;
+            private IdentityKey(
+                    Expr expression, java.lang.ref.ReferenceQueue<Expr> queue) {
+                super(expression, queue);
+                hash = System.identityHashCode(expression);
+            }
+            @Override public int hashCode() { return hash; }
+            @Override public boolean equals(Object other) {
+                if (this == other) return true;
+                if (!(other instanceof IdentityKey key)) return false;
+                Expr value = get();
+                return value != null && value == key.get();
+            }
+        }
+
+        private static void expunge() {
+            java.lang.ref.Reference<? extends Expr> collected;
+            while ((collected = CLEARED.poll()) != null) READY.remove(collected);
+        }
+
+        public static synchronized void record(AwaitExpr awaited) {
+            java.util.Objects.requireNonNull(awaited, "ready await");
+            expunge();
+            READY.add(new IdentityKey(awaited, CLEARED));
+        }
+
+        public static synchronized boolean contains(AwaitExpr awaited) {
+            java.util.Objects.requireNonNull(awaited, "ready await");
+            expunge();
+            return READY.contains(new IdentityKey(awaited, null));
+        }
+
+        public static void copy(AwaitExpr source, AwaitExpr target) {
+            if (contains(source)) record(target);
+        }
+    }
+
+    /**
      * Central preservation policy for checker-owned, identity-bound AST metadata.
      *
      * <p>Optimizers that replace an expression must use this method instead of
@@ -2520,6 +2570,13 @@ public final class Ast {
         STRUCTURAL_FIELD_DOMAIN("CheckedStructuralFieldDomain") {
             @Override void copy(Expr source, Expr target) {
                 CheckedStructuralFieldDomain.copy(source, target);
+            }
+        },
+        READY_AWAIT("CheckedReadyAwait") {
+            @Override void copy(Expr source, Expr target) {
+                if (source instanceof AwaitExpr from && target instanceof AwaitExpr to) {
+                    CheckedReadyAwait.copy(from, to);
+                }
             }
         };
 
