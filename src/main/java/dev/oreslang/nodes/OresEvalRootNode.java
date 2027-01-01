@@ -540,7 +540,7 @@ public final class OresEvalRootNode extends RootNode {
         }
         private static final ThreadLocal<RoutineFrameState> ACTIVE_ROUTINES = new ThreadLocal<>();
         /**
-         * Depth of synchronous lambda bodies on this thread. Such a body has no
+         * Depth of synchronous lambda and constructor bodies on this thread. Such a body has no
          * continuation, so a callee it needs a value from cannot hand back a
          * scheduled Future.
          */
@@ -4155,8 +4155,8 @@ public final class OresEvalRootNode extends RootNode {
 
         /**
          * A callable that only loops or recurses normally runs as a resumable
-         * SourceTask. When a synchronous lambda body calls it, it runs in place:
-         * otherwise the lambda would compute with the task's Future. Callables
+         * SourceTask. When a synchronous lambda or constructor body calls it, it runs in
+         * place: otherwise that body would compute with the task's Future. Callables
          * that wait themselves still go to the scheduler.
          */
         private boolean runsAsSourceTask(Ast.FunctionDecl fn) {
@@ -16003,7 +16003,24 @@ public final class OresEvalRootNode extends RootNode {
             throw new IllegalArgumentException("code unit '" + codeUnitId + "' does not export '" + name + "'");
         }
 
+        /**
+         * A constructor body has no continuation either, so the functions it
+         * calls run in place.
+         */
         private OresObject instantiate(
+                Ast.ClassDecl klass,
+                List<Object> args,
+                boolean externalConstruction) {
+            int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
+            syncDepth[0]++;
+            try {
+                return instantiateInPlace(klass, args, externalConstruction);
+            } finally {
+                syncDepth[0]--;
+            }
+        }
+
+        private OresObject instantiateInPlace(
                 Ast.ClassDecl klass,
                 List<Object> args,
                 boolean externalConstruction) {
