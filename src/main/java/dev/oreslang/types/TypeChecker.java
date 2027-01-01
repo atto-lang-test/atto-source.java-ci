@@ -3189,7 +3189,7 @@ public final class TypeChecker {
                     && !method.isStatic()
                     && (method.name().equals("send")
                             || method.name().equals("end")
-                            || method.name().equals("endWithCleanup"))) {
+                            || method.name().equals("end_with_cleanup"))) {
                 throw new IllegalArgumentException(
                         "actor method name '" + method.name()
                                 + "' is reserved by the non-overridable actor transport/lifecycle API");
@@ -5872,16 +5872,16 @@ public final class TypeChecker {
                 return isBuiltinStdoutCall(call, "log_async", env)
                         ? new Named("Future", List.of(Primitive.VOID)) : Primitive.VOID;
             }
-            if (isBuiltinStdoutCall(call, "logList", env)
-                    || isBuiltinStdoutCall(call, "logList_async", env)) {
+            if (isBuiltinStdoutCall(call, "log_list", env)
+                    || isBuiltinStdoutCall(call, "log_list_async", env)) {
                 if (call.typeArgumentsPresent()) {
-                    throw new IllegalArgumentException("stdio.stdout.logList does not accept call-site type arguments");
+                    throw new IllegalArgumentException("stdio.stdout.log_list does not accept call-site type arguments");
                 }
                 if (call.arguments().size() != 1 || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
-                    throw new IllegalArgumentException("stdio.stdout.logList expects exactly one array/list/tuple argument");
+                    throw new IllegalArgumentException("stdio.stdout.log_list expects exactly one array/list/tuple argument");
                 }
-                requireSpreadable(typeOf(call.arguments().getFirst(), env, generics, self), "stdio.stdout.logList");
-                return isBuiltinStdoutCall(call, "logList_async", env)
+                requireSpreadable(typeOf(call.arguments().getFirst(), env, generics, self), "stdio.stdout.log_list");
+                return isBuiltinStdoutCall(call, "log_list_async", env)
                         ? new Named("Future", List.of(Primitive.VOID)) : Primitive.VOID;
             }
             // An actor's receive method is scheduler-owned ingress, not an
@@ -6783,13 +6783,13 @@ public final class TypeChecker {
 
                 // P0: Future callback combinators are direct-call typed operations.
                 // Returning Future<U> from map produces Future<Future<U>>; only
-                // explicitly invoked compose/flatMap removes that inner layer.
+                // explicitly invoked compose/flat_map removes that inner layer.
                 // The old synthetic Future<Unknown> member signature allowed an
                 // incompatible callback result to masquerade as any Future<T>.
                 if (receiver instanceof Named typedFuture
                         && typedFuture.name().equals("Future")
                         && typedFuture.arguments().size() == 1
-                        && Set.of("map", "compose", "flatMap", "flat_map", "on_success")
+                        && Set.of("map", "compose", "flat_map", "on_success")
                                 .contains(member.member())) {
                     String operation = "Future." + member.member();
                     if (call.typeArgumentsPresent()) {
@@ -6867,7 +6867,7 @@ public final class TypeChecker {
                 if (actorSelf
                         && (member.member().equals("send")
                             || member.member().equals("end")
-                            || member.member().equals("endWithCleanup"))) {
+                            || member.member().equals("end_with_cleanup"))) {
                     if (call.typeArgumentsPresent()) {
                         throw new IllegalArgumentException(
                                 "self." + member.member()
@@ -6906,14 +6906,14 @@ public final class TypeChecker {
                     if (member.member().equals("end")) {
                         if (!call.arguments().isEmpty()) {
                             throw new IllegalArgumentException(
-                                    "self.end expects no arguments; use self.endWithCleanup(...) for final cleanup");
+                                    "self.end expects no arguments; use self.end_with_cleanup(...) for final cleanup");
                         }
                         return Primitive.VOID;
                     }
 
                     if (call.arguments().size() != 1) {
                         throw new IllegalArgumentException(
-                                "self.endWithCleanup expects exactly one final cleanup function");
+                                "self.end_with_cleanup expects exactly one final cleanup function");
                     }
                     Ast.Expr cleanup = call.arguments().getFirst();
                     Function expectedCleanup =
@@ -6933,7 +6933,7 @@ public final class TypeChecker {
                                 || !function.parameters().isEmpty()
                                 || function.result() != Primitive.VOID) {
                             throw new IllegalArgumentException(
-                                    "self.endWithCleanup cleanup must be a synchronous zero-argument function returning void");
+                                    "self.end_with_cleanup cleanup must be a synchronous zero-argument function returning void");
                         }
                     }
                     return Primitive.VOID;
@@ -8228,10 +8228,10 @@ public final class TypeChecker {
             if (receiver instanceof Named named && named.name().equals("stdio.stdout")) {
                 if (member.member().equals("write") || member.member().equals("write_blocking")
                         || member.member().equals("println") || member.member().equals("println_blocking")
-                        || member.member().equals("logList")) {
+                        || member.member().equals("log_list")) {
                     return new Function(List.of(Unknown.INSTANCE), Primitive.VOID);
                 }
-                if (member.member().equals("println_async") || member.member().equals("logList_async")) {
+                if (member.member().equals("println_async") || member.member().equals("log_list_async")) {
                     return new Function(List.of(Unknown.INSTANCE), new Named("Future", List.of(Primitive.VOID)));
                 }
                 if (member.member().equals("log") || member.member().equals("log_blocking")
@@ -9923,7 +9923,7 @@ public final class TypeChecker {
                 || modules.containsKey("Integer")
                 || findClass("Integer") != null) return null;
         return switch (member.member()) {
-            case "rem", "mod", "div_trunc", "pow", "bitXor", "toFloatExact", "abs", "neg" -> member.member();
+            case "rem", "mod", "div_trunc", "pow", "bitXor", "to_float_exact", "abs", "neg" -> member.member();
             default -> null;
         };
     }
@@ -10008,7 +10008,7 @@ public final class TypeChecker {
             throw new IllegalArgumentException(
                     owner + "." + name + " does not accept type arguments");
         }
-        if (name.equals("toFloatExact") || name.equals("abs") || name.equals("neg")) {
+        if (name.equals("to_float_exact") || name.equals("abs") || name.equals("neg")) {
             if (call.arguments().size() != 1
                     || call.arguments().getFirst() instanceof Ast.SpreadExpr) {
                 throw new IllegalArgumentException(
@@ -10017,7 +10017,7 @@ public final class TypeChecker {
             requireInteger(
                     deref(typeOf(call.arguments().getFirst(), env, generics, self)),
                     owner + "." + name + " argument");
-            return name.equals("toFloatExact") ? Primitive.FLOAT : Primitive.INT;
+            return name.equals("to_float_exact") ? Primitive.FLOAT : Primitive.INT;
         }
         if (call.arguments().size() != 2) {
             throw new IllegalArgumentException(
@@ -13515,7 +13515,7 @@ public final class TypeChecker {
             case "map" -> new Function(
                     List.of(new Function(List.of(element), Unknown.INSTANCE)),
                     unknownFuture);
-            case "compose", "flatMap", "flat_map" -> new Function(
+            case "compose", "flat_map" -> new Function(
                     List.of(new Function(List.of(element), unknownFuture)),
                     unknownFuture);
             case "on_success" -> new Function(

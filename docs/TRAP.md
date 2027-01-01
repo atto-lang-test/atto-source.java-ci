@@ -132,7 +132,7 @@ modern Vert.x APIs:
 ```text
 map        : (T -> U)         -> Future<U>
 compose    : (T -> Future<U>) -> Future<U>
-flatMap    : alias of compose
+flat_map   : alias of compose
 on_success : (T -> void)      -> Future<T>
 ```
 

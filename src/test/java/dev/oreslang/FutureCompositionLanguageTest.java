@@ -44,7 +44,7 @@ final class FutureCompositionLanguageTest {
                   stdio.stdout.write(answer);
                   stdio.stdout.write(":");
 
-                  val Future<int> flat = base().flatMap(|int value| -> {
+                  val Future<int> flat = base().flat_map(|int value| -> {
                     return twice(value);
                   });
                   stdio.stdout.write(await flat);
