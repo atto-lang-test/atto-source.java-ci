@@ -6462,7 +6462,7 @@ public final class TypeChecker {
                     // A readonly structural view may still alias a writable owner.
                     if (runtime.operation().equals("share")
                             && operand instanceof Record record && record.readOnly()) {
-                        throw new IllegalArgumentException("rt share cannot publish a readonly record view");
+                        throw new IllegalArgumentException("share! cannot publish a readonly record view");
                     }
                     if (containsUnprovenAtomicCell(operand, 0)) {
                         throw new IllegalArgumentException(
@@ -13138,7 +13138,8 @@ public final class TypeChecker {
                 && (method.explicitReceiverType() == null || !method.explicitReceiverType().mutableBorrow())
                 && OwnershipChecker.readonlyDispatcherReceiver(method)
                 && method.parameters().size() == 1
-                && method.parameters().getFirst().consuming() && !method.parameters().getFirst().structural()
+                && (method.parameters().getFirst().consuming() || method.parameters().getFirst().receives() != null)
+                && !method.parameters().getFirst().structural()
                 && method.parameters().getFirst().type().equals(Ast.TypeRef.simple("HttpExchange"))
                 && method.returnType().equals(Ast.TypeRef.simple("void"));
     }
