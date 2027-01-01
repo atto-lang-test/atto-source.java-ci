@@ -188,6 +188,7 @@ public final class TypeChecker {
     private boolean currentMaySuspend;
     /** The callable's result may be a Future: its caller receives the tasks it starts. */
     private boolean currentTaskHandoff;
+    private boolean insideMutexCallback;
     private boolean canonicalStdoutCheckOnly;
     private boolean linkedSuspendingStdio;
     private boolean canonicalStdoutWildcardImport;
@@ -2176,6 +2177,20 @@ public final class TypeChecker {
                 Ast.BindingKind.CONST);
     }
 
+    /**
+     * {@code await} is admitted by the enclosing callable's effect, not by
+     * whether the operand is ready: an immediate value and an unreachable
+     * branch need {@code susp} as well.
+     */
+    private void requireAwaitContext() {
+        if (!currentMaySuspend)
+            throw new IllegalArgumentException(insideMutexCallback
+                    ? "E_SUSP_REQUIRED: cannot await while holding a MutexGuard; "
+                            + "a with_lock callback never suspends"
+                    : "E_SUSP_REQUIRED: await requires a susp caller; "
+                            + "declare the enclosing callable susp");
+    }
+
     private void requireSuspendableCall(boolean suspends, String label) {
         if (suspends && !currentMaySuspend)
             throw new IllegalArgumentException(
@@ -2259,10 +2274,12 @@ public final class TypeChecker {
                         false,
                         "parameter '" + param.name() + "' of actor callable '" + module + "." + fn.name() + "'");
             }
-            // A suspending function keeps its caller's execution. Independent
-            // tasks and generators still require the normal transfer proof.
+            // A suspending function keeps its caller's execution, so it may take
+            // a Future it will await, or a HasFuture object that stands for one.
+            // Independent tasks and generators still require the transfer proof.
             if (fn.async() || asyncGeneratorProtocol
-                    || (fn.suspends() && !fitsContinuationFrame(parameterType))) {
+                    || (fn.suspends() && !fitsContinuationFrame(parameterType)
+                        && hasFutureResult(parameterType, new LinkedHashSet<>()) == null)) {
                 validateAsyncBoundaryType(
                         parameterType,
                         false,
@@ -9415,6 +9432,7 @@ public final class TypeChecker {
                 if (!value.equals(expected)) throw new IllegalArgumentException("E_ACTOR_EMITS: exact output type required");
                 return Primitive.VOID;
             }
+            requireAwaitContext();
             if (awaited.coreAdapter() && env.lookup("std") != null) {
                 throw new IllegalArgumentException(
                         "std.await core adapter cannot resolve through a shadowed 'std' binding");
@@ -9729,11 +9747,11 @@ public final class TypeChecker {
         }
         if (expr instanceof Ast.SelectExpr valueSelect) {
             Ast.SelectStmt selected = valueSelect.select();
+            // `await select` parses to a blocking select without an AwaitExpr.
+            if (selected.mode() == Ast.WaitMode.BLOCKING) requireAwaitContext();
             Ast.TypeRef payload = valueSelect.resultType();
             Type declared = payload == null ? null : resolve(payload, generics, self);
             if (declared != null) {
-                if (selected.mode() == Ast.WaitMode.BLOCKING && currentActorKind == Ast.ActorKind.NONE)
-                    requireSuspendableCall(true, "await select");
                 if (containsUnknown(declared) || declared instanceof Borrow)
                     throw new IllegalArgumentException("select payload requires a known owned type");
             }
@@ -11578,6 +11596,8 @@ public final class TypeChecker {
         // Callback signatures are synchronous even inside suspends callers.
         // A borrowed state view cannot authorize an indirect suspending call.
         boolean previousMaySuspend = currentMaySuspend;
+        boolean previousMutexCallback = insideMutexCallback;
+        insideMutexCallback = true;
         currentMaySuspend = false;
         boolean previousTaskHandoff = currentTaskHandoff;
         currentTaskHandoff = false;
@@ -11592,6 +11612,7 @@ public final class TypeChecker {
                 checkCallableBlock(lambda.blockBody(), lambdaEnv, generics, Primitive.VOID, self);
             }
         } finally {
+            insideMutexCallback = previousMutexCallback;
             currentMaySuspend = previousMaySuspend;
             currentTaskHandoff = previousTaskHandoff;
             currentClassOwner = previousClassOwner;

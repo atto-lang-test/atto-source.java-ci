@@ -323,7 +323,7 @@ class NativeHttpTest {
                 define serial %s Worker as
                   let int uses = 0;
                   let String previous = "";
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     if self.handle_state(critical-read |s| -> s.previous) != ""; then
                       try { http.claim(self.handle_state(critical-read |s| -> s.previous)); stdio.println("STALE TOKEN ACCEPTED"); }
                       catch (err) { stdio.println("stale-rejected"); }
@@ -381,7 +381,7 @@ class NativeHttpTest {
         String output = run("""
             define serial isoactor Worker as
               let String previous = "";
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 if self.handle_state(critical-read |s| -> s.previous) != ""; then
                   try {
                     http.claim(self.handle_state(critical-read |s| -> s.previous));
@@ -459,7 +459,7 @@ class NativeHttpTest {
     void manualExchangeMoveDoesNotFabricateAnAttestedHandlerReceipt() throws Exception {
         String output = run("""
             define isoactor Owner as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
                 try {
                   request.dispatch_receipt_valid(
@@ -493,7 +493,7 @@ class NativeHttpTest {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
                 define %s Worker as
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
                     if request.target == "/fail"; then self.end(); return; fi
                     await request.respond(200, "text/plain", "ok");
@@ -531,7 +531,7 @@ class NativeHttpTest {
                 define serial %s Worker as
                   let bool receiving = false;
                   val String identity = process.unique_id();
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
                     if self.handle_state(critical-read |s| -> s.receiving); then
                       await request.respond(409, "text/plain", "overlap"); return;
@@ -579,7 +579,7 @@ class NativeHttpTest {
     @Test void oneLongLivedActorStreamsDistinctResponsesAndReleasesEachAdmission() throws Exception {
         String output = run("""
             define actor Reused as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 if mail.value == "stop"; do
                   self.end();
                   return;
@@ -635,7 +635,7 @@ class NativeHttpTest {
     @Test void abortingOneRequestNeverCancelsReusableActorOrAnotherRequest() throws Exception {
         String output = run("""
             define actor Reused as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 if mail.value == "stop"; do
                   self.end();
                   return;
@@ -693,7 +693,7 @@ class NativeHttpTest {
                 .collect(java.util.stream.Collectors.joining());
         String output = run("""
             define actor Persistent as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 if mail.value == "stop"; do
                   self.end();
                   return;
@@ -745,7 +745,7 @@ class NativeHttpTest {
     @Test void isolatedMoveRevokesSenderRejectsWrongActorAndAllowsOneClaim() throws Exception {
         String program = """
             define isoactor Owner as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
                 try { http.claim(mail.value); } catch (err) { stdio.println("duplicate-rejected"); }
                 await request.respond(200, "text/plain", "owned");
@@ -791,7 +791,7 @@ class NativeHttpTest {
     @Test void completionSurvivesMoveAndIncludesActorFinalization() throws Exception {
         String output = run("""
             define isoactor Owner as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
                 stdio.println(request.admitted_ns <= process.monotonic_ns());
                 await request.respond(201, "text/plain", "observed");
@@ -839,7 +839,7 @@ class NativeHttpTest {
         for (String kind : List.of("actor", "isoactor")) {
             String program = """
                 define %s Hello as
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
                     val response = http.response(201, "text/plain", "first");
                     await request.respond_response(response);
@@ -860,7 +860,7 @@ class NativeHttpTest {
         for (String kind : List.of("actor", "isoactor")) {
             String output = run("""
                 define %s Hello as
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     val request = http.claim(mail.value);
                     val response = http.response(201, "text/plain; charset=utf-8", "hello from Oreslang");
                     await request.respond_response(response);
@@ -903,7 +903,7 @@ class NativeHttpTest {
     @Test void guestNominalHttpResponseConstructorHandlesTextAndEmptyBody() throws Exception {
         String output = run("""
             define actor Hello as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
                 if request.target == "/empty"; then
                   val response = new HttpResponse();
@@ -995,7 +995,7 @@ class NativeHttpTest {
     @Test void sharedHandlerStreamsWithoutBlockingTheActorCarrier() throws Exception {
         run("""
             define actor Stream as
-              receive(ActorMail<String> mail): void {
+              susp receive(ActorMail<String> mail): void {
                 val request = http.claim(mail.value);
                 await request.start(200, "text/plain");
                 await request.write("one");
@@ -1026,7 +1026,7 @@ class NativeHttpTest {
                 "val (borrowed) = tuple (rt borrow values);"}) {
             String source = """
                 define actor Bad as
-                  receive(ActorMail<String> mail): void {
+                  susp receive(ActorMail<String> mail): void {
                     val Array<int> values = new Array<int>();
                     %s
                     val request = http.claim(mail.value);
