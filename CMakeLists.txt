@@ -1504,6 +1504,12 @@ add_test(NAME int_width_conversion COMMAND "${CMAKE_COMMAND}"
     "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/int-width-conversion"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/int_width_conversion.cmake")
+add_test(NAME lazy_scalar_operators COMMAND "${CMAKE_COMMAND}"
+    "-DSCALAR=$<TARGET_FILE:forge_scalar>"
+    "-DCXX=${CMAKE_CXX_COMPILER}"
+    "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/lazy-scalar-operators"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/lazy_scalar_operators.cmake")
 
 # Executed generated-native-guest conformance corpus under GCC and Clang.
 add_test(NAME scalar_guest_conformance

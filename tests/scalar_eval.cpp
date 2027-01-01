@@ -27,6 +27,17 @@ int main() {
   }
   const auto reached=evaluate_source("pub fnc main():int {if 1 == 0 then return 42; fi return 1/0;}");
   if(reached.error!=EvalError::divide_by_zero)return 1;
+  // On-demand evaluation agrees with eager evaluation on every operator.
+  for(const auto* e:{"a % b","a & b","a | b","a ^^ b","~a","b <<< 2","a ashr 1","a >>> 60",
+      "a % 0","b <<< 64","a ashr -1","a >>> 64"}){
+    const std::string head="pub fnc main(): int { val int a = -7; val int b = 3; return ";
+    const auto eager=evaluate_source(head+e+"; }");
+    const auto lazy=evaluate_source(head+"true ? ("+e+") : 1; }");
+    const auto untaken=evaluate_source(head+"true ? 42 : ("+e+"); }");
+    if(eager.error==EvalError::parse_error||eager.error==EvalError::invalid_ast)return 1;
+    if(lazy.error!=eager.error||lazy.value!=eager.value)return 1;
+    if(!untaken.ok()||untaken.value!=42)return 1;
+  }
   // Explicit sequence syntax, ordinary calls, prefix fault ordering.
   for(const auto* e:{"seq! (1,2,42)","(> 3,4,42)","seq! (42)",
       "seq! (1,seq! (2,42))","seq! (1,2)+40","(> 3,(> 4,5),42)",
