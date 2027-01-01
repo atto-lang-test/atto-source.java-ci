@@ -140,7 +140,7 @@ final class ActorInstanceMailTest {
 
     /** Held mail has no place for a reply, so the sender is told instead of waiting for ever. */
     @Test
-    @SuppressWarnings({"unchecked", "rawtypes"})
+    @SuppressWarnings("unchecked")
     void aQueuedRequestFailsAtOnceAndItsNeighboursAreCarried() throws Exception {
         Children children = new Children();
         try (ActorRuntime runtime = new ActorRuntime(POLICY, THREADS)) {
@@ -150,7 +150,8 @@ final class ActorInstanceMailTest {
             a.send("hold-fail");
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             a.send("m0");
-            var reply = runtime.sourceRequest((ActorRuntime.ActorRef) a.current().orElseThrow(), "ask");
+            ActorRuntime.ActorRef<?> running = a.current().orElseThrow();
+            var reply = runtime.sourceRequest((ActorRuntime.ActorRef<Object>) running, "ask");
             a.send("m1");
             assertFalse(reply.isDone());
             letGo.countDown();
