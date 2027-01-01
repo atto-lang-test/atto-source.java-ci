@@ -1,4 +1,4 @@
-# compiler revision: b3c7e1e01efb25c144b6b7069a2d548505441ef6
+# compiler revision: 54bc3b7448aa274fc276ea963a06ad654dca0417
 unit	status	detail	source	guest
 actor/actor_heap	rejected	main.atto: 7:1: E_UNSUPPORTED: 'define module' declarations is not supported by the browser compiler yet	8902724ee75be758	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -80,12 +80,13 @@ core/incremental_scalar	pass		2a1259726abc7300	6c224f6a83b76f05
 core/index_bounds	pass		78cb50ae2bb52e34	7ac296aa829d535f
 core/integer	pass		60e0235e2bad9da6	943f6546b7218638
 core/io	rejected	main.atto: 16:3: E_UNSUPPORTED: file-local module profile permits only fnc member declarations	4bac57efd16e3911	84b09fab93fa3876
+core/iter	rejected	main.atto: 4:1: E_SYNTAX: expected 'from' in import	d8cb2cf2e4fc19d8	7c1af4f13c9c7e20
 core/math	pass		89d4f17b54183cf5	00a2dcdecd6de2cc
 core/measure	rejected	main.atto: 76:76: E_SYNTAX: unexpected quantity token	103739578d68604d	cf965f373d98de2f
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
 core/net/tcp_policy	pass		fbb6bef8bd582456	7551c5f6584dd371
 core/net/udp	pass		f0f8494967855c0c	ef177701de51e539
-core/num	pass		9ae24c59157afca6	13057e3e6e8e722b
+core/num	pass		d3952377db8a9f29	1b6b159d69318731
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
 core/ordering	rejected	main.atto: 11:3: E_UNSUPPORTED: file-local module profile permits only fnc member declarations	612fd8fe9c5edad0	38fe58df22a2b565
 core/perf_ids	pass		059e0fdd2c874f44	dbd914f55c74e444
@@ -102,7 +103,7 @@ core/reactive	pass		f278b0ef9be02432	464455a02874c953
 core/result	pass		a894f48d410a674d	ee288e09a658f1dc
 core/shard_route	pass		a9b2f0023af3bb2a	5dae66b686639e82
 core/size_math	pass		080d21b799b90282	c304b45a6764f211
-core/slice	rejected	main.atto: 135:63: E_TYPE: Option<int> has no method 'unwrap_or'	7825330861447049	b2f551408abd3a60
+core/slice	pass		7825330861447049	b2f551408abd3a60
 core/slice_edit	rejected	main.atto: 3:1: E_SYNTAX: expected 'from' in import	f08b390af87bf3c7	2a35984be1f9dc73
 core/stream_watermarks	pass		3c99393f2977fb08	401d8d1d1767db01
 core/strided_ranges	pass		b3a5a2b6f9062fb5	1bd887b18c0446ec
@@ -131,6 +132,7 @@ std/collections	rejected	main.atto: 55:16: E_CONST: const cannot bind the elemen
 std/compute	pass		f1f4c6f4701f8d42	305cc7e1292d9655
 std/crypto	pass		f278e656faff2b74	a5c5782d42330e96
 std/crypto_envelope	pass		b0d3e72dc25941c0	59a2d8f662c66a23
+std/env	rejected	main.atto: 22:38: E_UNSUPPORTED_TYPE: unverified generic Result payload or Error-class type	a3ba24f3c749a122	4091b904f93af342
 std/fs_api_policy	pass		6857ab2cff28e170	2351c672a8cb0788
 std/fs_io_policy	pass		ac1eca00700804e9	62da5d20a368c2df
 std/fs_path_policy	rejected	main.atto: 15:10: E_UNBOUND: unknown string member 'length'	5a1eb3bbeee6916d	422bdbc682fee99f
@@ -146,17 +148,17 @@ std/metrics	rejected	main.atto: 25:26: E_UNSUPPORTED: fields without an initiali
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
 std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
-std/observable	rejected	main.atto: 23:1: E_SYNTAX: expected 'from' in import	476364fd280820df	f3f47180514ddf61
+std/observable	rejected	main.atto: 23:1: E_SYNTAX: expected 'from' in import	ecb3e4587461f8bb	f3f47180514ddf61
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	rejected	main.atto: 15:12: E_UNBOUND: unknown name 'process'	8d3179b9ece46b4b	c4f528d47c45d760
 std/policy/io	rejected	main.atto: 16:1: E_SYNTAX: expected 'from' in import	c482d27492793b73	15a9ef1f3fbaa980
 std/reactive	pass		9f22e07d721b4b72	0a6fe048a12e599a
 std/reflect	rejected	main.atto: 10:1: E_UNSUPPORTED: 'define module' declarations is not supported by the browser compiler yet	f5b19228d541547a	37c12b81bc5cba78
-std/stream	rejected	main.atto: 192:34: E_SYNTAX: Future receipt requires a named parameter	3f9860e74f640ff5	b106a26e492b7524
+std/stream	rejected	main.atto: 192:34: E_SYNTAX: Future receipt requires a named parameter	5596d8848a7fe985	b106a26e492b7524
 std/string_builder	rejected	main.atto: 4:1: E_SYNTAX: expected 'from' in import	e3f38191f6fc9ac8	0b61d0dc854e9f4e
 std/test_assert	rejected	main.atto: 9:24: E_UNSUPPORTED: fields without an initializer (only 'final' supports checked deferred assignment) is not supported by the browser compiler yet	cbe9c5e91053c17b	de8d3de1d5891f7f
 std/thread	pass		076b13b3f7fb4a8b	e4f04602646aaba5
 std/time	rejected	main.atto: 9:22: E_UNSUPPORTED: fields without an initializer (only 'final' supports checked deferred assignment) is not supported by the browser compiler yet	8720cf98a5d2d216	b60ce5253aa9ba99
-std/timer	rejected	main.atto: 14:1: E_SYNTAX: expected 'from' in import	7cafa55d21c2a8cb	3779f25e0b03fd85
+std/timer	rejected	main.atto: 14:1: E_SYNTAX: expected 'from' in import	39798b661cd257d5	3779f25e0b03fd85
 std/zorde	rejected	main.atto: 9:22: E_UNSUPPORTED: fields without an initializer (only 'final' supports checked deferred assignment) is not supported by the browser compiler yet	778ff48576cfd63c	02c6683437c43fd8
