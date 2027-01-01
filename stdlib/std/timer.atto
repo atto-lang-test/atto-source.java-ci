@@ -73,7 +73,7 @@ define module timer as
     return new stream.Stream<T>(susp |int due_ns| : stream.Step<T> -> {
       while !finished {
         // Whichever comes first. With nothing held, only the caller's due time counts.
-        val bool ours = held.length > 0 && (due_ns == 0 || quiet_until <= due_ns);
+        val bool ours = held.size > 0 && (due_ns == 0 || quiet_until <= due_ns);
         val step = await source.next_until(if ours then quiet_until else due_ns fi);
         if step.late && ours; do return stream.yielded<T>(held.pop().unwrap()); fi
         if step.late; do return step; fi
@@ -86,7 +86,7 @@ define module timer as
           on None -> { set finished <- true; }
         end
       }
-      if held.length > 0; do return stream.yielded<T>(held.pop().unwrap()); fi
+      if held.size > 0; do return stream.yielded<T>(held.pop().unwrap()); fi
       return stream.ended<T>();
     });
   }

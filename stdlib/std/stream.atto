@@ -230,7 +230,7 @@ define module stream as
     // may take an element out of a list that it keeps, but may not give it away.
     let mut Array<A> held = new Array<A>();
     return new Stream<(A, B)>(susp |int due_ns| : Step<(A, B)> -> {
-      if held.length == 0; do
+      if held.size == 0; do
         val a_step = await left.next_until(due_ns);
         match a_step.item over
           on Some(a) -> { held.add(take! a); }

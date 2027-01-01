@@ -124,6 +124,15 @@ pub susp fnc main(): int {
   writech slow, 6;
   val in_time = await waits.next_until(process.monotonic_ns() + 30000000000);
   if in_time.late || in_time.item.unwrap_or(0) != 7; do return 22; fi
+  // An item can come before the due time. The wait that it ended still counts for
+  // the next call with that due time.
+  val int due = process.monotonic_ns() + 200000000;
+  val Future<int> writer = task { await sleep(20); writech slow, 8; return 1; };
+  val before_due = await waits.next_until(due);
+  if before_due.item.unwrap_or(0) != 9; do return 25; fi
+  val at_due = await waits.next_until(due);
+  if !at_due.late || process.monotonic_ns() < due; do return 26; fi
+  val wrote = await writer;
   val both = stream.merge<int>(slow, idle);
   val neither = await both.next_until(process.monotonic_ns() + 2000000);
   if !neither.late; do return 23; fi
