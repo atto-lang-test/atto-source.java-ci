@@ -29,6 +29,7 @@ const FEATURES: &[&str] = &[
     "refinement_types",
     "int64_exact",
     "collections_closures",
+    "function_values",
     "hot_code_loading",
     "actor_runtime",
 ];

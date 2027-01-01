@@ -43,7 +43,7 @@ Every compiler is above the 50% floor. The largest parts that are still local:
 
 | What | Where | What it needs |
 | --- | --- | --- |
-| `slice`, `iter` and `cmp` over integer arrays (329 lines) | all but Java, in `core/` or `core/experimental/` | `core/slice` is shared and covers `slice` and `cmp`. `iter` takes function values, which not every compiler accepts. |
+| `slice`, `iter` and `cmp` over integer arrays (329 lines) | all but Java, in `core/` or `core/experimental/` | `core/slice` is shared and covers `slice` and `cmp`, and `core/iter` is shared since 2027-01-01; each compiler still has to take it. It needs function values. |
 | `perf_policy`, `tcp_policy`, lock rules, `counter_math` | see [#650](https://github.com/atto-lang/atto-common-source/pull/650) | shared since 2027-01-01; each compiler still has to take them |
 | `option`, `result` | all but Java | generic enums with methods on every compiler |
 | `telemetry` | Java, .NET, LLVM, Forge, Wasm | the five versions have different functions; one has to be chosen |
@@ -238,8 +238,11 @@ Not hoisted in wave 1, and why:
 * The integer-array units `core/{slice,iter,cmp}`, 329 lines, were identical in
   8 backends. `core/slice` is shared since 2026-12-31, when D3 was decided: it has
   the functions of the copies, and the range functions of `cmp` as
-  `slice.compare_int` and `slice.is_sorted_int`. Not shared yet: `iter`, whose
-  functions take a function value, which not every compiler accepts.
+  `slice.compare_int` and `slice.is_sorted_int`. `core/iter` is shared since
+  2027-01-01. It has the functions of the copies, except `valid_range` and `nth_int`,
+  which are `slice.valid_range` and `slice.get_int`, and adds `find_last_if_int` and
+  `map_int`. Its functions take a function value, so a compiler without those keeps
+  its copy.
 * Still local in 7 backends: `alloc/string`. The shared source uses in-class
   methods and explicit `borrow!`; the copies use `pub mtd (Utf8String self)`
   receivers. Adopting it needs a guest run on each compiler.
