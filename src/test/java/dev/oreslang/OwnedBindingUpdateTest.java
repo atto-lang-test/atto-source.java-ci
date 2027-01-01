@@ -57,7 +57,7 @@ class OwnedBindingUpdateTest {
                 """));
     }
 
-    @Test void movedNamesAndPlainAliasesStayRejected() {
+    @Test void movedNamesStayRejected() {
         assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(BOX + """
                 pub fnc main(): int {
                   let Box box = make(0);
@@ -66,7 +66,11 @@ class OwnedBindingUpdateTest {
                   return next.value;
                 }
                 """));
-        assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(BOX + """
+    }
+
+    /** atto-spec decisions/2026-12-31-arrow-borrows.md: a plain name is lent. */
+    @Test void aPlainNameIsLent() throws Exception {
+        assertEquals("6", run(BOX + """
                 pub fnc main(): int {
                   let Box box = make(0);
                   val next = make(3);

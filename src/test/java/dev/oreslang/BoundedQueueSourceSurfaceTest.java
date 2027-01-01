@@ -122,12 +122,14 @@ final class BoundedQueueSourceSurfaceTest {
     }
 
     @Test
-    void waitingMethodCannotKeepItsReceiverLoanAcrossSuspension() {
+    void waitingMethodCannotKeepItsReceiverWritableLoanAcrossSuspension() {
         String source = """
                 define class QueueSlice as
+                  let int pushed;
                   val Channel<int> items;
-                  constructor() { self.items = Channel.new<int>(1); }
+                  constructor() { self.pushed = 0; self.items = Channel.new<int>(1); }
                   pub suspends push_blocking(int value): bool {
+                    self.pushed = self.pushed + 1;
                     do select first {
                       when writech self.items, value: { return true; }
                     }

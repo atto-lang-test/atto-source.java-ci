@@ -385,7 +385,7 @@ final class ValuePipeOperatorTest {
                       return value |> Option.map(step);
                     }
                     """)));
-        assertTrue(direct.getMessage().contains("first-class callable"), direct::toString);
+        assertTrue(direct.getMessage().contains("susp fnc("), direct::toString);
 
         IllegalArgumentException aliased = assertThrows(IllegalArgumentException.class,
                 () -> TypeChecker.check(Parser.parse("""
@@ -395,7 +395,7 @@ final class ValuePipeOperatorTest {
                       return value |> Result.map(local_callback);
                     }
                     """)));
-        assertTrue(aliased.getMessage().contains("first-class callable"), aliased::toString);
+        assertTrue(aliased.getMessage().contains("requires a synchronous"), aliased::toString);
     }
 
     @Test

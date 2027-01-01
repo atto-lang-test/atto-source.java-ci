@@ -180,12 +180,13 @@ final class ImplicitCallableTaskScopeTest {
 
     @Test void allSettledSeesEveryResultWhenOneTaskFails() throws Exception {
         runGuest("""
+                import module future from "atto.std/future";
                 susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
                 susp fnc slow(): int { await process.sleep_async(200); return 42; }
                 pub susp fnc main(): int {
                   let Future<int> a = task { return bad("boom"); };
                   let Future<int> b = task { return slow(); };
-                  stdio.stdout.write(await Future.all_settled([a, b]));
+                  stdio.stdout.write(await future.all_settled([a, b]));
                   return 42;
                 }
                 """, "[Err(Error{message=boom}), Ok(42)]");
@@ -193,12 +194,13 @@ final class ImplicitCallableTaskScopeTest {
 
     @Test void anyWaitsForASuccessAfterAFailure() throws Exception {
         runGuest("""
+                import module future from "atto.std/future";
                 susp fnc bad(String text): int { rt cooperate; throw! Error(text); }
                 susp fnc slow(): int { await process.sleep_async(200); return 42; }
                 pub susp fnc main(): int {
                   let Future<int> a = task { return bad("boom"); };
                   let Future<int> b = task { return slow(); };
-                  return await Future.any([a, b]);
+                  return await future.any([a, b]);
                 }
                 """, "");
     }
@@ -252,5 +254,30 @@ final class ImplicitCallableTaskScopeTest {
                   return 42;
                 }
                 """, "stopped;boom");
+    }
+
+    private static final String SHARED = """
+            susp fnc bad(): int { rt cooperate; throw! Error("boom"); }
+            susp fnc hold(Future<int> f): void {
+              let Future<int> c = share! f;
+              let Future<int> d = share! f;
+              %s
+            }
+            pub susp fnc main(): int {
+              let Future<int> a = task { return bad(); };
+              try { await hold(a); await process.sleep_async(100); } catch (e) { stdio.stdout.write("early;"); }
+              stdio.stdout.write("end;");
+              return 42;
+            }
+            """;
+
+    @Test void sharingAResultIsNotTakingIt() {
+        Exception failure = assertThrows(Exception.class, () -> runGuest(SHARED.formatted("rt cooperate;"), "end;"));
+        assertTrue(failure.getMessage().contains("boom"), failure::getMessage);
+    }
+
+    @Test void catchingTheFailureOfASharedResultTakesIt() throws Exception {
+        runGuest(SHARED.formatted("""
+                try { val int v = await d; } catch (e) { stdio.stdout.write("caught;"); }"""), "caught;end;");
     }
 }
