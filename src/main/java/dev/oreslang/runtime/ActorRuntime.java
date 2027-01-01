@@ -11566,6 +11566,8 @@ public final class ActorRuntime implements AutoCloseable {
             cell.watchdogLease.checkpoint();
         }
         if (cell != null && cell.stopped.get() && !cell.endRequested
+                // tear_down may loop too, until something ends it by force.
+                && !(cell.gracefulTeardownActive && !cell.gracefulTeardownRevoked)
                 && !(cell.sourceStopCleanupActive
                         && OresScheduler.cancellationCleanupTurn())) {
             // An authenticated SourceTask unwind continues to need the
@@ -13805,7 +13807,7 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean gracefulTeardownActive;
         /** Cancellation, fatal failure and runtime close revoke all further
          * guest finalization callbacks, even if teardown already began. */
-        private boolean gracefulTeardownRevoked;
+        private volatile boolean gracefulTeardownRevoked;
         /** Set when this actor ended only because its parent did. It is a
          * cancellation to observers, but its state is intact: tear_down runs. */
         private Throwable parentEnded;

@@ -1688,7 +1688,7 @@ public final class OresEvalRootNode extends RootNode {
                 Ast.MethodDecl startup = init != null ? init : findMethod(
                         klass, CallableSelector.instance("on_start", 0));
                 if (startup != null) {
-                    if (methodContainsPotentialSuspension(startup) && !provedSealedScalarStartup(startup)
+                    if (hookWaits(startup) && !provedSealedScalarStartup(startup)
                             && !provedOwnedLifecycle(klass, startup)) {
                         throw new IllegalStateException(
                                 "actor on_start cannot suspend; startup must finish before ready settles");
@@ -2066,8 +2066,7 @@ public final class OresEvalRootNode extends RootNode {
                     CallableSelector.instance("tear_down", 0));
             if (teardown == null) return;
             if (teardown.async() || teardown.suspends()
-                    || methodContainsPotentialSuspension(teardown)
-                            && !provedOwnedLifecycle(state.object().klass, teardown)) {
+                    || hookWaits(teardown) && !provedOwnedLifecycle(state.object().klass, teardown)) {
                 throw new IllegalStateException(
                         "actor tear_down cannot suspend until scheduler-owned teardown awaits are supported");
             }
@@ -2210,6 +2209,11 @@ public final class OresEvalRootNode extends RootNode {
             return klass;
         }
 
+        /** What a hook calls runs in place, so only a wait of its own is in the way. */
+        private static boolean hookWaits(Ast.MethodDecl hook) {
+            return hook.async() || hook.suspends() || waitsDirectly(hook.body());
+        }
+
         private void executeActorLifecycleMethod(
                 OresObject object, Ast.MethodDecl method, String hook) {
             executeActorLifecycleMethod(object, method, hook, List.of(), Map.of());
@@ -2232,7 +2236,8 @@ public final class OresEvalRootNode extends RootNode {
                 body = body.subList(1, body.size());
             }
             try {
-                executeBlock(body, env);
+                List<Ast.Stmt> statements = body;
+                inPlace(() -> { executeBlock(statements, env); return null; });
             } catch (ReturnSignal signal) {
                 if (signal.value != null) {
                     throw new IllegalStateException(
@@ -3908,7 +3913,7 @@ public final class OresEvalRootNode extends RootNode {
                             }
                             done(flow.value());
                         }
-                        case THROW -> throw sourceFailure(flow.failure());
+                        case THROW -> throw uncaughtFailure(flow.failure());
                         case BREAK, CONTINUE ->
                                 throw new IllegalStateException(
                                         "loop control crossed a source continuation boundary");
@@ -3932,7 +3937,7 @@ public final class OresEvalRootNode extends RootNode {
                                 throw new RuntimeException(failure);
                             }
                         } else {
-                            throw sourceFailure(flow.failure());
+                            throw uncaughtFailure(flow.failure());
                         }
                     }
                     case BREAK, CONTINUE ->
@@ -3973,6 +3978,12 @@ public final class OresEvalRootNode extends RootNode {
                 return function != null && function.trapped()
                         ? trapOk(shaped) : shaped;
             }
+        }
+
+        /** A cancellation that the task awaited and did not catch is the end of this task too. */
+        private RuntimeException uncaughtFailure(Throwable failure) {
+            return OresScheduler.isTaskCancelled(OresFuture.unwrap(failure))
+                    ? new java.util.concurrent.CancellationException("the task was cancelled") : sourceFailure(failure);
         }
 
         private RuntimeException sourceFailure(Throwable failure) {
@@ -4443,7 +4454,11 @@ public final class OresEvalRootNode extends RootNode {
                 Env env,
                 SourceValueCont continuation) {
             if (ready) continuation.accept(task, value, null);
-            else suspendOnAwaitable(task, value, env, continuation);
+            else suspendOnAwaitable(task, value, env, (t, result, failure) -> continuation.accept(t, result,
+                    // The cancellation of this task itself never arrives here, but in a cleanup turn.
+                    failure != null && OresFuture.unwrap(failure).getClass()
+                            == java.util.concurrent.CancellationException.class
+                            ? OresScheduler.taskCancelled() : failure));
         }
 
         /**
