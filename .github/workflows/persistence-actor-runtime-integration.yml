@@ -6,6 +6,7 @@ on:
       - 'src/main/java/dev/oreslang/compiler/EventSourcedActorSourceV1.java'
       - 'src/test/java/dev/oreslang/runtime/persistence/**'
       - 'src/test/resources/durable-actor/**'
+      - 'scripts/test-durable-actor-power-cut.sh'
       - '.github/workflows/persistence-actor-runtime-integration.yml'
   workflow_dispatch:
 permissions:
@@ -48,3 +49,9 @@ jobs:
           java -ea -cp "$CP" dev.oreslang.runtime.persistence.ActorRuntimeEventJournalIntegrationTestMain
       - name: Kill the process that owns a durable actor and recover in a new one
         run: mvn -B -ntp surefire:test -Dtest=DurableActorCrashTest,EventSourcedActorV1Test,EventSourcedActorCliTest
+      - name: Cut the power of a virtual disk while a durable actor writes to it
+        run: |
+          set -euo pipefail
+          CP="target/classes:target/test-classes:$(cat target/persistence-dependencies.txt)"
+          java -cp "$CP" dev.oreslang.launcher.OresMain --event-sourced-actor-v1 src/test/resources/durable-actor/bank_account.atto -o "$PWD/target/bank"
+          sudo env "PATH=$PATH" bash scripts/test-durable-actor-power-cut.sh "$CP" "$PWD/target/bank" 20
