@@ -19,13 +19,18 @@ import org.graalvm.nativeimage.c.type.CTypeConversion;
 public final class IsolateSuite {
     private static int entered; // every isolate has its own copy
 
+    /** {@code guests} and {@code actorCases} are empty if there are no compiled actors to run. */
     @CEntryPoint
     private static int runIn(@CEntryPoint.IsolateThreadContext IsolateThread thread, CCharPointer core, CCharPointer guest,
-            CCharPointer digest, CCharPointer cases) {
+            CCharPointer digest, CCharPointer cases, CCharPointer guests, CCharPointer actorCases) {
         try {
             if (++entered != 1) throw new IllegalStateException("isolates share statics");
-            return HostileSuite.runAll(new String[] {CTypeConversion.toJavaString(core), CTypeConversion.toJavaString(guest),
+            String library = CTypeConversion.toJavaString(core);
+            String folder = CTypeConversion.toJavaString(guests);
+            int result = HostileSuite.runAll(new String[] {library, CTypeConversion.toJavaString(guest),
                     CTypeConversion.toJavaString(digest), CTypeConversion.toJavaString(cases)});
+            if (result != 0 || folder.isEmpty()) return result;
+            return AttoSuite.runAll(new String[] {library, folder, CTypeConversion.toJavaString(actorCases)});
         } catch (Throwable thrown) {
             thrown.printStackTrace();
             return 3;
@@ -65,6 +70,11 @@ public final class IsolateSuite {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length != 5 && args.length != 7) {
+            System.err.println("usage: ISOLATES LIBTENANTVM GUEST SHA256 CASES_TSV [GUESTS_FOLDER ATTO_CASES_TSV]");
+            System.exit(2);
+        }
+        boolean actors = args.length == 7;
         int count = Integer.parseInt(args[0]);
         AtomicInteger bad = new AtomicInteger();
         List<Thread> threads = new ArrayList<>();
@@ -73,8 +83,10 @@ public final class IsolateSuite {
             Thread thread = new Thread(() -> {
                 IsolateThread isolate = Isolates.createIsolate(new CreateIsolateParameters.Builder().build());
                 try (var core = CTypeConversion.toCString(args[1]); var guest = CTypeConversion.toCString(args[2]);
-                        var digest = CTypeConversion.toCString(args[3]); var cases = CTypeConversion.toCString(args[4])) {
-                    int result = runIn(isolate, core.get(), guest.get(), digest.get(), cases.get());
+                        var digest = CTypeConversion.toCString(args[3]); var cases = CTypeConversion.toCString(args[4]);
+                        var guests = CTypeConversion.toCString(actors ? args[5] : "");
+                        var actorCases = CTypeConversion.toCString(actors ? args[6] : "")) {
+                    int result = runIn(isolate, core.get(), guest.get(), digest.get(), cases.get(), guests.get(), actorCases.get());
                     System.out.println("isolate " + number + " suite " + result);
                     if (result != 0) bad.incrementAndGet();
                 }
@@ -89,6 +101,7 @@ public final class IsolateSuite {
         tearDownWithOpenHost(args, bad);
         // The first isolate still works after the others are gone.
         if (HostileSuite.runAll(new String[] {args[1], args[2], args[3], args[4]}) != 0) bad.incrementAndGet();
+        if (actors && AttoSuite.runAll(new String[] {args[1], args[5], args[6]}) != 0) bad.incrementAndGet();
         System.out.println(bad.get() == 0 ? "ISOLATE_SUITE_PASS: " + count + " isolates" : "ISOLATE_SUITE_FAIL: " + bad);
         System.exit(bad.get() == 0 ? 0 : 1);
     }
