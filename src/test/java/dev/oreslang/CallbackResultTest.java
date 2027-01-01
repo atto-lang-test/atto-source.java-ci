@@ -85,12 +85,10 @@ final class CallbackResultTest {
         assertEquals(42, run(body));
     }
 
-    @Test
-    void awaitingSleepStillWaits() throws Exception {
-        assertTrue(run("""
-                const int start = process.monotonic_ns();
-                await sleep(40);
-                return process.monotonic_ns() - start >= 40000000 ? 1 : 0;
-                """) == 1);
+    @ParameterizedTest
+    @ValueSource(strings = {"await sleep(40);", "sleep(40);", "if (true) then sleep(40); fi"})
+    void sleepAsAStatementWaits(String statement) throws Exception {
+        assertEquals(1, run("const int start = process.monotonic_ns(); " + statement
+                + " return process.monotonic_ns() - start >= 40000000 ? 1 : 0;"));
     }
 }

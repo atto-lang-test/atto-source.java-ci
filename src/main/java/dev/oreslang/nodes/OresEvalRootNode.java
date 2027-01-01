@@ -3903,6 +3903,15 @@ public final class OresEvalRootNode extends RootNode {
             });
         }
 
+        /** {@code sleep(n);} as a statement waits: sleep is a suspending call, and nothing keeps its Future. */
+        private boolean isSleepCall(Ast.Expr expression, Env env) {
+            return expression instanceof Ast.CallExpr call
+                    && call.callee() instanceof Ast.NameExpr name && name.name().equals("sleep")
+                    && env.lookup("sleep") == Env.MISSING
+                    && unshadowedImport("sleep") == null
+                    && findFunction("sleep", call.arguments().size()) == null;
+        }
+
         /** The winning arm's value, evaluated in that arm's binding scope. */
         private Object selectedArmValue(
                 Ast.SelectExpr valueSelect,
@@ -5020,7 +5029,8 @@ public final class OresEvalRootNode extends RootNode {
                 if (stmt instanceof Ast.ExprStmt expr) {
                     evalSuspendableExpr(
                             task,
-                            expr.expression(),
+                            isSleepCall(expr.expression(), env)
+                                    ? new Ast.AwaitExpr(expr.expression()) : expr.expression(),
                             env,
                             (t, ignored, failure) ->
                                     continuation.accept(
