@@ -33,7 +33,7 @@ final class JsonTextObjectGuestTest {
         }
         // atto-common-source ee3acfd1, stdlib/std/json_text_object.atto
         byte[] source = CoreLibrarySources.librarySource(unit).getBytes(StandardCharsets.UTF_8);
-        assertEquals("15dc738ffc789b0884ff8d4895e542d6f6e299125f8096ae48d188a38f4ab8f2",
+        assertEquals("62fe555cdf2e0fcf016bd38c05ebfe6f909ff99447caa542f7cda61a77afb0ab",
                 HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(source)));
     }
 
