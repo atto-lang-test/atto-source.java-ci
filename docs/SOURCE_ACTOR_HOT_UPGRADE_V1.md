@@ -24,22 +24,62 @@ move an actor between generations.
    - `controlContractSha256`: kind, serial receive, `tear_down`, and the
      child-failure policy.
 
-   Any mismatch in the last three is refused with `IllegalArgumentException`,
-   and nothing is frozen. This matches LLVM's `atto_actor_<T>_abi_v1`
-   staging rule.
-2. **Freeze and drain.** This is `ActorUpgrade`'s standard freeze and drain
+   A changed contract, or a state that cannot be carried over, is refused with
+   `IllegalArgumentException`, and nothing is frozen. The message type may
+   change if it can be compared (see "Changed messages").
+2. **Old mail, freeze and drain.** The running version first handles the queued
+   messages that only it can read. This is `ActorUpgrade`'s standard freeze and drain
    (spec ch. 27 §3).
 3. **Switch, on the actor's own turn.** The installed executor checkpoints
    actor-owned state; the format is described under "Checkpoint format".
    The candidate then restores it; it does **not** run `on_start` or field
    initializers. Executor, code image and state are published together.
-   Mail queued during the drain goes through `admitsQueued`.
+   The messages that are still queued run on the candidate, in order.
 4. **Rollback.** A snapshot or restore failure, or a checkpoint over 1 MiB,
    returns `ROLLED_BACK_MIGRATION_FAILED`, and generation N keeps serving
    with its state untouched.
 
 The commit point is the per-actor publication in step 3 (CBC21, atto-spec
 #680). The old state is not held after commit.
+
+## Changed messages
+
+The rule is atto-spec chapter 27, rule 19. Two versions share a message if its
+type has the same full definition. For an enum message only the sent case
+counts: the enum, the case and the payload need the same names and types, and the
+position of the case does not matter. An enum inside another message is compared
+whole.
+
+Every accepted message is handled. The actor stays on its old code up to and
+including the last queued message that the new code cannot read, and then it
+switches. This time is part of the drain deadline. If it runs out, the actor
+keeps its old code and all its mail. With `DeadlinePolicy.CANCEL` it may switch
+without the old mail that is left. That mail goes to `onRejected` and is counted
+in the result.
+
+A send is checked when it is made:
+
+| The message can be read by | `send` |
+| --- | --- |
+| the code it runs and the code it is switching to | accepted |
+| not the code it is switching to | `ActorMessageClosedException` |
+| only the code it is switching to | `ActorMailboxFullException`: try again after the switch |
+
+After the switch the actor still reads messages made by a program on the other
+version, if both share them. So upgrade an actor that sends new messages after
+the actors that receive them.
+
+Limits:
+
+- The two types must be comparable. `Object`, interfaces and an unresolved
+  import can only stay as they are.
+- Directly compiled actors cannot change their message type.
+- Only messages to an actor are translated. An enum that an upgraded actor
+  sends to its own `outputs` belongs to its new version, and a reader on the old
+  version does not match it.
+- `--check --upgrade-from` applies the same rule. A manifest written by an
+  earlier compiler does not have the message types, so there any change is
+  refused.
 
 ## Checkpoint format
 
