@@ -541,6 +541,12 @@ public final class OresEvalRootNode extends RootNode {
          * scheduled Future.
          */
         private static final ThreadLocal<int[]> SYNC_LAMBDA_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+        /**
+         * The Future last handed back for a callable that does not declare one.
+         * Its caller must deliver the payload: guest code never sees this Future.
+         * Identity separates it from a Future the callable returned as a value.
+         */
+        private static final ThreadLocal<OresFuture<?>> IMPLICIT_RESULT = new ThreadLocal<>();
         private static final Object UNINITIALIZED_FIELD = new Object();
 
         private enum InvocationKind {
@@ -3791,6 +3797,7 @@ public final class OresEvalRootNode extends RootNode {
             Objects.requireNonNull(callback, "callback");
             return startFutureChainTask(new OresScheduler.Task<>() {
                 private int pc;
+                private Object sourceValue;
 
                 @Override
                 public OresScheduler.Step<Object> resume(
@@ -3813,30 +3820,30 @@ public final class OresEvalRootNode extends RootNode {
                         // throws before the guest callback or typed flatten
                         // diagnostic can run; keep the single argument slot
                         // while allowing the value itself to be null.
-                        Object mapped = invoke(
-                                invokableInvocation(callback,
-                                        java.util.Collections.singletonList(value)));
-
-                        if (observeSuccess) {
-                            if (mapped != null) {
-                                throw new IllegalArgumentException(
-                                        "Future.onSuccess callback must return void");
-                            }
-                            pc = 3;
-                            return OresScheduler.done(value);
+                        sourceValue = value;
+                        Object mapped;
+                        boolean implicit;
+                        IMPLICIT_RESULT.remove();
+                        try {
+                            mapped = invoke(
+                                    invokableInvocation(callback,
+                                            java.util.Collections.singletonList(value)));
+                            implicit = mapped != null && mapped == IMPLICIT_RESULT.get();
+                        } finally {
+                            IMPLICIT_RESULT.remove();
                         }
-
-                        if (!flatten) {
-                            pc = 3;
-                            return OresScheduler.done(mapped);
+                        if (implicit) {
+                            pc = 4;
+                            return OresScheduler.await((OresFuture<?>) mapped);
                         }
+                        return finish(mapped);
+                    }
 
-                        if (!(mapped instanceof OresFuture<?> nested)) {
-                            throw new IllegalArgumentException(
-                                    "Future.compose/flatMap callback must return Future<T>");
+                    if (pc == 4) {
+                        if (resume.failure() != null) {
+                            throw sourceFailure(resume.failure());
                         }
-                        pc = 2;
-                        return OresScheduler.await(nested);
+                        return finish(resume.value());
                     }
 
                     if (pc == 2) {
@@ -3849,6 +3856,29 @@ public final class OresEvalRootNode extends RootNode {
 
                     throw new IllegalStateException(
                             "Future chain resumed after completion");
+                }
+
+                private OresScheduler.Step<Object> finish(Object mapped) {
+                    if (observeSuccess) {
+                        if (mapped != null) {
+                            throw new IllegalArgumentException(
+                                    "Future.onSuccess callback must return void");
+                        }
+                        pc = 3;
+                        return OresScheduler.done(sourceValue);
+                    }
+
+                    if (!flatten) {
+                        pc = 3;
+                        return OresScheduler.done(mapped);
+                    }
+
+                    if (!(mapped instanceof OresFuture<?> nested)) {
+                        throw new IllegalArgumentException(
+                                "Future.compose/flatMap callback must return Future<T>");
+                    }
+                    pc = 2;
+                    return OresScheduler.await(nested);
                 }
             });
         }
@@ -9216,12 +9246,27 @@ public final class OresEvalRootNode extends RootNode {
         private Object returnSourceTaskResult(
                 OresFuture<?> future,
                 boolean declaredFuture) {
-            if (declaredFuture
-                    || ActorRuntime.inActorExecution()
-                    || OresScheduler.current() != null) {
+            if (declaredFuture) return future;
+            if (ActorRuntime.inActorExecution() || OresScheduler.current() != null) {
+                IMPLICIT_RESULT.set(future);
                 return future;
             }
             return future.join();
+        }
+
+        /**
+         * Runs a callback for a builtin that needs its value before it returns.
+         * A callable in the callback's tail position runs in place, like one
+         * called anywhere else in a synchronous lambda body.
+         */
+        private Object invokeInPlace(Invokable callback, List<Object> values) {
+            int[] syncDepth = SYNC_LAMBDA_DEPTH.get();
+            syncDepth[0]++;
+            try {
+                return invoke(invokableInvocation(callback, values));
+            } finally {
+                syncDepth[0]--;
+            }
         }
 
         private List<Object> normalizeFunctionArguments(Ast.FunctionDecl fn, List<?> args) {
@@ -11927,12 +11972,14 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     return namedFunctionValue(fn);
                 }
-                if (name.name().equals("sleep")) return (Invokable) args -> {
+                // A declared Future<void>: a caller keeps it as a value, like any
+                // other Future, instead of settling it to its empty payload.
+                if (name.name().equals("sleep")) return new TailCallable(this, args -> {
                     requireOne(args, "sleep");
                     long millis = bytesIndex(args.getFirst(), "sleep milliseconds");
                     if (millis < 0 || millis > 86_400_000L) throw new IllegalArgumentException("sleep milliseconds must be 0..86400000");
                     return context.guestTimers().sleepNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(millis));
-                };
+                }, true, true);
                 if (name.name().equals("to_string")) return (Invokable) args -> {
                     requireOne(args, "to_string");
                     return guestPrimitiveToString(args.getFirst());
@@ -14889,7 +14936,7 @@ public final class OresEvalRootNode extends RootNode {
 
         private Object sumCallback(List<Object> args, String operation, Object... values) {
             requireSumCallback(args, operation);
-            return invoke(invokableInvocation((Invokable) args.getFirst(), List.of(values)));
+            return invokeInPlace((Invokable) args.getFirst(), List.of(values));
         }
 
         private Object unwrapOptionAtDepth(OptionValue option, int depth) {
@@ -15275,7 +15322,7 @@ public final class OresEvalRootNode extends RootNode {
                         throw new IllegalArgumentException("Mutex.with_lock expects a one-argument lambda/function");
                     }
                     return lock.withLock(value -> {
-                        Object result = invoke(invokableInvocation(callback, List.of(value)));
+                        Object result = invokeInPlace(callback, List.of(value));
                         if (result != null) {
                             throw new IllegalArgumentException(
                                     "Mutex.with_lock callback must return void");
@@ -15295,7 +15342,7 @@ public final class OresEvalRootNode extends RootNode {
                             throw new IllegalArgumentException("SharedMutex.recover expects a one-argument lambda/function");
                         }
                         return shared.recover(value -> {
-                            Object result = invoke(invokableInvocation(callback, List.of(value)));
+                            Object result = invokeInPlace(callback, List.of(value));
                             if (result != null) {
                                 throw new IllegalArgumentException(
                                         "SharedMutex.recover callback must return void");
