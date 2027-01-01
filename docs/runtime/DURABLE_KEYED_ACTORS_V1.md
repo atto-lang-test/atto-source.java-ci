@@ -59,6 +59,45 @@ and an owner that was replaced would take the key back.
 drops the message it stopped on. After a host restarts, call `RETRY` for the keys
 that may have unfinished messages; any other key starts with its next message.
 
+## A new version of the code
+
+State that another version saved is converted by the rules of a
+[hot upgrade](../ACTOR_STATE_MIGRATION_BLOCKS_V1.md). If the new version has an
+`upgrade from` block that names exactly the saved fields, the block does it.
+Otherwise every saved field must still exist with the same type, and every new
+one must have a literal. `on_start` does not run again.
+
+A key is converted when it gets its first message on the new version, and the
+result is saved in that message's transaction. So:
+
+- a crash, or a block that fails, leaves the stored state as it was;
+- keys that got no message are unchanged, and the earlier version can still run
+  them;
+- a key that was not used for several releases needs a block for the version that
+  last saved it, not only for the previous one.
+
+To go back, start the earlier version and pass the later one as `newer`. Keys
+that the later version saved are then read through its `downgrade to` block.
+
+A key whose state cannot be converted stops, with the reason, and its data stays
+as it is. The same happens if its next message, accepted by another version, is
+of a type that this version does not receive. `tell` refuses such a message.
+
+Before deploying, `check` lists every state schema in storage with its number of
+actors, and every type of waiting message, and says which of them the new
+version would stop on. It only reads, so the current version can keep running:
+
+```java
+var check = AttoDurableKeyedActorsV1.check(store, tenant, domain, actorType, newVersion, null);
+if (!check.ok()) throw new IllegalStateException("not deployed: " + check);
+```
+
+To check going back, pass the earlier version and the later one as `newer`. The
+check compares schemas and types, not the values of each actor: a block can
+still fail on some of them.
+
+`PostgresDurableActorStore` refuses to save a converted state and does not support `check`.
+
 ## Storage
 
 `SqliteDurableActorStore` keeps everything in one file, in WAL mode with
@@ -78,7 +117,6 @@ been tested with it.
 - State is what a hot-upgrade checkpoint supports: `int`, `bool` and `String`
   fields, whether or not the actor's methods declare `using state.read` or
   `using state.write`.
-- State saved under another state schema stops the key. It is not migrated.
 - Output from `on_start` is refused.
 - Mail an actor sends straight to another actor is neither held back nor saved.
 - A key's actor stays in memory once started.
@@ -87,9 +125,10 @@ been tested with it.
 
 `AttoDurableKeyedActorsGuestTest` runs compiled Atto actors on a real SQLite file:
 restart, order, move, takeover, a replaced owner that commits late, crashes,
-storage failures before and after the commit, and a waiting receive. One test
-kills the owning process with SIGKILL at random moments and checks that every
-accepted message was applied once and in order. Set `-Datto.durable.kills=N` for a
+storage failures before and after the commit, a waiting receive, and upgrades and
+downgrades of saved state. One test kills the owning process with SIGKILL at
+random moments, switches between two versions of the code on the way, and checks
+that every accepted message was applied once and in order. Set `-Datto.durable.kills=N` for a
 longer run and `-Datto.durable.seed=N` to repeat its timing choices.
 
 SIGKILL does not show what a power loss would do.
