@@ -93,6 +93,14 @@ public final class TenantVmHost implements AutoCloseable {
         cleanable.clean();
     }
 
+    TenantVmCore core() {
+        return core;
+    }
+    TenantVmCore.Handle open() {
+        checkOpen();
+        return handle;
+    }
+
     private void checkOpen() {
         if (closed.get()) throw new IllegalStateException("the host is closed");
     }
