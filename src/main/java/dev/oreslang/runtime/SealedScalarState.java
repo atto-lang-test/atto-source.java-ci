@@ -20,14 +20,40 @@ public final class SealedScalarState implements AutoCloseable {
     private final Ast.ClassDecl actor;
     private final SealedActorStateRegion region;
 
-    private SealedScalarState(Ast.ClassDecl actor) {
-        validateActor(actor);
+    private SealedScalarState(Ast.ClassDecl actor, SealedActorStateRegion region) {
         this.actor = actor;
-        this.region = SealedActorStateRegion.allocateFromSealedDeclaration(actor);
+        this.region = region;
     }
 
     public static SealedScalarState allocate(Ast.ClassDecl actor) {
-        return new SealedScalarState(actor);
+        validateActor(actor);
+        return new SealedScalarState(actor, SealedActorStateRegion.allocateFromSealedDeclaration(actor));
+    }
+
+    /** State carried into {@code actor} by a hot upgrade or read back from a saved copy. */
+    public static SealedScalarState restore(
+            Ast.ClassDecl actor, ActorRuntime.ActorContext<?> context, Map<String, Object> values) {
+        validateActor(actor);
+        return new SealedScalarState(actor, SealedActorStateRegion.restoreFromSealedDeclaration(actor, context, values));
+    }
+
+    /**
+     * Every field's value, in declaration order, read under one loan. Like a
+     * guard it needs the owning actor's turn, and it fails while a write is open.
+     */
+    public Map<String, Object> values() {
+        return region.read(view -> {
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (var field : actor.sealedStateFields()) {
+                values.put(field.name(), switch (normalize(field.type().name())) {
+                    case "int" -> view.readInt(field.name());
+                    case "bool" -> view.readBool(field.name());
+                    case "String" -> view.readString(field.name());
+                    default -> throw denied("unknown scalar slot");
+                });
+            }
+            return values;
+        });
     }
     SealedActorStateRegion region() { return region; }
     public void sealOnStop() { region.sealOnStop(); }
