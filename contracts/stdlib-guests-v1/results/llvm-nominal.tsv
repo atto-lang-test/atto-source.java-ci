@@ -27,7 +27,7 @@ alloc/reactive	pass		a8eb923e60467156	6aebdaf176dd1ccf
 alloc/region	pass		57d16911373c3f97	fde1ba4053b04d60
 alloc/result_with	rejected	E_NOMINAL_SOURCE: expected identifier, found fnc	4a5face893290291	c5c6f5bbb820f1e6
 alloc/secure	pass		e6e767c225fbe313	4500aac09f437909
-alloc/set	pass		97d852ee02d36d16	0a2f9032216b5a73
+alloc/set	pass		b2732908cff80319	0a2f9032216b5a73
 alloc/slab	pass		17586f5bce615d94	479375ee2e202578
 alloc/small_ascii_builder	pass		5ba06223ebc14ebe	e19e70d982e01712
 alloc/stats	pass		ed6e43c08225411b	07d6c184a04be571
@@ -36,7 +36,7 @@ alloc/task	pass		4edfc9d313a5a953	6bb52d6f9dd309fd
 alloc/text_convert	pass		584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	pass		18fa78c0f6cb0a90	f32aa76af764d16f
 alloc/vec	pass		952292521875da97	66c806ba9ed7abb7
-alloc/weak	pass		363011c8c5edb609	1cf087f17df4733f
+alloc/weak	pass		18fc5a404617096c	1cf087f17df4733f
 core/arena_plan	pass		b45b6b17b04ba081	00f5b62bb67ba3a0
 core/ascii	pass		fe83b6df871f7b1b	234456582ac6434e
 core/atomic	pass		61b2d95f840d4917	88f52974c0979573
