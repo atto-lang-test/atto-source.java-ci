@@ -36,6 +36,13 @@ final class InlineTaskTerminalReturnTest {
             for (Path guest : guests) {
                 // Checked as the launcher checks a file: "} fi" is a warning there.
                 String text = Files.readString(guest);
+                if (guest.endsWith("inline-ternary-writeback.atto")) {
+                    // Its tasks assign a variable inside a value conditional (atto-spec, chapter 27).
+                    var effect = assertThrows(IllegalArgumentException.class,
+                            () -> OresCompiler.parseAndTypeCheck(text));
+                    assertTrue(effect.getMessage().contains("E_IF_EFFECT"), effect::getMessage);
+                    continue;
+                }
                 OresCompiler.parseAndTypeCheck(text);
                 assertEquals(42L, execute(text), guest.toString());
             }
