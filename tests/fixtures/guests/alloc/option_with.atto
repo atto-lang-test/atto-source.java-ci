@@ -38,7 +38,7 @@ pub fnc main(): int {
   if option_with.unwrap_or<int>(option_with.flatten<int>(Some(Some(6))), 0) != 6 do return 18; fi
   if option_with.unwrap_or<int>(option_with.flatten<int>(Some(None)), 1) != 1 do return 19; fi
   match option_with.transpose<int, int>(Some(Ok(8))) over
-    on Ok(inner) -> { if option_with.unwrap_or<int>(inner, 0) != 8 do return 20; fi }
+    on Ok(inner) -> { if option_with.unwrap_or<int>(take! inner, 0) != 8 do return 20; fi }
     on Err(code) -> { return 21; }
   end
   match option_with.transpose<int, int>(Some(Err(9))) over
@@ -46,7 +46,7 @@ pub fnc main(): int {
     on Err(code) -> { if code != 9 do return 23; fi }
   end
   match option_with.transpose<int, int>(None) over
-    on Ok(inner) -> { if option_with.unwrap_or<int>(inner, 3) != 3 do return 24; fi }
+    on Ok(inner) -> { if option_with.unwrap_or<int>(take! inner, 3) != 3 do return 24; fi }
     on Err(code) -> { return 25; }
   end
   return 42;
