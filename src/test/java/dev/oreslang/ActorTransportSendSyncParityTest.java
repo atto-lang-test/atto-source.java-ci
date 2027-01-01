@@ -132,7 +132,7 @@ final class ActorTransportSendSyncParityTest {
     }
 
     @Test
-    void taskSendDoesNotGrantActorTransport() throws Exception {
+    void taskMayCopyAnActorReferenceButAnActorMayNotReceiveAChannel() throws Exception {
         var constructor = TypeChecker.class.getDeclaredConstructor();
         constructor.setAccessible(true);
         var checker = constructor.newInstance();
@@ -144,11 +144,10 @@ final class ActorTransportSendSyncParityTest {
         assertDoesNotThrow(() -> validate.invoke(checker, channel, false, "task"));
         var ref = new dev.oreslang.types.Types.Named("ActorRef",
                 java.util.List.of(new dev.oreslang.types.Types.Named("Endpoint", java.util.List.of())));
-        for (var denied : java.util.List.of(ref,
+        // TypeAutoTraits lets a task copy an ActorRef, so a channel of them is task-safe too.
+        for (var allowed : java.util.List.of(ref,
                 new dev.oreslang.types.Types.Named("Channel", java.util.List.of(ref)))) {
-            var error = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> validate.invoke(checker, denied, false, "task"));
-            assertInstanceOf(IllegalArgumentException.class, error.getCause());
+            assertDoesNotThrow(() -> validate.invoke(checker, allowed, false, "task"));
         }
         assertThrows(IllegalArgumentException.class, () -> TypeChecker.check(Parser.parse("""
                 actor fnc bad(Channel<int> handle): void { return; }
