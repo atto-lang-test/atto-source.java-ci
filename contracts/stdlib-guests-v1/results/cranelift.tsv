@@ -1,4 +1,4 @@
-# compiler revision: ad10ccaca6b596b6395a28ae4da25cdd8d3a60c4
+# compiler revision: 2a539d65cb8c0dd92e84c6c3d8d582f2b7b2f190
 unit	status	detail	source	guest
 actor/actor_heap	pass		8902724ee75be758	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -13,7 +13,7 @@ alloc/bounds	pass		ce7c526c96187170	85b75c556c38a1d1
 alloc/box	pass		a6445627d6e5deb4	5f999c6c88a2717c
 alloc/byte_array	pass		046ce166ee93059f	1b34f323f0622c0e
 alloc/byte_region	pass		d9413f16d05b4a50	985d4672e1b3b6b2
-alloc/callable	rejected	orescranelift: E_NOMINAL_SOURCE: E_CAPTURE: a function value can keep only int, double and bool values that never change, and inner is not one; for a let bindin	e57ca6c17ae893d5	d8e90d89d47f8101
+alloc/callable	rejected	orescranelift: E_NOMINAL_SOURCE: E_CAPTURE: a function value can keep only int, double and bool values that never change, and inner is not one; for a let bindin	19b1816d97b431ce	b448f6eeb1cb9c92
 alloc/dense_index	pass		2d0aa78fa96add50	f34fad4ef1c5f039
 alloc/deque	pass		0b710449d0caafaa	bc807940dbbfce69
 alloc/drop	pass		aca493b502a1b26f	a64b85317a31575e
@@ -41,6 +41,7 @@ alloc/small_ascii_builder	pass		5ba06223ebc14ebe	e19e70d982e01712
 alloc/stats	pass		ed6e43c08225411b	07d6c184a04be571
 alloc/string	pass		c97976053f6393dc	9d8dfa106fbce942
 alloc/string_builder	pass		9ec6a5f95eb6f822	efb3732a90b621ec
+alloc/string_methods	rejected	orescranelift: E_NOMINAL_SOURCE: expected routine, found extension (token 1)	a2abe20b297a29c3	a2df2a87719266dc
 alloc/task	pass		4edfc9d313a5a953	6bb52d6f9dd309fd
 alloc/text_convert	pass		584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	pass		18fa78c0f6cb0a90	f32aa76af764d16f
@@ -78,22 +79,24 @@ core/incremental/preflight	pass		ea4ecb29fc5d0086	75589f4b603c9c95
 core/incremental/single_key_transaction	pass		39aaca4b278fecda	bd1d92d63cddc0f6
 core/incremental_scalar	pass		2a1259726abc7300	6c224f6a83b76f05
 core/index_bounds	pass		78cb50ae2bb52e34	7ac296aa829d535f
+core/int_methods	rejected	orescranelift: E_NOMINAL_SOURCE: expected routine, found extension (token 1)	29f1ad87effd894d	d46445af712307ef
 core/integer	pass		60e0235e2bad9da6	943f6546b7218638
 core/io	pass		4bac57efd16e3911	84b09fab93fa3876
 core/iter	pass		d8cb2cf2e4fc19d8	7c1af4f13c9c7e20
 core/math	pass		89d4f17b54183cf5	00a2dcdecd6de2cc
 core/measure	pass		103739578d68604d	cf965f373d98de2f
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
-core/net/tcp_policy	pass		fbb6bef8bd582456	7551c5f6584dd371
+core/net/tcp_policy	pass		359eca9cc99f616f	7551c5f6584dd371
 core/net/udp	pass		f0f8494967855c0c	ef177701de51e539
 core/num	pass		0a1bbbeb98b7e2cb	63c89852758b68c4
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
 core/ordering	pass		612fd8fe9c5edad0	38fe58df22a2b565
 core/perf_ids	pass		059e0fdd2c874f44	dbd914f55c74e444
-core/perf_policy	pass		9179c0affdfcb2b3	b976285cdb4ffa8f
+core/perf_policy	pass		3f8d00127716a91f	b976285cdb4ffa8f
 core/policy/arena_limits	pass		476fac938c9e59d4	d7deba6c440a245a
 core/policy/mem	pass		20d7795a59457437	ba15c80d88240f34
 core/policy/sync	pass		9481d47e71dd8bf0	b6ff47bcaee0a1b8
+core/policy/telemetry	pass		05d455c0d639e251	072f7117525b907b
 core/process_policy	pass		d7aae6bdfae9d4f2	3e09596b97ea48ba
 core/ptr	pass		a644acad62cf9a10	a761b337b67b8497
 core/quic	pass		8ef4c72a2e383ffa	5621841fc2f74713
@@ -148,17 +151,17 @@ std/metrics	pass		91bafbc51405372a	1856f5595643aba3
 std/net/http3_frames	pass		ebf2e915bc602f49	a61457bc7e62a607
 std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
-std/observable	rejected	orescranelift: E_NOMINAL_SOURCE: expected identifier, found ,	ecb3e4587461f8bb	f3f47180514ddf61
+std/observable	rejected	orescranelift: E_NOMINAL_SOURCE: expected ), found fnc (token 15)	6e6ecbc4a579f3a9	15b0f4186d96a7fe
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	pass		8d3179b9ece46b4b	c4f528d47c45d760
 std/policy/io	pass		c482d27492793b73	15a9ef1f3fbaa980
 std/reactive	pass		9f22e07d721b4b72	0a6fe048a12e599a
 std/reflect	pass		f5b19228d541547a	37c12b81bc5cba78
-std/stream	rejected	orescranelift: E_NOMINAL_SOURCE: expected ), found readch (token 533)	5596d8848a7fe985	b106a26e492b7524
+std/stream	rejected	orescranelift: E_NOMINAL_SOURCE: expected ), found fnc (token 79)	db882753baada1a8	e2f7a2a54696d552
 std/string_builder	pass		e3f38191f6fc9ac8	0b61d0dc854e9f4e
 std/test_assert	pass		cbe9c5e91053c17b	de8d3de1d5891f7f
 std/thread	pass		076b13b3f7fb4a8b	e4f04602646aaba5
 std/time	pass		8720cf98a5d2d216	b60ce5253aa9ba99
-std/timer	rejected	orescranelift: E_NOMINAL_SOURCE: expected <, found { (token 57)	39798b661cd257d5	3779f25e0b03fd85
+std/timer	rejected	orescranelift: E_NOMINAL_SOURCE: expected <, found { (token 57)	b7a9ff9dee16917d	b6ccbaf756ca41d1
 std/zorde	pass		778ff48576cfd63c	02c6683437c43fd8

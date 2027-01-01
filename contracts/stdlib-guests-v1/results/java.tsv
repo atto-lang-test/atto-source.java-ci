@@ -1,4 +1,4 @@
-# compiler revision: 881e33bb971f0a18861961725de56c50edd8c162
+# compiler revision: 428a8f01fe8e2b82440fafdf1a25e634cdeb9240
 unit	status	detail	source	guest
 actor/actor_heap	pass		8902724ee75be758	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
@@ -86,16 +86,17 @@ core/iter	pass		d8cb2cf2e4fc19d8	7c1af4f13c9c7e20
 core/math	pass		89d4f17b54183cf5	00a2dcdecd6de2cc
 core/measure	rejected	main.atto:3:1: error: expected module, class, enum, interface, trait, type, fnc, or routine after 'define'	103739578d68604d	cf965f373d98de2f
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
-core/net/tcp_policy	pass		fbb6bef8bd582456	7551c5f6584dd371
+core/net/tcp_policy	pass		359eca9cc99f616f	7551c5f6584dd371
 core/net/udp	pass		f0f8494967855c0c	ef177701de51e539
 core/num	pass		0a1bbbeb98b7e2cb	63c89852758b68c4
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
 core/ordering	pass		612fd8fe9c5edad0	38fe58df22a2b565
 core/perf_ids	pass		059e0fdd2c874f44	dbd914f55c74e444
-core/perf_policy	pass		9179c0affdfcb2b3	b976285cdb4ffa8f
+core/perf_policy	pass		3f8d00127716a91f	b976285cdb4ffa8f
 core/policy/arena_limits	pass		476fac938c9e59d4	d7deba6c440a245a
 core/policy/mem	pass		20d7795a59457437	ba15c80d88240f34
 core/policy/sync	pass		9481d47e71dd8bf0	b6ff47bcaee0a1b8
+core/policy/telemetry	pass		05d455c0d639e251	072f7117525b907b
 core/process_policy	pass		d7aae6bdfae9d4f2	3e09596b97ea48ba
 core/ptr	pass		a644acad62cf9a10	a761b337b67b8497
 core/quic	pass		8ef4c72a2e383ffa	5621841fc2f74713
