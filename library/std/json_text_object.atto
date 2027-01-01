@@ -179,8 +179,8 @@ define pub module json_text_object as
         output.add(117);
         output.add(48);
         output.add(48);
-        output.add(hex_char(scalar / 16));
-        output.add(hex_char(scalar - (scalar / 16) * 16));
+        output.add(hex_char(Integer.div_trunc(scalar, 16)));
+        output.add(hex_char(scalar - Integer.div_trunc(scalar, 16) * 16));
       else
         output.add(scalar);
       fi
