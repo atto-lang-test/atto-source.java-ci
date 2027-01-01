@@ -1073,7 +1073,7 @@ public final class OwnershipChecker {
     private void computeImplicitBorrowParams() {
         implicitBorrowParams = new IdentityHashMap<>();
         implicitBorrowDeclared = new IdentityHashMap<>();
-        arrayForwards.clear();
+        readForwards.clear();
         List<Map.Entry<Ast.Param, List<Ast.Stmt>>> candidates = new ArrayList<>();
         for (Ast.ModuleDecl module : checkedProgram.modules()) {
             for (Ast.Decl declaration : module.declarations()) {
@@ -1111,7 +1111,7 @@ public final class OwnershipChecker {
                 if (implicitBorrowParams.containsKey(param)
                         && (passesToOwnedFormal(candidate.getValue(), param.name())
                                 || !implicitBorrowParams.keySet().containsAll(
-                                        arrayForwards.getOrDefault(param, Set.of())))) {
+                                        readForwards.getOrDefault(param, Set.of())))) {
                     implicitBorrowParams.remove(param);
                     changed = true;
                 }
@@ -1185,7 +1185,8 @@ public final class OwnershipChecker {
                     Ast.TypeRef type = formal.type();
                     if (type != null && !type.isBorrow() && !formal.structural()
                             && (findClass(type.name()) != null && !isCopyType(type)
-                                    || findInterface(type.name()) != null)
+                                    || findInterface(type.name()) != null
+                                    || isFrozenSharedType(type))
                             && !implicitBorrowParams.containsKey(formal)) return true;
                 }
             }
@@ -1227,19 +1228,33 @@ public final class OwnershipChecker {
                     new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
             return;
         }
-        if (!type.arguments().isEmpty() || type.isRecordType() || type.isUnion()
-                || type.isTupleType() || type.inferArguments()) return;
-        Ast.ClassDecl klass = findClass(type.name());
-        Ast.InterfaceDecl iface = klass == null ? findInterface(type.name()) : null;
-        if (iface != null ? iface.moduleContract()
-                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type)) return;
+        // Shared<T> is one owner of a frozen value. Reading it needs no new owner.
+        boolean shared = isFrozenSharedType(type);
+        if (!shared && (type.isRecordType() || type.isUnion()
+                || type.isTupleType() || type.inferArguments())) return;
+        Ast.ClassDecl klass = shared ? null : findClass(type.name());
+        Ast.InterfaceDecl iface = shared || klass != null ? null : findInterface(type.name());
+        if (!shared && (iface != null ? iface.moduleContract()
+                : klass == null || klass.actorKind() != Ast.ActorKind.NONE || isCopyType(type))) return;
         // A loan cannot be held across a suspension point: a body that awaits,
         // selects or performs channel I/O keeps its formals owned.
         if (containsSuspension(body)) return;
         // A body that explicitly takes ownership (take!/rt take, return, store,
         // destructure, aggregate element) declares an owned formal.
         if (consumesName(body, param.name())) return;
-        boolean mutable = mutatesThrough(body, param.name(), klass, new HashSet<>());
+        boolean mutable = !shared && mutatesThrough(body, param.name(), klass, new HashSet<>());
+        // Writing through a plain generic formal is refused later (E_MUTABILITY): the
+        // spec wants it marked mut. Do not turn it into an exclusive loan here.
+        if (mutable && !type.arguments().isEmpty()) return;
+        // Other plain generic formals are loans only when every use is a known
+        // read. Anything else, such as a capture, keeps the owned formal.
+        if (!type.arguments().isEmpty()) {
+            Ast.ClassDecl viewed = shared ? findClass(type.arguments().getFirst().name()) : klass;
+            Set<Ast.Param> forwards = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            if (!onlyReads(body, param.name(), (member, called) -> called || isCopyField(viewed, member),
+                    false, forwards)) return;
+            if (!forwards.isEmpty()) readForwards.put(param, forwards);
+        }
         // Keyed by declaration identity; see effectiveParam for re-created Params.
         implicitBorrowParams.put(param,
                 new Ast.Param(Ast.TypeRef.borrowed(type, mutable), param.name(), false, false));
@@ -1252,17 +1267,17 @@ public final class OwnershipChecker {
                 && findClass("Array") == null
                 && isCopyType(type.arguments().getFirst())
                 && !containsSuspension(body)
-                && onlyReadsArray(body, param.name(), false, forwards);
-        if (reads && !forwards.isEmpty()) arrayForwards.put(param, forwards);
+                && onlyReads(body, param.name(), OwnershipChecker::isArrayRead, false, forwards);
+        if (reads && !forwards.isEmpty()) readForwards.put(param, forwards);
         return reads;
     }
 
     /**
-     * Unmarked Array formals that receive a read-only Array formal by name. The
+     * Unmarked formals that receive a read-only Array or generic formal by name. The
      * loan holds only while each of them is a loan too, so the fixed point in
      * computeImplicitBorrowParams withdraws it when one turns out to be owned.
      */
-    private final Map<Ast.Param, Set<Ast.Param>> arrayForwards = new IdentityHashMap<>();
+    private final Map<Ast.Param, Set<Ast.Param>> readForwards = new IdentityHashMap<>();
 
     /** The function that a call by name reaches, when argument i is exactly formal i; else null. */
     private Ast.FunctionDecl directCallee(Ast.CallExpr call) {
@@ -1285,56 +1300,73 @@ public final class OwnershipChecker {
         Ast.Param formal = fn.parameters().get(index);
         if (formal.consuming() || formal.mutable() || formal.structural() || formal.type() == null) return false;
         if (formal.type().isBorrow()) return !formal.type().mutableBorrow();
-        if (!formal.type().name().equals("Array")) return false;
-        forwards.add(formal);
+        forwards.add(formal); // withdrawn by the fixed point unless this is a loan too
         return true;
     }
 
+    private static boolean isArrayRead(Ast.MemberExpr member, boolean called) {
+        return called ? member.member().equals("get") || member.member().equals("get_copy")
+                : member.member().equals("size");
+    }
+
+    /** True for a field whose declared type is Copy. A field of type T is not known to be. */
+    private boolean isCopyField(Ast.ClassDecl klass, Ast.MemberExpr member) {
+        return klass != null && klass.fields().stream()
+                .anyMatch(field -> field.name().equals(member.member()) && isCopyType(field.type()));
+    }
+
     /**
-     * True when every mention of {@code name} is {@code name.size} or
-     * {@code name.get(...)}, {@code name.get_copy(...)} or a direct loan at a
+     * True when every mention of {@code name} is a member that {@code reads}
+     * accepts (its flag says whether the member is called) or a direct loan at a
      * call outside a lambda, written out or by bare name (see lendsTo). The body
      * checker still validates the destination. This is an allow-list: a move, write, capture, alias or unrecognised node shape answers false.
      */
-    private boolean onlyReadsArray(
-            Object node, String name, boolean inLambda, Set<Ast.Param> forwards) {
+    private boolean onlyReads(Object node, String name,
+            java.util.function.BiPredicate<Ast.MemberExpr, Boolean> reads,
+            boolean inLambda, Set<Ast.Param> forwards) {
         if (node == null || node instanceof Number || node instanceof Boolean
                 || node instanceof Character || node instanceof Enum<?>) return true;
         // The implicit `arguments` tuple is another path to every formal.
         if (node instanceof String text) return !text.equals(name) && !text.equals("arguments");
         if (node instanceof java.util.Collection<?> items) {
-            for (Object item : items) if (!onlyReadsArray(item, name, inLambda, forwards)) return false;
+            for (Object item : items) if (!onlyReads(item, name, reads, inLambda, forwards)) return false;
             return true;
         }
         if (!inLambda && node instanceof Ast.MemberExpr member
-                && isName(member.receiver(), name) && member.member().equals("size")) return true;
+                && isName(member.receiver(), name) && reads.test(member, false)) return true;
         if (!inLambda && node instanceof Ast.CallExpr call
                 && call.callee() instanceof Ast.MemberExpr member
                 && isName(member.receiver(), name)
-                && (member.member().equals("get") || member.member().equals("get_copy"))) {
-            return onlyReadsArray(call.arguments(), name, false, forwards);
+                && reads.test(member, true)) {
+            return onlyReads(call.arguments(), name, reads, false, forwards);
         }
         if (!inLambda && node instanceof Ast.CallExpr call) {
-            if (!onlyReadsArray(call.callee(), name, false, forwards)) return false;
+            if (!onlyReads(call.callee(), name, reads, false, forwards)) return false;
             Ast.FunctionDecl callee = directCallee(call);
             for (int i = 0; i < call.arguments().size(); i++) {
                 Ast.Expr argument = call.arguments().get(i);
                 if (isName(argument, name) && lendsTo(callee, i, forwards)) continue;
                 if (argument instanceof Ast.RuntimeCallExpr loan && loan.operation().equals("borrow")
                         && loan.arguments().size() == 1 && isName(loan.arguments().getFirst(), name)) continue;
-                if (!onlyReadsArray(argument, name, false, forwards)) return false;
+                if (!onlyReads(argument, name, reads, false, forwards)) return false;
             }
             return true;
+        }
+        // Comparing owners reads them.
+        if (!inLambda && node instanceof Ast.BinaryExpr compared
+                && Set.of("is", "==", "!=", "eq", "neq").contains(compared.operator())) {
+            return (isName(compared.left(), name) || onlyReads(compared.left(), name, reads, false, forwards))
+                    && (isName(compared.right(), name) || onlyReads(compared.right(), name, reads, false, forwards));
         }
         if (node instanceof Ast.AssignExpr assign && assign.target() instanceof Ast.MemberExpr target
                 && isName(target.receiver(), name)) return false;
         // A field may share the formal's name (self.items inside a constructor).
-        if (node instanceof Ast.MemberExpr member) return onlyReadsArray(member.receiver(), name, inLambda, forwards);
+        if (node instanceof Ast.MemberExpr member) return onlyReads(member.receiver(), name, reads, inLambda, forwards);
         if (!(node instanceof Record record)) return false;
         boolean nested = inLambda || node instanceof Ast.LambdaExpr;
         for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
             try {
-                if (!onlyReadsArray(component.getAccessor().invoke(record), name, nested, forwards)) return false;
+                if (!onlyReads(component.getAccessor().invoke(record), name, reads, nested, forwards)) return false;
             } catch (ReflectiveOperationException ignored) {
                 return false;
             }
@@ -6224,7 +6256,7 @@ public final class OwnershipChecker {
         // Constructors are not in the fixed point, so check what they forward to here.
         if (implicitBorrowParams == null) computeImplicitBorrowParams();
         if (!implicitBorrowParams.keySet().containsAll(
-                arrayForwards.getOrDefault(formal, Set.of()))) return null;
+                readForwards.getOrDefault(formal, Set.of()))) return null;
         for (Ast.Expr at = path; !(at instanceof Ast.NameExpr); at = ((Ast.MemberExpr) at).receiver()) {
             if (!(at instanceof Ast.MemberExpr)) return null;
         }
