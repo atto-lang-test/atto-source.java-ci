@@ -166,3 +166,8 @@ ret-live rejects E_BORROW
 try-after runs 42
 arm-expire rejects E_BORROW
 loop-over rejects E_BORROW
+operator-chain runs 42
+operator-bool runs 42
+operator-string runs 42
+operator-sized runs 42
+ternary-owner rejects E_BORROW

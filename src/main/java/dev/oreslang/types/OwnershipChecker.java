@@ -3191,6 +3191,23 @@ public final class OwnershipChecker {
         return borrowPlace(source, scope);
     }
 
+    private static final Set<String> VALUE_OPERATORS = Set.of("+", "-", "*", "/", "%",
+            "<", "<=", ">", ">=", "==", "!=", "eq", "neq", "&&", "||", "!", "~");
+
+    /**
+     * A result of these operators is a number, bool or string: TypeChecker
+     * admits nothing else. This pass does not always know which one.
+     */
+    private boolean operatorValue(Ast.Expr expr, Scope scope) {
+        if (arrowOperand(expr) instanceof Ast.Expr source) expr = source;
+        if (expr instanceof Ast.NameExpr name) {
+            VarState state = scope.lookup(name.name());
+            return state != null && state.kind == ValueKind.COPY && state.operatorValue;
+        }
+        if (expr instanceof Ast.UnaryExpr unary) return VALUE_OPERATORS.contains(unary.operator());
+        return expr instanceof Ast.BinaryExpr binary && VALUE_OPERATORS.contains(binary.valueOperator());
+    }
+
     private boolean isStringName(Ast.TypeRef type) {
         return type != null && Set.of("string", "String").contains(type.name())
                 && !hasLocalTypeAliasNamed(type.name()) && findClass(type.name()) == null;
@@ -3552,6 +3569,7 @@ public final class OwnershipChecker {
         state.borrowSource = value.borrowSource;
         state.borrowLease = value.borrowLease;
         state.inferredFieldView = inferredFieldView;
+        state.operatorValue = storedKind == ValueKind.COPY && operatorValue(binding.initializer(), scope);
         // Only a checked, live lease can survive a call in the report.
         if (borrowReportResultLoans != null && inferredFieldView && state.borrowLease
                 && state.kind == ValueKind.IMM_BORROW && !state.rebindable
@@ -4148,7 +4166,8 @@ public final class OwnershipChecker {
                     }
                     ValueInfo copied = null;
                     if (source.kind == ValueKind.COPY) {
-                        if (isCopyType(source.type)) {
+                        if (isCopyType(source.type)
+                                || runtime.operation().equals("$binding_transfer") && operatorValue(argument, scope)) {
                             copied = source;
                         } else {
                             Ast.TypeRef proven = provenComputedCopyType(argument, scope, 0);
@@ -12292,6 +12311,8 @@ public final class OwnershipChecker {
         private boolean borrowLease;
         /** The type this binding owns again once its {@code <-} loan ends. */
         private Ast.TypeRef arrowOwnedType;
+        /** Holds the result of an operator, so a value even when {@code type} is unknown. */
+        private boolean operatorValue;
         private boolean inferredFieldView;
         /** Only set for a checked direct non-rebindable capture-free void callback binding. */
         private boolean captureFreeCallbackSignature;
