@@ -6777,7 +6777,7 @@ public final class TypeChecker {
                 if (receiver instanceof Named typedFuture
                         && typedFuture.name().equals("Future")
                         && typedFuture.arguments().size() == 1
-                        && Set.of("map", "compose", "flatMap", "flat_map", "onSuccess")
+                        && Set.of("map", "compose", "flatMap", "flat_map", "on_success")
                                 .contains(member.member())) {
                     String operation = "Future." + member.member();
                     if (call.typeArgumentsPresent()) {
@@ -6792,7 +6792,7 @@ public final class TypeChecker {
                     Type element = typedFuture.arguments().getFirst();
                     Ast.Expr callbackArgument = call.arguments().getFirst();
                     Type callbackType;
-                    if (member.member().equals("onSuccess")
+                    if (member.member().equals("on_success")
                             && callbackArgument instanceof Ast.LambdaExpr lambda) {
                         // Multi-statement observer callbacks are valid, but
                         // they must statically return void, never a payload.
@@ -6814,10 +6814,10 @@ public final class TypeChecker {
                     requireAssignable(callback.parameters().getFirst(), element,
                             operation + " callback input");
                     Type mapped = callback.result();
-                    if (member.member().equals("onSuccess")) {
+                    if (member.member().equals("on_success")) {
                         if (mapped != Primitive.VOID) {
                             throw new IllegalArgumentException(
-                                    "Future.onSuccess callback must return void");
+                                    "Future.on_success callback must return void");
                         }
                         return typedFuture;
                     }
@@ -13491,7 +13491,7 @@ public final class TypeChecker {
             case "compose", "flatMap", "flat_map" -> new Function(
                     List.of(new Function(List.of(element), unknownFuture)),
                     unknownFuture);
-            case "onSuccess" -> new Function(
+            case "on_success" -> new Function(
                     List.of(new Function(List.of(element), Primitive.VOID)),
                     named);
             // Task-handle members. Valid only on a Future produced by a
