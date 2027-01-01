@@ -1643,6 +1643,36 @@ public final class ActorRuntime implements AutoCloseable {
             settleReconciliation(attempt, false);
         }
 
+        /**
+         * Settle STOP using runtime-owned evidence that the exact failed leaf
+         * incarnation has already physically retired. Does not initiate STOP,
+         * certify a subtree, or attest external resources. The retained ActorRef
+         * is authority; a notice/address alone is not. Failed guest turns are
+         * allowed, but recorded cleanup failures prevent this proof.
+         */
+        public void confirmRetiredLeafStop(RootControlEffectAttempt attempt, ActorRef<?> target) {
+            requireSupervisorContext("confirm retired leaf STOP");
+            requireCallerRuntimeAffinity("confirm retired leaf STOP");
+            requireBlockingHostContext("confirm retired leaf STOP");
+            Objects.requireNonNull(attempt, "attempt");
+            Objects.requireNonNull(target, "target");
+            if (attempt.kind() != RootControlEffectKind.STOP
+                    || !target.ownedBy(ActorRuntime.this)
+                    || target.terminalFailureNotice.get() != notice
+                    || target.generation() != notice.generation()
+                    || !target.id().equals(notice.actor())) {
+                throw new IllegalArgumentException("STOP proof does not match failure incarnation");
+            }
+            if (target.retirementBarrier.getCount() != 0
+                    || !target.physicalLeafRetirementComplete
+                    || target.cleanupFailureRecorded.get()) {
+                throw new IllegalStateException("no qualified physical leaf retirement");
+            }
+            // Lane validates the active observation AND original invocation
+            // identities atomically; stale settlement cannot consume another.
+            settleReconciliation(attempt, true);
+        }
+
         private void settleReconciliation(RootControlEffectAttempt attempt, boolean applied) {
             if (!settled.compareAndSet(false, true)) {
                 throw new IllegalStateException("root CONTROL lease already settled");
@@ -5044,6 +5074,9 @@ public final class ActorRuntime implements AutoCloseable {
         private volatile boolean releasedForRestart;
         // Conservative host-only one-shot acknowledgement. Never inferred from done().
         private final AtomicBoolean cleanRetirementAvailable = new AtomicBoolean();
+        // Failed turns can retire physically; failed cleanup must not mint proof.
+        private final AtomicBoolean cleanupFailureRecorded = new AtomicBoolean();
+        private volatile boolean physicalLeafRetirementComplete;
         private volatile ActorOutputStream<Object> outputStream;
 
         private ActorRef(ActorId id, ActorKind kind, long generation) {
@@ -8598,11 +8631,13 @@ public final class ActorRuntime implements AutoCloseable {
                                 }
                                 cell.managedByGroup.set(inheritedId);
                                 inherited.managedWorkers.put(id, ref);
+                                parent.everAdmittedChild = true;
                                 parent.children.add(cell);
                                 linkedToParent = true;
                                 actors.put(id, cell);
                             }
                         } else {
+                            parent.everAdmittedChild = true;
                             parent.children.add(cell);
                             linkedToParent = true;
                             actors.put(id, cell);
@@ -12090,6 +12125,8 @@ public final class ActorRuntime implements AutoCloseable {
         private boolean finalizationPublished;
         private boolean finalizationDeferred;
         private ActorOwnedGuestState retiringState;
+        // Guarded by lifecycleLock. Even rolled-back admission excludes leaf proof.
+        private boolean everAdmittedChild;
         private volatile ActorTurnWatchdog.Lease watchdogLease;
         private long turnStartedWallNanos;
         private long turnStartedCpuNanos = -1L;
@@ -13269,7 +13306,10 @@ public final class ActorRuntime implements AutoCloseable {
                 // Off the actor's turn: its heap closes below and frees the cells.
                 try { sealedState.closeWithHeap(); }
                 catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
-                catch (Throwable failure) { recordFinalizationFailure(failure); }
+                catch (Throwable failure) {
+                    virtualPhysicalCleanupComplete = false;
+                    recordFinalizationFailure(failure);
+                }
             }
             // Output observers, like ready/done, see the snapshot (#1223).
             mintTerminalNoticeIfAbsent();
@@ -13394,8 +13434,17 @@ public final class ActorRuntime implements AutoCloseable {
             // Publish only on the conservative all-success path, before the
             // latch opens. Claimers must observe the latch, so done callbacks
             // and concurrent host observers cannot claim early.
-            if (virtualPhysicalCleanupComplete && actorAndGroupDeregistered
-                    && parentReleased && ref.terminationCause.get() == null) {
+            boolean cleanupSucceeded = virtualPhysicalCleanupComplete
+                    && actorAndGroupDeregistered && parentReleased
+                    && !sourceStopCleanupAborted && !ref.cleanupFailureRecorded.get();
+            // Leaf-only until descendant retirement and external fences have
+            // their own qualified receipts. HOST_FATAL is not qualified.
+            ActorFailureNotice failureNotice = ref.terminalFailureNotice.get();
+            if (cleanupSucceeded && !everAdmittedChild && failureNotice != null
+                    && failureNotice.failureKind() != ActorFailureKind.HOST_FATAL) {
+                ref.physicalLeafRetirementComplete = true;
+            }
+            if (cleanupSucceeded && ref.terminationCause.get() == null) {
                 ref.cleanRetirementAvailable.set(true);
             }
             synchronized (runtimeLifecycleLock) {
@@ -14455,6 +14504,7 @@ public final class ActorRuntime implements AutoCloseable {
 
         private void recordFinalizationFailure(Throwable failure) {
             finalizationFailed = true;
+            ref.cleanupFailureRecorded.set(true);
             Throwable original = ref.terminationCause.get();
             if (original == null && ref.terminationCause.compareAndSet(null, failure)) return;
             original = ref.terminationCause.get();
