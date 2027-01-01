@@ -612,13 +612,15 @@ final class EventSourcedActorV1Test {
             var busy = EventSourcedActorV1.open(runtime, journal, "one", new Counting(1), null, gate);
             var pending = busy.submit("a", 1L);
             assertTrue(gate.reached.await(30, TimeUnit.SECONDS));
+            // The gate holds a thread of the runtime, and a small machine has only one. So no actor takes over here.
+            assertEquals(2, journal.take(journal.stream("demo.count", "Counting.total", "one")).epoch());
+            gate.open.countDown();
+            assertEquals(not(Status.STALE, "STALE_EPOCH"), get(pending));
             var idle = EventSourcedActorV1.open(runtime, journal, "one", new Counting(1));
             get(idle.ready());
             var owner = EventSourcedActorV1.open(runtime, journal, "one", new Counting(1));
-            assertEquals(committed(0L, 0), get(owner.ready()));
-            assertEquals(List.of(1L, 2L, 3L), List.of(busy.epoch(), idle.epoch(), owner.epoch()));
-            gate.open.countDown();
-            assertEquals(not(Status.STALE, "STALE_EPOCH"), get(pending));
+            assertEquals(committed(0L, 0), get(owner.ready()), "the old command was not stored");
+            assertEquals(List.of(1L, 3L, 4L), List.of(busy.epoch(), idle.epoch(), owner.epoch()));
             assertEquals(not(Status.STALE, "STALE_EPOCH"), get(idle.submit("a", 1L)));
             assertEquals(Status.UNAVAILABLE, get(idle.submit("b", 1L)).status());
             assertEquals(committed(1L, 2), get(owner.submit("a", 1L)));
