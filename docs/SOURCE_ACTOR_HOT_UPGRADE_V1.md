@@ -54,6 +54,55 @@ The format is `SourceActorCheckpointCodecV1`:
 Only these three scalar types are supported in v1. Any other field type is
 refused, with no silent serialization of refs, capabilities or handles.
 
+## Directly compiled actors
+
+`HttpReceiveAotCompiler` and `HttpUnaryAotCompiler` emit the upgrade hooks into
+each actor class as build-time constants (`CompiledActorUpgradeV1`). An upgrade
+between two compiled classes needs no source, AST or interpreter.
+
+- **State:** a field with the same name and type carries over. A new field
+  starts at its literal. Removing, renaming or retyping a field is refused
+  before anything changes. `on_start` does not run again.
+- **Turn:** the candidate's code image is the current turn identity only while
+  its state is being allocated. Failure keeps the old image and state.
+- **Identity:** the state, DATA and CONTROL ids shared with the other backends
+  are unchanged. A Java-only `java.direct` suffix refuses a switch between a
+  compiled and an interpreted actor.
+
+- **Worker pools:** `NativeHttp.Handler.upgrade` switches a running pool one
+  worker at a time. Each worker keeps its state, and new requests skip the one
+  that is switching unless it is the only worker. After the first switch,
+  restarted workers start on the new code. The upgrade stops at the first
+  worker that rolls back, leaving a mixed pool; calling it again continues.
+
+### Loading a new version into a running program
+
+`ActorImageCli ENTRY.atto ACTOR IMAGE` compiles one actor, packs its class files
+into `IMAGE` and prints the SHA-256 of that file. The running program loads it:
+
+```java
+var image = ActorImageV1.load(path, sha256, store, http);
+pool.upgrade(image.code(), drainDeadline);                               // a worker pool
+runtime.upgrade(ref, ActorUpgrade.sourceCheckpoint(image.code())).get(); // or one actor
+```
+
+- An image holds compiled classes only. Nothing is compiled or interpreted in
+  the running program.
+- Only the bytes whose SHA-256 was given are loaded.
+- The image is refused if it calls a runtime method or field that this program
+  does not have, or if it contains a class outside `dev.oreslang.generated`.
+  Its bytecode is verified at the same time. No actor has changed by then.
+- An image's classes are collected once nothing uses them. The store keeps the
+  small identity record of each image until it closes.
+- The digest proves which image it is, not that it is safe. An image runs with
+  the authority of the program, so tenant code must not be loaded this way. It
+  belongs in its tenant VM.
+
+There is no operator command for this yet; the host program calls the API. A
+Native Image cannot load class files, so this needs a JVM.
+
+The path has not been run in a Native Image.
+
 ## Director inventory
 
 A trusted Java host can register a linked actor using `SupervisorStrategy.ChildSpec.source`.
@@ -96,3 +145,7 @@ incarnations using the committed image and the normal actor initializer.
 - `DirectorInventoryTest`: linked source versions under a nested Director,
   authenticated inventory, same-incarnation rollback, and restart after a
   guest failure using the committed executor.
+- `CompiledActorUpgradeV1Test`: directly compiled actors over real HTTP: state
+  kept across code and schema changes, refusals, a request in progress
+  finishing on the old version, a stateless `unary http` actor, and worker
+  pools.
