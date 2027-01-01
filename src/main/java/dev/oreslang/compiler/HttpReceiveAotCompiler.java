@@ -270,14 +270,15 @@ public final class HttpReceiveAotCompiler {
                 + "\n            return new State(context.self().id(), state);\n"
                 + "        } catch (RuntimeException | Error failure) { state.close(); throw failure; }"
                 : startup + "return new State(context.self().id());";
-        String identity = NamespaceArtifactIdentity.sourceDigest(actorName + template + initialize
+        String hooks = upgradeHooks(actor, "String", "void");
+        String identity = NamespaceArtifactIdentity.sourceDigest(actorName + template + initialize + hooks
                 + checkedDigests.values().stream().sorted().toList() + frame.code.toString() + helperCode);
         String className = "HttpReceive_" + identity;
         String code = template.formatted(GENERATED_PACKAGE, className, className, className, className, identity,
                 stateComponent, serial, !serial, stateMethods, actorLiteral, actorKind, initialize, actorLiteral,
                 sealed ? ", state.state()" : "", sealed ? "\n        private final CompiledScalarState state;" : "",
                 stateComponent, sealed ? "\n            this.state = state;" : "", frame.fields, frame.cleanup,
-                frame.code, helperCode);
+                frame.code, helperCode + hooks.replace(CODE_PLACEHOLDER, identity));
         Map<String, String> linked = new LinkedHashMap<>();
         pureHelpers.values().forEach(p -> linked.put(p.binaryName(), p.javaSource()));
         return new Generated(code, GENERATED_PACKAGE + "." + className, actorName, checked.sourceDigest(), digests, pc,
@@ -289,17 +290,73 @@ public final class HttpReceiveAotCompiler {
                 && Set.of(SealedScalarState.READ_AUTHORITY, SealedScalarState.WRITE_AUTHORITY).contains(a.name()));
     }
 
+    static final String CODE_PLACEHOLDER = "@ATTO_CODE_SHA256@";
+
+    /**
+     * Emit the hot-upgrade methods of a compiled actor. Everything is a build-time
+     * constant, so an upgrade needs neither source nor an interpreter. The caller
+     * replaces {@link #CODE_PLACEHOLDER} with the class digest.
+     */
+    static String upgradeHooks(Ast.ClassDecl actor, String messageType, String resultType) {
+        boolean stateful = !actor.sealedStateFields().isEmpty();
+        String fields = actor.sealedStateFields().stream().map(field ->
+                "new CompiledActorUpgradeV1.Field(" + quote(field.name()) + ", " + quote(scalarType(field)) + ", "
+                        + field.rebindable() + ", " + scalarLiteral(field) + ")")
+                .collect(java.util.stream.Collectors.joining(", "));
+        String rebuild = stateful
+                ? "return new State(context.self().id(), UPGRADE.%s);"
+                : "UPGRADE.%s; return new State(context.self().id());";
+        return """
+
+                    private static final CompiledActorUpgradeV1 UPGRADE = new CompiledActorUpgradeV1(
+                            %s, "%s", ActorRuntime.ActorKind.%s, %s, %s, %s, %s, java.util.List.of(%s));
+                    @Override public ActorRuntime.SourceUpgradeIdentity upgradeIdentity(String type) {
+                        return UPGRADE.identity(type);
+                    }
+                    @Override public ActorRuntime.CrossBackendImageIds crossBackendImageIds(String type) {
+                        return UPGRADE.crossBackendIds(type);
+                    }
+                    @Override public byte[] snapshotActorState(String type,
+                            ActorRuntime.ActorOwnedGuestState raw, ActorRuntime.ActorContext<Object> context) {
+                        if (!(raw instanceof State state))
+                            throw new SecurityException("compiled actor checkpoint state mismatch");
+                        return UPGRADE.snapshot(type, image, state, %s, context);
+                    }
+                    @Override public ActorRuntime.ActorOwnedGuestState restoreActorState(String type,
+                            byte[] snapshot, ActorRuntime.ActorContext<Object> context) {
+                        %s
+                    }
+                    @Override public ActorRuntime.ActorOwnedGuestState migrateActorState(String type,
+                            String fromDescriptor, byte[] snapshot, ActorRuntime.ActorContext<Object> context) {
+                        %s
+                    }
+                """.formatted(quote(actor.name()), CODE_PLACEHOLDER, actor.actorKind().name(),
+                actor.actorConcurrency().serialReceive(), actor.actorConcurrency().unaryHttp(),
+                quote(messageType), quote(resultType), fields, stateful ? "state.state()" : "null",
+                rebuild.formatted("restore(type, image, snapshot, context)"),
+                rebuild.formatted("migrate(type, image, fromDescriptor, snapshot, context)"));
+    }
+
+    private static String scalarType(Ast.ProtectedStateField field) {
+        if (type(field.type(), "int")) return "int";
+        if (type(field.type(), "bool")) return "bool";
+        if (type(field.type(), "String") || type(field.type(), "string")) return "String";
+        throw unsupported("only compiler-verified scalar state is admitted");
+    }
+
+    private static String scalarLiteral(Ast.ProtectedStateField field) {
+        if (!(field.initializer() instanceof Ast.LiteralExpr literal)) throw unsupported("sealed scalar initializer");
+        return switch (scalarType(field)) {
+            case "int" -> { if (literal.value() instanceof Long number) yield number + "L"; throw unsupported("sealed scalar initializer"); }
+            case "bool" -> { if (literal.value() instanceof Boolean flag) yield flag.toString(); throw unsupported("sealed scalar initializer"); }
+            default -> { if (literal.value() instanceof String text) yield quote(text); throw unsupported("sealed scalar initializer"); }
+        };
+    }
+
     private static String stateInitialization(Ast.ClassDecl actor, boolean serial) {
         List<String> entries = new ArrayList<>(), immutable = new ArrayList<>();
         for (Ast.ProtectedStateField field : actor.sealedStateFields()) {
-            if (!(field.initializer() instanceof Ast.LiteralExpr literal)) throw unsupported("sealed scalar initializer");
-            String java;
-            if (type(field.type(), "int") && literal.value() instanceof Long number) java = number + "L";
-            else if (type(field.type(), "bool") && literal.value() instanceof Boolean flag) java = flag.toString();
-            else if ((type(field.type(), "String") || type(field.type(), "string")) && literal.value() instanceof String text)
-                java = quote(text);
-            else throw unsupported("only compiler-verified scalar state is admitted");
-            entries.add("java.util.Map.entry(" + quote(field.name()) + ", " + java + ")");
+            entries.add("java.util.Map.entry(" + quote(field.name()) + ", " + scalarLiteral(field) + ")");
             if (!field.rebindable()) immutable.add(quote(field.name()));
         }
         return "CompiledScalarState state = CompiledScalarState.allocate(image, type, java.util.Map.ofEntries("
@@ -742,7 +799,7 @@ public final class HttpReceiveAotCompiler {
                     case "+" -> expr(Kind.INT, "Math.addExact(" + args + ")");
                     case "-" -> expr(Kind.INT, "Math.subtractExact(" + args + ")");
                     case "*" -> expr(Kind.INT, "Math.multiplyExact(" + args + ")");
-                    case "/" -> expr(Kind.INT, "StrictIntegerArithmetic.div(" + args + ")");
+                    case "/" -> throw unsupported("int / int gives a double, which this compiler does not lower");
                     case "%" -> expr(Kind.INT, "StrictIntegerArithmetic.rem(" + args + ")");
                     case "<", "<=", ">", ">=" -> expr(Kind.BOOL, "(" + left + " " + operator + " " + right + ")");
                     default -> throw unsupported("unsupported scalar binary operation");

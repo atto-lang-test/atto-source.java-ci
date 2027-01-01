@@ -113,7 +113,7 @@ final class HttpScalarGuardAotCompiler {
                 case "+" -> new Scalar("int", "Math.addExact(" + args + ")");
                 case "-" -> new Scalar("int", "Math.subtractExact(" + args + ")");
                 case "*" -> new Scalar("int", "Math.multiplyExact(" + args + ")");
-                case "/" -> new Scalar("int", "StrictIntegerArithmetic.div(" + args + ")");
+                case "/" -> throw denied("int / int gives a double, which this compiler does not lower");
                 case "%" -> new Scalar("int", "StrictIntegerArithmetic.rem(" + args + ")");
                 case "<", "<=", ">", ">=", "&&", "||" -> new Scalar("bool", "(" + left.java + " " + binary.operator() + " " + right.java + ")");
                 case "eq", "neq" -> {

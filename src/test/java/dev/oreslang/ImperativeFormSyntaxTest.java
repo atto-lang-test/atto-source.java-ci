@@ -28,13 +28,14 @@ class ImperativeFormSyntaxTest {
         assertDoesNotThrow(() -> Parser.parse(
                 "pub susp fnc main(): int { val a = spawn Echo(); stop! a; return 0; }"));
         assertDoesNotThrow(() -> Parser.parse(
+                "pub fnc main(): int { val stop = 1; return 0; }"));
+        assertDoesNotThrow(() -> Parser.parse(
                 "pub fnc main(): int { val x = Some(1); if x matches Some(v) do return 1; fi return 0; }"));
     }
 
     @ParameterizedTest
     @ValueSource(strings = {
         "let int while = 1; return 0;",
-        "val stop = 1; return 0;",
         "val done = true; return 0;",
         "let bool matches = true; return 0;",
         "do 1 + 1; return 0;",

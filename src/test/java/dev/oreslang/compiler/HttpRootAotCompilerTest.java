@@ -293,6 +293,97 @@ final class HttpRootAotCompilerTest {
         assertFalse(Files.exists(output));
     }
 
+    @Test
+    void borrowedResponseReceiptCannotEscapeOrBeRetained() {
+        String[] rejected = {
+                """
+                fnc reply(mut HttpExchange exchange): Future<void> {
+                  return exchange.respond(200, "text/plain", "ok");
+                }
+                """,
+                """
+                fnc reply(mut HttpExchange exchange): void {
+                  val Future<void> pending = exchange.respond(200, "text/plain", "ok");
+                  return;
+                }
+                """,
+                """
+                fnc reply(mut HttpExchange exchange): Future<void> {
+                  return exchange.respond_bytes(200, "application/octet-stream", Array.of(42));
+                }
+                """,
+                """
+                fnc reply(mut HttpExchange exchange, bool enabled): Future<void> {
+                  if enabled do return exchange.respond(201, "text/plain", "yes"); fi
+                  return exchange.respond(403, "text/plain", "no");
+                }
+                """,
+                """
+                fnc reply(mut HttpExchange exchange, take! HttpResponse response): Future<void> {
+                  return exchange.respond_response(take! response);
+                }
+                """,
+                """
+                fnc reply(mut HttpExchange exchange): void {
+                  val callback = exchange.respond;
+                  return;
+                }
+                """
+        };
+        for (String source : rejected) {
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> OresCompiler.parseAndTypeCheck(source));
+            assertTrue(failure.getMessage().contains("E_BORROW"), failure::toString);
+            assertTrue(failure.getMessage().contains("borrowed exchange"), failure::toString);
+        }
+        var readonly = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck("""
+                fnc reply(borrow! HttpExchange exchange): void {
+                  exchange.respond(200, "text/plain", "wrong");
+                  return;
+                }
+                """));
+        assertTrue(readonly.getMessage().contains("E_MUTABILITY"), readonly::toString);
+    }
+
+    @Test
+    void discardedBorrowedResponseAndIndependentOwnedReceiptRemainValid() {
+        assertDoesNotThrow(() -> OresCompiler.parseAndTypeCheck("""
+                define class Counter as pub let int value = 0; end
+                fnc middleware(mut HttpExchange exchange): bool {
+                  exchange.respond(403, "text/plain", "denied");
+                  return false;
+                }
+                fnc middleware_bytes(mut HttpExchange exchange): void {
+                  exchange.respond_bytes(403, "application/octet-stream", Array.of(42));
+                  return;
+                }
+                fnc owned_reply(mut Counter count, take! HttpExchange mut exchange): Future<void> {
+                  set count.value <- 42;
+                  return exchange.respond(200, "text/plain", "ok");
+                }
+                """));
+    }
+
+    @Test
+    void linkedBorrowedResponseFailsOwnershipBeforeHttpCodeGeneration() throws Exception {
+        Files.writeString(root.resolve("reply.atto"), """
+                define pub module reply as
+                  pub fnc send(mut HttpExchange exchange): Future<void> {
+                    return exchange.respond(200, "text/plain", "wrong");
+                  }
+                end
+                """);
+        Path entry = Files.writeString(root.resolve("borrowed.atto"),
+                "import module reply from \"./reply.atto\";\n" + SOURCE.replace(
+                        "await request.respond(200, \"text/plain\", \"shared\");",
+                        "await reply.send(borrow! request);"));
+        Path output = root.resolve("borrowed-classes");
+        var failure = assertThrows(RuntimeException.class, () -> HttpRootAotCompiler.compile(entry, Map.of(), output));
+        assertTrue(failure.getMessage().contains("E_BORROW"), failure::toString);
+        assertTrue(failure.getMessage().contains("borrowed exchange"), failure::toString);
+        assertFalse(Files.exists(output));
+    }
+
     private static HttpRequest request(int port, String path, String body) {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(5)).header("X-Client-Test", "client-value");

@@ -58,6 +58,9 @@ final class EditorLexicalParserAdmissionTest {
             "trait", "trap", "true", "try", "type", "typeof", "types", "untrusted",
             "val", "void", "while", "writech", "yield"
     );
+    // atto-spec #1223 released `stop` after this manifest was pinned: only
+    // `stop!` is reserved. The manifest itself stays byte-exact.
+    private static final String RELEASED_WORD = "stop";
 
     @Test
     void checkedInManifestExactlyMatchesThePinnedSourceGitBlobAndKeywordInventory()
@@ -95,7 +98,10 @@ final class EditorLexicalParserAdmissionTest {
         assertEquals(93, PINNED_RESERVED_WORDS.size());
         assertEquals(93, new java.util.HashSet<>(PINNED_RESERVED_WORDS).size());
         assertEquals(PINNED_RESERVED_WORDS.stream().sorted().toList(), PINNED_RESERVED_WORDS);
+        assertEquals(List.of(IDENT, EOF), types(RELEASED_WORD));
+        assertEquals(Token.Type.STOP, lex(RELEASED_WORD + "! worker").get(0).type());
         for (String word : PINNED_RESERVED_WORDS) {
+            if (word.equals(RELEASED_WORD)) continue;
             List<Token> tokens = lex(word);
             assertEquals(2, tokens.size(), word);
             // Every reserved spelling has one exact Token.Type; a wrong

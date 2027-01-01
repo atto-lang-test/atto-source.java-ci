@@ -44,12 +44,17 @@ final class PipelineStopBangAdmissionTest {
         }
     }
 
-    @Test void gracefulStopAndStopBangRequireRealActorRefs() {
-        for (String source : new String[] { "stop worker;", "stop! worker;" }) {
-            var program = Parser.parse("pub fnc main(): int { val worker = 42; " + source + " return 0; }");
-            var failure = assertThrows(IllegalArgumentException.class,
-                    () -> dev.oreslang.types.TypeChecker.check(program));
-            assertTrue(failure.getMessage().contains("E_STOP_TARGET"), failure::getMessage);
+    @Test void stopBangRequiresARealActorRefAndBareStopSuggestsIt() {
+        var program = Parser.parse("pub fnc main(): int { val worker = 42; stop! worker; return 0; }");
+        var target = assertThrows(IllegalArgumentException.class,
+                () -> dev.oreslang.types.TypeChecker.check(program));
+        assertTrue(target.getMessage().contains("E_STOP_TARGET"), target::getMessage);
+        IllegalArgumentException self = rejected("stop! self;");
+        assertTrue(self.getMessage().contains("E_STOP_BACKEND_UNSUPPORTED"), self.getMessage());
+        for (String name : new String[] { "worker", "self" }) {
+            IllegalArgumentException bare = rejected("stop " + name + ";");
+            assertTrue(bare.getMessage().contains("E_STOP_REQUIRES_BANG"), bare.getMessage());
+            assertTrue(bare.getMessage().contains("'stop! " + name + ";'"), bare.getMessage());
         }
         for (String source : new String[] { "stop!worker;", "stop!self;", "stop!! worker;", "stop!/* boundary */self;" }) {
             IllegalArgumentException failure = rejected(source);
@@ -84,7 +89,7 @@ final class PipelineStopBangAdmissionTest {
     }
 
     @Test void stopSelfAndUnderscoreSuffixKeepDistinctAdmissionDiagnostics() {
-        for (String body : new String[] { "stop self;", "stop! self;", "stop! /* boundary */self;" }) {
+        for (String body : new String[] { "stop! self;", "stop! /* boundary */self;" }) {
             var failure = rejected(body);
             assertTrue(failure.getMessage().contains("E_STOP_BACKEND_UNSUPPORTED"),
                     () -> body + ": " + failure.getMessage());

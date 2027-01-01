@@ -112,4 +112,43 @@ final class ImplicitCallableTaskScopeTest {
                 """));
         assertTrue(failure.getMessage().contains("E_EFFECT"), failure::getMessage);
     }
+
+    @Test void aLambdaMayHandItsTaskToTheCaller() throws Exception {
+        runGuest("""
+                pub susp fnc main(): int {
+                  val start = |int x| -> { let Future<int> t = task { return x + 1; }; return t; };
+                  let Future<int> first = start(20);
+                  let Future<int> second = start(20);
+                  val a = await first;
+                  val b = await second;
+                  stdio.stdout.write("done;");
+                  return a + b;
+                }
+                """, "done;");
+    }
+
+    @Test void aFunctionThatReturnsAFutureHandsItsTasksToTheCaller() throws Exception {
+        runGuest("""
+                fnc plain(int x): Future<int> { const Future<int> t = task { rt cooperate; return x + 1; }; return t; }
+                susp fnc waits(int x): Future<int> { val Future<int> t = task { rt cooperate; return x + 1; }; return t; }
+                pub susp fnc main(): int {
+                  val a = await plain(20);
+                  val Future<int> pending = waits(20);
+                  val b = await pending;
+                  stdio.stdout.write("done;");
+                  return a + b;
+                }
+                """, "done;");
+    }
+
+    @Test void aVoidLambdaCannotDropATask() {
+        var failure = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck("""
+                pub fnc main(): int {
+                  val start = |int x| -> void { val work = task<int> { return x; }; };
+                  start(1);
+                  return 42;
+                }
+                """));
+        assertTrue(failure.getMessage().contains("E_EFFECT"), failure::getMessage);
+    }
 }

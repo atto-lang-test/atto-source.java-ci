@@ -16,8 +16,7 @@ final class GuestIntegerArithmeticTest {
         try { actual = guest.applyAsLong(a, b); }
         catch (GuestOrdinaryThrow e) {
             actual = null;
-            boolean zero = name.equals("divide") && b == 0;
-            assertEquals((zero ? GuestErrorValue.divisionByZero() : GuestErrorValue.arithmeticOverflow()).nominalType(),
+            assertEquals(GuestErrorValue.arithmeticOverflow().nominalType(),
                 e.error().nominalType(), name + " " + a + " " + b);
         }
         assertEquals(expected, actual, name + " " + a + " " + b);
@@ -27,7 +26,6 @@ final class GuestIntegerArithmeticTest {
         same("add", GuestIntegerArithmetic::add, Math::addExact, a, b);
         same("subtract", GuestIntegerArithmetic::subtract, Math::subtractExact, a, b);
         same("multiply", GuestIntegerArithmetic::multiply, Math::multiplyExact, a, b);
-        same("divide", GuestIntegerArithmetic::divide, Math::divideExact, a, b);
         same("negate", (x, y) -> GuestIntegerArithmetic.negate(x), (x, y) -> Math.negateExact(x), a, b);
     }
 

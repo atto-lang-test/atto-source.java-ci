@@ -25,27 +25,45 @@ public final class ActorStartupProfile {
         return limit;
     }
 
-    public record Selection(Ast.NewExpr target, boolean workers, Integer mailboxCapacity) { }
+    /** {@code init} holds the named startup fields, or null when the spawn gives none. */
+    public record Selection(Ast.NewExpr target, Ast.ObjectExpr init, boolean workers, Integer mailboxCapacity) {
+        /** Every value the spawn evaluates, in source order: positional arguments, then named fields. */
+        public List<Ast.Expr> operands() {
+            var operands = new java.util.ArrayList<Ast.Expr>(target.arguments());
+            if (init != null) for (Ast.ObjectField field : init.fields()) operands.add(field.value());
+            return List.copyOf(operands);
+        }
+    }
 
     /** Validate the complete internal operand vector in every consumer, even
      * for a synthesized or deserialized tree that bypassed source parsing. */
     public static Selection selection(Ast.RuntimeCallExpr call) {
         var args = call.arguments();
-        if (!call.operation().equals("spawn") || args.isEmpty() || args.size() > 3
+        if (!call.operation().equals("spawn") || args.isEmpty()
                 || !(args.getFirst() instanceof Ast.NewExpr target))
             throw denied("internal spawn requires a single nominal target");
+        Ast.ObjectExpr init = null;
+        if (args.size() > 1 && args.get(1) instanceof Ast.ObjectExpr named) {
+            if (!named.structuralRecord() || named.fields().stream().anyMatch(Ast.ObjectField::spread)
+                    || !target.arguments().isEmpty())
+                throw new IllegalArgumentException("E_INIT_SCHEMA: invalid startup payload");
+            init = named;
+            args = new java.util.ArrayList<>(args);
+            args.remove(1);
+        }
+        if (args.size() > 3) throw denied("internal spawn requires a single nominal target");
         boolean strict = requireExplicitSupervisor(System.getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR"));
         if (args.size() == 1) {
             if (strict)
                 throw new IllegalArgumentException("E_SUPERVISOR_REQUIRED: select a supervisor at spawn");
-            return new Selection(target, false, null);
+            return new Selection(target, init, false, null);
         }
         if (!(args.get(1) instanceof Ast.LiteralExpr owner) || !"workers".equals(owner.value()))
             throw denied("unknown supervisor authority");
-        if (args.size() == 2) return new Selection(target, true, null);
+        if (args.size() == 2) return new Selection(target, init, true, null);
         if (!(args.get(2) instanceof Ast.LiteralExpr literal) || !(literal.value() instanceof Long limit)
                 || limit < 1 || limit > Integer.MAX_VALUE) throw denied("invalid mailbox capacity");
-        return new Selection(target, true, limit.intValue());
+        return new Selection(target, init, true, limit.intValue());
     }
 
     public static boolean copyShape(Ast.TypeRef type) {

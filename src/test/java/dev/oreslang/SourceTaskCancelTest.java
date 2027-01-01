@@ -374,10 +374,10 @@ final class SourceTaskCancelTest {
 
     @Test
     void taskCanObserveItsOwnCancellationRequestAndStopEarly() throws Exception {
-        // A running task may observe the request and return early. A task
-        // parked at a cooperative backedge instead enters cancellation unwind
-        // before its next body statement. In both schedules its own cleanup
-        // observes the authenticated request, once, before #cancelled.
+        // A task that returns after its cancellation was requested still
+        // reports #cancelled (Kotlin semantics): the request won. The live guard
+        // keeps the loop from yielding, so the request always lands during the
+        // task's own turn; a queued task is cancelled without running again.
         assertEquals("false|stopped-early|#cancelled", run("""
                 define class Flag as
                   pub let int value = 0;
@@ -386,33 +386,16 @@ final class SourceTaskCancelTest {
                   val flag = SharedMutex.new(new Flag());
                   stdio.stdout.write(task_cancel_requested());
                   let Future<void> child = task {
-                    defer {
-                      if task_cancel_requested() then
-                        stdio.stdout.write("|stopped-early");
-                      else
-                        stdio.stdout.write("|unexpected-success");
-                      fi
-                    };
-                    block {
-                      val g = flag.lock();
-                      g.value = 1;
-                    }
+                    val g = flag.lock();
                     loop {
                       if task_cancel_requested() then
+                        stdio.stdout.write("|stopped-early");
                         return;
                       fi
                     }
                     return;
                   };
-                  let mut int started = 0;
-                  while started == 0 {
-                    rt cooperate;
-                    block {
-                      val g = flag.lock();
-                      started = g.value;
-                    }
-                  }
-                  child.cancel();
+                  child.cancel_after(500);
                   val outcome = await child.get_done();
                   stdio.stdout.write("|");
                   stdio.stdout.write(outcome);

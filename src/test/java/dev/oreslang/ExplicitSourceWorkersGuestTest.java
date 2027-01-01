@@ -38,6 +38,39 @@ final class ExplicitSourceWorkersGuestTest {
             }
             """;
 
+    @Test void startFieldsReachAnActorUnderAnExplicitSupervisor(@TempDir Path directory) throws Exception {
+        Path file = directory.resolve("main.atto");
+        Files.writeString(file, """
+                define actor Worker as
+                  init { int seed; int step; }
+                  let int count;
+                  on_start(): void {
+                    const data = self.take_init();
+                    self.handle_state(critical-write |s| -> { s.count = data.seed + data.step; });
+                    return;
+                  }
+                  receive(ActorMail<String> mail): void {
+                    self.send(self.handle_state(critical-read |s| -> s.count));
+                    self.end();
+                    return;
+                  }
+                end
+                pub async routine main(): void {
+                  val worker = spawn Worker() with { supervisor = workers; init { step = 2; seed = 40; } };
+                  await worker.get_ready();
+                  worker.send("go");
+                  val answer = (await worker.outputs.next()).value.unwrap();
+                  stdio.stdout.write(answer.value);
+                  await worker.get_done();
+                }
+                """);
+        var output = new ByteArrayOutputStream();
+        var errors = new ByteArrayOutputStream();
+        LinkedProgramRunner.run(file, IsolatePolicy.developer(), ExecutionProfile.serverJit(),
+                Set.of(), Map.of(), output, errors);
+        assertEquals("42", output.toString(StandardCharsets.UTF_8), errors.toString(StandardCharsets.UTF_8));
+    }
+
     @Test void explicitWorkersShareOneLifecycleAndRetireOnLinkedExit() throws Exception {
         Path file = temp.resolve("main.atto");
         Files.writeString(file, GUEST);

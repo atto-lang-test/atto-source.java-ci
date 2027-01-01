@@ -459,7 +459,8 @@ public final class TreeShaker {
                         substitute(lambda.expressionBody(), substitutions, nestedShadowed),
                         lambda.blockBody(),
                         lambda.nonLexical(),
-                        lambda.declaredReturnType());
+                        lambda.declaredReturnType(),
+                        lambda.suspends());
             }
             throw new IllegalStateException(
                     "unhandled expression during specialization " + expression.getClass().getSimpleName());
@@ -637,7 +638,9 @@ public final class TreeShaker {
                         field.type(),
                         field.annotations(),
                         initializer,
-                        field.mutableReferent());
+                        field.mutableReferent(),
+                        field.finalDeclaration(),
+                        field.compileTimeRequired());
             }
             if (declaration instanceof Ast.ClassDecl klass) {
                 List<Ast.FieldDecl> fields = new ArrayList<>();
@@ -692,7 +695,8 @@ public final class TreeShaker {
                         // contract: shaking only prunes unreachable members.
                         klass.sealedStateFields(),
                         klass.annotations(),
-                        klass.actorMessageContract());
+                        klass.actorMessageContract(),
+                        klass.migrations());
             }
             return declaration;
         }
@@ -1120,7 +1124,8 @@ public final class TreeShaker {
                                 ? null
                                 : rewriteStatements(lambda.blockBody(), module, lambdaLocals),
                         lambda.nonLexical(),
-                        lambda.declaredReturnType());
+                        lambda.declaredReturnType(),
+                        lambda.suspends());
             }
             throw new IllegalStateException("unhandled expression " + expression.getClass().getSimpleName());
         }
@@ -1333,7 +1338,10 @@ public final class TreeShaker {
             if (!type.name().startsWith("$")) {
                 String internal = resolveSymbol(type.name(), false);
                 if (internal != null) mark(internal);
-                else externalBindings.add(firstSegment(type.name()));
+                else {
+                    externalBindings.add(firstSegment(type.name()));
+                    externalBindings.add(moduleOf(type.name()));
+                }
             }
             for (Ast.TypeRef argument : type.arguments()) scanType(argument);
         }
@@ -1709,8 +1717,9 @@ public final class TreeShaker {
             return module + "." + name;
         }
 
+        // A module name may contain dots; a declaration name never does.
         private static String moduleOf(String qualified) {
-            int dot = qualified.indexOf('.');
+            int dot = qualified.lastIndexOf('.');
             return dot < 0 ? Parser.ROOT_MODULE : qualified.substring(0, dot);
         }
 

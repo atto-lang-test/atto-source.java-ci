@@ -193,10 +193,46 @@ public final class OresScheduler implements AutoCloseable {
      * The async task is suspended on a Future. The scheduler, not the Future,
      * owns the continuation placement.
      */
-    public record Await<T>(OresFuture<?> future) implements Step<T> {
+    public record Await<T>(OresFuture<?> future, WaitStop stop) implements Step<T> {
         public Await {
             Objects.requireNonNull(future, "future");
         }
+
+        public Await(OresFuture<?> future) {
+            this(future, null);
+        }
+    }
+
+    /**
+     * Lets a task's owner end the task's current wait early. The awaited
+     * Future is left alone. The task resumes with a failure that
+     * {@link #isStoppedWait} recognises. It may also be resumed that way after
+     * the reason has gone, so it must check and, if need be, wait again.
+     */
+    public static final class WaitStop {
+        private final java.util.function.BooleanSupplier requested;
+        private volatile Runnable wake;
+
+        /** @param requested read on the task's own carrier when a wait begins */
+        public WaitStop(java.util.function.BooleanSupplier requested) {
+            this.requested = Objects.requireNonNull(requested, "requested");
+        }
+
+        /** Call from any thread, after {@code requested} has become true. */
+        public void signal() {
+            Runnable current = wake;
+            if (current != null) current.run();
+        }
+    }
+
+    private static final class StoppedWait extends RuntimeException {
+        private StoppedWait() { super("wait stopped", null, false, false); }
+    }
+
+    private static final StoppedWait STOPPED_WAIT = new StoppedWait();
+
+    public static boolean isStoppedWait(Throwable failure) {
+        return failure == STOPPED_WAIT;
     }
 
     /**
@@ -612,12 +648,34 @@ public final class OresScheduler implements AutoCloseable {
         return peek().dispatchId;
     }
 
+    /**
+     * Thrown by a derived Future (map, flat_map) whose awaited Future was itself
+     * cancelled by the runtime: the derived Future then ends cancelled too, as
+     * race and first already do. The Future's own state is the proof. A
+     * CancellationException that was merely thrown does not qualify.
+     */
+    public static RuntimeException awaitedCancellation(OresFuture<?> awaited) {
+        if (!awaited.isCancelled()) {
+            throw new IllegalStateException("the awaited Future was not cancelled");
+        }
+        return new AwaitedCancellation();
+    }
+
+    private static final class AwaitedCancellation extends RuntimeException {
+        private AwaitedCancellation() { super("awaited Future was cancelled", null, false, false); }
+    }
+
     public static <T> Step<T> done(T value) {
         return new Done<>(value);
     }
 
     public static <T> Step<T> await(OresFuture<?> future) {
         return new Await<>(Objects.requireNonNull(future, "future"));
+    }
+
+    /** As {@link #await(OresFuture)}, for a wait that {@code stop} can end early. */
+    public static <T> Step<T> await(OresFuture<?> future, WaitStop stop) {
+        return new Await<>(future, Objects.requireNonNull(stop, "stop"));
     }
 
     /** Lowering target for source-level `rt cooperate`. */
@@ -800,10 +858,33 @@ public final class OresScheduler implements AutoCloseable {
                 Math.max(0L, remainingNanos), onNotificationDrained);
     }
 
+    /**
+     * Trusted host adapter only. The check captures a specific authorized
+     * incarnation, placement and artifact. It must read local, nonblocking
+     * authority state and deny stale or unavailable evidence. No guest calls.
+     * A successful check admits this turn only. Revoke before draining all
+     * in-flight work. Future completion alone does not permit heap reuse.
+     */
+    <T> OresFuture<T> startTenantTask(Task<T> task, Runnable onQuiescent,
+            long remainingNanos, Throwable deadlineFailure, Runnable onNotificationDrained,
+            java.util.function.BooleanSupplier turnAuthorized) {
+        return startAdmitted(task, onQuiescent,
+                Objects.requireNonNull(deadlineFailure, "deadlineFailure"),
+                Math.max(0L, remainingNanos), onNotificationDrained,
+                Objects.requireNonNull(turnAuthorized, "turnAuthorized"));
+    }
+
+    private <T> OresFuture<T> startAdmitted(
+            Task<T> task, Runnable onQuiescent, Throwable deadlineFailure,
+            long remainingNanos, Runnable onNotificationDrained) {
+        return startAdmitted(task, onQuiescent, deadlineFailure, remainingNanos,
+                onNotificationDrained, null);
+    }
+
     private <T> OresFuture<T> startAdmitted(
             Task<T> task, Runnable onQuiescent,
             Throwable deadlineFailure, long remainingNanos,
-            Runnable onNotificationDrained) {
+            Runnable onNotificationDrained, java.util.function.BooleanSupplier turnAuthorized) {
         Objects.requireNonNull(task, "task");
         Objects.requireNonNull(onQuiescent, "onQuiescent");
         Objects.requireNonNull(onNotificationDrained, "onNotificationDrained");
@@ -811,7 +892,7 @@ public final class OresScheduler implements AutoCloseable {
         // NOT hold the lock while handing work to an arbitrary executor.
         // Shutdown must still cancel this task if enqueue blocks or rejects.
         TaskRunner<T> runner = new TaskRunner<>(task, onQuiescent,
-                deadlineFailure != null, onNotificationDrained);
+                deadlineFailure != null, onNotificationDrained, turnAuthorized);
         try {
             synchronized (taskAdmissionLock) {
                 ensureTaskAdmissionOpen();
@@ -1006,6 +1087,16 @@ public final class OresScheduler implements AutoCloseable {
         // carriers still execute. Each TaskRunner removes itself only after
         // scheduler-confirmed quiescence, including during shutdown.
 
+        try {
+            // Awaits are detached above, but the channel operations these turns
+            // started still hold process-wide admission slots.
+            ChannelRuntime.cancelOwnedBy(this);
+        } finally {
+            retireOwnedExecutor();
+        }
+    }
+
+    private void retireOwnedExecutor() {
         if (ownedExecutor != null) {
             ownedExecutor.shutdownNow();
             // A terminal Future listener runs after CURRENT has been cleared
@@ -1035,6 +1126,7 @@ public final class OresScheduler implements AutoCloseable {
         private static final int MAX_CLEANUP_DISPATCHES = 4_096;
 
         private final Task<T> task;
+        private final java.util.function.BooleanSupplier turnAuthorized;
         private final ExecutionContext executionContext;
         private final ActorSourceTaskFrame actorFrame;
         /** Carrier slot that ran the previous turn; a soft placement hint only. */
@@ -1101,7 +1193,9 @@ public final class OresScheduler implements AutoCloseable {
         private volatile ActorTurnWatchdog.Lease watchdogLease;
 
         private TaskRunner(Task<T> task, Runnable onQuiescent,
-                boolean timedAdmission, Runnable onNotificationDrained) {
+                boolean timedAdmission, Runnable onNotificationDrained,
+                java.util.function.BooleanSupplier turnAuthorized) {
+            this.turnAuthorized = turnAuthorized;
             this.task = task;
             // Capture ancestry ONLY from this scheduler's active guest turn.
             // A foreign Future completion, timer, or raw host thread may
@@ -1375,12 +1469,29 @@ public final class OresScheduler implements AutoCloseable {
                 // those resumes is still a cleanup-only Task turn.
                 state.cancellationCleanup = cleanupCancellationInjected.get() ? Boolean.TRUE : null;
                 try {
+                    if (turnAuthorized != null) {
+                        boolean allowed = false;
+                        try {
+                            allowed = turnAuthorized.getAsBoolean();
+                        } finally {
+                            // A failed authority lookup must also quarantine
+                            // suspended frames, including cancellation cleanup.
+                            if (!allowed && !resume.initial() && task instanceof CleanupAwareTask<?>) {
+                                cleanupIncomplete.set(true);
+                            }
+                        }
+                        if (!allowed) {
+                            throw new SecurityException("tenant turn denied");
+                        }
+                    }
                     if (observeActorResumes && !resume.initial()) JavaPoolReceipt.actorResume();
                     step = Objects.requireNonNull(
                             task.resume(resume),
                             "OresScheduler task returned null Step");
                 } catch (Throwable failure) {
-                    if (TaskHandle.isAuthenticatedCheckpointCancellation(failure)) {
+                    if (TaskHandle.isAuthenticatedCheckpointCancellation(failure)
+                            || failure instanceof AwaitedCancellation
+                                && !(task instanceof CleanupAwareTask<?>)) {
                         // Only the winning checkpoint may change RUNNING to
                         // TERMINAL. A wall deadline or forced cancellation
                         // that already won keeps its existing terminal cause.
@@ -1428,6 +1539,7 @@ public final class OresScheduler implements AutoCloseable {
                 }
                 if (step instanceof Await<?> await) {
                     armAwait(await.future(), SuspensionReason.FUTURE_WAIT);
+                    if (await.stop() != null) armStop(await.stop());
                     return;
                 }
 
@@ -1707,6 +1819,21 @@ public final class OresScheduler implements AutoCloseable {
             } catch (RuntimeException | Error registrationFailure) {
                 failTerminal(registrationFailure);
             }
+        }
+
+        /**
+         * Publishes the wake-up before it reads the request. A request made
+         * before this point is seen here, and a later one finds the wake-up.
+         * The epoch keeps an old wake-up from ending a later wait.
+         */
+        private void armStop(WaitStop stop) {
+            final long epoch;
+            synchronized (pendingResume) {
+                if (phase.get() != WAITING) return;
+                epoch = activeWaitEpoch;
+            }
+            stop.wake = () -> deliverAwaitCompletion(epoch, null, STOPPED_WAIT);
+            if (stop.requested.getAsBoolean()) stop.signal();
         }
 
         @Override

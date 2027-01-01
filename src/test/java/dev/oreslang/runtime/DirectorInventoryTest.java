@@ -117,17 +117,17 @@ final class DirectorInventoryTest {
                 SupervisorStrategy.Restart.PERMANENT, context -> (message, actor) -> { });
     }
 
-    private static Source counterSource(String name, int multiplier) {
+    static Source counterSource(String name, int multiplier) {
         return Source.newBuilder(OresLanguage.ID, """
-                define actor Counter as
+                define serial actor Counter as
                   let int total;
-                  on_start(): void { self.total = 0; return; }
+                  on_start(): void { self.handle_state(critical-write |s| -> { s.total = 0; }); return; }
                   receive(ActorMail<int> mail): void {
                     if mail.value == 0; do
-                      self.total = self.total / mail.value;
+                      self.handle_state(critical-write |s| -> { s.total = Integer.div_trunc(s.total, mail.value); });
                     fi
-                    self.total = self.total + mail.value * %d;
-                    self.send(self.total);
+                    self.handle_state(critical-write |s| -> { s.total = s.total + mail.value * %d; });
+                    self.send(self.handle_state(critical-read |s| -> s.total));
                     return;
                   }
                 end
