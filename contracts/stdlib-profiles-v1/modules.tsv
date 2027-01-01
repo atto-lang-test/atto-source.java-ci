@@ -10,7 +10,7 @@ stdlib/alloc/arena.atto	alloc	module_imports	general
 stdlib/alloc/bounds.atto	alloc	-	general
 stdlib/alloc/box.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/byte_array.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
-stdlib/alloc/byte_region.atto	alloc	classes,mutable_receivers,exceptions,module_imports	general
+stdlib/alloc/byte_region.atto	alloc	classes,mutable_receivers,module_imports	general
 stdlib/alloc/callable.atto	alloc	collections_closures	general
 stdlib/alloc/dense_index.atto	alloc	-	general
 stdlib/alloc/deque.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
@@ -33,7 +33,7 @@ stdlib/alloc/slab.atto	alloc	classes,mutable_receivers,collections_closures	gene
 stdlib/alloc/small_ascii_builder.atto	alloc	classes,mutable_receivers,module_imports	general
 stdlib/alloc/stats.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/string.atto	alloc	classes,mutable_receivers,int64_exact,collections_closures	general
-stdlib/alloc/string_builder.atto	alloc	classes,mutable_receivers,exceptions,module_imports,int64_exact,collections_closures	general
+stdlib/alloc/string_builder.atto	alloc	classes,mutable_receivers,module_imports,int64_exact,collections_closures	general
 stdlib/alloc/task.atto	alloc	classes,mutable_receivers	general
 stdlib/alloc/text_convert.atto	alloc	int64_exact	general
 stdlib/alloc/text_fmt.atto	alloc	int64_exact,collections_closures	general
@@ -103,8 +103,8 @@ stdlib/core/unicode.atto	core	-	general
 stdlib/core/utf8_width_v1.atto	core	-	general
 stdlib/core/zorde.atto	core	-	general
 stdlib/std/assert.atto	std	classes	general
-stdlib/std/buffer.atto	std	classes,mutable_receivers,exceptions,module_imports	general
-stdlib/std/byte_ops.atto	std	exceptions,module_imports	general
+stdlib/std/buffer.atto	std	classes,mutable_receivers,module_imports	general
+stdlib/std/byte_ops.atto	std	module_imports	general
 stdlib/std/collections.atto	std	collections_closures	general
 stdlib/std/compute.atto	std	int64_exact	advanced_compute
 stdlib/std/crypto.atto	std	-	general
@@ -139,7 +139,7 @@ stdlib/std/reactive.atto	std	-	general
 stdlib/std/reflect.atto	std	classes,mutable_receivers,collections_closures	general
 stdlib/std/stream.atto	std	classes,collections_closures	general
 stdlib/std/stream_watermarks.atto	std	-	general
-stdlib/std/string_builder.atto	std	exceptions,module_imports	general
+stdlib/std/string_builder.atto	std	module_imports	general
 stdlib/std/test_assert.atto	std	classes	general
 stdlib/std/thread.atto	std	-	general
 stdlib/std/time.atto	std	classes,mutable_receivers,int64_exact	general

@@ -818,7 +818,9 @@ fn guest_fixtures_call_every_public_function() {
         assert_eq!(sources.len(), 1, "{}: a guest names exactly one shared unit", named.display());
         let unit = path.file_stem().and_then(|s| s.to_str()).expect("unit name").to_string();
         let public = declared_functions(&sources[0]);
-        assert!(!public.is_empty(), "{unit}: no public function found");
+        // A catalog of units of measure has no functions.
+        let catalog = sources[0].lines().any(|line| line.starts_with("define unit "));
+        assert!(catalog || !public.is_empty(), "{unit}: no public function found");
         let module = declared_module(&sources[0]);
         for name in &public {
             // Through a module, a value or a class.

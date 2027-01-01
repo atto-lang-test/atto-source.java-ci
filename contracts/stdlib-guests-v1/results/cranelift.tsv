@@ -1,6 +1,6 @@
-# compiler revision: 6c165e8b3505d635083e1664088847141cc4143b
+# compiler revision: dc346b0cd1389f805b5abb7316ba0b0c6cb70dcd
 unit	status	detail	source	guest
-actor/actor_heap	pass		1794a8b0bab965e3	4d1e7b1455eccfd4
+actor/actor_heap	pass		f84a49dc0116d1d8	4d1e7b1455eccfd4
 actor/code_lease	pass		4c67ff64352fca9f	f8e0b4407e80f659
 actor/deployment	pass		6b92487b133dd7b7	46170696d6c3bc32
 actor/perf_ids	pass		1a13765868717adb	3da112ebf461b275
@@ -11,13 +11,14 @@ alloc/arena	pass		6e1870691d515e4b	1ee31b6ac2858321
 alloc/bounds	pass		ce7c526c96187170	85b75c556c38a1d1
 alloc/box	pass		229c879730d63b1a	5f999c6c88a2717c
 alloc/byte_array	pass		046ce166ee93059f	1b34f323f0622c0e
+alloc/byte_region	pass		d9413f16d05b4a50	985d4672e1b3b6b2
 alloc/callable	rejected	orescranelift: E_NOMINAL_SOURCE: expected identifier, found fnc	e57ca6c17ae893d5	d8e90d89d47f8101
 alloc/dense_index	pass		2d0aa78fa96add50	f34fad4ef1c5f039
-alloc/deque	pass		3f61bdc892a66e03	bc807940dbbfce69
+alloc/deque	pass		0b710449d0caafaa	bc807940dbbfce69
 alloc/drop	pass		aca493b502a1b26f	a64b85317a31575e
 alloc/io_copy	pass		548704c3d7541934	f82d1a447a33d256
 alloc/layout_policy	pass		d69e0af626a69a2f	65d6fe74f84dcef0
-alloc/linked_list	pass		a603bdaa28f34b15	bb42d8c9964eec2f
+alloc/linked_list	pass		c5e953149689f4a6	bb42d8c9964eec2f
 alloc/option_with	rejected	orescranelift: E_NOMINAL_SOURCE: expected identifier, found fnc	7286405cbcc65d69	8f0b6f274295affc
 alloc/perf_trace_buffer	pass		d6509af9dcc740cb	24cee99db5bf1a4f
 alloc/policy/arena_lifecycle	pass		e0b2941ef3158cd3	2ab2beffcbbdf695
@@ -28,10 +29,11 @@ alloc/region	pass		57d16911373c3f97	fde1ba4053b04d60
 alloc/result_with	rejected	orescranelift: E_NOMINAL_SOURCE: expected identifier, found fnc	4a5face893290291	c5c6f5bbb820f1e6
 alloc/secure	pass		e6e767c225fbe313	4500aac09f437909
 alloc/set	pass		97d852ee02d36d16	0a2f9032216b5a73
-alloc/slab	pass		a92a06713a849bad	479375ee2e202578
+alloc/slab	pass		17586f5bce615d94	479375ee2e202578
 alloc/small_ascii_builder	pass		5ba06223ebc14ebe	e19e70d982e01712
 alloc/stats	pass		ed6e43c08225411b	07d6c184a04be571
 alloc/string	fail	guest failed	c97976053f6393dc	9d8dfa106fbce942
+alloc/string_builder	pass		9ec6a5f95eb6f822	efb3732a90b621ec
 alloc/task	pass		4edfc9d313a5a953	6bb52d6f9dd309fd
 alloc/text_convert	pass		584d2891e12d4cc6	54bd0888523dbffc
 alloc/text_fmt	pass		18fa78c0f6cb0a90	f32aa76af764d16f
@@ -50,7 +52,7 @@ core/canary_control	pass		462663d2600800af	ce79bea8d10bd43b
 core/capacity_plan	pass		07f0bbb2f0a8624d	f8ba2ea76a900cb4
 core/cell	pass		42c745afadfbb421	ef6a72fa9fad5e82
 core/cmp	pass		24dce953bddd050e	b42c98f9f4f43b9b
-core/collection	pass		0e19fdc2bff246ce	e3ae8dd1ee3be525
+core/collection	pass		7be0efa07782ae6d	e3ae8dd1ee3be525
 core/convert	pass		0a23defd51f6478f	8c472e7267ba99f2
 core/deploy_receipt	pass		83306aea7aad14a6	5d629677dcc48ee7
 core/deploy_route	pass		0059f30c9fd32836	88df93561737a8e1
@@ -65,6 +67,7 @@ core/index_bounds	pass		78cb50ae2bb52e34	7ac296aa829d535f
 core/integer	pass		60e0235e2bad9da6	943f6546b7218638
 core/io	pass		4bac57efd16e3911	84b09fab93fa3876
 core/math	pass		89d4f17b54183cf5	00a2dcdecd6de2cc
+core/measure	pass		103739578d68604d	cf965f373d98de2f
 core/mem	pass		65580307d7e0e423	d11a9fd611d6246f
 core/num	pass		9ae24c59157afca6	13057e3e6e8e722b
 core/option	pass		cc43bdf19dfaa6f2	0aaae615486c6451
@@ -98,6 +101,9 @@ core/u32_endian	pass		2e3760e579c55422	d73548e115b37576
 core/unicode	pass		201ce4f9059cd9a3	86729d15f34958c2
 core/utf8_width_v1	pass		f4f054c5d63628c7	4332cfed900702c6
 core/zorde	pass		b5321401a10fdb19	de6f0187a2717cd8
+std/assert	rejected	orescranelift: E_NOMINAL_SOURCE: expected as, found extends (token 8)	9275ec604d59fa7e	7ae871b15a5e3c33
+std/buffer	pass		eedf0feb47f98443	3feb8fadae9d8e82
+std/byte_ops	pass		64c999d8068feace	2dc30e853e326485
 std/collections	pass		4095952cd5b8d22f	aed3977fc5d08039
 std/compute	pass		f1f4c6f4701f8d42	305cc7e1292d9655
 std/crypto	pass		f278e656faff2b74	a5c5782d42330e96
@@ -122,6 +128,7 @@ std/net/http_policy	pass		cb997c948bcba497	7ab87e9626373092
 std/net/quic_varint	pass		656354551b1984ad	ce1bdb5e69ef7982
 std/net/udp	pass		752c195823018a5b	2ee73c748122a3c0
 std/net/udp_stream_budget	pass		a9ebe271bf501fbb	e6ff510e83d19b77
+std/observable	rejected	orescranelift: E_NOMINAL_SOURCE: expected identifier, found fnc	703285b1c264395f	44d94a48c47dcb8b
 std/path_posix	pass		1a6f95df7c56a21e	e4d841031b53d08a
 std/path_windows	pass		f4d4d8b296a2bc61	031b38c41bcfe215
 std/perf	pass		8d3179b9ece46b4b	c4f528d47c45d760
@@ -129,10 +136,13 @@ std/policy/io	pass		be7364ee0adce93b	15a9ef1f3fbaa980
 std/quic	pass		e54bcaec25ad13b9	c7c66e8f9192ce6f
 std/reactive	pass		9f22e07d721b4b72	0a6fe048a12e599a
 std/reflect	pass		cd7c8bcc31057479	37c12b81bc5cba78
+std/stream	rejected	orescranelift: E_NOMINAL_SOURCE: expected identifier, found fnc	958802894848974b	9595a15895dc1e83
 std/stream_watermarks	pass		d7bce410be18aedd	0097e6936332f209
+std/string_builder	pass		e3f38191f6fc9ac8	0b61d0dc854e9f4e
 std/test_assert	pass		cbe9c5e91053c17b	de8d3de1d5891f7f
 std/thread	pass		90ca9b1ed38f2bd5	9182bb7c3a972b93
 std/time	pass		cfe8c09216fcdba5	b60ce5253aa9ba99
+std/timer	rejected	orescranelift: E_NOMINAL_SOURCE: expected <, found { (token 57)	af8c6fa3e557fb79	3779f25e0b03fd85
 std/websocket	pass		1593d8b48bc7ad50	69bf84accca1c94f
 std/zorde	pass		4938363f0d0e8ef7	02c6683437c43fd8
 std/zset_weights	pass		cf977fbbe7f25413	6af9423ef08cf90e

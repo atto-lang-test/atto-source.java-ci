@@ -172,13 +172,19 @@ fn declares_module(source: &str) -> bool {
     })
 }
 
-/// Rewrites `"atto.<unit>"` imports to files staged next to the program.
+/// Imported units go into a folder of their own. A folder is a namespace, and a
+/// namespace holds one module of each name (atto-spec#1246), so `io` in
+/// std/policy must not sit next to the `io` of core that it imports.
+const IMPORTS: &str = "units";
+
+/// Rewrites `"atto.<unit>"` imports to staged files. `folder` leads from the
+/// importing file to the imported ones.
 ///
 /// `import module` may only name a module that the file declares (atto-spec
 /// language/static-imports-v2.md). Compilers relax that for their built-in
 /// units but not for ordinary files, so a unit without a module is imported as
 /// a namespace here.
-fn localize(root: &Path, source: &str) -> Result<(String, Vec<String>), String> {
+fn localize(root: &Path, source: &str, folder: &str) -> Result<(String, Vec<String>), String> {
     let mut imports = Vec::new();
     let mut out = String::with_capacity(source.len());
     for line in source.split_inclusive('\n') {
@@ -186,7 +192,7 @@ fn localize(root: &Path, source: &str) -> Result<(String, Vec<String>), String> 
             Some(unit) => {
                 let mut local = line.replace(
                     &format!("\"atto.{unit}\""),
-                    &format!("\"./{}\"", staged_name(unit)),
+                    &format!("\"./{folder}{}\"", staged_name(unit)),
                 );
                 if !declares_module(&read(&unit_path(root, unit))?) {
                     local = local.replacen("import module ", "import namespace ", 1);
@@ -232,7 +238,7 @@ pub struct Program {
 pub fn compose(root: &Path, unit: &str, guest: &Path) -> Result<Program, String> {
     let source = read(&unit_path(root, unit))?;
     let guest = read(guest)?;
-    let (main, first) = localize(root, &source)?;
+    let (main, first) = localize(root, &source, &format!("{IMPORTS}/"))?;
     let mut imports = BTreeMap::new();
     let mut originals = BTreeMap::new();
     let mut pending = first;
@@ -241,7 +247,7 @@ pub fn compose(root: &Path, unit: &str, guest: &Path) -> Result<Program, String>
             continue;
         }
         let text = read(&unit_path(root, &next))?;
-        let (local, more) = localize(root, &text)?;
+        let (local, more) = localize(root, &text, "")?;
         imports.insert(staged_name(&next), local);
         originals.insert(next, text);
         pending.extend(more);
@@ -403,10 +409,14 @@ impl Job<'_> {
     pub fn run_one(&self, unit: &str, guest: &Path) -> Result<Row, String> {
         let program = compose(self.root, unit, guest)?;
         let dir = self.work.join(unit.replace('/', "__"));
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let units = dir.join(IMPORTS);
+        fs::create_dir_all(&units).map_err(|e| format!("{}: {e}", units.display()))?;
         for (name, text) in &program.imports {
-            fs::write(dir.join(name), text).map_err(|e| e.to_string())?;
+            fs::write(units.join(name), text).map_err(|e| e.to_string())?;
         }
+        // Files may import each other only inside a package.
+        let manifest = "[package]\nname = \"program\"\nversion = \"0.0.0\"\n";
+        fs::write(dir.join(".atto.pkg.toml"), manifest).map_err(|e| e.to_string())?;
         let src = dir.join("main.atto");
         fs::write(&src, &program.main).map_err(|e| e.to_string())?;
         let (status, detail) = self.judge(&dir, &src)?;

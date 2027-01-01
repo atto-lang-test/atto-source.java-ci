@@ -190,7 +190,7 @@ fn imports_are_staged_and_counted_in_the_digest() {
     let before = compose();
     assert_eq!(
         before.main,
-        "import module mid from \"./alloc__mid.atto\";\nimport module shown from \"./core__shown.atto\";\nbody\nguest \"atto.core/a/low\"\n"
+        "import module mid from \"./units/alloc__mid.atto\";\nimport module shown from \"./units/core__shown.atto\";\nbody\nguest \"atto.core/a/low\"\n"
     );
     assert_eq!(
         before.imports["alloc__mid.atto"],
