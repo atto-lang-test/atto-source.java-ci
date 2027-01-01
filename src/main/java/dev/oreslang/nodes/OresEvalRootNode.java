@@ -10211,7 +10211,7 @@ public final class OresEvalRootNode extends RootNode {
                     () -> continuation.accept(task, result, null));
         }
 
-                /** Whether invoking this starts one task for its body, whose result the caller waits for. */
+        /** Whether invoking this starts one task for its body, whose result the caller waits for. */
         private static boolean startsItsOwnTask(Invocation invocation) {
             if (!callablesOwnTheirTasks() || invocation.owner().guardedCallActive()) return false;
             return switch (invocation.target()) {
