@@ -84,6 +84,10 @@ pub fnc main(): int {
   if deploy_routes_to_candidate(0, 0) || !deploy_routes_to_candidate(0, 1) || !deploy_routes_to_candidate(9999, 10000) do return 5; fi
   if deploy_routes_to_candidate(100, 100) || !deploy_routes_to_candidate(99, 100) || deploy_routes_to_candidate(-1, 100) do return 6; fi
   if deploy_routes_to_candidate(10000, 10000) || deploy_routes_to_candidate(5, 10001) do return 7; fi
+  if deploy_int_key_hi(0) != 0 || deploy_int_key_lo(42) != 42 || deploy_int_key_hi(4294967298) != 1 || deploy_int_key_lo(4294967298) != 2 do return 16; fi
+  if deploy_int_key_hi(-1) != 4294967295 || deploy_int_key_lo(-1) != 4294967295 || deploy_int_key_lo(-4294967296) != 0 do return 17; fi
+  if deploy_int_key_hi(-9223372036854775807 - 1) != 2147483648 || deploy_int_key_hi(9223372036854775807) != 2147483647 do return 18; fi
+  if deploy_bucket_v1(167, 1893634311, deploy_int_key_hi(-1), deploy_int_key_lo(-1)) != 6200 do return 19; fi
   if deploy_generation_next(1) != 2 || deploy_generation_next(0) != -1 do return 8; fi
   if deploy_generation_next(9223372036854775805) != 9223372036854775806 || deploy_generation_next(9223372036854775806) != -1 do return 9; fi
   if !deploy_epoch_accepts(3, 3) || deploy_epoch_accepts(3, 4) || deploy_epoch_accepts(0, 0) do return 10; fi

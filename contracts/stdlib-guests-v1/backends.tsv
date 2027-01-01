@@ -4,6 +4,7 @@ backend	compile	run	witness
 java	{compiler} --check {src}	{compiler} {src}	exit
 rs	{compiler} {src} -o {out}	{runner} {out}	stdout
 llvm	{compiler} {src} {out}	{out}	exit
+rs-nominal	{compiler} {src} -o {out}	{runner} {out}	stdout
 llvm-nominal	{compiler} {src} {out}	{out}	stdout
 cranelift	{compiler} {src} {out}	{out}	stdout
 net	{compiler} {src} {out}	{out}	exit
