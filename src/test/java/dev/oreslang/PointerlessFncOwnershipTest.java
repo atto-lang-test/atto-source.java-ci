@@ -112,13 +112,13 @@ final class PointerlessFncOwnershipTest {
     }
 
     @Test
-    void rtCopyAndRtShareAreSafeForCopyValues() throws Exception {
+    void explicitScalarCopiesAreIndependent() throws Exception {
         String output = run("""
                 pub routine main(): void {
                   val int source = 7;
                   val int copied = rt copy source;
-                  val int shared = rt share source;
-                  stdio.stdout.write(copied + shared);
+                  val int second = copy! source;
+                  stdio.stdout.write(copied + second);
                   return;
                 }
                 """);

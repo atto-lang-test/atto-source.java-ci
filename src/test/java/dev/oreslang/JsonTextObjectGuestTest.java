@@ -4,6 +4,7 @@ import dev.oreslang.compiler.OresCompiler;
 import dev.oreslang.runtime.ExecutionProfile;
 import dev.oreslang.runtime.IsolatePolicy;
 import dev.oreslang.runtime.LinkedProgramRunner;
+import dev.oreslang.runtime.OresMutex;
 import dev.oreslang.stdlib.CoreLibrarySources;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -89,6 +90,16 @@ final class JsonTextObjectGuestTest {
                 + "if !json_text.decode(\"" + prefix + "x\\\"}\").is_err() do return 2; fi\n"
                 + "return 42; }";
         assertGuest(Files.writeString(dir.resolve("budget.atto"), source));
+    }
+
+    /** A guard left behind by MutexRuntimeTest made the test above time out in CI. */
+    @Test void decodingStaysLinearWhileAnotherProgramHoldsAGuard(@TempDir Path dir) throws Exception {
+        var foreign = OresMutex.local(new Object()).lock();
+        try {
+            byteLimitCountsUtf8RatherThanHostStringUnits(dir);
+        } finally {
+            foreign.release();
+        }
     }
 
     private static void assertGuest(Path path) throws Exception {
