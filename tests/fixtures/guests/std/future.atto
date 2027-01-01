@@ -1,0 +1,45 @@
+// Guest for stdlib/std/future.atto. Append this file to the unit, compile, and call
+// main(): 42 is success, any other value names the failing check.
+
+fnc ok_after(int ms, int value): Future<int> { return task { await sleep(ms); return value; }; }
+
+fnc bad_after(int ms): Future<int> {
+  return task { await sleep(ms); throw! new Error("boom"); };
+}
+
+fnc cancelled_input(): Future<int> {
+  val Future<int> waiting = ok_after(60000, 1);
+  waiting.cancel();
+  return waiting;
+}
+
+fnc word(string text): Future<string> { return task { return text; }; }
+
+pub susp fnc main(): int {
+  // Results follow the inputs, not the order in which they finish.
+  val ends = await future.all_settled<int>([ok_after(60, 7), bad_after(1), ok_after(5, 9), cancelled_input()]);
+  if ends.length != 4; do return 2; fi
+  if ends[0] != Ok(7); do return 3; fi
+  if ends[1].is_ok() || ends[1] == Err(#cancelled); do return 4; fi
+  if ends[2] != Ok(9); do return 5; fi
+  if ends[3] != Err(#cancelled); do return 6; fi
+  val List<Future<int>> none = [];
+  val nothing = await future.all_settled<int>(take! none);
+  if nothing.length != 0; do return 7; fi
+  val words = await future.all_settled<string>([word("a"), word("b")]);
+  if words[1] != Ok("b"); do return 8; fi
+
+  // any skips failures and cancelled inputs, even when they end first.
+  if await future.any<int>([cancelled_input(), bad_after(1), ok_after(40, 6)]) != 6; do return 9; fi
+  if await future.any<int>([ok_after(5000, 1), ok_after(5, 3)]) != 3; do return 10; fi
+
+  // With no success it is cancelled only if every input was.
+  val all_gone = await Future.settle(future.any<int>([cancelled_input(), cancelled_input()]));
+  if all_gone != Err(#cancelled); do return 11; fi
+  val mixed = await Future.settle(future.any<int>([cancelled_input(), bad_after(1)]));
+  if mixed.is_ok() || mixed == Err(#cancelled); do return 12; fi
+  val List<Future<int>> no_inputs = [];
+  val refused = await Future.settle(future.any<int>(take! no_inputs));
+  if refused.is_ok() || refused == Err(#cancelled); do return 13; fi
+  return 42;
+}
