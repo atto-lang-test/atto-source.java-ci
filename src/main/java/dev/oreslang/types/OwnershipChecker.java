@@ -1487,6 +1487,10 @@ public final class OwnershipChecker {
         return Set.of("Array", "Option", "Result").contains(type.name()) && !hasLocalTypeAliasNamed(type.name());
     }
 
+    private boolean isInferredLoan(Ast.TypeRef type) {
+        return type.name().equals("Array") || isBuiltinBytes(type) || isLendableValue(type);
+    }
+
     /** The type at the end of a field, index or Array.get path that starts at a lent name, or null. */
     private Ast.TypeRef readPathType(Object path, Map<String, Ast.TypeRef> lent, Set<Ast.Param> forwards) {
         if (path instanceof Ast.NameExpr name) return lent.get(name.name());
@@ -7824,12 +7828,12 @@ public final class OwnershipChecker {
             if (param.receives() == null && !isImplicitBorrowParam(param) && !isFreshReadTemporary(arg, param)) {
                 throw error(E_BORROW, callable + " argument " + position + " must be an explicit borrow");
             }
-            // An Array loan is inferred from the callee's body, not declared, so a
-            // caller may still give the array away: it is dropped after the call. The same
+            // The loan of a container is inferred from the callee's body, not declared, so a
+            // caller may still give the container away: it is dropped after the call. The same
             // holds for a `mut` or `rebind` parameter.
             if (arg instanceof Ast.RuntimeCallExpr action && action.operation().equals("take")
                     && param.receives() == null
-                    && !(isImplicitBorrowParam(param) && param.type().borrowedTarget().name().equals("Array"))) {
+                    && !(isImplicitBorrowParam(param) && isInferredLoan(param.type().borrowedTarget()))) {
                 throw error(E_BORROW, callable + " argument " + position
                         + " cannot transfer an owner to a read parameter");
             }

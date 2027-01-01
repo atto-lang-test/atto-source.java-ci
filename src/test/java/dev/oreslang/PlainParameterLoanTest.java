@@ -72,6 +72,39 @@ final class PlainParameterLoanTest {
                 """));
     }
 
+    /** The refusal of `take! (int, Cell) p` tells the author to write this form. */
+    @Test
+    void aRebindParameterMayBeATupleOrARecord() {
+        OresCompiler.parseAndTypeCheck("""
+                define class Cell as pub let int total = 1; end
+                fnc pair(rebind (int, Cell) p): int { return p[0]; }
+                fnc box(rebind { a: int, cell: Cell } p): int { return p.a; }
+                pub fnc main(): int {
+                  val x = (1, new Cell());
+                  val y = { a: 2, cell: new Cell() };
+                  return pair(take! x) + box(take! y);
+                }
+                """);
+    }
+
+    /** A loan inferred from the body does not stop a caller from giving the value away. */
+    @Test
+    void aCallerMayGiveAValueToAPlainParameterThatOnlyReadsIt() {
+        String source = """
+                define class Cell as pub let int total = 1; end
+                fnc has(Option<Cell> p): bool { return p.is_some(); }
+                pub fnc main(): int {
+                  val Option<Cell> x = Some(new Cell());
+                  val first = has(take! x);
+                  return 0;
+                }
+                """;
+        OresCompiler.parseAndTypeCheck(source);
+        var moved = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck(
+                source.replace("return 0;", "val again = has(x); return 0;")));
+        assertTrue(moved.getMessage().contains("E_MOVED"), moved::getMessage);
+    }
+
     /** The override keeps its argument, so a call through the base class may not lend it. */
     @Test
     void anOverrideThatKeepsItsArgumentWithdrawsTheLoan() {
