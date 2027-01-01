@@ -23,10 +23,10 @@ stdlib/alloc/io_copy.atto	alloc	classes,mutable_receivers,module_imports	general
 stdlib/alloc/layout_policy.atto	alloc	int64_exact	general
 stdlib/alloc/linked_list.atto	alloc	classes,mutable_receivers,module_imports,collections_closures	general
 stdlib/alloc/map.atto	alloc	classes,mutable_receivers,collections_closures	general
-stdlib/alloc/net/http.atto	alloc	classes,collections_closures	general
+stdlib/alloc/net/http.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/net/udp_stream_budget.atto	alloc	classes	general
 stdlib/alloc/option_with.atto	alloc	collections_closures	general
-stdlib/alloc/path_lexical.atto	alloc	collections_closures	general
+stdlib/alloc/path_lexical.atto	alloc	classes,collections_closures	general
 stdlib/alloc/perf_trace_buffer.atto	alloc	classes,mutable_receivers,collections_closures	general
 stdlib/alloc/policy/arena_lifecycle.atto	alloc	-	general
 stdlib/alloc/policy/vec.atto	alloc	classes,mutable_receivers,collections_closures	general

@@ -49,6 +49,7 @@ fnc lines(): int {
   done
   if number(parse_status_line("HTTP/1.1 204 No Content")) != 204 || number(parse_status_line("HTTP/1.1 200")) != 200 || number(parse_status_line("HTTP/1.0 200 OK")) != -1 || number(parse_status_line("HTTP/1.1 20 OK!")) != -1 || number(parse_status_line("HTTP/1.1")) != -1 || number(parse_status_line("HTTP/1.1 200 a\tb")) != -1 do return 15; fi
   if number(parse_status_code("599")) != 599 || number(parse_status_code("600")) != -1 || number(parse_status_code("099")) != -1 || number(parse_status_code("2x0")) != -1 || number(parse_status_code("20")) != -1 do return 16; fi
+  if !status_valid(100) || !status_valid(599) || status_valid(99) || status_valid(600) || !status_is_success(200) || !status_is_success(299) || status_is_success(199) || status_is_success(300) do return 49; fi
   return 0;
 }
 

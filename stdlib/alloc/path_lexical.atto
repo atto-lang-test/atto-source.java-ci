@@ -282,7 +282,6 @@ define module path as
 
     // Module-private: only relative_path() constructs a validated Path.
     constructor(String spelling, bool windows, int depth,
-                take! Array<int> starts, take! Array<int> lengths,
                 int name_start, int name_length, int ext_start, int stem_size,
                 int parent, bool canonical, bool portable) {
       if depth < 0 do
@@ -291,6 +290,12 @@ define module path as
       self.spelling = spelling;
       self.windows = windows;
       self.depth = depth;
+      let mut Array<int> starts = new Array<int>();
+      let mut Array<int> lengths = new Array<int>();
+      for (let int i = 0; i < depth; set i <- i + 1) {
+        starts.add(normalized_component_start(spelling, windows, i));
+        lengths.add(normalized_component_length(spelling, windows, i));
+      }
       self.starts = take! starts;
       self.lengths = take! lengths;
       self.name_start = name_start;
@@ -339,13 +344,7 @@ define module path as
     if depth < 0 do
       throw! new Error("std/path: invalid relative path");
     fi
-    let mut Array<int> starts = new Array<int>();
-    let mut Array<int> lengths = new Array<int>();
-    for (let int i = 0; i < depth; set i <- i + 1) {
-      starts.add(normalized_component_start(spelling, windows, i));
-      lengths.add(normalized_component_length(spelling, windows, i));
-    }
-    return new Path(spelling, windows, depth, take! starts, take! lengths,
+    return new Path(spelling, windows, depth,
         file_name_start(spelling, windows), file_name_length(spelling, windows),
         extension_start(spelling, windows), file_stem_length(spelling, windows),
         parent_depth(spelling, windows), is_canonical_relative(spelling, windows),
