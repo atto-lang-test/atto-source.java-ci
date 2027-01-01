@@ -4363,6 +4363,17 @@ public final class OresEvalRootNode extends RootNode {
                     : context.vm().rootScheduler()).start(task);
         }
 
+        /** Ends an await: a plain value is the result, anything else may suspend. */
+        private void completeAwait(
+                SourceTask task,
+                Object value,
+                boolean ready,
+                Env env,
+                SourceValueCont continuation) {
+            if (ready) continuation.accept(task, value, null);
+            else suspendOnAwaitable(task, value, env, continuation);
+        }
+
         /**
          * Await a Future produced by a direct call whose source callee tasks
          * this task owns. A cleanup frame cancels them on cancellation and waits
@@ -4373,6 +4384,7 @@ public final class OresEvalRootNode extends RootNode {
                 SourceTask task,
                 List<dev.oreslang.runtime.TaskHandle<Object>> callees,
                 Object awaitable,
+                boolean ready,
                 Env env,
                 SourceValueCont continuation) {
             List<OresFuture<?>> retirements = new ArrayList<>(callees.size());
@@ -4385,7 +4397,7 @@ public final class OresEvalRootNode extends RootNode {
                 owner.suspend(retired, (t, ignored, failure) ->
                         finished.accept(t, SourceFlow.normal()));
             });
-            suspendOnAwaitable(task, awaitable, env, (t, value, failure) -> {
+            completeAwait(task, awaitable, ready, env, (t, value, failure) -> {
                 if (retired.isDone()) {
                     t.disarmSourceCleanup(cleanup);
                     continuation.accept(t, value, failure);
@@ -6840,14 +6852,14 @@ public final class OresEvalRootNode extends RootNode {
                 TaskScope scope,
                 SourceFlow flow,
                 boolean supervise,
-                boolean cancelUnfinished,
+                boolean functionBody,
                 SourceFlowCont continuation) {
             boolean cancellingForUnwind =
-                    cancelUnfinished || flow.kind() == SourceFlowKind.THROW;
+                    functionBody || flow.kind() == SourceFlowKind.THROW;
             SourceFlow pending = flow;
             try {
                 if (cancellingForUnwind) {
-                    scope.cancel(cancelUnfinished
+                    scope.cancel(functionBody
                             ? "source callable task scope exited"
                             : "source structured Task scope unwinding");
                 } else {
@@ -6867,11 +6879,12 @@ public final class OresEvalRootNode extends RootNode {
                     drained.join();
                     continuation.accept(
                             task,
-                            mergeStructuredChildOutcome(
-                                    pendingFlow,
-                                    scope,
-                                    cleanupCancellation,
-                                    supervise));
+                            functionBody ? mergeUntakenFailure(pendingFlow, scope)
+                                    : mergeStructuredChildOutcome(
+                                            pendingFlow,
+                                            scope,
+                                            cleanupCancellation,
+                                            supervise));
                 } catch (RuntimeException | Error failure) {
                     continuation.accept(
                             task,
@@ -6893,12 +6906,19 @@ public final class OresEvalRootNode extends RootNode {
                         }
                         continuation.accept(
                                 resumed,
-                                mergeStructuredChildOutcome(
-                                        pendingFlow,
-                                        scope,
-                                        cleanupCancellation,
-                                        supervise));
+                                functionBody ? mergeUntakenFailure(pendingFlow, scope)
+                                        : mergeStructuredChildOutcome(
+                                                pendingFlow,
+                                                scope,
+                                                cleanupCancellation,
+                                                supervise));
                     });
+        }
+
+        /** The end of a function body: a failure that the program already took is not reported again. */
+        private SourceFlow mergeUntakenFailure(SourceFlow flow, TaskScope scope) {
+            Throwable failure = scope.untakenFailure();
+            return failure == null ? flow : mergeCleanupFailure(flow, failure);
         }
 
         private SourceFlow mergeStructuredChildOutcome(
@@ -6916,10 +6936,7 @@ public final class OresEvalRootNode extends RootNode {
                 // supervise: an ordinary child failure is the owner's to
                 // inspect via get_done(). A panic or failed cleanup still
                 // escapes: neither may be silently absorbed.
-                if (supervise
-                        && !(failed.failure() instanceof dev.oreslang.runtime.UntrappableTaskFailure)
-                        && !(failed.failure() instanceof dev.oreslang.runtime.TaskOwnedLeases.CleanupFailure)
-                        && !(failed.failure() instanceof OresScheduler.CleanupIncompleteError)) {
+                if (supervise && !TaskScope.mustEscape(failed.failure())) {
                     return flow;
                 }
                 return mergeCleanupFailure(flow, failed.failure());
@@ -7655,6 +7672,7 @@ public final class OresEvalRootNode extends RootNode {
                     // before the await completes or the task finishes
                     // unwinding (atto-spec#935). Any other awaited Future stays
                     // borrowed: observed, never cancelled.
+                    final boolean ready = Ast.CheckedReadyAwait.contains(awaited);
                     final ArrayList<dev.oreslang.runtime.TaskHandle<Object>> callees =
                             awaited.expression() instanceof Ast.CallExpr call
                                     && !ActorRuntime.inActorExecution()
@@ -7688,13 +7706,14 @@ public final class OresEvalRootNode extends RootNode {
                                                 null,
                                                 failure);
                                     } else if (callees == null || callees.isEmpty()) {
-                                        suspendOnAwaitable(
+                                        completeAwait(
                                                 t,
                                                 value,
+                                                ready,
                                                 env,
                                                 continuation);
                                     } else {
-                                        awaitOwnedCallees(t, callees, value, env, continuation);
+                                        awaitOwnedCallees(t, callees, value, ready, env, continuation);
                                     }
                                 });
                     } finally {
@@ -10315,7 +10334,7 @@ public final class OresEvalRootNode extends RootNode {
             TaskHandle<?> returned = SourceTaskHandles.lookup(future);
             if (returned != null) callees.add((TaskHandle<Object>) returned);
             if (callees.isEmpty()) suspendOnAwaitable(task, future, env, continuation);
-            else awaitOwnedCallees(task, callees, future, env, continuation);
+            else awaitOwnedCallees(task, callees, future, false, env, continuation);
         }
 
         /**
@@ -10334,7 +10353,7 @@ public final class OresEvalRootNode extends RootNode {
                 t.dispatchImmediateSourceCallback(() -> continuation.accept(t, value, failure));
             };
             if (body.handle() != null) {
-                awaitOwnedCallees(task, List.of(body.handle()), body.result(), env, deliver);
+                awaitOwnedCallees(task, List.of(body.handle()), body.result(), false, env, deliver);
             } else {
                 suspendOnAwaitable(task, body.result(), env, deliver);
             }
@@ -14089,13 +14108,8 @@ public final class OresEvalRootNode extends RootNode {
                     }
                     yield value;
                 }
-                case "$binding_transfer" -> {
-                    if (!(value instanceof Long || value instanceof Boolean || value instanceof String)) {
-                        throw new IllegalStateException(
-                                "E_COPY_GRAPH_UNPROVEN: binding transfer requires an intrinsic int, bool or String value");
-                    }
-                    yield value;
-                }
+                // A value, or a read-only loan of the same object.
+                case "$binding_transfer" -> value;
                 case "share", "copy" -> {
                     if (value instanceof OresFuture<?> future) {
                         if (future.isSourceTaskPrincipal()
@@ -14681,6 +14695,7 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (expr instanceof Ast.AwaitExpr awaited) {
                 Object value = eval(awaited.expression(), env);
+                if (Ast.CheckedReadyAwait.contains(awaited)) return value;
                 if (value instanceof ActorRuntime.ActorRef<?> actorRef) {
                     AsyncRuntime.await(actorRef.ready());
                     return actorRef;
@@ -19865,7 +19880,9 @@ public final class OresEvalRootNode extends RootNode {
             }
             if (scope == null) {
                 scope = OresScheduler.requireCurrent().newTaskScope();
-                scope.cancelSiblingsOnFailure(true);
+                // Only a written `task scope` is fail-fast. In a function body the
+                // failure goes to whoever takes the result: await, all_settled, any.
+                scope.reportOnlyUntakenFailures();
             }
             return scope;
         }

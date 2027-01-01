@@ -248,8 +248,8 @@ public final class SealedScalarState implements AutoCloseable {
                 if (field == null) throw denied("unknown sealed state field");
                 return checkedScalarRef(field.type());
             }
-            if (expression instanceof Ast.RuntimeCallExpr copy && copy.operation().equals("copy!!")
-                    && copy.arguments().size() == 1) {
+            if (expression instanceof Ast.RuntimeCallExpr copy && copy.arguments().size() == 1
+                    && (copy.operation().equals("copy!!") || copy.operation().equals("$binding_transfer"))) {
                 return type(copy.arguments().getFirst(), locals, depth + 1);
             }
             if (isDivTrunc(expression, binder, locals.keySet())) {
