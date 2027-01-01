@@ -33,6 +33,7 @@ public final class IsolateSuite {
             result = AttoSuite.runAll(new String[] {library, folder, CTypeConversion.toJavaString(actorCases)});
             FilesSuite.runAll(Path.of(library), Path.of(folder));
             HttpSuite.runAll(Path.of(library), Path.of(folder));
+            UpgradeSuite.main(new String[] {library, folder});
             return result;
         } catch (Throwable thrown) {
             thrown.printStackTrace();

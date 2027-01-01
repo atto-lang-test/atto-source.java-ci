@@ -34,6 +34,26 @@ public final class TenantVm implements AutoCloseable {
         return new TenantActor(core, actor, this);
     }
 
+    /**
+     * Gives its actors the code of another guest. They keep their references, their waiting messages and the state of their
+     * last turn. Going back to the earlier guest is another upgrade. The tenant's {@link ActorTypes} still fit its old kinds,
+     * and {@code next} may be closed afterwards.
+     *
+     * @param patience no turn of this tenant starts from now on, and this blocks up to so long for those that run. Other
+     *     tenants do not wait
+     * @throws TenantVmException if the core refused. The tenant then goes on with the code it had. The status is
+     *     {@link TenantVmStatus#BUSY} if a turn did not end in time
+     */
+    public TenantUpgrade upgrade(TenantGuest next, Duration patience) {
+        if (patience.isNegative() || patience.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) throw new IllegalArgumentException("bad patience " + patience);
+        try {
+            return core.upgrade(open(), next.handle, (int) patience.toMillis());
+        } finally {
+            Reference.reachabilityFence(next);
+            Reference.reachabilityFence(this); // as in waitClosed
+        }
+    }
+
     /** What it has used so far. Still answers after the tenant has ended, and can wait for a moment while it ends. */
     public TenantUsage usage() {
         try {

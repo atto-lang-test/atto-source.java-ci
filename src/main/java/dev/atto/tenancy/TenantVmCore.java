@@ -15,10 +15,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 
-/** {@code TenantVmCApi.h}, version 7. */
+/** {@code TenantVmCApi.h}, version 8. */
 final class TenantVmCore {
-    private static final int REQUIRED_API_VERSION = 7;
-    private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80; // OresVmCLimits, OresVmCUsage
+    private static final int REQUIRED_API_VERSION = 8;
+    private static final long LIMITS_BYTES = 64, USAGE_BYTES = 80, UPGRADE_BYTES = 32; // OresVmCLimits, OresVmCUsage, AttoVmCUpgrade
     private static TenantVmCore current;
 
     private final Path path;
@@ -26,7 +26,7 @@ final class TenantVmCore {
     private final MethodHandle version, hostNew, guestLoad, openGuest, spawn, call, stopActor, beginShutdown, kill, waitClosed;
     private final MethodHandle hostFree, guestFree, vmFree, actorFree;
     private final MethodHandle queueNew, queueFree, queueClose, queueTake, start, turnEndFree;
-    private final MethodHandle defaultLimits, usage;
+    private final MethodHandle defaultLimits, usage, upgrade;
     private final MethodHandle typesRead, typesFree, toFrame, toFrameWith, fromFrame;
     private final MethodHandle waitIdle, filesNew, filesFree, filesOpen, httpHasTls, httpNew, httpFree, httpOpen;
 
@@ -87,11 +87,15 @@ final class TenantVmCore {
         httpNew = bind("http_new", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
         httpFree = bind("http_free", FunctionDescriptor.ofVoid(ADDRESS));
         httpOpen = bind("http_open", open);
+        upgrade = link("atto_vm_c_upgrade", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS));
     }
 
     private MethodHandle bind(String name, FunctionDescriptor type) {
-        MemorySegment symbol = library.find("ores_vm_c_" + name)
-                .orElseThrow(() -> new UnsatisfiedLinkError(path + " has no ores_vm_c_" + name));
+        return link("ores_vm_c_" + name, type);
+    }
+
+    private MethodHandle link(String name, FunctionDescriptor type) {
+        MemorySegment symbol = library.find(name).orElseThrow(() -> new UnsatisfiedLinkError(path + " has no " + name));
         return Linker.nativeLinker().downcallHandle(symbol, type);
     }
 
@@ -205,6 +209,28 @@ final class TenantVmCore {
             if (status != TenantVmStatus.OK) throw new TenantVmException("cannot read the usage", status);
             long[] u = to.toArray(JAVA_LONG);
             return new TenantUsage(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+        } catch (Throwable thrown) {
+            throw unexpected(thrown);
+        } finally {
+            vm.release();
+        }
+    }
+
+    TenantUpgrade upgrade(Handle vm, Handle next, int patienceMs) {
+        vm.acquire();
+        try {
+            next.acquire();
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment to = arena.allocate(UPGRADE_BYTES, 8);
+                TenantVmStatus status = TenantVmStatus.of((int) upgrade.invokeExact(vm.host(), vm.raw, next.raw, patienceMs, to));
+                if (status == TenantVmStatus.OK) return new TenantUpgrade(to.get(JAVA_LONG, 0), to.get(JAVA_LONG, 8), to.get(JAVA_LONG, 16));
+                int kind = to.get(JAVA_INT, 24);
+                if (status == TenantVmStatus.INTERFACE_CHANGED || status == TenantVmStatus.STATE_CHANGED)
+                    throw new TenantVmException("cannot upgrade the tenant, because of actor kind " + kind, status, kind);
+                throw new TenantVmException("cannot upgrade the tenant", status);
+            } finally {
+                next.release();
+            }
         } catch (Throwable thrown) {
             throw unexpected(thrown);
         } finally {
