@@ -11975,7 +11975,7 @@ public final class TypeChecker {
                 || named.name().equals("ActorGroup") || named.name().equals("Topic")
                 || named.name().equals("Subscription")
                 || Set.of("BoundedQueue", "QueueTicket", "QueuePush", "QueuePop").contains(named.name())
-                || named.name().equals("Channel") || named.name().equals("SelectCase")
+                || named.name().equals("Channel") || sendableShape(named) != null || named.name().equals("SelectCase")
                 || named.name().equals("SelectSet") || named.name().equals("SelectPlan")
                 || named.name().equals("DynamicSelectPlan")
                 || named.name().equals("SelectResult")

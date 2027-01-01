@@ -95,6 +95,11 @@ final class SendableFunctionTest {
     }
 
     @Test
+    void oneCannotBeSentToAnActor() {
+        refusedProgram("actor fnc accept(Sendable<fnc(int) -> int> w): void { return; }", "across an actor boundary");
+    }
+
+    @Test
     void theTypeNamesAFunction() {
         refusedProgram("fnc bad(Sendable<int> w): int { return 1; }", "takes one function type");
     }
@@ -102,7 +107,7 @@ final class SendableFunctionTest {
     @Test
     void aFunctionThatThrowsFailsTheCall() throws Exception {
         assertEquals("false", main("""
-                val r = trap await run(1, |int x| : int -> { throw! new Error("no"); });
+                val r = await Future.settle(run(1, |int x| : int -> { throw! new Error("no"); }));
                 stdio.stdout.write(r.is_ok());
                 """));
     }
@@ -113,7 +118,7 @@ final class SendableFunctionTest {
             "return await run(1, susp |int x| -> hang(log));",
             "return await start(log);",
             "task scope { val Future<void> child = task { val int r = hang(log); return; }; } return 1;",
-            "task scope { val Future<int> child = start(log); val int r = await child; } return 1;",
+            "task scope { val Future<int> child = task { return hang(log); }; val int r = await child; } return 1;",
             "task scope { task scope { val Future<void> child = task { val int r = hang(log); return; }; } } return 1;"})
     void cancellingATaskWaitsForTheWorkItOwns(String body) throws Exception {
         assertEquals("Err(#cancelled) c", main("""
