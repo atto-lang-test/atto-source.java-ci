@@ -83,4 +83,37 @@ final class ForwardedLoanArgumentTest {
                 """);
         assertTrue(message.contains("E_MUTABILITY"), message);
     }
+
+    private static final String SUM = """
+            define class Sum as
+              let int total;
+              constructor(Data d, int more) { self.total = d.x + d.y + more; }
+            end
+            """;
+
+    /** The constructor copies numbers out of its argument, so the new object keeps no loan. */
+    @Test
+    void aConstructorThatOnlyReadsAcceptsALoan() {
+        for (String caller : new String[] {
+                "fnc make(Data d): Sum { return new Sum(d, 1); }",
+                "fnc make(mut Data d): Sum { return new Sum(d, d.x); }"}) {
+            var parsed = Parser.parse(PRELUDE + SUM + caller);
+            assertDoesNotThrow(() -> TypeChecker.check(parsed), caller);
+        }
+    }
+
+    @Test
+    void aConstructorThatKeepsItsArgumentRefusesALoan() {
+        for (String body : new String[] {
+                "self.kept = d;", "self.kept = take! d;", "val other = d; self.kept = take! other;"}) {
+            String message = refusal("""
+                    define class Keep as
+                      let Data kept;
+                      constructor(Data d) { %s }
+                    end
+                    fnc make(Data d): Keep { return new Keep(d); }
+                    """.formatted(body));
+            assertTrue(message.contains("cannot retain borrowed constructor arguments"), message);
+        }
+    }
 }

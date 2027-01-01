@@ -4496,6 +4496,13 @@ public final class OwnershipChecker {
             for (int i = 0; i < created.arguments().size(); i++) {
                 Ast.Expr arg = created.arguments().get(i);
                 VarState lender = constructorFieldLender(created, i, scope);
+                if (arg instanceof Ast.NameExpr name && scope.lookup(name.name()) instanceof VarState loan
+                        && (loan.kind == ValueKind.IMM_BORROW || loan.kind == ValueKind.MUT_BORROW)
+                        && constructorOnlyReads(created, i)) {
+                    ValueInfo lent = checkExpr(arg, scope, false);
+                    argumentTypes.add(lent.type.isBorrow() ? lent.type.borrowedTarget() : lent.type);
+                    continue;
+                }
                 ValueInfo info = checkExpr(arg, scope, lender == null);
                 if (lender != null) {
                     beginPersistentBorrow(lender, false);
@@ -7335,6 +7342,28 @@ public final class OwnershipChecker {
      * only when the constructor does nothing but read the Copy elements, so the
      * new object cannot retain the caller's array. Named arrays still move.
      */
+    /**
+     * A borrowed class value may be passed by name to a plain constructor formal
+     * when the constructor only reads Copy fields of it: then the new object
+     * cannot keep the loan, which ends with the construction.
+     */
+    private boolean constructorOnlyReads(Ast.NewExpr created, int index) {
+        Ast.ClassDecl klass = findClass(created.type().name());
+        if (klass == null || klass.actorKind() != Ast.ActorKind.NONE || klass.constructor() == null) return false;
+        List<Ast.Param> formals = klass.constructor().parameters();
+        if (formals.size() != created.arguments().size() || created.arguments().stream().anyMatch(a ->
+                a instanceof Ast.SpreadExpr || a instanceof Ast.NamedArgExpr)) return false;
+        Ast.Param formal = formals.get(index);
+        if (formal.consuming() || formal.mutable() || formal.structural() || formal.type() == null
+                || formal.type().isBorrow() || !formal.type().arguments().isEmpty()) return false;
+        Ast.ClassDecl viewed = findClass(formal.type().name());
+        Set<Ast.Param> forwards = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        return viewed != null && viewed.actorKind() == Ast.ActorKind.NONE
+                && onlyReads(klass.constructor().body(), formal.name(),
+                        (member, called) -> !called && isCopyField(viewed, member), false, forwards)
+                && forwards.isEmpty();
+    }
+
     private VarState constructorFieldLender(Ast.NewExpr created, int index, Scope scope) {
         if (!(created.arguments().get(index) instanceof Ast.MemberExpr path)) return null;
         Ast.ClassDecl klass = findClass(created.type().name());
