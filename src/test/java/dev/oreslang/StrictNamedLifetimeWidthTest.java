@@ -65,7 +65,7 @@ final class StrictNamedLifetimeWidthTest {
                 }
                 """;
         rejects(source, "E_BORROW");
-        rejects(source.replace("take! Box first, Box second", "Box first, take! Box second")
+        rejects(source.replace("rebind Box first, Box second", "Box first, rebind Box second")
                 .replace("second: x, first: take! x", "second: take! x, first: x"), "E_MOVED");
     }
 

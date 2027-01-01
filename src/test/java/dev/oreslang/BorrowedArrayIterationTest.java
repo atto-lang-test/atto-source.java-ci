@@ -37,7 +37,7 @@ final class BorrowedArrayIterationTest {
                   val rows = new Array<Row>();
                   rows.add(new Row(19));
                   rows.add(new Row(23));
-                  return total(rows);
+                  return total(borrow! rows);
                 }
                 """.formatted(body));
     }

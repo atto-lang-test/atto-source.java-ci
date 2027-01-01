@@ -28,7 +28,8 @@ final class GuardedOwnedStateCallsGuestTest {
                   return self.count;
                 }
                 pub push(mut self)(rebind Delta delta): Result<bool, String> {
-                  set self.count <- self.count + delta.value;
+                  val kept = take! delta;
+                  set self.count <- self.count + kept.value;
                   return Ok(true);
                 }
                 pub owned_snapshot(): Array<Delta> {
@@ -106,7 +107,7 @@ final class GuardedOwnedStateCallsGuestTest {
                 """);
         run(source);
         reject(PROVIDER, source.replace("val count = 21;", "val count = delta.value;"), "E_MOVED");
-        reject(PROVIDER, source.replace("take! delta", "borrow! delta"), "borrow");
+        reject(PROVIDER, source.replace("take! delta", "borrow! delta"), "take!");
     }
 
     private void run(String source) throws Exception {

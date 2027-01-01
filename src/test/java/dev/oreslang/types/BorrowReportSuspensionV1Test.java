@@ -82,11 +82,13 @@ class BorrowReportSuspensionV1Test {
             assertTrue(main.contains("mirUnavailable"), main);
             assertFalse(main.contains("\"mir\":{"), main);
         }
+        // A suspended call keeps its argument, so the caller cannot take it again.
         String deferred = BorrowReportV1.report(DATA
                 + "susp fnc read_later(Parcel p): int { await process.sleep_async(10); return p.value; }\n"
-                + "pub susp fnc main(): int { val p = new Parcel(21); val pending = read_later(p); "
+                + "pub susp fnc main(): int { val p = new Parcel(21); val pending = read_later(borrow! p); "
                 + "val q = take! p; val result = await pending; return result + q.value; }", "deferred.atto", SHA);
-        assertTrue(line(deferred, "<module>").contains("rejected before ownership analysis"), deferred);
-        assertFalse(deferred.contains("\"mir\":{"), deferred);
+        String caller = line(deferred, "main");
+        assertTrue(caller.contains("\"verdict\":\"reject\",\"code\":\"E_BORROW\""), deferred);
+        assertFalse(caller.contains("\"mir\":{"), deferred);
     }
 }

@@ -94,19 +94,17 @@ final class FormalDirectedBorrowTest {
     }
 
     @Test void aReadFormalCannotBecomeAnOwnedResultEvenWhenUncalled() {
-        for (String formal : new String[]{"LoanCell", "borrow! LoanCell"}) {
-            for (String result : new String[]{"arg", "take! arg"}) {
-                String source = TYPES + "fnc leak(" + formal + " arg): LoanCell { return " + result + "; }";
-                reject(source, "E_BORROW");
-                reject(source + "pub fnc main(): int { val item = new LoanCell(); return leak(item).total; }", "E_BORROW");
-            }
+        for (String result : new String[]{"arg", "take! arg"}) {
+            String source = TYPES + "fnc leak(LoanCell arg): LoanCell { return " + result + "; }";
+            reject(source, "E_BORROW");
+            reject(source + "pub fnc main(): int { val item = new LoanCell(); return leak(item).total; }", "E_BORROW");
         }
     }
 
     @Test void anOwnedDestinationDoesNotUpgradeItsCaller() {
-        String declarations = TYPES + "fnc eat(rebind LoanCell cell): int { return cell.total; }";
+        String declarations = TYPES + "fnc eat(rebind LoanCell cell): int { val kept = take! cell; return kept.total; }";
         reject(declarations + "fnc bad(LoanCell input): int { return eat(take! input); }", "E_BORROW");
-        reject(declarations + "fnc bad(LoanCell input): int { return eat(input); }", "E_BORROW");
+        reject(declarations + "fnc bad(LoanCell input): int { return eat(input); }", "E_OWNERSHIP");
     }
 
     @Test void neitherWriteNorForwardingCanGrantExclusiveAuthority() {

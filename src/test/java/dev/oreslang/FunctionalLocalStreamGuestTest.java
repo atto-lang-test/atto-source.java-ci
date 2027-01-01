@@ -44,7 +44,7 @@ final class FunctionalLocalStreamGuestTest {
                 return take! event;
               }
               pub fnc keep(Event row) -> bool { return row.level eq "keep"; }
-              pub fnc bad_predicate(rebind Event row) -> bool { return row.level eq "keep"; }
+              pub fnc bad_predicate(rebind Event row) -> bool { val kept = take! row; return kept.level eq "keep"; }
               pub susp fnc delayed_decode(String line) -> Event {
                 await process.sleep_async(1);
                 return decode(line);

@@ -337,8 +337,9 @@ final class HttpRootAotCompilerTest {
             assertTrue(failure.getMessage().contains("borrowed exchange"), failure::toString);
         }
         var readonly = assertThrows(IllegalArgumentException.class, () -> OresCompiler.parseAndTypeCheck("""
-                fnc reply(HttpExchange exchange): void {
-                  exchange.respond(200, "text/plain", "wrong");
+                fnc reply(rebind HttpExchange exchange): void {
+                  val view = borrow! exchange;
+                  view.respond(200, "text/plain", "wrong");
                   return;
                 }
                 """));
@@ -357,7 +358,7 @@ final class HttpRootAotCompilerTest {
                   exchange.respond_bytes(403, "application/octet-stream", Array.of(42));
                   return;
                 }
-                fnc owned_reply(mut Counter count, rebind mut HttpExchange exchange): Future<void> {
+                fnc owned_reply(mut Counter count, rebind HttpExchange exchange): Future<void> {
                   set count.value <- 42;
                   return exchange.respond(200, "text/plain", "ok");
                 }

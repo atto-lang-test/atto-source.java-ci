@@ -942,7 +942,8 @@ public final class HttpReceiveAotCompiler {
                 || !fn.genericParameters().isEmpty() || !fn.annotations().isEmpty()
                 || !fn.effects().equals(Ast.EffectSpec.none()) || !type(fn.returnType(), "Future", "void")
                 || fn.parameters().size() != 3 || !type(fn.parameters().get(0).type(), "HttpExchange")
-                || !fn.parameters().get(0).consuming() || !fn.parameters().get(0).mutable()
+                || fn.parameters().get(0).receives() == null
+                        && !(fn.parameters().get(0).consuming() && fn.parameters().get(0).mutable())
                 || fn.parameters().stream().anyMatch(Ast.Param::structural)
                 || fn.parameters().subList(1, 3).stream().anyMatch(p -> p.mutable() || p.consuming())
                 || !type(fn.parameters().get(1).type(), "int")

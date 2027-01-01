@@ -70,7 +70,7 @@ final class PrivateVisibilityTest {
 
                   stdio.stdout.write(left.read_other(rt borrow right));
                   stdio.stdout.write(":");
-                  stdio.stdout.write(left.destructured(right));
+                  stdio.stdout.write(left.destructured(take! right));
                   stdio.stdout.write(":");
                   stdio.stdout.write(Vault.expose_hidden());
                   stdio.stdout.write(":");
