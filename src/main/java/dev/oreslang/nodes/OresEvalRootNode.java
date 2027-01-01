@@ -2588,6 +2588,30 @@ public final class OresEvalRootNode extends RootNode {
             }
         }
 
+        /** A {@code task scope} whose body is running in a task. */
+        private static final class OpenScope {
+            private final TaskScope scope;
+            private final SourceCleanupFrame cleanup;
+            private final int inlineSuspendsDepth;
+            /** Ends the scope in place of a body that was stopped. */
+            private final SourceFlowCont stopped;
+            /** What failed while a stopped body was cleaning up. */
+            private Throwable[] cleanupFailures = {};
+            // The unwinding that was in progress when this body was stopped.
+            private OpenScope outerStopping;
+            private int outerFloor;
+            private java.util.concurrent.CancellationException outerCause;
+            private Throwable outerFatal;
+
+            private OpenScope(TaskScope scope, SourceCleanupFrame cleanup,
+                    int inlineSuspendsDepth, SourceFlowCont stopped) {
+                this.scope = scope;
+                this.cleanup = cleanup;
+                this.inlineSuspendsDepth = inlineSuspendsDepth;
+                this.stopped = stopped;
+            }
+        }
+
         private final class SourceTask implements OresScheduler.CleanupAwareTask<Object> {
             // Task-local context captured from the turn that created this
             // task (parent task or awaited caller), re-installed every turn.
@@ -2637,6 +2661,15 @@ public final class OresEvalRootNode extends RootNode {
             private boolean cancellationCleanupNeedsAdvance;
             private java.util.concurrent.CancellationException cancellationCause;
             private Throwable fatalCleanupFailure;
+            // Scopes whose body this task is running, outermost first. Only
+            // the task's own turns use them.
+            private final ArrayList<OpenScope> openScopes = new ArrayList<>();
+            /** Cleanup runs to its end: the scopes below this index cannot stop it. */
+            private int openScopeFloor;
+            /** The scope whose body is being unwound because a child failed. */
+            private OpenScope stoppingScope;
+            private final OresScheduler.WaitStop scopeStop =
+                    new OresScheduler.WaitStop(() -> failedOpenScope() != null);
             private OresScheduler.Step<Object> nextStep;
 
             private void dispatchImmediateSourceCallback(Runnable callback) {
@@ -2881,6 +2914,9 @@ public final class OresEvalRootNode extends RootNode {
                     // may switch a source Task into terminal unwind. Do not
                     // forward this into an expression/guest catch callback.
                     cancellationUnwinding = true;
+                    stoppingScope = null;
+                    openScopes.clear();
+                    openScopeFloor = 0;
                     cancellationCause =
                             (java.util.concurrent.CancellationException) resume.failure();
                     awaitingContinuation = null;
@@ -2947,6 +2983,58 @@ public final class OresEvalRootNode extends RootNode {
                 }
             }
 
+            /** The outermost scope with a failed child that may stop the running code. */
+            private OpenScope failedOpenScope() {
+                for (int i = openScopeFloor; i < openScopes.size(); i++) {
+                    if (openScopes.get(i).scope.hasFailed()) return openScopes.get(i);
+                }
+                return null;
+            }
+
+            private OpenScope openScope(TaskScope scope, SourceCleanupFrame cleanup,
+                    SourceFlowCont stopped) {
+                OpenScope open = new OpenScope(scope, cleanup, inlineSuspendsDepth, stopped);
+                openScopes.add(open);
+                scope.onFailure(scopeStop::signal);
+                return open;
+            }
+
+            /**
+             * Stops the body of a scope that has a failed child. The body's
+             * cleanup runs as it does for a cancelled task, guest {@code catch}
+             * blocks do not see the stop, and the scope then ends with the
+             * child's failure. Called at the start of a turn, when the body
+             * holds no interpreter stack.
+             */
+            private void stopScopeBody(OpenScope failed) {
+                openScopes.subList(openScopes.indexOf(failed), openScopes.size()).clear();
+                failed.outerStopping = stoppingScope;
+                failed.outerFloor = openScopeFloor;
+                failed.outerCause = cancellationCause;
+                failed.outerFatal = fatalCleanupFailure;
+                stoppingScope = failed;
+                openScopeFloor = openScopes.size();
+                cancellationCause = new java.util.concurrent.CancellationException(
+                        "task scope body stopped: a child failed");
+                fatalCleanupFailure = null;
+                unwindCancelledSource();
+            }
+
+            private void finishScopeStop() {
+                OpenScope stopped = stoppingScope;
+                Throwable fatal = fatalCleanupFailure;
+                stopped.cleanupFailures = cancellationCause.getSuppressed();
+                stoppingScope = stopped.outerStopping;
+                openScopeFloor = stopped.outerFloor;
+                cancellationCause = stopped.outerCause;
+                fatalCleanupFailure = stopped.outerFatal;
+                inlineSuspendsDepth = stopped.inlineSuspendsDepth;
+                pendingTailReturn = null;
+                // The scope adds the child's failure when it ends.
+                stopped.stopped.accept(this,
+                        fatal == null ? SourceFlow.normal() : SourceFlow.throwing(fatal));
+            }
+
             private void unwindCancelledSource() {
                 if (drainingCancellationCleanup) {
                     // An immediately settled defer may complete synchronously.
@@ -2956,12 +3044,18 @@ public final class OresEvalRootNode extends RootNode {
                     return;
                 }
                 drainingCancellationCleanup = true;
+                boolean bodyUnwound = false;
                 try {
                     do {
                         cancellationCleanupNeedsAdvance = false;
                         while (!activeCleanup.isEmpty()
                                 && activeCleanup.peekLast().disarmed) {
                             activeCleanup.removeLast();
+                        }
+                        if (stoppingScope != null
+                                && activeCleanup.peekLast() == stoppingScope.cleanup) {
+                            bodyUnwound = true;
+                            break;
                         }
                         SourceCleanupFrame frame = activeCleanup.pollLast();
                         if (frame == null) {
@@ -2999,6 +3093,7 @@ public final class OresEvalRootNode extends RootNode {
                 } finally {
                     drainingCancellationCleanup = false;
                 }
+                if (bodyUnwound) finishScopeStop();
             }
 
             private void scheduleLoopContinuation(
@@ -3064,8 +3159,26 @@ public final class OresEvalRootNode extends RootNode {
                     throw new IllegalStateException(
                             "source continuation attempted two terminal steps in one turn");
                 }
-                awaitingContinuation = continuation;
-                nextStep = OresScheduler.await(future);
+                if (openScopes.size() == openScopeFloor) {
+                    awaitingContinuation = continuation;
+                    nextStep = OresScheduler.await(future);
+                    return;
+                }
+                awaitingContinuation = (t, value, failure) -> {
+                    if (!OresScheduler.isStoppedWait(failure)) {
+                        continuation.accept(t, value, failure);
+                        return;
+                    }
+                    OpenScope failed = failedOpenScope();
+                    if (failed != null && (!future.isDone() || future.isCancelled())) {
+                        stopScopeBody(failed);
+                    } else {
+                        // The result arrived together with the stop, or the
+                        // failure belonged to a scope that has ended.
+                        suspend(future, continuation);
+                    }
+                };
+                nextStep = OresScheduler.await(future, scopeStop);
             }
 
             private void cooperate(SourceValueCont continuation) {
@@ -3074,7 +3187,12 @@ public final class OresEvalRootNode extends RootNode {
                     throw new IllegalStateException(
                             "source continuation attempted two terminal steps in one turn");
                 }
-                awaitingContinuation = continuation;
+                awaitingContinuation = openScopes.size() == openScopeFloor ? continuation
+                        : (t, value, failure) -> {
+                            OpenScope failed = failedOpenScope();
+                            if (failed != null) stopScopeBody(failed);
+                            else continuation.accept(t, value, failure);
+                        };
                 nextStep = OresScheduler.cooperate();
                 cooperationQuantum.recordedCooperate();
             }
@@ -4939,7 +5057,21 @@ public final class OresEvalRootNode extends RootNode {
                     env,
                     defers,
                     initialFlow,
-                    continuation);
+                    shieldCleanup(task, continuation));
+        }
+
+        /**
+         * Cleanup that has begun runs to its end: until {@code continuation}
+         * runs, a failed child of a scope around it does not stop the task.
+         */
+        private SourceFlowCont shieldCleanup(SourceTask task, SourceFlowCont continuation) {
+            final int floor = task.openScopeFloor;
+            if (task.openScopes.size() == floor) return continuation;
+            task.openScopeFloor = task.openScopes.size();
+            return (t, flow) -> {
+                t.openScopeFloor = floor;
+                continuation.accept(t, flow);
+            };
         }
 
         // Runtime-owned registration, not a guest-visible callable token.
@@ -5286,21 +5418,36 @@ public final class OresEvalRootNode extends RootNode {
                                         : mergeStructuredChildOutcome(
                                                 SourceFlow.normal(), runtimeScope, true, taskScope.supervise())));
                     });
+                    OpenScope[] open = new OpenScope[1];
+                    SourceFlowCont exit = (t, flow) ->
+                            finishStructuredTaskScope(
+                                    t,
+                                    runtimeScope,
+                                    flow,
+                                    taskScope.supervise(),
+                                    (owner, finished) -> {
+                                        if (deadlineTimer != null) deadlineTimer.cancel(false);
+                                        owner.disarmSourceCleanup(scopeCleanup);
+                                        if (open[0] != null && finished.kind() == SourceFlowKind.THROW) {
+                                            for (Throwable failed : open[0].cleanupFailures) {
+                                                if (failed != finished.failure())
+                                                    suppressCleanupFailure(finished.failure(), failed);
+                                            }
+                                        }
+                                        continuation.accept(owner, finished);
+                                    });
+                    if (!taskScope.supervise()) open[0] = task.openScope(runtimeScope, scopeCleanup, exit);
                     runBlock(
                             task,
                             taskScope.body(),
                             scopedEnv,
-                            (t, flow) ->
-                                    finishStructuredTaskScope(
-                                            t,
-                                            runtimeScope,
-                                            flow,
-                                            taskScope.supervise(),
-                                            (owner, finished) -> {
-                                                if (deadlineTimer != null) deadlineTimer.cancel(false);
-                                                owner.disarmSourceCleanup(scopeCleanup);
-                                                continuation.accept(owner, finished);
-                                            }));
+                            (t, flow) -> {
+                                if (open[0] != null) t.openScopes.remove(open[0]);
+                                // The scope reports the child's failure itself.
+                                boolean follows = flow.kind() == SourceFlowKind.THROW
+                                        && runtimeScope.followsFromFailure(flow.failure());
+                                exit.accept(t, follows ? SourceFlow.normal() : flow);
+                            });
                     return;
                 }
 
@@ -5430,20 +5577,20 @@ public final class OresEvalRootNode extends RootNode {
                                                         t2,
                                                         attempted.finallyBody(),
                                                         env,
-                                                        (t3, finallyFlow) ->
+                                                        shieldCleanup(t2, (t3, finallyFlow) ->
                                                                 continuation.accept(
                                                                         t3,
-                                                                        mergeFinallyFlow(catchFlow, finallyFlow)));
+                                                                        mergeFinallyFlow(catchFlow, finallyFlow))));
                                             });
                                 } else {
                                     runBlock(
                                             t,
                                             attempted.finallyBody(),
                                             env,
-                                            (t2, finallyFlow) ->
+                                            shieldCleanup(t, (t2, finallyFlow) ->
                                                     continuation.accept(
                                                             t2,
-                                                            mergeFinallyFlow(flow, finallyFlow)));
+                                                            mergeFinallyFlow(flow, finallyFlow))));
                                 }
                             });
                     return;
