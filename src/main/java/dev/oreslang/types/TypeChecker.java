@@ -8478,6 +8478,14 @@ public final class TypeChecker {
                 }
                 return discard.result();
             }
+            if (sendableShape(callee) != null) {
+                // The function may wait, and so may this call.
+                if (!currentMaySuspend) {
+                    throw new IllegalArgumentException("E_SUSP_REQUIRED: calling the Sendable function "
+                            + calleeLabel(call.callee()) + " may wait; call it from a susp fnc or a task { }");
+                }
+                callee = sendableShape(callee);
+            }
             if (!(callee instanceof Function fn)) return Unknown.INSTANCE;
             List<ExpandedCallArgument> expanded =
                     expandFixedCallArguments(
@@ -10602,6 +10610,8 @@ public final class TypeChecker {
             Map<String, Type> genericBindings) {
         type = deref(type);
         if (type instanceof Function) return true;
+        // Proven to hold copied, task-safe captures only, so any reader may call it.
+        if (sendableShape(type) != null) return false;
         if (type instanceof SelfType receiverSelf) {
             return containsChannelCallable(receiverSelf.bound(), seen, genericBindings);
         }
@@ -13170,7 +13180,7 @@ public final class TypeChecker {
                 || named.name().equals("ActorGroup") || named.name().equals("Topic")
                 || named.name().equals("Subscription")
                 || Set.of("BoundedQueue", "QueueTicket", "QueuePush", "QueuePop").contains(named.name())
-                || named.name().equals("Channel") || named.name().equals("SelectCase")
+                || named.name().equals("Channel") || sendableShape(named) != null || named.name().equals("SelectCase")
                 || named.name().equals("SelectSet") || named.name().equals("SelectPlan")
                 || named.name().equals("DynamicSelectPlan")
                 || named.name().equals("SelectResult")
@@ -13487,6 +13497,8 @@ public final class TypeChecker {
                     || nativeUdp.name().equals("UdpPacket"))) {
             return new AutoTraitRules.Capabilities(false, false, false);
         }
+        // Every argument was proven to hold only copied, task-safe captures.
+        if (sendableShape(type) != null) return new AutoTraitRules.Capabilities(true, false, false);
         java.util.Optional<AutoTraitRules.Capabilities> builtin =
                 TypeAutoTraits.inferBuiltin(
                         type,
@@ -18406,8 +18418,10 @@ public final class TypeChecker {
             Type contextual = source instanceof Ast.LambdaExpr
                     ? substituteGenerics(patterns.get(i), bindings)
                     : patterns.get(i);
-            Type actual = expandedCallArgumentType(
-                    expanded.get(i), contextual, env, callerGenerics, callerSelf);
+            Type actual = holdsSendableFunctions(contextual) && source != null
+                    ? sendableArgument(source, contextual, unique, env, callerGenerics, callerSelf, label)
+                    : expandedCallArgumentType(
+                            expanded.get(i), contextual, env, callerGenerics, callerSelf);
             inferredArgumentTypes.set(i, actual);
             // Infer T from a stable nominal argument to a shared Borrow<T>.
             // Keep actual unchanged for assignability and capability checks.
@@ -18444,7 +18458,10 @@ public final class TypeChecker {
             if (argument.expression() != null) {
                 validateLambdaArgument(argument.expression(), expected, env, callerGenerics, callerSelf);
             }
-            Type actual = argument.expression() != null
+            Type actual = holdsSendableFunctions(expected) && argument.expression() != null
+                    ? sendableArgument(argument.expression(), expected, Set.of(),
+                            env, callerGenerics, callerSelf, label)
+                    : argument.expression() != null
                     && !(argument.expression() instanceof Ast.LambdaExpr)
                     && expected.equals(patterns.get(i))
                     ? inferredArgumentTypes.get(i)
@@ -18521,7 +18538,8 @@ public final class TypeChecker {
             Ast.LambdaExpr lambda, Type pattern, Set<String> names,
             Map<String, Type> bindings, Set<String> fixedBindings,
             Env env, Set<String> generics, Type self, String label) {
-        if (!(pattern instanceof Function shape)
+        boolean worker = sendableShape(pattern) != null;
+        if (!((worker ? sendableShape(pattern) : pattern) instanceof Function shape)
                 || shape.parameters().size() != lambda.parameters().size()) return false;
         if (!containsGenericNamed(substituteGenerics(pattern, bindings), names)) return false;
         List<Type> inputs = new ArrayList<>(lambda.parameters().size());
@@ -18546,9 +18564,122 @@ public final class TypeChecker {
         } else {
             return true;
         }
+        if (worker) result = awaitedResult(result, shape.result());
         inferGenericBindings(shape.result(), widenLiteralForInference(result),
                 bindings, fixedBindings, label);
         return true;
+    }
+
+    /** The function inside `Sendable<fnc(...) -> R>`, or null for any other type. */
+    private static Function sendableShape(Type type) {
+        return type instanceof Named named && named.name().equals("Sendable") && named.arguments().size() == 1
+                && named.arguments().getFirst() instanceof Function shape ? shape : null;
+    }
+
+    /** A Sendable function parameter, or a list of them. */
+    private static boolean holdsSendableFunctions(Type type) {
+        return sendableShape(type) != null
+                || type instanceof ListType list && sendableShape(list.element()) != null;
+    }
+
+    /** A Sendable function's caller waits for one returned Future, unless the slot asks for that Future. */
+    private Type awaitedResult(Type result, Type wanted) {
+        return futurePayload(result) != null && futurePayload(wanted) == null
+                ? futurePayload(result) : result;
+    }
+
+    private static Type futurePayload(Type type) {
+        return type instanceof Named named && handsBackTasks(named) && named.arguments().size() == 1
+                ? named.arguments().getFirst() : null;
+    }
+
+    /**
+     * Types an argument for a `Sendable<fnc(...) -> R>` parameter, or for a list
+     * of them. Only functions whose captures can be proven are accepted: a
+     * declared function, a lambda written here (OwnershipChecker then proves
+     * that it holds copies only), or a value that is already Sendable.
+     */
+    private Type sendableArgument(
+            Ast.Expr argument, Type expected, Set<String> open,
+            Env env, Set<String> generics, Type self, String label) {
+        if (expected instanceof ListType list) {
+            if (!(argument instanceof Ast.ListExpr literal)) return typeOf(argument, env, generics, self);
+            Type element = list.element();
+            for (Ast.Expr step : literal.elements()) {
+                Type actual = sendableArgument(step, list.element(), open, env, generics, self, label);
+                if (step == literal.elements().getFirst()) element = actual;
+                else if (!actual.equals(element)) {
+                    throw new IllegalArgumentException("the functions in one list of " + label
+                            + " must have the same type; got " + element + " and " + actual);
+                }
+            }
+            return new ListType(element);
+        }
+        Function shape = sendableShape(expected);
+        Function actual;
+        Ast.FunctionDecl suspending = suspendingDesignator(argument, env);
+        if (suspending != null) {
+            actual = trapFunctionType(suspending, Set.of(), null);
+        } else if (argument instanceof Ast.LambdaExpr lambda) {
+            return sendableLambda(lambda, shape, open, env, generics, self, label);
+        } else {
+            Type type = deref(typeOf(argument, env, generics, self));
+            if (sendableShape(type) != null) {
+                actual = sendableShape(type);
+            } else if (!(type instanceof Function function)) {
+                throw new IllegalArgumentException(label + " needs a function here; got " + type);
+            } else if (!declaredFunctionName(argument, env)) {
+                throw new IllegalArgumentException("E_TASK_CAPTURE: " + label
+                        + " shares this function between tasks, and what it captured is unknown here; "
+                        + "pass a declared function or write the lambda in the call");
+            } else {
+                actual = function;
+            }
+        }
+        actual = new Function(actual.parameters(), awaitedResult(deref(actual.result()), shape.result()));
+        if (!containsGenericNamed(expected, open)) {
+            requireAssignable(actual, shape, "Sendable function argument of " + label);
+            return expected;
+        }
+        return new Named("Sendable", List.of(actual));
+    }
+
+    private Type sendableLambda(
+            Ast.LambdaExpr lambda, Function shape, Set<String> open,
+            Env env, Set<String> generics, Type self, String label) {
+        Ast.LambdaExpr previous = admittedSuspendingLambda;
+        admittedSuspendingLambda = lambda;
+        try {
+            Type result = lambda.declaredReturnType() != null
+                    ? resolve(lambda.declaredReturnType(), generics, self)
+                    : lambda.expressionBody() != null && lambda.parameters().size() == shape.parameters().size()
+                            && shape.parameters().stream().noneMatch(type -> containsGenericNamed(type, open))
+                    ? widenLiteralForInference(lambdaExpressionType(lambda, shape.parameters(), env, generics, self))
+                    : shape.result();
+            if (containsGenericNamed(shape, open)) {
+                // Inference pass over a list of functions; the full check follows.
+                Type inferred = awaitedResult(result, shape.result());
+                if (containsGenericNamed(inferred, open)) {
+                    throw new IllegalArgumentException(
+                            "cannot infer the result of a lambda for " + label + "; declare it, as in |int x| : int -> ...");
+                }
+                return new Named("Sendable", List.of(new Function(shape.parameters(), inferred)));
+            }
+            Function target = futurePayload(result) != null && futurePayload(shape.result()) == null
+                    ? new Function(shape.parameters(), new Named("Future", List.of(shape.result()))) : shape;
+            validateLambdaAgainstExpected(lambda, target, env, generics, self);
+            return new Named("Sendable", List.of(shape));
+        } finally {
+            admittedSuspendingLambda = previous;
+        }
+    }
+
+    /** A file or module function named directly, never a local value or a bound method. */
+    private boolean declaredFunctionName(Ast.Expr expression, Env env) {
+        if (expression instanceof Ast.NameExpr name) return env.lookup(name.name()) == null;
+        return expression instanceof Ast.MemberExpr member
+                && member.receiver() instanceof Ast.NameExpr module
+                && env.lookup(module.name()) == null && modules.containsKey(module.name());
     }
 
     private static boolean containsInferredSyntax(Ast.TypeRef type) {
@@ -18577,12 +18708,15 @@ public final class TypeChecker {
         Ast.ClassDecl previousConstructorOwner = currentConstructorOwner;
         boolean previousMaySuspend = currentMaySuspend;
         currentMaySuspend = false;
+        boolean previousTaskHandoff = currentTaskHandoff;
+        currentTaskHandoff = mayHandBackTask(lambda, null);
         if (nonLexical) currentClassOwner = null;
         currentConstructorOwner = null;
         try {
             return typeOf(lambda.expressionBody(), body, generics, self);
         } finally {
             currentMaySuspend = previousMaySuspend;
+            currentTaskHandoff = previousTaskHandoff;
             currentClassOwner = previousClassOwner;
             currentConstructorOwner = previousConstructorOwner;
         }
@@ -19707,6 +19841,16 @@ public final class TypeChecker {
                             "SharedMutex<T> requires a concrete shared-safe type; borrows, Mutex, MutexGuard, Future, closures, and unresolved generic/dynamic values are not shareable");
                 }
                 yield new Named("SharedMutex", List.of(element));
+            }
+            case "Sendable" -> {
+                // A function that several tasks may hold and call at once.
+                Type shape = ref.inferArguments() || ref.arguments().size() != 1
+                        ? null : resolve(ref.arguments().getFirst(), generics, self);
+                if (!(shape instanceof Function)) {
+                    throw new IllegalArgumentException(
+                            "Sendable<...> takes one function type, such as Sendable<fnc(int) -> int>");
+                }
+                yield new Named("Sendable", List.of(shape));
             }
             case "Fnc", "Function" -> {
                 List<Type> args = ref.arguments().stream().map(arg -> resolve(arg, generics, self)).toList();
