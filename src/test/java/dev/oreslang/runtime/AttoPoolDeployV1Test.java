@@ -10,26 +10,19 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 
-import java.io.IOException;
 import java.net.Socket;
-import java.net.StandardProtocolFamily;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.net.UnixDomainSocketAddress;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
-import java.nio.channels.Channels;
-import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +34,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -105,11 +97,13 @@ final class AttoPoolDeployV1Test {
     private volatile boolean stop, quiet;
     private volatile Throwable failure;
     private Path socket;
+    private AttoDeployOperator operator;
 
     @BeforeEach void start() throws Exception {
         // Short, because a socket path may have about 100 bytes, and private to this user.
         root = Files.createTempDirectory(Path.of("/tmp"), "atto-pool-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         socket = root.resolve("ctl");
+        operator = new AttoDeployOperator(socket, "workers");
         Path entry = root.resolve("main.atto"), classes = root.resolve("classes");
         Files.writeString(entry, SOURCES.get("v1"));
         var generated = HttpReceiveAotCompiler.compile(entry, "Counter", Map.of(), classes);
@@ -165,8 +159,10 @@ final class AttoPoolDeployV1Test {
         return server;
     }
 
+    /** A POST, because the client may send a GET again by itself. */
     private Answer get(NativeHttp.Server server) throws Exception {
         var response = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + "/"))
+                .POST(HttpRequest.BodyPublishers.noBody())
                 .timeout(Duration.ofSeconds(20)).build(), HttpResponse.BodyHandlers.ofString());
         return new Answer(response.statusCode(), response.headers().firstValue("X-Version").orElse("none"), response.body());
     }
@@ -210,78 +206,10 @@ final class AttoPoolDeployV1Test {
 
     // ---- The operator ----
 
-    private String ask(String... fields) {
-        try (SocketChannel connection = SocketChannel.open(StandardProtocolFamily.UNIX)) {
-            connection.connect(UnixDomainSocketAddress.of(socket));
-            ByteBuffer request = ByteBuffer.wrap(("atto-deploy-control/1\t" + String.join("\t", fields) + "\n").getBytes(StandardCharsets.UTF_8));
-            while (request.hasRemaining()) connection.write(request);
-            String reply = new String(Channels.newInputStream(connection).readAllBytes(), StandardCharsets.UTF_8);
-            assertTrue(reply.endsWith("end\n"), reply);
-            return reply;
-        } catch (IOException gone) {
-            throw new AssertionError(gone);
-        }
-    }
-
-    private String field(String key) {
-        return ask("inspect").lines().filter(line -> line.startsWith(key + "\t")).reduce((first, last) -> last)
-                .map(line -> line.substring(key.length() + 1)).orElse("");
-    }
-
-    /** One command of atto-deploy. It must exit with {@code code}. */
-    private String operate(int code, String verb, String... options) throws Exception {
-        int actual;
-        String text;
-        String command = System.getenv("ATTO_DEPLOY");
-        if (command != null && !command.isEmpty()) {
-            List<String> line = new ArrayList<>(List.of(command, verb, "--socket", socket.toString(), "--cohort", "workers"));
-            line.addAll(List.of(options));
-            Process run = new ProcessBuilder(line).redirectErrorStream(true).start();
-            text = new String(run.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            actual = run.waitFor();
-        } else {
-            Map<String, String> option = IntStream.range(0, options.length / 2).boxed().collect(Collectors.toMap(i -> options[2 * i], i -> options[2 * i + 1]));
-            boolean cancels = verb.equals("rollback") && Set.of("running", "rolling-back").contains(field("canary"));
-            List<String> rest = switch (verb) {
-                case "stage" -> List.of(option.get("--sha256"), option.get("--image"));
-                case "traffic" -> List.of(option.get("--percent") + "00");
-                case "rollback" -> List.of("0");
-                case "canary" -> List.of(Arrays.stream(option.get("--steps").split(",")).map(step -> step + "00").collect(Collectors.joining(",")),
-                        option.get("--samples") + "," + option.get("--step-timeout") + "000,0");
-                default -> List.of();
-            };
-            text = cancels ? cancel() : raw(switch (verb) {
-                case "rollback" -> "traffic";
-                case "canary" -> "canary-start";
-                default -> verb;
-            }, rest);
-            actual = text.startsWith("atto-deploy-control/1\t0\t") ? 0 : 1;
-            if (verb.equals("canary") && actual == 0) {
-                while (Set.of("running", "rolling-back").contains(text = field("canary"))) Thread.sleep(20);
-                actual = text.equals("promoted") ? 0 : 1;
-            }
-        }
-        assertEquals(code, actual, verb + " " + String.join(" ", options) + "\n" + text);
-        return text;
-    }
-
-    private String cancel() {
-        String[] id = issue();
-        return ask("canary-cancel", "workers", id[0], id[1]);
-    }
-
-    private String[] issue() {
-        String operation = ask("issue", "workers").lines().filter(line -> line.startsWith("operation\t")).findFirst().orElseThrow();
-        return operation.substring("operation\t".length()).split(":");
-    }
-
-    /** One numbered request at the current epoch. */
-    private String raw(String verb, List<String> rest) {
-        String[] id = issue();
-        List<String> request = new ArrayList<>(List.of(verb, "workers", id[0], id[1], field("epoch")));
-        request.addAll(rest);
-        return ask(request.toArray(String[]::new));
-    }
+    private String ask(String... fields) { return operator.ask(fields); }
+    private String field(String key) { return operator.field(key); }
+    private String operate(int code, String verb, String... options) throws Exception { return operator.operate(code, verb, options); }
+    private String raw(String verb, List<String> rest) { return operator.raw(verb, rest); }
 
     /** The version as an image file, and its SHA-256. */
     private String[] image(String name) throws Exception {
