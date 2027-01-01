@@ -51,6 +51,8 @@ final class SendableFunctionTest {
             }
             fnc start(Channel<string> log): Future<int> { return task { return hang(log); }; }
             fnc pass(Future<int> f): Future<int> { return f; }
+            define class Plain as pub run(int x, Sendable<fnc(int) -> int> w): Future<int> { return task { return w(x); }; } end
+            define module ops as pub fnc run_one(int x, Sendable<fnc(int) -> int> w): Future<int> { return task { return w(x); }; } end
             """;
 
     @ParameterizedTest
@@ -66,6 +68,9 @@ final class SendableFunctionTest {
             "await run(text, |string x| -> text + x)                          # aa",
             "await both(slow)                                                 # 6",
             "await forward(|int x| -> x + k)                                  # 9",
+            "await new Plain().run(4, |int x| -> x + k)                       # 7",
+            "await ops.run_one(4, |int x| -> x + k)                               # 7",
+            "await (quick |> both)                                            # 6",
             "await sum([|| -> k, || -> 3])                                    # 2"})
     void accepts(String call, String printed) throws Exception {
         assertEquals(printed, main("val int k = 3; val string text = \"a\"; stdio.stdout.write(" + call + ");"));
@@ -76,6 +81,11 @@ final class SendableFunctionTest {
             "await run(4, |int x| -> c.add(x))               # cannot capture 'c'",
             "await run(4, |int x| -> items.length)           # cannot capture 'items'",
             "await run(4, |int x| : int -> { set n <- n + x; return n; }) # cannot write to 'n'",
+            "await new Plain().run(4, |int x| -> c.add(x))   # cannot capture 'c'",
+            "await ops.run_one(4, |int x| -> c.add(x))           # cannot capture 'c'",
+            "await ((|int x| -> c.add(x)) |> both)           # cannot capture 'c'",
+            "await both(|int x| : int -> { val f = || -> c.add(x); return f(); }) # cannot capture 'c'",
+            "await both(if k > 0 then (|int x| -> c.add(x)) else quick fi) # what it captured is unknown here",
             "await run(4, kept)                              # what it captured is unknown here",
             "await run(4, 5)                                 # needs a function here",
             "await both(|string x| -> 1)                     # STRING",
@@ -83,7 +93,7 @@ final class SendableFunctionTest {
     void refuses(String call, String why) {
         PolyglotException error = assertThrows(PolyglotException.class, () -> main("""
                 stdio.stdout.write("ran");
-                val Counter c = new Counter(1); val List<int> items = [1]; let mut int n = 0;
+                val Counter c = new Counter(1); val List<int> items = [1]; let mut int n = 0; val int k = 1;
                 val fnc(int) -> int kept = quick;
                 """ + "stdio.stdout.write(" + call + ");"));
         assertTrue(error.getMessage().contains(why), error.getMessage());
