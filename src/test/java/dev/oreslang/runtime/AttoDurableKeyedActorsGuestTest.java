@@ -299,6 +299,25 @@ final class AttoDurableKeyedActorsGuestTest {
         h.awaitOut("k", "m1/0=1", "m2/0=3", "m3/0=6", "m3/0=6", "m4/0=10");
     }
 
+    /** State behind declared effects is saved like any other, and either form can read it back. */
+    @Test void stateBehindDeclaredEffectsIsSavedAndReadBack() throws Exception {
+        String using = COUNTER.replace("mail): void {", "mail): void using state.read, state.write {");
+        assertNotEquals(COUNTER, using);
+        long total = 0;
+        for (String source : List.of(using, using, COUNTER, using)) {
+            try (Host h = new Host(source, 8)) {
+                for (long add = 1; add <= 3; add++) {
+                    String id = "m" + total + "-" + add;
+                    assertEquals(Status.OK, h.tell("k", id, add));
+                    total += add;
+                }
+                await(() -> h.out("k").size() == 3);
+                assertTrue(h.out("k").getLast().endsWith("=" + total), h.out("k") + " should end at " + total);
+            }
+            open.clear();
+        }
+    }
+
     @Test void stateOfAnotherSchemaIsRefused() throws Exception {
         try (Host h = new Host()) {
             h.tell("k", "m1", 1L);
