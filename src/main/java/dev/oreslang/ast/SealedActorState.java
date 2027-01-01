@@ -405,7 +405,7 @@ public final class SealedActorState {
         for (Object child : children(node)) collectGuardWrites(child, binder, fields);
     }
 
-    private static List<?> children(Object node) {
+    static List<?> children(Object node) {
         if (node instanceof List<?> list) return list;
         if (!(node instanceof Record record) || !record.getClass().getName().startsWith("dev.oreslang.ast.")) {
             return List.of();

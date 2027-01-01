@@ -2442,7 +2442,32 @@ public final class TypeChecker {
         }
     }
 
+    /** The state types of an actor with migration blocks, which the parser knows only by name. */
+    private void checkMigratedTypes(Ast.ClassDecl klass) {
+        if (klass.migrations().isEmpty()) return;
+        List<dev.oreslang.ast.ActorMigration.Field> fields = new ArrayList<>(
+                dev.oreslang.ast.ActorMigration.fields(klass.fields(), klass.sealedStateFields()));
+        for (var block : klass.migrations()) fields.addAll(block.header());
+        for (var field : fields) {
+            if (!Set.of("int", "bool", "String").contains(field.type())
+                    && (nominalEnums == null || !nominalEnums.enums().containsKey(field.type()))) {
+                throw new IllegalArgumentException("actor field '" + field.name()
+                        + "': a migration block moves only int, bool, String and enum fields");
+            }
+        }
+    }
+
+    /** {@code Name.member} in a migration block is an enum value, never a call or a static field. */
+    private void requireEnumCases(Ast.MethodDecl function) {
+        for (String name : dev.oreslang.ast.ActorMigration.enumNames(function)) {
+            if (nominalEnums == null || !nominalEnums.enums().containsKey(name)) {
+                throw new IllegalArgumentException("E_UPGRADE_MIGRATE_IMPURE: '" + name + "' is not an enum");
+            }
+        }
+    }
+
     private void checkClassDeclaration(String module, Ast.ClassDecl klass) {
+        checkMigratedTypes(klass);
         // State metadata must NEVER be typechecked as ordinary actor fields.
         // Only a compiler-issued, turn/incarnation-bound physical state region
         // and verified non-suspending critical loan may lower these fields.
@@ -3379,6 +3404,7 @@ public final class TypeChecker {
                 try {
                     String migrated = dev.oreslang.ast.ActorMigration.describe(method.name());
                     try {
+                        if (migrated != null) requireEnumCases(method);
                         checkBlock(body, env, generics, returns, callableSelf);
                     } catch (IllegalArgumentException refused) {
                         if (migrated == null) throw refused;

@@ -1056,10 +1056,7 @@ public final class OresEvalRootNode extends RootNode {
             StringBuilder out = new StringBuilder("atto.actor.state.v1|").append(actorTypeName).append('|');
             int index = 0;
             for (Ast.FieldDecl field : stateFields(klass)) {
-                String type = switch (checkpointScalarType(field.type())) {
-                    case "string" -> "String";
-                    default -> checkpointScalarType(field.type());
-                };
+                String type = stateType(field.type());
                 out.append(index++).append(':').append(SealedActorState.sourceName(field.name())).append(':').append(type).append(':')
                         .append(field.bindingKind() == Ast.BindingKind.LET ? "mut" : "let").append('|');
             }
@@ -1077,12 +1074,19 @@ public final class OresEvalRootNode extends RootNode {
         }
 
         /** The {@code upgrade from} or {@code downgrade to} block of {@code klass} that names this schema. */
-        private static ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
+        private ActorMigration migrationBlock(Ast.ClassDecl klass, boolean reverse, String descriptor) {
             Map<String, String> schema = ActorMigration.schema(migrationFields(descriptor));
             for (ActorMigration block : klass.migrations()) {
-                if (block.reverse() == reverse && block.names(schema)) return block;
+                if (block.reverse() == reverse && described(block).equals(schema)) return block;
             }
             return null;
+        }
+
+        /** The header of a block as a state descriptor spells it. */
+        private Map<String, String> described(ActorMigration block) {
+            Map<String, String> schema = ActorMigration.schema(block.header());
+            schema.replaceAll((name, type) -> stateType(Ast.TypeRef.simple(type)));
+            return schema;
         }
 
         private static List<ActorMigration.Field> migrationFields(String descriptor) {
@@ -1090,15 +1094,22 @@ public final class OresEvalRootNode extends RootNode {
                     .map(field -> new ActorMigration.Field(field.name(), field.type())).toList();
         }
 
-        private static List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
-            return fields.stream().map(field -> new SourceActorCheckpointCodecV1.Field(
-                    field.name(), "String".equals(field.type()) ? "string" : field.type())).toList();
+        private List<SourceActorCheckpointCodecV1.Field> checkpointFields(List<ActorMigration.Field> fields) {
+            return fields.stream().map(field -> {
+                int digest = field.type().indexOf('#');
+                Ast.TypeRef type = Ast.TypeRef.simple(digest < 0 ? field.type() : field.type().substring(0, digest));
+                if (digest >= 0 && !stateType(type).equals(field.type())) {
+                    throw new IllegalArgumentException("enum " + type.name() + " of actor field '" + field.name()
+                            + "' has another definition in this version");
+                }
+                return checkpointField(field.name(), type);
+            }).toList();
         }
 
-        private static java.util.Set<Map<String, String>> migrationSchemas(Ast.ClassDecl klass, boolean reverse) {
+        private java.util.Set<Map<String, String>> migrationSchemas(Ast.ClassDecl klass, boolean reverse) {
             java.util.Set<Map<String, String>> schemas = new java.util.HashSet<>();
             for (ActorMigration block : klass.migrations()) {
-                if (block.reverse() == reverse) schemas.add(ActorMigration.schema(block.header()));
+                if (block.reverse() == reverse) schemas.add(described(block));
             }
             return schemas;
         }
@@ -1274,8 +1285,7 @@ public final class OresEvalRootNode extends RootNode {
         private List<SourceActorCheckpointCodecV1.Field> checkpointFields(Ast.ClassDecl klass) {
             ArrayList<SourceActorCheckpointCodecV1.Field> fields = new ArrayList<>();
             for (Ast.FieldDecl field : stateFields(klass)) {
-                fields.add(new SourceActorCheckpointCodecV1.Field(
-                        SealedActorState.sourceName(field.name()), checkpointScalarType(field.type())));
+                fields.add(checkpointField(SealedActorState.sourceName(field.name()), field.type()));
             }
             return List.copyOf(fields);
         }
@@ -1300,18 +1310,45 @@ public final class OresEvalRootNode extends RootNode {
                     actorContext, names, words ? kinds : null, UNINITIALIZED_FIELD);
         }
 
-        private static String checkpointScalarType(Ast.TypeRef type) {
+        /** How a state descriptor spells a field's type. An enum changes with its definition. */
+        private String stateType(Ast.TypeRef type) {
+            SourceActorCheckpointCodecV1.Field field = checkpointField("type", type);
+            return switch (field.type()) {
+                case "string" -> "String";
+                case "enum" -> type.name() + "#"
+                        + SourceActorCheckpointCodecV1.digest(canonicalUpgradeType(type)).substring(0, 32);
+                default -> field.type();
+            };
+        }
+
+        /** What a checkpoint writes for a field: a scalar, or an enum of scalars and other enums. */
+        private SourceActorCheckpointCodecV1.Field checkpointField(String name, Ast.TypeRef type) {
             if (type == null || !type.arguments().isEmpty()) {
                 throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint supports only scalar actor fields");
+                        "v1 hot-upgrade checkpoint supports only scalar and enum actor fields");
             }
-            return switch (type.name()) {
-                case "int" -> "int";
-                case "bool", "boolean" -> "bool";
-                case "string", "String" -> "string";
-                default -> throw new IllegalArgumentException(
-                        "v1 hot-upgrade checkpoint does not support actor field type " + type.name());
-            };
+            NominalEnumRegistry.EnumType enumeration = nominalEnums.enums().get(type.name());
+            if (enumeration == null) {
+                return new SourceActorCheckpointCodecV1.Field(name, switch (type.name()) {
+                    case "int" -> "int";
+                    case "bool", "boolean" -> "bool";
+                    case "string", "String" -> "string";
+                    default -> throw new IllegalArgumentException(
+                            "v1 hot-upgrade checkpoint does not support actor field type " + type.name());
+                });
+            }
+            Map<String, SourceActorCheckpointCodecV1.Case> cases = new LinkedHashMap<>();
+            for (NominalEnumRegistry.Case each : enumeration.cases()) {
+                Ast.TypeRef payload = each.payload();
+                boolean record = payload != null && payload.isRecordType();
+                List<SourceActorCheckpointCodecV1.Field> fields = payload == null ? List.of()
+                        : !record ? List.of(checkpointField("value", payload))
+                        : payload.recordMembers().entrySet().stream()
+                                .map(part -> checkpointField(part.getKey(), part.getValue())).toList();
+                cases.put(each.name(), new SourceActorCheckpointCodecV1.Case(each.tag(), record, fields));
+            }
+            return new SourceActorCheckpointCodecV1.Field(name, new SourceActorCheckpointCodecV1.EnumShape(
+                    codeUnitId, enumeration.name(), cases, ReadonlyRecordValue::new));
         }
 
         /** Types with one meaning in every version of a program, so their name and arguments are enough. */
