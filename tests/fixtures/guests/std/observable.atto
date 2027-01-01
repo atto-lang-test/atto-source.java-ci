@@ -49,8 +49,9 @@ pub susp fnc main(): int {
 
   // Joining late gives only the final signal. Emitting late fails.
   if kind(await down.reliable(1).subscribe().next_signal()) != 4; do return 8; fi
-  val late = await Future.all_settled([down.emit(1)]);
-  if late.get(0).is_ok(); do return 9; fi
+  let mut bool late = false;
+  try { val ignored = await down.emit(1); } catch (e) { set late <- true; }
+  if !late; do return 9; fi
 
   // Cancelling one subscriber frees a waiting emit() and leaves the other alone.
   let mut observable.Subject<int> pair = new observable.Subject<int>(same);
@@ -58,8 +59,9 @@ pub susp fnc main(): int {
   val stays = pair.reliable(4).subscribe();
   val p1 = await pair.emit(1);
   val stuck = pair.emit(2);
-  val overlapping = await Future.all_settled([pair.emit(3)]);
-  if overlapping.get(0).is_ok(); do return 10; fi
+  let mut bool overlapping = false;
+  try { val ignored = await pair.emit(3); } catch (e) { set overlapping <- true; }
+  if !overlapping; do return 10; fi
   quits.cancel();
   quits.cancel();
   val p2 = await stuck;
@@ -71,10 +73,11 @@ pub susp fnc main(): int {
   // A clone that throws fails that emit() only.
   let mut observable.Subject<int> picky = new observable.Subject<int>(refuse_two);
   val careful = picky.reliable(4).subscribe();
-  val refused = await Future.all_settled([picky.emit(2)]);
+  let mut bool refused = false;
+  try { val ignored = await picky.emit(2); } catch (e) { set refused <- true; }
   val accepted = await picky.emit(3);
   picky.complete();
-  if refused.get(0).is_ok() || await careful.values().fold<int>(0, digits) != 3; do return 13; fi
+  if !refused || await careful.values().fold<int>(0, digits) != 3; do return 13; fi
 
   // A feed crosses into another task, and a full buffer slows the producer.
   let mut observable.Subject<int> busy = new observable.Subject<int>(same);
