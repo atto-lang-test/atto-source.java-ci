@@ -143,7 +143,8 @@ pub susp fnc main(): int {
   // merge goes on waiting for a silent side after the other one has ended.
   for (let int side = 0; side < 2; set side <- side + 1) {
     val Channel<int> late = Channel.new<int>(1);
-    val merged = if side == 0 then stream.merge<int>(late, numbers(3)) else stream.merge<int>(numbers(3), late) fi;
+    val Channel<int> full = numbers(3);
+    val merged = if side == 0 then stream.merge<int>(late, full) else stream.merge<int>(full, late) fi;
     for (let int want = 1; want <= 3; set want <- want + 1) {
       val got = await merged.next();
       if got.item.unwrap_or(0) != want; do return 17; fi
