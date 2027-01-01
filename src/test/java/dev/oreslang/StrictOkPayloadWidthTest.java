@@ -25,7 +25,7 @@ final class StrictOkPayloadWidthTest {
     void preserveExactIntOnlyForProvenOkBindings() {
         for (String kind : new String[]{"val", "const"}) {
             for (String prefix : new String[]{"", "trap "}) {
-                for (String value : new String[]{"42", "-7", "40 + 2", "84 / 2", "-9223372036854775808"}) {
+                for (String value : new String[]{"42", "-7", "40 + 2", "Integer.div_trunc(84, 2)", "-9223372036854775808"}) {
                     String bind = kind + " r = " + prefix + "Ok(" + value + "); ";
                     check(bind + "return r.unwrap();");
                     check(bind + "return r.is_ok() ? r.unwrap() : 1;");
@@ -58,6 +58,13 @@ final class StrictOkPayloadWidthTest {
         throw new AssertionError(source);
     }
 
+    /** Refused for a known different width, which has its own message. */
+    static void refuseMatch(String source) {
+        var refusal = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class, () -> checkMatch(source));
+        if (!refusal.getMessage().startsWith("ATTO_STRICT_")) throw refusal;
+    }
+
     @org.junit.jupiter.api.Test
     void directTrappedMatchIntPayload() {
         for (String op : new String[]{"trap", "trap!"}) {
@@ -67,7 +74,12 @@ final class StrictOkPayloadWidthTest {
                         + " item.unwrap() |> match<int> over on Ok(x):int -> x, on Err():int -> 7 end; }";
                 checkMatch(source);
                 rejectMatch(source.replace("val ", "let "));
-                rejectMatch(source.replace("-> x,", "-> n,"));
+                // n is declared int, so returning it proves the match's width.
+                String outer = "pub fnc main(int n, int m):int { val " + init + "; return " + op
+                        + " item.unwrap() |> match<int> over on Ok(x):int -> m, on Err():int -> 7 end; }";
+                checkMatch(outer);
+                refuseMatch(outer.replace("int m", "i32 m"));
+                refuseMatch(outer.replace("int m", "i64 m"));
                 if (init.contains("Some(") || init.contains("Ok(")) {
                     rejectMatch(source.replace("int n", "i32 n"));
                     rejectMatch(source.replace("int n", "i64 n"));
@@ -83,7 +95,7 @@ final class StrictOkPayloadWidthTest {
         for (String op : new String[]{"trap", "trap!"}) {
             for (boolean option : new boolean[]{true, false}) {
                 String type = option ? "Option<int>" : "Result<int,int>";
-                String success = option ? "Some(42 / n)" : "Ok(42 / n)";
+                String success = option ? "Some(Integer.div_trunc(42, n))" : "Ok(Integer.div_trunc(42, n))";
                 String failure = option ? "None" : "Err(7)";
                 String prefix = "pub fnc main(int n):int { val " + type + " item = ";
                 String tail = "; return " + op

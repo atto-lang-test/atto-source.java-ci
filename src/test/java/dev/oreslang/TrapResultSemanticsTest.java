@@ -58,7 +58,7 @@ final class TrapResultSemanticsTest {
                 define class Cat extends Animal as
                 end
 
-                trap fnc as_dog(Animal animal): Dog {
+                trap fnc as_dog(rebind Animal animal): Dog {
                   return animal as Dog;
                 }
 
@@ -231,7 +231,7 @@ final class TrapResultSemanticsTest {
                   fi
                   return None;
                 }
-                trap fnc failed(Animal animal): Option<int> {
+                trap fnc failed(rebind Animal animal): Option<int> {
                   val Dog dog = animal as Dog;
                   return None;
                 }
@@ -364,13 +364,13 @@ final class TrapResultSemanticsTest {
                 define class Cat extends Animal as
                 end
 
-                fnc deferred_cast(Animal animal): void {
+                fnc deferred_cast(rebind Animal animal): void {
                   val Dog dog = animal as Dog;
                   return;
                 }
 
-                trap fnc panic_then_cleanup(Animal animal): int {
-                  defer deferred_cast(animal);
+                trap fnc panic_then_cleanup(rebind Animal animal): int {
+                  defer deferred_cast(take! animal);
                   val Option<int> absent = None;
                   return absent.expect("explicit panic control");
                 }
@@ -402,7 +402,7 @@ final class TrapResultSemanticsTest {
                   return;
                 }
 
-                trap fnc cast_then_panic(Animal animal): int {
+                trap fnc cast_then_panic(rebind Animal animal): int {
                   defer deferred_panic();
                   val Dog dog = animal as Dog;
                   return 1;
@@ -429,7 +429,7 @@ final class TrapResultSemanticsTest {
                 define class Cat extends Animal as
                 end
 
-                trap fnc panic_with_finally(Animal animal): int {
+                trap fnc panic_with_finally(rebind Animal animal): int {
                   try {
                     val Option<int> absent = None;
                     return absent.expect("explicit panic control");
@@ -474,7 +474,7 @@ final class TrapResultSemanticsTest {
                     val Dog impossible = animal as Dog;
                   }
                 }; }
-                pub fnc main(): void {
+                pub susp fnc main(): void {
                   val int impossible = await panics();
                   stdio.stdout.write("unreachable");
                   return;
@@ -510,7 +510,7 @@ final class TrapResultSemanticsTest {
                   }
                   return status;
                 }; }
-                pub fnc main(): void {
+                pub susp fnc main(): void {
                   stdio.stdout.write(await recover_cast());
                   return;
                 }
@@ -539,7 +539,7 @@ final class TrapResultSemanticsTest {
                   }
                   return status;
                 }; }
-                pub fnc main(): void {
+                pub susp fnc main(): void {
                   stdio.stdout.write(await compute());
                   return;
                 }
@@ -568,7 +568,7 @@ final class TrapResultSemanticsTest {
                     stdio.stdout.write("F");
                   }
                 }; }
-                pub fnc main(): void {
+                pub susp fnc main(): void {
                   val int unused = await compute();
                   stdio.stdout.write("unreachable");
                   return;
@@ -609,7 +609,7 @@ final class TrapResultSemanticsTest {
                 end
                 define class Cat extends Animal as
                 end
-                fnc as_dog(Animal animal): Dog { return animal as Dog; }
+                fnc as_dog(rebind Animal animal): Dog { return animal as Dog; }
                 pub fnc main(): void {
                   val Result<Dog, Error> outcome = trap as_dog(new Cat());
                   stdio.stdout.write(outcome.is_err());
@@ -792,7 +792,7 @@ final class TrapResultSemanticsTest {
                     stdio.stdout.write("F");
                   }
                 }; }
-                pub fnc main(): void {
+                pub susp fnc main(): void {
                   val int value = await compute();
                   stdio.stdout.write(value);
                   return;

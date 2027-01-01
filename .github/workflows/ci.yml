@@ -16,10 +16,11 @@ concurrency:
 
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@34d0d9dc2963f3ca367e47c0fa0efcdaee210464
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@f52d6a5dbbf2813046fe6df86324a36fbdd7def6
     with:
-      tool_revision: '34d0d9dc2963f3ca367e47c0fa0efcdaee210464'
+      tool_revision: 'f52d6a5dbbf2813046fe6df86324a36fbdd7def6'
       require_lock: true
+      compare_base: true
       profile_backend: 'java'
   test:
     runs-on: ubuntu-latest
@@ -81,6 +82,20 @@ jobs:
           expect_guest_failure alloc_foundations_negative_closed_read 'alloc/secure: closed or out-of-bounds read'
           expect_guest_failure alloc_foundations_negative_secure_wipe 'alloc/secure: guaranteed zeroization requires backend support'
           expect_guest_failure alloc_foundations_negative_stats_budget 'alloc/stats: live byte budget outside'
+      # `int a` and `a: int` must both work in fnc, routine and mtd.
+      - name: Fetch the shared parameter order programs
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/conformance"
+          git -C "$RUNNER_TEMP/conformance" -c credential.helper= fetch -q --depth=1 --filter=blob:none \
+            https://github.com/atto-lang/atto-platform-conformance.git b35cf247913520634e1bf8bf2be173e3f9ff0f34
+          git -C "$RUNNER_TEMP/conformance" sparse-checkout set bin fixtures/parameter-order-v1
+          git -C "$RUNNER_TEMP/conformance" checkout -q --detach FETCH_HEAD
+      - name: Run the twelve shared parameter order programs
+        run: |
+          node "$RUNNER_TEMP/conformance/bin/std-async-composition-v1.mjs" --backend java --suite parameter-order-v1 -- \
+            java --enable-native-access=ALL-UNNAMED -Dpolyglot.engine.WarnInterpreterOnly=false \
+            -cp "$PWD/target/classes:$(cat target/shared-stdlib-classpath)" dev.oreslang.launcher.OresMain
       - name: Prepare corpora and the solver that the full suite needs
         run: |
           set -euo pipefail

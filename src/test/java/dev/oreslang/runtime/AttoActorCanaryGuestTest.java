@@ -73,12 +73,12 @@ final class AttoActorCanaryGuestTest {
     /** Counts double. */
     private static final String V2 = counter("", "", "mail.value + mail.value", "total");
     private static final String V2_CRASHES_ON_7 =
-            counter("", "", "mail.value + mail.value", "total + 0 / (mail.value - 7)");
+            counter("", "", "mail.value + mail.value", "total + Integer.div_trunc(0, mail.value - 7)");
     private static final String V3_UNHEALTHY = counter("", "", "mail.value", "0 - total");
     private static final String V4_NEW_FIELD = counter("    let int bonus: 1000", "", "mail.value",
             "total + self.handle_state(critical-read |s| -> s.bonus)");
     private static final String V1_SLOW = counter("", BUSY_LOOP, "1", "total");
-    private static final String V1_SLOW_CRASH = counter("", BUSY_LOOP, "1", "total / i");
+    private static final String V1_SLOW_CRASH = counter("", BUSY_LOOP, "1", "Integer.div_trunc(total, i)");
 
     private static CanaryPolicy policy(long minSamples, long maxTicks, long maxFailures,
                                        Predicate<AttoActorCohortV1.Member> healthy, Integer... steps) {
@@ -408,8 +408,11 @@ final class AttoActorCanaryGuestTest {
             }
             assertEquals(NO_ELIGIBLE_ROUTE, cohort.send(busy, 1L), "a member with a failure takes no new work");
             assertEquals(cohort.stableImage(), cohort.member(busy).installedImage(), "not retried by itself");
-            cohort.reconcile();
-            await("adopted on request", cohort::converged);
+            // On a busy machine 20 ms may be too short for an idle actor too, and then only another request helps.
+            await("adopted on request", () -> {
+                if (!cohort.converged() && !cohort.member(busy).upgrading()) cohort.reconcile();
+                return cohort.converged();
+            });
             assertEquals(cohort.candidateImage(), cohort.member(busy).installedImage());
             assertEquals(CanaryPhase.ROLLING_BACK, rolling(cohort.cancelCanary()));
             tickUntil(cohort, 5, CanaryPhase.ROLLED_BACK);

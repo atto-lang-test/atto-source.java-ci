@@ -27,7 +27,8 @@ final class DirectorInventoryTest {
 
     @Test
     void linkedActorPreviewTracksUpgradeAndRejectsReplacedIncarnation() throws Exception {
-        try (Context context = Context.newBuilder(OresLanguage.ID).build()) {
+        Context context = Context.newBuilder(OresLanguage.ID).build();
+        try (AutoCloseable quiescent = () -> closeWhenQuiescent(context)) {
             context.eval(counterSource("director-counter-v1.atto", 1));
             context.eval(counterSource("director-counter-v2.atto", 10));
             context.enter();
@@ -82,7 +83,7 @@ final class DirectorInventoryTest {
                 assertTrue(order.endsWith("\"kind\":\"supervisor\"}]}}"));
 
                 assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                        counter.upgrade(ActorUpgrade.sourceCheckpoint(v2)).get(5, TimeUnit.SECONDS).outcome());
+                        counter.upgrade(ActorUpgrade.source_checkpoint(v2)).get(5, TimeUnit.SECONDS).outcome());
                 assertEquals(32L, send(counter, 3L));
                 var upgraded = request(client, url, boot, counter, TOKEN);
                 assertEquals(200, upgraded.statusCode(), upgraded.body());
@@ -90,10 +91,10 @@ final class DirectorInventoryTest {
                 assertTrue(upgraded.body().contains(v2.upgradeIdentity("Counter").codeSha256()));
 
                 assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                        counter.upgrade(ActorUpgrade.sourceCheckpoint(v1)).get(5, TimeUnit.SECONDS).outcome());
+                        counter.upgrade(ActorUpgrade.source_checkpoint(v1)).get(5, TimeUnit.SECONDS).outcome());
                 assertEquals(33L, send(counter, 1L), "rollback preserves acknowledged writes");
                 assertEquals(ActorUpgrade.Outcome.COMMITTED,
-                        counter.upgrade(ActorUpgrade.sourceCheckpoint(v2)).get(5, TimeUnit.SECONDS).outcome());
+                        counter.upgrade(ActorUpgrade.source_checkpoint(v2)).get(5, TimeUnit.SECONDS).outcome());
                 counter.send(0L); // The guest fails during the upgraded receive turn.
                 ActorRuntime.ActorRef<Object> replacement = awaitReplacement(children, counter, subtree);
                 assertTrue(counter.failure().isPresent());
@@ -112,6 +113,21 @@ final class DirectorInventoryTest {
         }
     }
 
+    /** An output arrives before the receive that sent it has returned. */
+    private static void closeWhenQuiescent(Context context) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            try {
+                context.close(false);
+                return;
+            } catch (IllegalStateException busy) {
+                if (busy.getMessage() == null || !busy.getMessage().contains("currently executing on another thread")
+                        || System.nanoTime() >= deadline) throw busy;
+                Thread.sleep(5);
+            }
+        }
+    }
+
     private static SupervisorStrategy.ChildSpec<Object> idle(String name) {
         return new SupervisorStrategy.ChildSpec<>(name, SHARED, POLICY,
                 SupervisorStrategy.Restart.PERMANENT, context -> (message, actor) -> { });
@@ -124,7 +140,7 @@ final class DirectorInventoryTest {
                   on_start(): void { self.handle_state(critical-write |s| -> { s.total = 0; }); return; }
                   receive(ActorMail<int> mail): void {
                     if mail.value == 0; do
-                      self.handle_state(critical-write |s| -> { s.total = s.total / mail.value; });
+                      self.handle_state(critical-write |s| -> { s.total = Integer.div_trunc(s.total, mail.value); });
                     fi
                     self.handle_state(critical-write |s| -> { s.total = s.total + mail.value * %d; });
                     self.send(self.handle_state(critical-read |s| -> s.total));

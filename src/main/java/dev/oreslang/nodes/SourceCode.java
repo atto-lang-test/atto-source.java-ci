@@ -114,7 +114,11 @@ abstract class SourceCode extends RootNode implements BytecodeRootNode {
     @Operation
     @ConstantOperand(type = Arithmetic.class, name = "operator")
     static final class Calculate {
-        @Specialization(rewriteOn = ScalarNodes.SlowPath.class)
+        @Specialization(guards = "operator.divides")
+        static double quotients(Arithmetic operator, long left, long right) {
+            return ScalarNodes.quotient(left, right);
+        }
+        @Specialization(guards = "!operator.divides", rewriteOn = ScalarNodes.SlowPath.class)
         static long longs(Arithmetic operator, long left, long right) throws ScalarNodes.SlowPath {
             return operator.integer(left, right);
         }
@@ -122,9 +126,10 @@ abstract class SourceCode extends RootNode implements BytecodeRootNode {
         static double doubles(Arithmetic operator, double left, double right) {
             return operator.floating(left, right);
         }
-        @Specialization(replaces = {"longs", "doubles"})
+        @Specialization(replaces = {"quotients", "longs", "doubles"})
         static Object any(Arithmetic operator, Object left, Object right, @Bind SourceCode code) {
             if (left instanceof Long a && right instanceof Long b) {
+                if (operator.divides) return ScalarNodes.quotient(a, b);
                 try {
                     return operator.integer(a, b);
                 } catch (ScalarNodes.SlowPath evaluatorRule) {
@@ -273,10 +278,12 @@ abstract class SourceCode extends RootNode implements BytecodeRootNode {
         final String name;
         final boolean checked;
         final boolean floats;
+        final boolean divides;
 
         Arithmetic(String name, boolean checked) {
             this.name = name;
             this.checked = checked;
+            this.divides = name.equals("/");
             this.floats = switch (name) {
                 case "+", "-", "*", "/", "%" -> true;
                 default -> false;

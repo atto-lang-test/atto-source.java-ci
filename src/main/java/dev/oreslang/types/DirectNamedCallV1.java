@@ -4,16 +4,22 @@ import dev.oreslang.ast.Ast;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Bounded direct named-call profile. Immutable compiler plans carry whole
+/** Named arguments of a direct call to an ordinary function. Immutable compiler plans carry whole
  * source items; argument expressions are evaluated in lexical order before
  * ABI placement. No dynamic label lookup, spread, defaults or virtual dispatch. */
 public final class DirectNamedCallV1 {
     private DirectNamedCallV1() {}
     public static boolean hasNamed(Ast.CallExpr call) {
-        return call.arguments().stream().anyMatch(Ast.NamedArgExpr.class::isInstance);
+        // The evaluator also checks positional calls. CallExpr snapshots its
+        // argument list, so this scan needs neither a stream nor an iterator.
+        var args = call.arguments();
+        for (int i = 0; i < args.size(); i++) {
+            if (args.get(i) instanceof Ast.NamedArgExpr) return true;
+        }
+        return false;
     }
     public static IllegalArgumentException unsupported() {
-        return new IllegalArgumentException("NAMED_CALL_BINDING_UNSUPPORTED: named arguments require a checked local direct Copy scalar/Tuple call");
+        return new IllegalArgumentException("NAMED_CALL_BINDING_UNSUPPORTED: named arguments are supported only for a direct call to an ordinary, non-generic function of the same file");
     }
     private static boolean copyType(Ast.TypeRef type, int depth) {
         if (depth > 32 || type == null || type.inferArguments() || type.isBorrow()) return false;
@@ -34,9 +40,8 @@ public final class DirectNamedCallV1 {
                 || target.actorKind() != Ast.ActorKind.NONE || target.async() || target.suspends()
                 || target.generator() || target.trapped() || target.structural() || target.nonLexical()
                 || !target.genericParameters().isEmpty() || target.parameters().size() > 64
-                || !copyType(target.returnType(), 0)
-                || target.parameters().stream().anyMatch(p -> p.mutable() || p.structural() || p.consuming()
-                        || !copyType(p.type(), 0))) throw unsupported();
+                || target.returnType() == null || target.returnType().isBorrow()
+                || target.parameters().stream().anyMatch(Ast.Param::structural)) throw unsupported();
         var inputs = new ArrayList<CheckedCallPlan.InputSlot>();
         for (int i = 0; i < call.arguments().size(); i++) {
             Ast.Expr item = call.arguments().get(i);
@@ -67,6 +72,8 @@ public final class DirectNamedCallV1 {
             if (sourcePuns.get(i) != checkedPuns.get(i))
                 throw new IllegalArgumentException("checked pun provenance identity mismatch");
         }
+        // Revalidate the shape of the checker-issued target. Argument types
+        // were proved against the declaration environment.
         return bind(call, target, n -> checkedPuns.stream().anyMatch(p -> p == n));
     }
 
