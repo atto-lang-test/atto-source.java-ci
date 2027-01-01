@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [afb85339b959bbc02055d9b812800677b87c875d, 3c596cf47be86bb1aba89b53d58e148dc50edde9, 65c0a1d24b676746917592a8530ff66d3420458b]
+        ref: [7f0d57ed3fac66dea8ceb4a4af864bfe476b9320, c8e5b0cf05bc190bbd4cea1bbe99abf513ecc448, e37b54ee42a960037b31e9f181a0a7af2ee011dd]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { repository: atto-lang/atto-source.java, ref: "${{ matrix.ref }}", persist-credentials: false }
@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [65c0a1d24b676746917592a8530ff66d3420458b]
+        ref: [e37b54ee42a960037b31e9f181a0a7af2ee011dd]
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       REF: ${{ matrix.ref }}
