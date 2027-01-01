@@ -86,6 +86,8 @@ public final class OwnershipChecker {
     private record ResolvedInterfaceMethod(
             Ast.InterfaceDecl owner, Ast.TypeRef type, Ast.InterfaceFunctionDecl method) { }
     private final NominalEnumRegistry.Registry nominalEnums;
+    /** Whether an enum can be copied, asked once per enum: layers can name each other exponentially often. */
+    private final java.util.Map<String, Boolean> copyableEnums = new java.util.HashMap<>();
     // Must retain every (module, name, arity) slot. A name-only map loses
     // one overload and can silently skip/misapply its move/borrow effects.
     private final Map<String, Map<Integer, Ast.FunctionDecl>> functions = new HashMap<>();
@@ -7758,6 +7760,7 @@ public final class OwnershipChecker {
                         || !java.util.Set.of(
                                 "int", "bool", "Bool", "string", "String", "Symbol")
                                 .contains(type.name())
+                        && !nominalEnums.enums().containsKey(type.name())
                         || kindOfType(type) != ValueKind.COPY) {
                     throw error(E_BORROW, "record field pattern cannot capture a borrowed, "
                             + "hidden or move-only value: " + field.name());
@@ -10341,9 +10344,14 @@ public final class OwnershipChecker {
             NominalEnumRegistry.EnumType enumeration =
                     nominalEnums.enums().get(type.name());
             if (enumeration != null) {
-                return enumeration.cases().stream().allMatch(
-                        variant -> variant.payload() == null
-                                || isCopyType(variant.payload()));
+                Boolean known = copyableEnums.get(type.name());
+                if (known == null) {
+                    known = enumeration.cases().stream().allMatch(
+                            variant -> variant.payload() == null
+                                    || isCopyType(variant.payload()));
+                    copyableEnums.put(type.name(), known);
+                }
+                return known;
             }
             NominalEnumRegistry.Case enumCase =
                     nominalEnums.caseOrNull(type.name());
