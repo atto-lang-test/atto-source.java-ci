@@ -46,6 +46,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -4684,6 +4685,8 @@ public final class ActorRuntime implements AutoCloseable {
         boolean cancelIssued;
         /** Queued messages that generation N still takes: up to the last one that only it can read. */
         long oldMail;
+        /** What CANCEL left of it, at the head of the queue. Under ROLL_BACK there is none at the switch. */
+        long leftMail;
         /** Source actors: both generations declare the same message type. */
         boolean sameMessages;
         // Written on the actor's own turn only.
@@ -13621,6 +13624,8 @@ public final class ActorRuntime implements AutoCloseable {
         /** Guarded by lifecycleLock: a committed upgrade still filtering mail queued under N. */
         private PendingUpgrade<M> filteringUpgrade;
         private long upgradeFilterRemaining;
+        /** What the installed code reads, as its upgrade declared it; null before the first. Guarded by lifecycleLock. */
+        private Predicate<? super M> installedReads;
         private final Set<ActorShardLease> shardLeases = ConcurrentHashMap.newKeySet();
         private final Set<ActorShardSnapshotLease> shardSnapshotLeases = ConcurrentHashMap.newKeySet();
         /** Guarded by lifecycleLock; private and shared shard bytes both counted. */
@@ -13908,7 +13913,8 @@ public final class ActorRuntime implements AutoCloseable {
                 if (pending.plan.deadlinePolicy == ActorUpgrade.DeadlinePolicy.CANCEL
                         && !pending.cancelIssued) {
                     pending.cancelIssued = true;
-                    pending.oldMail = 0; // what is left of it is rejected after the switch, and counted
+                    pending.leftMail = pending.oldMail; // rejected after the switch, and counted
+                    pending.oldMail = 0;
                     toCancel = new ArrayList<>(pendingOperations);
                 } else {
                     pendingUpgrade = null;
@@ -14049,13 +14055,11 @@ public final class ActorRuntime implements AutoCloseable {
                     if (directorSourceSlot != null) {
                         directorSourceSlot.commit(ref.generation(), candidate);
                     }
-                    long queued;
-                    synchronized (mailboxAccountingLock) {
-                        queued = queuedUserMessages;
-                    }
+                    long queued = mailToFilterLocked(pending);
                     pending.heapMigrated = false;
                     pending.generation = codeGeneration;
                     upgradeFilterRemaining = queued;
+                    installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
                     settleNow = queued == 0;
                     filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14133,13 +14137,11 @@ public final class ActorRuntime implements AutoCloseable {
                     heap = fresh;
                 }
                 codeGeneration++;
-                long queued;
-                synchronized (mailboxAccountingLock) {
-                    queued = queuedUserMessages;
-                }
+                long queued = mailToFilterLocked(pending);
                 pending.heapMigrated = fresh != null;
                 pending.generation = codeGeneration;
                 upgradeFilterRemaining = queued;
+                installedReads = pending.plan.handOff ? null : pending.plan.admitsQueued;
                 settleNow = queued == 0;
                 filteringUpgrade = settleNow ? null : pending;
                 }
@@ -14156,17 +14158,26 @@ public final class ActorRuntime implements AutoCloseable {
             schedule();
         }
 
+        /**
+         * How many messages from the head of the queue the switch must still judge. A sender
+         * that holds a slot but has not published yet is checked when it publishes.
+         */
+        private long mailToFilterLocked(PendingUpgrade<M> upgrade) {
+            if (!upgrade.plan.handOff) return upgrade.leftMail;
+            synchronized (mailboxAccountingLock) {
+                return queuedUserMessages;
+            }
+        }
+
         /** Whether generation N+1 reads this queued message. */
         @SuppressWarnings("unchecked")
         private boolean readByNext(PendingUpgrade<M> upgrade, MessageEnvelope mail) {
             if (!upgrade.plan.admitsQueued.test((M) mail.value())) return false;
             if (upgrade.plan.sourceCandidate == null || upgrade.sameMessages) return true;
-            // A plain value does not say which type its sender meant, so here the types decide.
-            return mail.sourceReply() == null && !isPlain(mail.value())
+            // Only an enum value says which type its sender meant. For any other, the types decide.
+            return mail.sourceReply() == null && mail.value() instanceof NominalEnumValue
                     && upgrade.plan.sourceCandidate.messageFor(codeActorType, mail.value()) != null;
         }
-
-        private static boolean isPlain(Object value) { return isScalar(value) && !(value instanceof NominalEnumValue); }
 
         /**
          * A sender learns at once that no version will read its message (spec
@@ -14176,10 +14187,11 @@ public final class ActorRuntime implements AutoCloseable {
         private void requireReadable(Object message, SourceReplyReceipt request) {
             PendingUpgrade<M> next = pendingUpgrade != null ? pendingUpgrade : runningUpgrade;
             ActorUpgrade<M> plan = next == null || next.plan.handOff ? null : next.plan;
-            boolean readNow = request != null || reads(codeExecutor, message);
+            boolean readNow = request != null
+                    || (installedReads == null || installedReads.test((M) message)) && reads(codeExecutor, message);
             boolean sameType = plan == null || plan.sourceCandidate == null || next.sameMessages;
             if (plan != null && (!plan.admitsQueued.test((M) message) || !reads(plan.sourceCandidate, message)
-                    || !sameType && readNow && (request != null || isPlain(message))))
+                    || !sameType && readNow && (request != null || !(message instanceof NominalEnumValue))))
                 throw new ActorMessageClosedException(ref.id());
             if (readNow) return;
             if (plan == null) throw new ActorMessageClosedException(ref.id());
@@ -14208,7 +14220,7 @@ public final class ActorRuntime implements AutoCloseable {
             boolean rejected = !readByNext(filtering, envelope);
             if (rejected) {
                 filtering.rejected++;
-                filtering.plan.onRejected.accept(mail);
+                filtering.plan.on_rejected.accept(mail);
             }
             if (last) filtering.settleCommitted();
             return rejected;
