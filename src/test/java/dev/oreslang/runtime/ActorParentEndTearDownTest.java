@@ -173,8 +173,11 @@ final class ActorParentEndTearDownTest {
     void closeRetiresAnActorWhoseQueuedTearDownTurnWasRefused() throws Exception {
         try (ActorRuntime runtime = new ActorRuntime(IsolatePolicy.developer(),
                 new ActorRuntime.DispatcherConfig(1, 1, 64))) {
-            var ending = runtime.spawnCodeActor(ActorRuntime.ActorKind.PRIVATE, first, "Worker");
-            var busy = runtime.spawnCodeActor(ActorRuntime.ActorKind.PRIVATE, second, "Worker");
+            // Keyed actors share the private pool, so both use its only lane.
+            var ending = runtime.spawnKeyedCodeActor(ActorRuntime.ActorKind.PRIVATE, IsolatePolicy.developer(),
+                    first, "Worker");
+            var busy = runtime.spawnKeyedCodeActor(ActorRuntime.ActorKind.PRIVATE, IsolatePolicy.developer(),
+                    second, "Worker");
             ending.ready().get(10, TimeUnit.SECONDS);
             busy.send("busy");
             assertTrue(second.busy.await(10, TimeUnit.SECONDS));
