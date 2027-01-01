@@ -13633,7 +13633,7 @@ public final class ActorRuntime implements AutoCloseable {
         private final Object lifecycleLock = new Object();
         // Lazy, actor-incarnation-local physical resource receipts; guarded by lifecycleLock.
         private ActorPhysicalRetirementRegistry physicalResources;
-        private final Object executionDomain = new Object();
+        private final OresMutex.ActorGuardDomain executionDomain = new OresMutex.ActorGuardDomain();
         private int activeTurns;
         /** Payload/credit state retained by sendAsync before mailbox publication. Guarded by lifecycleLock. */
         private int activeAsyncSendAdmissions;
@@ -14942,6 +14942,12 @@ public final class ActorRuntime implements AutoCloseable {
             // Only release virtual activation ownership after all physical
             // reclamation, group deregistration and parent-child finalization.
             boolean virtualPhysicalCleanupComplete = true;
+            try { executionDomain.releaseAbandoned(); }
+            catch (VirtualMachineError | ThreadDeath fatal) { throw fatal; }
+            catch (Throwable failure) {
+                virtualPhysicalCleanupComplete = false;
+                recordFinalizationFailure(failure);
+            }
             SealedActorStateRegion sealedState = sealedRegion(state);
             if (sealedState != null) {
                 // Off the actor's turn: its heap closes below and frees the cells.
