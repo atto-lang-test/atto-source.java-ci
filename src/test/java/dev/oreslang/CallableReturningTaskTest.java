@@ -239,6 +239,44 @@ final class CallableReturningTaskTest {
         assertTrue(refused.getMessage().contains("only available on a task"), refused.getMessage());
     }
 
+    /** A cancelled task withdraws the channel operation that it waits for. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "return readch ch;",
+            "return << ch;",
+            "return read_or_zero(ch);",
+            "task scope { val Future<int> c = task { return readch ch; }; } return 1;",
+            "return await select { when readch ch: int v -> v; };"})
+    void aCancelledReaderTakesNoItem(String waiting) throws Exception {
+        assertEquals("5", run("""
+                susp fnc read_or_zero(Channel<int> ch): int { try { return readch ch; } catch (e) { return 0; } }
+                """, """
+                val Channel<int> ch = Channel.new<int>(1);
+                val Future<int> t = task { %s };
+                await sleep(20);
+                t.cancel();
+                val how = await t.get_done();
+                writech ch, 5;
+                stdio.stdout.write(readch ch);
+                """.formatted(waiting)));
+    }
+
+    @Test
+    void aCancelledWriterDeliversNoItem() throws Exception {
+        assertEquals("1 8", run("", """
+                val Channel<int> ch = Channel.new<int>(1);
+                writech ch, 1;
+                val Future<int> t = task { writech ch, 2; return 0; };
+                await sleep(20);
+                t.cancel();
+                val how = await t.get_done();
+                stdio.stdout.write(readch ch);
+                writech ch, 8;
+                stdio.stdout.write(" ");
+                stdio.stdout.write(readch ch);
+                """));
+    }
+
     private static String run(String declarations, String body) throws Exception {
         String text = declarations + "\npub suspends routine main(): void {\n" + body + "  return;\n}\n";
         Source source = Source.newBuilder(OresLanguage.ID, text, "callable-returning-task.atto")
