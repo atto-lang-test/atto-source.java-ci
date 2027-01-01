@@ -90,8 +90,8 @@ pub susp fnc main(): int {
   if await stream.from_ch<Option<int>>(maybe).fold(0, |int n, Option<int> x| -> n + 1) != 2; do return 12; fi
 
   // A throwing callback fails the reduction.
-  val failed = await Future.all_settled([stream.from_ch<int>(numbers(3)).map<int>(refuse_two).fold<int>(0, digits)]);
-  if failed.get(0).is_ok(); do return 13; fi
+  val failed = await Future.settle(stream.from_ch<int>(numbers(3)).map<int>(refuse_two).fold<int>(0, digits));
+  if failed.is_ok(); do return 13; fi
 
   // Long streams do not run out of stack.
   val Channel<int> long = Channel.new<int>(8);
