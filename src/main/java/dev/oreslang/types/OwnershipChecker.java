@@ -864,7 +864,7 @@ public final class OwnershipChecker {
                     ValueKind.MUT_BORROW,
                     Origin.PARAM));
             for (Ast.Param param : constructor.parameters()) {
-                scope.define(param.name(), stateForParam(param));
+                scope.define(param.name(), stateForParam(param.receives() == null ? param : effectiveParam(param)));
             }
             defineImplicitArguments(scope, constructor.parameters());
             Ast.ClassDecl previousInitializingClass = initializingClass;
@@ -1188,6 +1188,11 @@ public final class OwnershipChecker {
                     for (Ast.Param param : fn.parameters()) candidates.add(Map.entry(param, fn.body()));
                 } else if (declaration instanceof Ast.ClassDecl klass
                         && klass.actorKind() == Ast.ActorKind.NONE) {
+                    if (klass.constructor() != null) {
+                        for (Ast.Param param : klass.constructor().parameters()) {
+                            if (param.receives() != null) candidates.add(Map.entry(param, klass.constructor().body()));
+                        }
+                    }
                     for (Ast.MethodDecl method : klass.methods()) {
                         if (method.async() || method.suspends()) continue;
                         for (Ast.Param param : method.parameters()) {
@@ -1204,8 +1209,7 @@ public final class OwnershipChecker {
         // Install only exact formal identities mapped by the linker. Do not
         // let unrelated equal-looking local signatures opt into this proof.
         for (Ast.Param param : importedReadLoans) {
-            implicitBorrowParams.put(param, new Ast.Param(
-                    Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false));
+            implicitBorrowParams.put(param, readLoan(param));
         }
         // An Array or interface formal passed on to one that keeps its
         // argument is kept too. Demotion is monotone, so this ends.
@@ -1400,8 +1404,7 @@ public final class OwnershipChecker {
         // An Array formal whose body only reads Copy elements is a shared loan.
         // Every other Array formal keeps its declared ownership.
         if (isReadOnlyArrayFormal(param, body)) {
-            implicitBorrowParams.put(param,
-                    new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
+            implicitBorrowParams.put(param, readLoan(param));
             return;
         }
         // Shared<T> is one owner of a frozen value. Reading it needs no new owner.
@@ -1415,7 +1418,8 @@ public final class OwnershipChecker {
         // An interface, Shared or generic value that is matched, cast, kept or held
         // across a suspension has no loan proof yet, so that formal stays owned.
         boolean generic = !type.arguments().isEmpty();
-        if ((klass == null || generic) && (containsSuspension(body) || consumesName(body, param.name()))) return;
+        if ((klass == null || generic || param.receives() != null)
+                && (containsSuspension(body) || consumesName(body, param.name()))) return;
         if (generic) {
             // Writing through a plain generic formal is refused later (E_MUTABILITY):
             // the spec wants it marked mut.
@@ -1429,8 +1433,13 @@ public final class OwnershipChecker {
             if (!forwards.isEmpty()) readForwards.put(param, forwards);
         }
         // Keyed by declaration identity; see effectiveParam for re-created Params.
-        implicitBorrowParams.put(param,
-                new Ast.Param(Ast.TypeRef.borrowed(type, false), param.name(), false, false));
+        implicitBorrowParams.put(param, readLoan(param));
+    }
+
+    /** The same parameter as a read-only loan. It keeps its mark, so a call may still write `take!`. */
+    private static Ast.Param readLoan(Ast.Param param) {
+        return new Ast.Param(Ast.TypeRef.borrowed(param.type(), false), param.name(), false, false)
+                .withReceives(param.receives());
     }
 
     private boolean isReadOnlyArrayFormal(Ast.Param param, List<Ast.Stmt> body) {
@@ -1574,6 +1583,28 @@ public final class OwnershipChecker {
                 } catch (ReflectiveOperationException ignored) {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    /** Whether {@code body} returns {@code name} or moves it with {@code take!}. */
+    public static boolean givesAway(Object body, String name) {
+        if (body instanceof Ast.RuntimeCallExpr runtime && runtime.operation().equals("take")
+                && runtime.arguments().size() == 1 && isName(runtime.arguments().getFirst(), name)) return true;
+        if (body instanceof Ast.ReturnStmt returned && isName(returned.value(), name)) return true;
+        if (body instanceof Ast.LambdaExpr) return false;
+        if (body instanceof java.util.Collection<?> items) {
+            return items.stream().anyMatch(item -> givesAway(item, name));
+        }
+        if (!(body instanceof Record)) return false;
+        for (java.lang.reflect.RecordComponent component : body.getClass().getRecordComponents()) {
+            Class<?> type = component.getType();
+            if (type.isPrimitive() || type == String.class || type.isEnum()) continue;
+            try {
+                if (givesAway(component.getAccessor().invoke(body), name)) return true;
+            } catch (ReflectiveOperationException ignored) {
+                return true;
             }
         }
         return false;
@@ -1875,6 +1906,9 @@ public final class OwnershipChecker {
                 : kindOfType(param.type());
         boolean mutableOwner = param.structural() ? false : param.mutable();
         if (param.type().isBorrow() && param.type().mutableBorrow()) mutableOwner = false;
+        if (param.receives() != null && !param.type().isBorrow()) {
+            return new VarState(param.type(), param.receives().writes(), param.receives().rebinds(), kind, Origin.PARAM);
+        }
         return new VarState(param.type(), mutableOwner, kind, Origin.PARAM);
     }
 
@@ -3246,6 +3280,7 @@ public final class OwnershipChecker {
             // treating borrow<$infer$> as a real owner would lose field checks.
             value = checkLambda(lambda, scope, binding.name(), binding.declaredType());
         } else {
+            localFieldView = binding.initializer();
             value = checkExpr(binding.initializer(), scope, true);
             if (isBorrowValue(value) && binding.initializer() instanceof Ast.CallExpr call) {
                 if (value.borrowSource == null) {
@@ -4015,7 +4050,7 @@ public final class OwnershipChecker {
                     CopyPolicyProjection projected = copyProjectionPolicy(argument, scope);
                     if (projected != null && projected.noCopy()) {
                         throw error(E_COPY_FORBIDDEN, "cannot materialize @NoCopy field '"
-                                + projected.origin() + "' through legacy rt share; use a scoped borrow");
+                                + projected.origin() + "' through share!; use a scoped borrow");
                     }
                     if (isFrozenSharedType(referent)) {
                         // Retaining an existing immutable handle may read a checked field
@@ -4023,7 +4058,7 @@ public final class OwnershipChecker {
                         yield new ValueInfo(referent, ValueKind.MOVE_ONLY, null);
                     }
                     if (isBorrowValue(source) || containsBorrowType(source.type)) {
-                        throw error(E_LIFETIME, "rt share cannot publish a borrowed capability without explicit lifetime proof");
+                        throw error(E_LIFETIME, "share! cannot publish a borrowed capability without explicit lifetime proof");
                     }
                     if (source.kind == ValueKind.MOVE_ONLY && withCopyEligibleClass(referent)) {
                         if (scope.hasLiveMutexGuard()) throw error(E_SHARE_ALIAS, "cannot freeze with a live mutex guard");
@@ -4054,7 +4089,7 @@ public final class OwnershipChecker {
                     if (source.kind != ValueKind.COPY) {
                         throw error(E_SHARE_ALIAS, "share requires a verified immutable payload and unique owner");
                     }
-                    throw error(E_UNSUPPORTED, "share! (rt share) requires Shared<T>; "
+                    throw error(E_UNSUPPORTED, "share! requires Shared<T>; "
                             + "a shared handle cannot be represented by the original scalar");
                 }
                 case "throw", "raise", "panic", "$caught_rethrow" -> {
@@ -4403,13 +4438,23 @@ public final class OwnershipChecker {
                             .contains(concreteReceiver.name())) {
                 return new ValueInfo(Ast.TypeRef.simple("int"), ValueKind.COPY, null);
             }
-            if (concreteReceiver != null && concreteReceiver.isClosedAggregateType()) {
-                Ast.TypeRef valueType = concreteReceiver.aggregateMembers().get(member.member());
+            Ast.TypeRef struct = declaredStruct(concreteReceiver);
+            if (struct != null) {
+                Ast.TypeRef valueType = struct.aggregateMembers().get(member.member());
                 if (valueType == null) {
                     throw error(E_UNKNOWN, "unknown record field '" + member.member() + "'");
                 }
                 ValueKind valueKind = kindOfType(valueType);
                 rejectBorrowedProjectionConsumption(member.receiver(), receiverValue, valueKind, consuming, scope);
+                // A move-only field that leaves this function (an argument, a
+                // result, a message) uses up the whole value, as destructuring
+                // it does. Otherwise the field could leave twice, for example
+                // to two actors. `val x = outer.inner` stays a local view.
+                if (consuming && valueKind == ValueKind.MOVE_ONLY && member != localFieldView
+                        && projectionBase(member.receiver()) instanceof Ast.NameExpr base) {
+                    VarState owner = scope.lookup(base.name());
+                    if (owner != null) move(owner, base.name());
+                }
                 return new ValueInfo(valueType, valueKind, null);
             }
             // Built-in Array/List.size is a computed Copy scalar, not
@@ -4521,7 +4566,13 @@ public final class OwnershipChecker {
             for (int i = 0; i < created.arguments().size(); i++) {
                 Ast.Expr arg = created.arguments().get(i);
                 VarState lender = constructorFieldLender(created, i, scope);
-                if (arg instanceof Ast.NameExpr name && scope.lookup(name.name()) instanceof VarState loan
+                Ast.Param marked = markedConstructorFormal(created, i);
+                if (marked != null && lender == null && lendsPlace(arg)) {
+                    // The checks of an ordinary call decide whether lending is enough.
+                    checkArgument(arg, marked, scope, "constructor " + created.type().name(), i + 1);
+                    lender = readonlyInvocationRoot(arg, scope);
+                    if (arg instanceof Ast.UnaryExpr loan) arg = loan.operand();
+                } else if (arg instanceof Ast.NameExpr name && scope.lookup(name.name()) instanceof VarState loan
                         && (loan.kind == ValueKind.IMM_BORROW || loan.kind == ValueKind.MUT_BORROW)
                         && constructorOnlyReads(created, i)) {
                     ValueInfo lent = checkExpr(arg, scope, false);
@@ -5540,7 +5591,7 @@ public final class OwnershipChecker {
         if (isBuiltinFormattingCall(call, scope)) {
             checkFormattingArguments(call.arguments(), scope);
             boolean async = isBuiltinStdoutCall(call, "log_async", scope)
-                    || isBuiltinStdoutCall(call, "logList_async", scope)
+                    || isBuiltinStdoutCall(call, "log_list_async", scope)
                     || isBuiltinStdoutCall(call, "println_async", scope)
                     || (call.callee() instanceof Ast.MemberExpr member
                         && member.receiver() instanceof Ast.NameExpr namespace
@@ -5873,7 +5924,7 @@ public final class OwnershipChecker {
 
             if (member.receiver() instanceof Ast.NameExpr receiverName
                     && receiverName.name().equals("self")
-                    && member.member().equals("endWithCleanup")) {
+                    && member.member().equals("end_with_cleanup")) {
                 VarState actorSelf = scope.lookup("self");
                 if (actorSelf != null) {
                     actorSelf.debugName = "self";
@@ -6630,8 +6681,8 @@ public final class OwnershipChecker {
                 || isBuiltinStdoutCall(call, "log", scope)
                 || isBuiltinStdoutCall(call, "log_blocking", scope)
                 || isBuiltinStdoutCall(call, "log_async", scope)
-                || isBuiltinStdoutCall(call, "logList", scope)
-                || isBuiltinStdoutCall(call, "logList_async", scope);
+                || isBuiltinStdoutCall(call, "log_list", scope)
+                || isBuiltinStdoutCall(call, "log_list_async", scope);
     }
 
     private void checkFormattingArguments(List<Ast.Expr> arguments, Scope scope) {
@@ -7410,6 +7461,22 @@ public final class OwnershipChecker {
         return root == null || isScopedMutexReceiver(root) || isActorConfinedBorrow(root) ? null : root;
     }
 
+    /** The `rebind` parameter that receives constructor argument {@code index}, or null. */
+    private Ast.Param markedConstructorFormal(Ast.NewExpr created, int index) {
+        Ast.ClassDecl klass = findClass(created.type().name());
+        if (klass == null || klass.constructor() == null
+                || klass.constructor().parameters().size() != created.arguments().size()) return null;
+        Ast.Param formal = klass.constructor().parameters().get(index);
+        return formal.receives() == null || formal.type().isBorrow() || kindOfType(formal.type()) == ValueKind.COPY
+                ? null : effectiveParam(formal);
+    }
+
+    /** Whether an argument names a value that stays with the caller. */
+    private static boolean lendsPlace(Ast.Expr arg) {
+        return arg instanceof Ast.NameExpr || arg instanceof Ast.MemberExpr || arg instanceof Ast.IndexExpr
+                || arg instanceof Ast.UnaryExpr unary && unary.operator().startsWith("&");
+    }
+
     // A structural/first-class read view freezes the named root for the
     // entire invocation, not merely for evaluating one argument expression.
     private VarState readonlyInvocationRoot(Ast.Expr expression, Scope scope) {
@@ -7604,12 +7671,14 @@ public final class OwnershipChecker {
             // and can be read-borrowed for this invocation, also when the
             // formal's read-only borrow is written explicitly. The common
             // owned-result check below rejects borrowed/guard-bearing returns.
-            if (!isImplicitBorrowParam(param) && !isFreshReadTemporary(arg, param)) {
+            if (param.receives() == null && !isImplicitBorrowParam(param) && !isFreshReadTemporary(arg, param)) {
                 throw error(E_BORROW, callable + " argument " + position + " must be an explicit borrow");
             }
             // An Array loan is inferred from the callee's body, not declared, so a
-            // caller may still give the array away: it is dropped after the call.
+            // caller may still give the array away: it is dropped after the call. The same
+            // holds for a `mut` or `rebind` parameter.
             if (arg instanceof Ast.RuntimeCallExpr action && action.operation().equals("take")
+                    && param.receives() == null
                     && !(isImplicitBorrowParam(param) && param.type().borrowedTarget().name().equals("Array"))) {
                 throw error(E_BORROW, callable + " argument " + position
                         + " cannot transfer an owner to a read parameter");
@@ -7621,6 +7690,12 @@ public final class OwnershipChecker {
                             + " needs a stable owner for the projected temporary");
                 }
             }
+        }
+        if (param.receives() != null && !param.type().isBorrow() && kindOfType(param.type()) != ValueKind.COPY
+                && lendsPlace(arg)) {
+            checkExpr(arg, scope, false);
+            throw error(E_OWNERSHIP, callable + " argument " + position
+                    + " is kept by the callable, so the call must give it up with take!");
         }
         ValueInfo argument = checkExpr(arg, scope, true);
         if (containsMutexGuardType(argument.type)) {
@@ -8396,7 +8471,7 @@ public final class OwnershipChecker {
                 if (allowActorSelfCapture
                         && capture.name.equals("self")
                         && isActorConfinedBorrow(source)) {
-                    // self.endWithCleanup is an actor-owned final continuation:
+                    // self.end_with_cleanup is an actor-owned final continuation:
                     // the mailbox is already sealed, the actor stays alive until
                     // cleanup finishes, and no later receive turn can overlap it.
                     // Preserve self as a non-escapable borrow inside this one closure.
@@ -8459,7 +8534,7 @@ public final class OwnershipChecker {
                     throw error(E_BORROW, "inferred mutable borrow parameter '" + param.name()
                             + "' cannot upgrade shared or unknown callback loans");
                 }
-                param = new Ast.Param(proven, param.name(), param.structural(), param.mutable(), param.consuming());
+                param = param.withType(proven);
             }
             checkedParams.add(param);
             closure.define(param.name(), stateForParam(param));
@@ -9979,7 +10054,7 @@ public final class OwnershipChecker {
                     // inferred ownership decisions; value fallback cannot distinguish them.
                     Ast.TypeRef type = substituteType(param.type(), bindings);
                     if (type.equals(param.type())) return param;
-                    return new Ast.Param(type, param.name(), param.structural(), param.mutable(), param.consuming());
+                    return param.withType(type);
                 })
                 .toList();
         return new CallSignature(specialized, substituteType(result, bindings));
@@ -10106,6 +10181,12 @@ public final class OwnershipChecker {
     /** An ordinary object argument is lent; `take!` hands it over. */
     private Ast.Param lentByInterface(Ast.Param param) {
         Ast.TypeRef type = param.type();
+        // Nothing here shows whether an implementation keeps a `rebind` value, so a call
+        // must always give it up. `mut` stays a loan that no implementation may keep.
+        if (param.receives() != null) {
+            return type == null || type.isBorrow() ? param
+                    : new Ast.Param(type, param.name(), false, param.mutable(), true, param.receives());
+        }
         if (param.consuming() || param.structural() || param.mutable() || type == null || type.isBorrow()
                 || findClass(type.name()) == null && findInterface(type.name()) == null
                 || isCopyType(type)) return param;
@@ -10126,7 +10207,7 @@ public final class OwnershipChecker {
                 if (lentByInterface(slot.parameters().get(i)).type().isBorrow()
                         && !effectiveParam(formal).type().isBorrow()) {
                     throw error(E_BORROW, klass.name() + "." + slot.name() + " keeps '" + formal.name()
-                            + "', but interface " + iface.name() + " only borrows it; declare it take! in both");
+                            + "', but interface " + iface.name() + " only borrows it; declare it `rebind` in both");
                 }
             }
         }
@@ -11439,6 +11520,29 @@ public final class OwnershipChecker {
      * the identifier is spelled ActorRef. Used identically for the base
      * ownership Copy classifier and the independent Task Send proof.
      */
+    /** The initializer of the local binding being checked. A plain field read there is a view, not a move. */
+    private Ast.Expr localFieldView;
+
+    /** The fields of an inline struct or record type, or of a {@code define struct} that names one; otherwise null. */
+    private Ast.TypeRef declaredStruct(Ast.TypeRef type) {
+        Ast.TypeRef current = type;
+        for (int depth = 0; current != null && depth < 32; depth++) {
+            if (current.isClosedAggregateType()) return current;
+            if (current.isBorrow() || !current.arguments().isEmpty() || findClass(current.name()) != null) return null;
+            Ast.TypeRef target = null;
+            for (Ast.ModuleDecl module : checkedProgram.modules()) {
+                for (Ast.Decl declaration : module.declarations()) {
+                    if (!(declaration instanceof Ast.TypeAliasDecl alias) || !alias.name().equals(current.name())) continue;
+                    // Two modules may use one name; then this lookup cannot tell which is meant.
+                    if (target != null || !alias.genericParameters().isEmpty()) return null;
+                    target = alias.target();
+                }
+            }
+            current = target;
+        }
+        return null;
+    }
+
     private boolean hasLocalTypeAliasNamed(String name) {
         for (Ast.ModuleDecl module : checkedProgram.modules()) {
             for (Ast.Decl declaration : module.declarations()) {
@@ -11698,8 +11802,8 @@ public final class OwnershipChecker {
                 || scope.lookup("Integer") != null || modules.contains("Integer")
                 || importedFncs.contains("Integer") || findClass("Integer") != null) return null;
         return switch (member.member()) {
-            case "rem", "mod", "div_trunc", "pow", "bitXor", "abs", "neg" -> Ast.TypeRef.simple("int");
-            case "toFloatExact" -> Ast.TypeRef.simple("float");
+            case "rem", "mod", "div_trunc", "pow", "bit_xor", "abs", "neg" -> Ast.TypeRef.simple("int");
+            case "to_float_exact" -> Ast.TypeRef.simple("float");
             default -> null;
         };
     }
