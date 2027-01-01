@@ -439,6 +439,7 @@ public final class AttoActorCohortV1 {
             return INCOMPATIBLE; // e.g. the unit no longer declares this actor type
         }
         if (from.incompatibilityWith(to) != null) return INCOMPATIBLE;
+        actors.expectSourceVersions(); // a new member may start on a version its senders do not have
         // An image still leased from an earlier rollout keeps its one ledger.
         Image image = images.values().stream()
                 .filter(known -> known.executor == executor).findFirst().orElseGet(() -> register(executor));
@@ -915,7 +916,8 @@ public final class AttoActorCohortV1 {
      * Send to the key's actor if its image may take new work. NO_ELIGIBLE_ROUTE
      * when the actor is gone, or is on a candidate that is fenced or has failed
      * in this actor; the message is then not sent anywhere. BUSY when the
-     * mailbox is full. A message accepted before a fence is not recalled.
+     * mailbox is full, INCOMPATIBLE when the version it runs or is moving to
+     * does not read this message. A message accepted before a fence is not recalled.
      */
     public int send(long key, Object message) {
         Slot slot;
@@ -937,6 +939,8 @@ public final class AttoActorCohortV1 {
             return OK;
         } catch (ActorRuntime.ActorMailboxFullException full) {
             return BUSY;
+        } catch (ActorRuntime.ActorMessageClosedException closed) {
+            return INCOMPATIBLE;
         } catch (ActorRuntime.ActorTerminatedException gone) {
             return NO_ELIGIBLE_ROUTE;
         }

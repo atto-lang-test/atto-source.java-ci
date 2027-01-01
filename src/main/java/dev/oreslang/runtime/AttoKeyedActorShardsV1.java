@@ -481,8 +481,7 @@ public final class AttoKeyedActorShardsV1 implements AutoCloseable {
             handoff.source.ref.upgrade(ActorUpgrade
                             .sourceCheckpoint(new HandedOffExecutor(handoff))
                             .drainDeadline(drainDeadline)
-                            .admitsQueued(mail -> false)
-                            .onRejected(mail -> handoff.unread.add(mail.value())))
+                            .handOffQueued(mail -> handoff.unread.add(mail.value())))
                     .whenCompleteRuntime((result, failure) -> control(() -> {
                         if (failure == null && result.outcome() == ActorUpgrade.Outcome.COMMITTED) {
                             handoff.refusal = null;
